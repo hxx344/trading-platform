@@ -22,8 +22,10 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
+  let slipInState = false;
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
+    if (slipInState) s.market.short.bids = [['0.09999', '500'], ['0.09992', '5000']];
     s.accountFees = { bindingVersion: s.bindingVersion, at: s.now - 1000, entries: [
       { symbol: b, role: 'maker', source: 'special', bps: '7.5' },
       { symbol: a, role: 'taker', source: 'default', bps: '7.5' },
@@ -99,6 +101,22 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   await ticket.getByLabel('对冲滑点上限').fill('5');
   await costs.getByText(/滑点超出 5 bp/).first().waitFor();
   await advice.getByText('同量最省 · Maker Gate FIGHT 空').waitFor();
+  // 状态盘口也超限，当前方式被拒。模拟输入未完成时仍须保留表格，以便继续或清空。
+  slipInState = true;
+  const blocked = ticket.locator('button[type="submit"][title*="滑点超出 5 bp"]');
+  await blocked.waitFor();
+  await costs.locator('summary').click();
+  const taker = costs.getByLabel('Taker (bp)');
+  await taker.pressSequentially('-');
+  assert.equal(await taker.count(), 1);
+  await costs.getByText('请核对费率假设').first().waitFor();
+  await taker.pressSequentially('1.5');
+  await costs.getByText(/Taker 模拟 -1.5 bp/).first().waitFor();
+  await taker.clear();
+  await costs.getByText('同量最省 · Maker Gate FIGHT 空').waitFor();
+  assert.equal(await blocked.isDisabled(), true);
+  await costs.locator('summary').click();
+  slipInState = false;
   await ticket.getByLabel('对冲滑点上限').fill('10');
   assert.equal(await bybit.getAttribute('aria-pressed'), 'true');
   await page.setViewportSize(mobile);

@@ -281,8 +281,12 @@ function CostTable({ vm, state, visible }: { vm: CrossExVM; state: State; visibl
   const pricing = vm.estimate?.pricing;
   const alternatives = !!pricing && !vm.preview && !vm.unavailable && !vm.switchingShort && !vm.estimate?.error &&
     vm.now < pricing.expiresAt && onlyMarketIssues(pricing);
-  const result = useEntryComparison(visible || alternatives, activePair, draft, state, custom ? rates : undefined);
-  if (!result || (!visible && (typeof result === 'string' || !result.best.length))) return null;
+  // 备选是否可比较只看原费率，避免输入返佣的负号或小数点时卸载模拟表。
+  const base = useEntryComparison(visible ? !custom : alternatives, activePair, draft, state);
+  const available = visible || !!(base && typeof base !== 'string' && base.best.length);
+  const simulation = useEntryComparison(available && custom, activePair, draft, state, rates);
+  const result = custom ? simulation : base;
+  if (!available || !result) return null;
   if (typeof result === 'string') return <small className="muted">首批成本 · {result}</small>;
   const first = result.rows[0]?.value;
   const commonError = typeof first === 'string' && result.rows.every(row => row.value === first) ? first : null;

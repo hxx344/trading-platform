@@ -1601,13 +1601,18 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       }
       // A malformed quantity in an OPEN, partial or stateless frame can
       // contradict a later router zero just as much as one in a FAIL frame.
+      const rejected = row.state === 'FAIL' || row.state === 'REJECT';
+      let hasFill = false;
       for (const key of ['executed_qty', ...EXECUTION_FIELDS]) {
         if (absent(row[key])) continue;
+        // 与 parseOrder 一致。正成交的 fee 仅供展示，不能因可选费用挡住结清。
+        if (key === 'fee' && hasFill) continue;
         const n = usable(() => amount(row[key], key === 'fee' ? 'any' : 'nonnegative'));
-        if (n === undefined || ((row.state === 'FAIL' || row.state === 'REJECT') && n !== '0')) {
+        if (n === undefined || (rejected && n !== '0')) {
           fact.conflict = conflict = true;
           break;
         }
+        if (key === 'executed_qty' && n !== '0') hasFill = true;
       }
     }
     // A malformed explicit ID on the matching text is not a missing ID. Reject
@@ -2413,7 +2418,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       return { rows: list, headers: parsePageHeaders(reply.headers) };
     },
-    async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number, symbolOverride?: string) {
+    async historyPage<K extends HistoryKind>(kind: K, venue: Venue, page: number, symbolOverride?: string,
+      onRows?: (rows: unknown) => void) {
       check(kind === 'orders' || kind === 'trades', 'CrossEx 历史类型无效');
       check(VENUES.includes(venue), 'CrossEx 场所参数无效');
       check(Number.isInteger(page) && page >= 1 && page <= 10_000, 'CrossEx 分页参数无效');
@@ -2423,6 +2429,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const path = kind === 'orders' ? 'history_orders' : 'history_trades';
       const query = `symbol=${encodeURIComponent(targetSym)}&page=${page}&limit=${HISTORY_LIMIT}`;
       const reply = await listReply(path, query, undefined, 4000, true);
+      onRows?.(reply.data);
       const rawRows = rows(reply.data, HISTORY_LIMIT);
       const headers = parsePageHeaders(reply.headers);
       if (kind === 'orders') {

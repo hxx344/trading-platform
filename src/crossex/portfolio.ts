@@ -28,6 +28,7 @@ export interface EngineHooks {
   id: string;
   pair?: PairConfig;
   register(book: Book): void;
+  routerPeers(): Book[];
   tracked(): string[];
   historySymbols(): string[];
   selection(): PairConfig | undefined;
@@ -123,6 +124,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     let engine: Engine;
     const hooks: EngineHooks = {
       id, store, pair, fees,
+      routerPeers: () => all().filter(e => e !== engine).map(e => e.book),
       selection: () => selected(engine),
       latest: risk.latest,
       historySymbols() {

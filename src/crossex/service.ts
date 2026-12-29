@@ -476,7 +476,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     book.holdPortfolioStop();
     runtime.stopMaker?.();
   }
-  const reads = privateReads(book, now, holdRouterReview);
+  const reads = privateReads(book, now, holdRouterReview, hooks.routerPeers);
   function checkDividend(plan: Job['plan'], quotes?: import('./market.ts').Market, account?: Account) {
     if (!plan.dividendMandate) return;
     const desk = dividendDesk?.();
@@ -538,6 +538,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
+        if ((channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion) {
+          try { reads.routerVeto(row, channel === 'usertrades'); }
+          catch { /* 接收反证的组合已独立停发，仍须检查当前组合。 */ }
+        }
         if ((channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion &&
             book.state.job?.id === job!.id && book.state.job.genericRepair) {
           try {
@@ -3219,7 +3223,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             const pageNum = stream.nextPage;
             let reply;
             try {
-              reply = await api.historyPage!(stream.kind, stream.venue, pageNum, stream.symbol);
+              reply = await api.historyPage!(stream.kind, stream.venue, pageNum, stream.symbol, raw => {
+                if (book.state.bindingVersion === currentBindingVersion) reads.routerVeto(raw, stream.kind === 'trades', true);
+              });
             } catch (error) {
               if (staleRun()) return;
               if (error instanceof ReadFailure && error.auth) {

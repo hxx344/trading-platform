@@ -561,6 +561,7 @@ export interface CrossExClient {
     venue: Venue,
     page: number,
     symbol?: string,
+    onRows?: (rows: unknown) => void,
   ): Promise<HistoryPageReply<K extends 'orders' ? Order : Trade>>;
   place(intent: Intent, watch?: EvidenceWatch, ws?: PrivateSocket, dividendNative?: string): Promise<string>;
   cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<void>;

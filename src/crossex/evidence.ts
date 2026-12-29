@@ -1,7 +1,7 @@
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, evidenceRows, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
-import { conflict, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
+import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { intentSymbol, resolveMakerLeg, resolvePair, resolveRoleSpecs } from './pair.ts';
 import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
@@ -13,6 +13,12 @@ const evidence = (book: Book, slot: Slot) =>
   slot === 'rebalance' ? book.rebalanceEvidence : slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
 export const hasPrivateRead = (book: Book) => Boolean(inFlight.get(book)?.size);
+type PrivateRead = { watch: ReadBatch; finish(): void; historyDone(): void };
+type RouterObserver = {
+  begin(): PrivateRead | undefined;
+  capture(data: unknown, trade: boolean): void;
+};
+const routerObservers = new WeakMap<Book, RouterObserver>();
 const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
 export const FULL_FILL_TIME_SKEW_MS = 10_000;
 let activeRowAvgs: Map<string, Set<string>> | undefined;
@@ -214,6 +220,7 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   }
   book.update(s => {
     const j = s.job!;
+    markDisputedHedge(s, prior);
     delete j.autoResume;
     j.status = 'review';
     j.nextAt = null;
@@ -299,12 +306,32 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
 // One registration spans only the parallel private calls, never public prices or
 // a recursive state refresh. FOK keeps the request-scoped replay buffer to detect
 // ambiguous IDs across parallel responses while persisting textless candidates.
-export function privateReads(book: Book, now = Date.now, onRouterError?: () => void) {
+export function privateReads(book: Book, now = Date.now, onRouterError?: () => void, peers: () => Book[] = () => []) {
   const active = inFlight.get(book) ?? new Map<Promise<void>, ActiveRead>();
   inFlight.set(book, active);
   let closing = false;
 
-  function beginSlot(slot: Slot) {
+  // 另一个组合看到的账户行只能否决。不能为本组绑定受理号、确认拒单或入账成交。
+  function veto(data: unknown, trade: boolean) {
+    const job = book.state.job;
+    if (!job?.autoResume?.generic || !job.genericRepair) return;
+    try {
+      const rows = evidenceRows(data, trade);
+      if (job.genericRepair.routerRejects?.length) {
+        for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
+      }
+      if (!job.pending || !/^cx-[ih]-/.test(job.pending.text)) return;
+      const target = watchEvidence(book);
+      if (!target) return;
+      const { seen, conflict: disputed } = classify(target, rows);
+      const positive = seen.some(o => o.positive);
+      const other = seen.some(o => o.routerOutcome === 'other');
+      if (disputed || positive || other) target.record([{ conflict: disputed, positive,
+        ...(other && { routerOutcome: 'other' as const }) }]);
+    } catch (error) { onRouterError?.(); throw error; }
+  }
+
+  function beginSlot(slot: Slot, vetoOnly = false) {
     if (closing) throw conflict('委托结清核对中，请稍后刷新账户');
     const { binding, bindingVersion, job } = book.state;
     if (!binding || (!job && slot !== 'rebalance')) return;
@@ -338,6 +365,11 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       openOrdersDone() { openDone = true; if (historyDone) finish(); },
       capture(data, trade) {
         if (!active.has(wait)) return;
+        if (vetoOnly) {
+          const live = book.state;
+          if (live.binding?.uid === uid && live.bindingVersion === bindingVersion && live.job?.id === jobId) veto(data, trade);
+          return;
+        }
         // A reviewed job still receives history with no pending intent, or
         // with a different one. Check prior IDs before filtering on current().
         const live = book.state;
@@ -398,7 +430,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     };
   }
 
-  function begin() {
+  function beginLocal() {
     // A rebalance can start without a job, or while the last completed job is
     // still displayed. Cover reads already in flight when the intent is saved.
     const { job, rebalance } = book.state;
@@ -416,6 +448,59 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     const watch: ReadBatch = {
       uid: first.watch.uid,
       record: (rows, aliases) => (book.state.rebalance?.pending ? reb : first)?.watch.record(rows, aliases),
+      openOrdersDone() { each(r => r.watch.openOrdersDone()); },
+      capture(data, trade) { each(r => r.watch.capture(data, trade)); },
+    };
+    return { watch, finish() { each(r => r.finish()); }, historyDone() { each(r => r.historyDone()); } };
+  }
+
+  routerObservers.set(book, { begin: () => beginSlot('pending', true), capture: veto });
+  function observers() {
+    const { binding, bindingVersion } = book.state;
+    if (!binding) return [];
+    return peers().flatMap(peer => {
+      const s = peer.state;
+      if (peer === book || s.binding?.uid !== binding.uid || s.bindingVersion !== bindingVersion ||
+          !s.job?.autoResume?.generic || !s.job.genericRepair) return [];
+      const observer = routerObservers.get(peer);
+      return observer ? [observer] : [];
+    });
+  }
+
+  // 已返回的分页和别组推送只核反证，不占用分页期间的普通委托读取槽。
+  function routerVeto(data: unknown, trade: boolean, includeSelf = false) {
+    let failure: unknown;
+    for (const observer of includeSelf ? [routerObservers.get(book)!, ...observers()] : observers()) {
+      try { observer.capture(data, trade); } catch (error) { failure = error; }
+    }
+    if (failure) throw failure;
+  }
+
+  function begin() {
+    const own = beginLocal();
+    if (!own) return;
+    const others: PrivateRead[] = [];
+    try {
+      for (const observer of observers()) {
+        const read = observer.begin();
+        if (read) others.push(read);
+      }
+    } catch (error) {
+      for (const read of others) read.finish();
+      own.finish();
+      throw error;
+    }
+    if (!others.length) return own;
+    const each = (fn: (read: PrivateRead) => void) => {
+      let failure: unknown;
+      for (const read of others) {
+        try { fn(read); } catch (error) { failure = error; }
+      }
+      fn(own);
+      if (failure) throw failure;
+    };
+    const watch: ReadBatch = {
+      uid: own.watch.uid, record: own.watch.record,
       openOrdersDone() { each(r => r.watch.openOrdersDone()); },
       capture(data, trade) { each(r => r.watch.capture(data, trade)); },
     };
@@ -471,7 +556,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       closing = false;
     }
   }
-  return { begin, settle, settleJob };
+  return { begin, settle, settleJob, routerVeto };
 }
 
 export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc' = 'pending', opts?: { allowConflict?: boolean; cancelLaggingOpen?: boolean }) {

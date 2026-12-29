@@ -98,16 +98,23 @@ export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
     ...(s.closeZeros ?? [])].slice(0, 48);
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
-type StoredExecution = Order & { _performanceBinding?: string; _scope?: string };
+type StoredExecution = Order & { _performanceBinding?: string; _scope?: string; _hedgeConflict?: 1 };
 function readExecution(payload: string) {
   const parsed = JSON.parse(payload) as StoredExecution;
   const binding = parsed._performanceBinding;
   const scope = parsed._scope ?? 'primary';
+  const hedgeConflict = parsed._hedgeConflict === 1;
+  delete parsed._hedgeConflict;
   delete parsed._scope;
   delete parsed._performanceBinding;
-  return { order: parsed as Order, binding, scope };
+  return { order: parsed as Order, binding, scope, hedgeConflict };
 }
-export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order; binding?: string }
+export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order; binding?: string; hedgeConflict?: true }
+// 只在撤权的同一笔事务中追加统计标记，不改原委托字段、成交或账本进度。
+const disputedHedges = new WeakMap<Ledger, Pick<Order, 'text' | 'id'>>();
+export function markDisputedHedge(draft: Ledger, prior: Pick<Order, 'text' | 'id'>) {
+  disputedHedges.set(draft, { text: prior.text, id: prior.id });
+}
 export interface RecentExecutions {
   groups: Map<string, ExecutionRecord[]>;
   truncated: boolean;
@@ -501,6 +508,14 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         if (updated.changes !== 1) throw conflict('未找到待更新的命令记录');
       }
       if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion, ...(!primary && { _scope: id }) }));
+      const dispute = disputedHedges.get(draft);
+      if (dispute && draft.job) {
+        handle.prepare(`UPDATE executions SET payload = json_set(payload, '$._hedgeConflict', 1)
+          WHERE text = ? AND jobId = ? AND json_extract(payload, '$.id') = ?
+          AND json_extract(payload, '$._performanceBinding') = ?
+          AND coalesce(json_extract(payload, '$._scope'), 'primary') = ?`)
+          .run(dispute.text, draft.job.id, dispute.id, draft.bindingVersion, id);
+      }
       for (const extra of extraExecs) {
         const storedOrder = extra.scopeSuffixId
           ? { ...extra.order, id: `${extra.order.id}#${extra.scope.slice(0, 16)}` }
@@ -521,7 +536,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       for (const row of next.values()) joblessExecs.delete(row.state);
       store.portfolioActive = !!saved._portfolio;
       store.budgets = budgets;
-      if (order || extraExecs.length || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
+      if (order || dispute || extraExecs.length || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
       store.sequence++;
       for (const key of store.rows.keys()) if (!next.has(key)) store.rows.delete(key);
       for (const [key, entry] of next) {
@@ -669,9 +684,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const slice = raw.slice(0, limit).reverse();
       const groups = new Map<string, ExecutionRecord[]>();
       for (const row of slice) {
-        const { scope, order, binding } = readExecution(row.payload);
+        const { scope, order, binding, hedgeConflict } = readExecution(row.payload);
         const entries = groups.get(scope) ?? [];
-        entries.push({ rowid: Number(row.rowid), jobId: row.jobId, order, ...(binding !== undefined && { binding }) });
+        entries.push({ rowid: Number(row.rowid), jobId: row.jobId, order, ...(binding !== undefined && { binding }),
+          ...(hedgeConflict && { hedgeConflict: true }) });
         groups.set(scope, entries);
       }
       let contiguousFrom = 0;

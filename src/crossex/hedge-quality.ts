@@ -80,7 +80,7 @@ function aggregate(recent: RecentExecutions, binding: string, floor: number) {
   const batches: Batch[] = [];
   for (const entries of recent.groups.values()) {
     const byKey = new Map<string, Batch>();
-    for (const { rowid, jobId, order, binding: owner } of entries) {
+    for (const { rowid, jobId, order, binding: owner, hedgeConflict } of entries) {
       if (rowid <= floor || rowid < recent.contiguousFrom || !jobId || binding !== owner) continue;
       const start = lead.exec(order.text);
       const next = start ? null : follow.exec(order.text);
@@ -95,6 +95,7 @@ function aggregate(recent: RecentExecutions, binding: string, floor: number) {
         batches.push(batch);
         byKey.set(key, batch);
       } else if (found) {
+        if (hedgeConflict) found.conflict = true;
         if (next![1] === 'br') {
           if (!settled(order) || symbolOf(order) !== symbolOf(found.first) || !order.reduceOnly ||
               order.side === found.first.side) found.conflict = true;

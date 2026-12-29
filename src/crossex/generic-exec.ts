@@ -550,9 +550,9 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
         repair.reductions = Math.max(0, repair.reductions - 1);
       }
     } else if (repairHedge) {
-      if (partialRepair) {
-        const trades = Object.entries(s.pendingTrades).flatMap(([id, fact]) =>
-          fact.filled && fact.tradeId && new D(fact.filled).gt(0) ? [[id, fact.filled]] : []);
+      if (filled.gt(0)) {
+        const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
+          filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
         if (trades.length) {
           const veto = s.hedgeVeto ??= { batch: repair.batch };
           (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
@@ -953,6 +953,22 @@ async function submitAndWait(
     return await resolvePendingOrder(runtime, readApi, opts);
   }
   return await resolvePendingOrder(runtime, readApi, opts);
+}
+
+// 首轮和恢复共用同一收尾检查。核仓期间出现新的读取或反证时不能清掉原批索引。
+function hedgeCloseFence(book: Book, wasGranted?: boolean) {
+  const { job, bindingVersion } = book.state, revision = book.revision;
+  if (!job?.genericRepair?.first) return;
+  const batch = job.genericRepair.batch;
+  const check = () => {
+    const s = book.state;
+    if (book.blocked || book.revision !== revision || hasPrivateRead(book) ||
+        s.bindingVersion !== bindingVersion || s.job?.id !== job.id || s.job.genericRepair?.batch !== batch ||
+        (wasGranted && !s.job.autoResume?.generic)) {
+      throw conflict('自动修复期间账本已变化');
+    }
+  };
+  return { jobId: job.id, check };
 }
 
 /** 通用双腿批次执行（支持双 FOK 及普通 Maker/RPI + IOC）。 */
@@ -2157,6 +2173,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       }
     }, { secondTarget: qtySecond.toFixed(), events, hedgeQuote: qSecondAfter });
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
+    const fence = hedgeCloseFence(book, job.autoResume?.generic);
+    if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], beforeSecondOwned);
     requireOwned(book.state, afterAcc, now());
     if (conditional) requireRemainingIdentity(book.state, pair, account, afterAcc);
@@ -2179,6 +2197,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         && matchedPairPositions(ownedSymbolMap(book.state.owned, book.state.ownedBySymbol), pair)
       : isPairCleanlyMatched(book.state, pair, orderSecond);
     const hedgeOk = new D(orderSecond.filled).eq(intentSecond.qty) && fullyMatched && !cappedByRemaining;
+    fence?.check();
     book.update(s => {
       s.inBatch = false;
       s.job!.updatedAt = now();
@@ -2626,20 +2645,6 @@ export async function reconcileGenericAccount(runtime: Runtime) {
   const { book, client, now } = runtime;
   const api = client();
   const wasGranted = book.state.job?.autoResume?.generic;
-  // The last fill can balance the batch. Retain all hedge IDs until
-  // overlapping private history has finished and a subsequent account read
-  // still agrees. A newly started read or revoked grant defers finalization.
-  const routerFence = () => {
-    const job = book.state.job, revision = book.revision;
-    if (!job?.genericRepair?.first) return;
-    const check = () => {
-      if (book.blocked || book.revision !== revision || hasPrivateRead(book) ||
-          (wasGranted && !book.state.job?.autoResume?.generic)) {
-        throw conflict('自动修复期间账本已变化');
-      }
-    };
-    return { jobId: job.id, check };
-  };
   if (book.state.job?.pending) {
     const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const canAutoCancel = isMakerTif(book.state.job.pending.tif)
@@ -2688,7 +2693,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     } finally {
       detach?.();
     }
-    const fence = routerFence();
+    const fence = hedgeCloseFence(book, wasGranted);
     if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
     fence?.check();
@@ -2720,7 +2725,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     });
     return { message: `已核清 ${order.id}`, account: acc, revision: book.revision };
   }
-  const fence = routerFence();
+  const fence = hedgeCloseFence(book, wasGranted);
   if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
   const acc = await api.account();
   fence?.check();

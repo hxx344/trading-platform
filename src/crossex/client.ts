@@ -1595,13 +1595,24 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     const fact = observation(row, trade);
+    if (trade && genericHedge && (!fact.tradeId || !fact.filled || fact.filled === '0')) {
+      fact.conflict = conflict = true;
+    }
     if (!trade && genericHedge) {
-      // 全成回报即使缺少累计量，也不能让后到的较少成交通过原号核对。
-      if (row.state === 'FILLED') {
-        if (fact.filled !== undefined && cmp(fact.filled, intent.qty) !== 0) fact.conflict = conflict = true;
-        else fact.filled = intent.qty;
-      }
+      const cumulative = usable(() => amount(row.executed_qty, 'nonnegative'));
+      const last = usable(() => amount(row.last_executed_qty, 'nonnegative'));
+      if (cumulative && last && cmp(last, cumulative) > 0) fact.conflict = conflict = true;
       if (typeof row.state === 'string' && FINISHED.has(row.state)) {
+        // 全成即使仅有末笔量，也不能让后到的较少成交通过原号核对。
+        if (row.state === 'FILLED') {
+          if ((cumulative && cmp(cumulative, intent.qty) !== 0) || (last && cmp(last, intent.qty) > 0)) {
+            fact.conflict = conflict = true;
+          }
+          fact.filled = intent.qty;
+        }
+        const filled = row.state === 'FILLED' ? intent.qty : cumulative;
+        const average = usable(() => amount(row.executed_avg_price, 'positive'));
+        fact.hedgeTerminal = { status: row.state, ...(filled && { filled }), ...(average && { average }) };
         fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
       }
       // A malformed quantity in an OPEN, partial or stateless frame can

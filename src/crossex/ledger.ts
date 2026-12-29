@@ -25,6 +25,7 @@ export const digest = (text: string) => createHash('sha256').update(text).digest
 export type FillSample = { first: number; last: number; average: string | null };
 
 export interface PendingEvidence {
+  pendingHedgeTerminal?: Observation['hedgeTerminal'];
   pendingVetoId?: string;
   pendingRouterOutcome?: Observation['routerOutcome'];
   pendingId: string | null;
@@ -50,14 +51,18 @@ export interface PendingEvidence {
 }
 export type EvidenceSlot = 'pending' | 'ioc' | 'rebalance';
 export const emptyEvidence = (): PendingEvidence => ({
+  pendingHedgeTerminal: undefined,
   pendingVetoId: undefined,
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
-  /** 只用于本批反证。同步拒绝无交易所号，部分成交保留按逐笔号去重的下限。 */
-  hedgeVeto?: { batch: string; refused?: string[]; trades?: Record<string, Record<string, string>> };
+  /** 只用于本批反证。同步拒绝无交易所号，已结成交按逐笔号保留已知量价和时间。 */
+  hedgeVeto?: {
+    batch: string; refused?: string[];
+    trades?: Record<string, Record<string, { filled: string; at?: number; tradePrice?: string }>>;
+  };
   /** 独立于交易请求和授权。只给同一原号的本地执行记录补充参考价。 */
   hedgeReference?: { text: string; px: string };
   costs?: PortfolioCost;

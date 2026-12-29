@@ -13,7 +13,7 @@ const evidence = (book: Book, slot: Slot) =>
   slot === 'rebalance' ? book.rebalanceEvidence : slot === 'ioc' ? book.iocEvidence : book.evidence;
 const inFlight = new WeakMap<Book, Map<Promise<void>, ActiveRead>>();
 type RouterObserver = {
-  capture(data: unknown, trade: boolean, aliases: boolean): void;
+  capture(data: unknown, trade: boolean): void;
 };
 const routerObservers = new WeakMap<Book, RouterObserver>();
 // 按当前绑定查询所有已开始的近期读取。它们可能早于首腿意图，不能在读起点固定观察者。
@@ -55,6 +55,12 @@ function withOrderAvgs<T>(rows: readonly EvidenceRow[], fn: () => T): T {
   finally { activeRowAvgs = prev; }
 }
 
+type HedgeTerminal = NonNullable<Observation['hedgeTerminal']>;
+function inconsistentTerminal(a: HedgeTerminal, b: { status: string; filled?: string; average?: string | null }) {
+  return a.status !== b.status || (a.filled != null && b.filled != null && !new D(a.filled).eq(b.filled)) ||
+    (a.average != null && b.average != null && !new D(a.average).eq(b.average));
+}
+
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
 function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: readonly Observation[] = []) {
@@ -86,6 +92,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   let latestOrderAvg = old.pendingOrderAvg ?? null, orderRegressed = Boolean(old.pendingOrderRegressed);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
   let routerOutcome = old.pendingRouterOutcome;
+  let terminal = old.pendingHedgeTerminal;
   // Never infer the cause of an existing conflict from later clean rows. Older
   // ledgers have no provenance and may have discarded an incompatible trade.
   let recheck = old.pendingMakerRecheck;
@@ -111,6 +118,11 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     if (row.conflict) dispute(slot === 'pending' && row.makerReportConflict === true);
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
+    if (row.hedgeTerminal) {
+      if (terminal && inconsistentTerminal(terminal, row.hedgeTerminal)) dispute();
+      else if (!terminal || (!terminal.filled && row.hedgeTerminal.filled) ||
+          (!terminal.average && row.hedgeTerminal.average)) terminal = { ...terminal, ...row.hedgeTerminal };
+    }
     if (row.routerOutcome && book.state.job?.genericRepair) {
       if (routerOutcome && routerOutcome !== row.routerOutcome) dispute();
       routerOutcome ??= row.routerOutcome;
@@ -166,6 +178,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     else floor = D.max(floor, total);
   }
   const next: PendingEvidence = {
+    pendingHedgeTerminal: terminal,
     pendingVetoId: vetoId,
     pendingRouterOutcome: routerOutcome,
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest,
@@ -177,7 +190,8 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || routerOutcome !== old.pendingRouterOutcome ||
+  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed ||
+      routerOutcome !== old.pendingRouterOutcome || terminal !== old.pendingHedgeTerminal ||
       next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
@@ -223,21 +237,28 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
   if (!trade) {
     if (fact.routerOutcome === 'other' && batch.routerRejects?.some(r => r.text === order.text)) return true;
-    if (fact.routerOutcome && (row.state !== order.status ||
-        (fact.filled !== undefined && !filled.eq(fact.filled)))) return true;
+    if (fact.hedgeTerminal && inconsistentTerminal(fact.hedgeTerminal, order)) return true;
     return !!(fact.at && fact.at > order.at && row.state !== order.status);
   }
-  if (filled.eq(order.qty)) return false;
+  // 结算前后使用相同的成交时间上限。对账晚到不等于成交发生在撤单之后。
+  const skew = order.status === 'FILLED' && filled.eq(order.qty) ? FULL_FILL_TIME_SKEW_MS : 0;
+  if (fact.at && fact.at > order.at + skew) return true;
   if (!fact.tradeId || !fact.filled || !new D(fact.filled).gt(0)) return true;
   const key = 'trade-' + fact.tradeId;
   const prior = hedgeVeto?.trades?.[order.text] ?? {};
-  if (prior[key]) return !new D(prior[key]).eq(fact.filled);
-  const amounts = Object.values(prior);
-  if (amounts.length >= MAX_ALIASES || amounts.reduce((sum, q) => sum.plus(q), new D(fact.filled)).gt(filled)) return true;
-  const quantity = fact.filled;
+  const old = prior[key];
+  if (old) {
+    if (!new D(old.filled).eq(fact.filled) || (old.at && fact.at && old.at !== fact.at) ||
+        (old.tradePrice && fact.tradePrice && !new D(old.tradePrice).eq(fact.tradePrice))) return true;
+    if ((old.at || !fact.at) && (old.tradePrice || !fact.tradePrice)) return false;
+  } else {
+    const trades = Object.values(prior);
+    if (trades.length >= MAX_ALIASES || trades.reduce((sum, t) => sum.plus(t.filled), new D(fact.filled)).gt(filled)) return true;
+  }
+  const next = { filled: fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
   book.update(s => {
     const veto = s.hedgeVeto ??= { batch: batch.batch };
-    ((veto.trades ??= {})[order.text] ??= {})[key] = quantity;
+    ((veto.trades ??= {})[order.text] ??= {})[key] = next;
   });
   return false;
 }
@@ -349,7 +370,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   let closing = false;
 
   // 另一个组合看到的账户行只能否决。不能为本组绑定受理号、确认拒单或入账成交。
-  function veto(data: unknown, trade: boolean, keepAliases: boolean) {
+  function veto(data: unknown, trade: boolean) {
     const job = book.state.job;
     if (!job?.genericRepair) return;
     try {
@@ -365,10 +386,9 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       const negative = ({ orderId, routerOutcome, ...fact }: Observation): Observation => ({
         ...fact, ...(orderId && { vetoId: orderId }),
         ...(routerOutcome === 'other' && { routerOutcome }),
-        ...(trade && (!fact.tradeId || !fact.filled || fact.filled === '0') && { conflict: true }),
       });
       const seen = classify(target, rows).seen.map(negative);
-      const aliases = keepAliases && !target.orderId ? candidateAliases(target, rows).map(o =>
+      const aliases = !target.orderId ? candidateAliases(target, rows).map(o =>
         ({ ...negative(o), orderId: o.orderId })) : [];
       if (seen.length || aliases.length) target.record(seen, aliases);
     } catch (error) { onRouterError?.(); throw error; }
@@ -413,7 +433,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
           try { routerVeto(data, trade); }
           catch { /* 对应组合已停发，本组仍需采集当前委托证据。 */ }
           if (slot !== 'pending' || book.state.job?.id !== jobId ||
-              (text && text !== book.state.job?.pending?.text)) veto(data, trade, true);
+              (text && text !== book.state.job?.pending?.text)) veto(data, trade);
         }
         // A reviewed job still receives history with no pending intent, or
         // with a different one. Check prior IDs before filtering on current().
@@ -517,7 +537,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   function routerVeto(data: unknown, trade: boolean, page = false) {
     let failure: unknown;
     for (const observer of page ? [routerObservers.get(book)!, ...observers()] : observers()) {
-      try { observer.capture(data, trade, !page); } catch (error) { failure = error; }
+      try { observer.capture(data, trade); } catch (error) { failure = error; }
     }
     if (failure) throw failure;
   }
@@ -606,6 +626,7 @@ export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc'
   const lagging = Boolean(opts?.cancelLaggingOpen && !order.terminal && current?.pendingPositive &&
     !orderRegressed && Number.isSafeInteger(order.at) && new D(order.filled).gte(0));
   if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict)
+    || (order.terminal && current.pendingHedgeTerminal && inconsistentTerminal(current.pendingHedgeTerminal, order))
     || (!allowConflict && !order.terminal && orderRegressed)
     || order.text !== intent.text || order.venue !== intent.venue
     || intentSymbol(order) !== intentSymbol(intent)

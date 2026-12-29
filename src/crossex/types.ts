@@ -370,6 +370,8 @@ export interface Account {
   openBlocked: string | null;
 }
 export interface Observation {
+  /** 仅否决相互矛盾的通用对冲终态。末笔数量不能替代订单累计。 */
+  hedgeTerminal?: { status: string; filled?: string; average?: string };
   /** 跨组原号只用于核对本组随后独立确认的受理号。 */
   vetoId?: string;
   /** 通用对冲终态之间的冲突检查。推送和列表不能授予缩量。 */

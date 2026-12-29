@@ -45,6 +45,86 @@ test('首批成本按每腿成交价和费率分解，支持返佣，不更改�
   const withRpi = { ...state, market: { ...market, gate: { ...market.gate, rule: { ...market.gate.rule, supportRpi: true } } } };
   assert.equal(entryCosts({ a, b, time }, pair, inputs, withRpi, rates).rows.at(-1).mode, 'rpi');
 });
+test('同量比较覆盖 Maker 两侧、RPI 和双 FOK，按账户费用与盘口合计排序，模拟不改建议', () => {
+  const state = { market: structuredClone(market), configured: true, bindingVersion: 'v',
+    account: { at: time, positionsBySymbol: {}, positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      available: '100000', equity: '100000', initialMargin: '0', risks: {}, leverage: {}, openOrders: [] },
+    owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  state.market.short.rule.supportRpi = true;
+  const inputs = { ...draft, makerLeg: 'A', spreadBps: '-80' };
+  const books = { a, b, time };
+  const compare = (entries, options, changes) => entryCosts({ ...books, ...changes }, pair, inputs,
+    { ...state, accountFees: { bindingVersion: 'v', at: time, entries } }, options);
+  const entry = (leg, role, bps) => ({ symbol: leg.symbol, role, bps, source: 'special' });
+  const winner = v => v.best.map(r => r.mode + r.makerLeg);
+  const cheapB = [entry(pair.legB, 'maker', '-6')];
+  const rpi = [...cheapB, entry(pair.legB, 'rpi', '-8')];
+  assert.deepEqual(winner(compare([])), ['makerA']);
+  assert.deepEqual(winner(compare(cheapB)), ['makerB']);
+  assert.deepEqual(winner(compare(rpi)), ['rpiB']);
+  assert.deepEqual(winner(compare(rpi, { maker: '20', rpi: '20', taker: '0' })), ['fokA']);
+  assert.deepEqual(winner(compare(rpi)), ['rpiB']);
+  assert.deepEqual(winner(compare([...cheapB, entry(pair.legB, 'rpi', '-6')])), ['makerB', 'rpiB']);
+  assert.equal(compare(rpi).best[0].value.sizes, '10 / 10');
+  assert.equal(compare(rpi).best[0].value.total.toFixed(), '0.05007');
+  assert.deepEqual(winner(compare(rpi, undefined, { b: { ...b, bids: [['99.99', '1']] } })), []);
+  for (const bids of [[['99.99', '0']], [['99.99', '1'], ['100', '20']], [['99.99', '-3']]]) {
+    assert.match(compare(rpi, undefined, { b: { ...b, bids } }), /同步/);
+  }
+  assert.match(entryCosts(books, pair, inputs, { ...state, accountError: '待核' }), /账户/);
+  assert.match(entryCosts(books, pair, inputs, { ...state, market: { ...market, gate: { ...market.gate, withdrawnAt: time } } }), /同步/);
+  assert.equal(inputs.makerLeg, 'A');
+});
+
+test('同量推荐保留草稿的市价对冲上限，切腿后按对腿核限，双 FOK 仍按限价试算', () => {
+  const state = { market: structuredClone(market), account: null, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const inputs = { ...draft, makerLeg: 'A', spreadBps: '-80', hedgeOrderType: 'market' };
+  const rates = { maker: '-1', taker: '4', rpi: '' };
+  state.market.short.rule.maxMarket = '5';
+  const compare = plan => entryCosts({ a, b, time }, pair, plan, state, rates).rows;
+  const [left, right, fok] = compare(inputs);
+  assert.match(left.value, /市价上限/);
+  assert.equal(right.value.sizes, '10 / 10');
+  assert.equal(fok.value.fee.toFixed(), '0.80004');
+  assert.equal(compare({ ...inputs, hedgeOrderType: 'ioc' })[0].value.sizes, '10 / 10');
+  assert.equal(inputs.hedgeOrderType, 'market');
+});
+
+test('已选方式滑点超限仅保留其确定的首批量，其他同量方式可比较，归属不符不推荐', () => {
+  const state = { market: structuredClone(market), account: null, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  state.market.short.rule.supportRpi = true;
+  const books = { a, b: { ...b, bids: [['99.99', '1'], ['99.50', '44']] }, time };
+  const rates = { maker: '0', taker: '3', rpi: '-1' };
+  for (const mode of ['maker', 'fok']) {
+    const inputs = { ...draft, mode, makerLeg: 'A', spreadBps: '-80' };
+    const res = entryCosts(books, pair, inputs, state, rates);
+    assert.match(res.rows[0].value, /滑点/);
+    assert.match(res.rows[2].value, /滑点/);
+    assert.equal(res.sizes, '10 / 10');
+    assert.deepEqual(res.best.map(r => [r.mode, r.makerLeg, r.value.total.toFixed()]), [['rpi', 'B', '0.30005']]);
+    assert.equal(res.saving, null);
+    const mismatch = entryCosts(books, pair, inputs, { ...state, portfolio: {}, activePair: pair,
+      ownedPair: { ...pair, ratio: '2' } }, rates);
+    assert.deepEqual(mismatch.best, []);
+    assert.equal(mismatch.sizes, null);
+  }
+});
+
+test('不同拆批不跨量排名，未达到价差的双 FOK 即使费率最低也不参与', () => {
+  const koru = legacyKoruPair('BINANCE');
+  const owned = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const state = { market: { gate: quote(koru.legA, a), short: { ...quote(koru.legB, b), mark: '110' } }, account: null, owned };
+  const books = { a, b, time };
+  const res = entryCosts(books, koru, { ...draft, pair: koru, spreadBps: '-80', makerLeg: 'B' }, state);
+  assert.deepEqual(res.rows.map(r => r.value.sizes), ['9 / 9', '10 / 10', '9 / 9']);
+  assert.deepEqual(res.best, []);
+  assert.equal(res.saving, null);
+  const waiting = entryCosts(books, pair, draft, { market, owned, account: null }, { maker: '20', taker: '0' });
+  assert.equal(waiting.rows[2].value.waiting, true);
+  assert.deepEqual(waiting.best.map(r => r.mode), ['maker']);
+  assert.equal(waiting.saving, null);
+});
+
 const advise = (books, options = {}, size = batch, selected = pair) =>
   makerAdvice({ a, b, time, ...books }, selected, market, { ...draft, ...options }, size);
 

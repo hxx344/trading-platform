@@ -22,6 +22,18 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.accountFees = { bindingVersion: s.bindingVersion, at: s.now - 1000, entries: [
+      { symbol: b, role: 'maker', source: 'special', bps: '7.5' },
+      { symbol: a, role: 'taker', source: 'default', bps: '7.5' },
+      { symbol: b, role: 'rpi', source: 'special', bps: '8' },
+    ] };
+    s.feeSamples = { bindingVersion: s.bindingVersion, entries: [
+      { symbol: b, role: 'maker', coin: 'USDT', bps: '7.75', at: s.now - 30000 },
+    ] };
+    await route.fulfill({ json: s });
+  });
   const writes = [];
   let subscriptions = 0;
   page.on('request', request => {
@@ -41,6 +53,11 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   const selection = ticket.getByRole('group', { name: '挂单腿', exact: true });
   const bybit = selection.getByRole('button', { name: 'Bybit FIGHT 多' });
   const gate = selection.getByRole('button', { name: 'Gate FIGHT 空' });
+  const reference = ticket.locator('.cx-account-rates');
+  await reference.locator('summary').click();
+  await reference.getByText(/RPI 合约特例 8 bp/).waitFor();
+  await reference.getByText(/Maker 合约特例 7.5 bp.*实收偏差 \+0.25 bp/).waitFor();
+  await reference.locator('summary').click();
   await ticket.getByRole('button', { name: '双 FOK' }).click();
   assert.equal(await advice.count(), 0);
   await maker.click();
@@ -50,6 +67,16 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   await ticket.getByLabel('主腿参考金额').fill('1000');
   await ticket.getByLabel('每批上限').fill('500');
   await advice.getByText('3 倍').waitFor();
+  const costs = ticket.getByRole('region', { name: '首批成本比较' });
+  await advice.getByText('同量最省 · Maker Bybit FIGHT 多').waitFor();
+  await costs.getByText(/Maker 合约特例 7.5 bp.*实收偏差 \+0.25 bp/).first().waitFor();
+  await costs.getByText(/Taker 场所默认 7.5 bp/).first().waitFor();
+  await costs.locator('summary').click();
+  await costs.getByLabel('RPI (bp)').fill('-20');
+  await costs.getByText('模拟最省 · RPI Gate FIGHT 空').waitFor();
+  await advice.getByText('同量最省 · Maker Bybit FIGHT 多').waitFor();
+  await costs.getByLabel('RPI (bp)').fill('');
+  await costs.locator('summary').click();
   assert.equal(await gate.getAttribute('aria-pressed'), 'true');
   await layout(page, '1280-maker-advice');
   if (process.env.TP_CROSSEX_SCREENSHOTS) await advice.screenshot({ path: 'output/playwright/crossex-maker-hint.png', caret: 'initial' });
@@ -64,13 +91,19 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   await bybit.click();
   await page.getByRole('group', { name: '显示档位' }).getByText('1 档').click();
   push('5000');
-  await advice.getByText('建议挂 Gate FIGHT 空').waitFor();
   await advice.getByText('7.30 bp').waitFor();
+  // 准入价差为 0 时挂单价也会收紧。降低门槛后，逐档对冲损耗才使综合建议反转。
+  await advice.getByText('同量最省 · Maker Bybit FIGHT 多').waitFor();
+  await ticket.getByLabel('挂单准入价差').fill('-80');
+  await advice.getByText('同量最省 · Maker Gate FIGHT 空').waitFor();
+  await ticket.getByLabel('对冲滑点上限').fill('5');
+  await costs.getByText(/滑点超出 5 bp/).first().waitFor();
+  await advice.getByText('同量最省 · Maker Gate FIGHT 空').waitFor();
+  await ticket.getByLabel('对冲滑点上限').fill('10');
   assert.equal(await bybit.getAttribute('aria-pressed'), 'true');
   await page.setViewportSize(mobile);
   push('500');
   await advice.getByText('深度不足').waitFor();
-  const costs = ticket.getByRole('region', { name: '首批成本比较' });
   await costs.getByText(/各模式均无法试算.*盘口深度不足/).waitFor();
   assert.equal(await costs.getByText(/盘口深度不足/).count(), 1);
   assert.equal(await costs.getByRole('table').count(), 0);
@@ -89,20 +122,20 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   assert.equal(await bybit.isDisabled(), true);
   await maker.click();
   await bybit.click();
-  await advice.getByText('建议挂 Gate FIGHT 空').waitFor();
+  await advice.getByText('同量最省 · Maker Gate FIGHT 空').waitFor();
   assert.deepEqual(writes, []);
   assert.equal(subscriptions, 1);
   const preview = page.waitForRequest(r => r.url().includes('/api/crossex/preview'));
   await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
   const { plan } = (await preview).postDataJSON();
   // A 沿用原协议默认值，只有选择 B 才发送 makerLeg。
-  assert.deepEqual([plan.mode, plan.makerLeg, plan.qty, plan.slice], ['maker', undefined, '10000', '5000']);
+  assert.deepEqual([plan.mode, plan.makerLeg, plan.qty, plan.slice, plan.feeBps, plan.spreadBps], ['maker', undefined, '10000', '5000', '7.5', '-80']);
   await ticket.locator('.cx-preview').waitFor();
   assert.equal(await advice.count(), 0);
   assert.deepEqual(orders, []);
 });
 
-test('CrossEx 同所 BTC 双多在挂单按钮、推荐和两条买入行区分 USDT 与 USDC', async t => {
+test('CrossEx 同所 BTC 双多区分 USDT 与 USDC，缺汇率时保留对冲盘口并撤下综合建议', async t => {
   const { site, flags } = await tradingSite(t);
   const browser = await launchBrowser();
   t.after(async () => browser.close());
@@ -139,7 +172,10 @@ test('CrossEx 同所 BTC 双多在挂单按钮、推荐和两条买入行区分 
     await ticket.getByRole('button', { name: 'Bybit BTC/' + quote + ' 多' }).click();
     await ticket.getByRole('rowheader', { name: 'Bybit BTC/' + quote + ' 买入' }).waitFor();
   }
-  await ticket.getByText('建议挂 Bybit BTC/USDT 多').waitFor();
-  await ticket.getByText(/Bybit BTC\/USDC 对冲偏离中价更少/).waitFor();
+  const advice = ticket.getByRole('group', { name: '挂单腿建议' });
+  await advice.getByText(/暂不推荐/).waitFor();
+  assert.equal(await advice.getByText(/最省/).count(), 0);
+  assert.equal(await advice.getByRole('rowheader', { name: /Bybit BTC\/USD[TC] 买入/ }).count(), 2);
+  await ticket.getByText(/缺少 USDC 折 USD 实时估值/).first().waitFor();
   await layout(page, '390-maker-same-venue');
 });

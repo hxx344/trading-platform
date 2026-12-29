@@ -40,6 +40,9 @@ const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 
 
 export function useCrossEx(onExpired: () => void, retired: boolean, showHistory = false, initialPair?: PairConfig) {
   const [draft, updateDraft] = useState(() => entryDraft(initialPair));
+  // 两处平仓估算沿用盘口组件的订阅，逐档推送不引起整个工作区重绘。
+  const [boardExitHost, setBoardExitHost] = useState<HTMLDivElement | null>(null);
+  const [earningsExitHost, setEarningsExitHost] = useState<HTMLDivElement | null>(null);
   // 只在本页、同一绑定和会话内保留输入值，绝不缓存预览或批准结果。
   const drafts = useRef(new Map<string, Draft>());
   const [banner, setBanner] = useState<Banner | null>(null);
@@ -1070,6 +1073,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   });
 
   return {
+    boardExitHost, setBoardExitHost, earningsExitHost, setEarningsExitHost,
     additionRow, additionDisabled, fillAddition, fillClose, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, changePortfolio,
     toggleAdl, reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, asterUnavailable, canDisarmAdl, mainSymbol, onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty, preview: livePreview, clearPreview: () => setPreview(null), getPreview, start,

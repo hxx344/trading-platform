@@ -121,6 +121,7 @@ function Instrument({ state, item, vm, setChartHost, onRisk, onEarnings, onTrade
         <button type="button" onClick={onEarnings} title="查看组合收益、开仓均价与实际价差">
           资金费净额 <b className={tone(funding)}>{signed(funding, 4)} USD</b></button>
       </div>
+      {item.held && <div ref={vm.setBoardExitHost} />}
     </div>
   </section>;
 }

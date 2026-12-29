@@ -874,7 +874,25 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       config: rebState.config, daily: rebState.daily,
       now: now(),
     }) : null;
+    // 仅登录页面可预热。核对当前绑定与磁盘凭据，后台读取不加入账户/交易调度，不进入本地只读快照。
+    let accountFees: State['accountFees'];
+    if (subject && !stopping && !blocked() && binding && account?.uid === binding.uid && !accountError) {
+      try {
+        const credentials = connected();
+        accountFees = hooks.fees.view(binding.uid, bindingVersion, viewPair, async () => {
+          const api = clientFactory(credentials, undefined, undefined, binding.uid);
+          if ((api.readBackoff?.() ?? 0) > 0) return;
+          const rates = await api.accountFees?.();
+          if (stopping || book.state.bindingVersion !== bindingVersion) return;
+          connected();
+          return rates;
+        });
+      } catch { hooks.fees.invalidate(binding.uid, bindingVersion); }
+    } else if (subject && binding && (accountError || account?.uid !== binding.uid)) {
+      hooks.fees.invalidate(binding.uid, bindingVersion);
+    }
     return {
+      ...(accountFees && { accountFees }),
       sessionScope: sessionScope(subject), revision: book.revision,
       bindingVersion, leverageBlocked, pendingLeverage: pendingLeverageView(s.leverage), absentAfter: blocked() ? null : absentAfter(s),
       conflictHandoffAfter: blocked() ? null : conflictHandoffAfter(s),

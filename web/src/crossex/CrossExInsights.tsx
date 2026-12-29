@@ -1,8 +1,10 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { useCallback, useContext, useMemo, useState } from 'react';
+import { useCallback, useContext, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ChevronDown, Scale, WalletCards } from 'lucide-react';
 import type Decimal from '../../../src/vendor/decimal.mjs';
 import type { FundingHistory } from '../../../src/crossex/funding-history.ts';
+import { onlyMarketIssues } from '../../../src/crossex/pricing.ts';
 import type { PortfolioRow, State } from '../../../src/crossex/types.ts';
 import { api } from '../api.ts';
 import { stamp } from '../labels.ts';
@@ -11,8 +13,9 @@ import { useLiveResource } from '../use-live-resource.ts';
 import { currentTaskAccount } from './crossex-display.ts';
 import { formatDecimal, marginLegLabels } from './crossex-form.ts';
 import { entryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
-import { entryCosts, previewFees, type CostRates, type feeRates } from './entry-costs.ts';
-import { MakerBookContext } from './CrossExMakerAdvice.tsx';
+import { feeRates, previewFees, rateLabel, type CostRates } from './entry-costs.ts';
+import { CostLeader, MakerBookContext, useEntryComparison } from './CrossExMakerAdvice.tsx';
+import { CrossExExitEstimate } from './CrossExExitEstimate.tsx';
 import type { CrossExVM } from './use-crossex.ts';
 
 const money = (n?: Decimal | null, signed = false, places = 2) => formatDecimal(n?.toFixed(), places, { signed });
@@ -148,6 +151,7 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         ? '自 ' + stamp(income.from) + ' · 本轮毛盈亏 ' + money(income.gross, true, 4) + '　实收手续费 ' + money(income.fees, false, 4)
         : '两腿须独占，按本轮成交、手续费及资金费核对'}</small>
     </div>}
+    {active && <div ref={vm.setEarningsExitHost} />}
     {entry && <dl className="cx-entry-basis" aria-label="开仓均价与实际价差">
       <div>
         <dt>实际开仓价差</dt>
@@ -194,12 +198,6 @@ export function PairEarnings({ row, vm, state, onExpired }: {
   </section>;
 }
 
-function rateLabel(r: ReturnType<typeof feeRates>[number]) {
-  const role = r.role === 'maker' ? 'Maker' : r.role === 'rpi' ? 'RPI' : 'Taker';
-  return role + ' ' + r.source + ' ' + money(r.bps, false, 6) + ' bp' +
-    (r.at ? ' · ' + r.coin + ' ' + stamp(r.at) : '');
-}
-
 export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
   const source = vm.preview ?? vm.estimate;
   const account = vm.preview?.account ?? currentTaskAccount(state, vm.now);
@@ -221,7 +219,7 @@ export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
       <div className="cx-line"><span>首批手续费参考</span><b>{money(preview.total, false, 4)} USD</b></div>
       {preview.note && <small>{preview.note}</small>}
       {preview.rates.map((r, i) => <small key={i}>{view.rows[i]?.name} · {rateLabel(r)}</small>)}
-      <small>优先取近 24 小时同合约同角色实收，负数为返佣。委托费率假设仍为每腿 {source.plan.feeBps} bp。</small>
+      <small>账户费率优先，缺失时参考近 24 小时同合约同角色实收，再用委托假设。负数为返佣。委托假设仍为每腿 {source.plan.feeBps} bp。</small>
     </>}
     {view.buffer ? <div className="cx-line"><span>整笔预留后可用 · {view.unit}</span>
       <span>{money(view.available)} − {money(view.required)} → <b className={view.buffer.lt(0) ? 'cx-down' : ''}>{money(view.buffer)}</b></span>
@@ -231,13 +229,60 @@ export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
 }
 
 export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: State; visible: boolean }) {
+  return <>
+    <ExitPortals vm={vm} state={state} />
+    {!vm.preview && !vm.unavailable && !vm.switchingShort && state.configured &&
+      <AccountRates vm={vm} state={state} />}
+    <CostTable vm={vm} state={state} visible={visible} />
+  </>;
+}
+
+// 未填数量或某模式缺深度时也能查费用。此处不读取模拟表的输入。
+function AccountRates({ vm, state }: { vm: CrossExVM; state: State }) {
+  const { activePair, draft, now } = vm;
+  if (!currentTaskAccount(state, now)) return <small className="muted">账户手续费率 · 等待账户更新</small>;
+  const legs = marginLegLabels(activePair).map((label, i) => {
+    const rates = (['maker', 'taker', 'rpi'] as const).map(role => feeRates(state, activePair, {
+      mode: role === 'taker' ? 'fok' : role, makerLeg: i ? 'B' : 'A', feeBps: draft.feeBps,
+    }, now)[i]);
+    return { label, rates };
+  });
+  const official = legs.some(leg => leg.rates.some(r => r.source === '合约特例' || r.source === '场所默认'));
+  return <details className="cx-account-rates">
+    <summary>账户手续费率 · {official ? '按合约和角色' : '暂无有效报价'}</summary>
+    {legs.map(({ label, rates }) => <div key={label}>
+      <b>{label}</b>
+      {rates.map(rate => <small key={rate.role}>{rateLabel(rate)}</small>)}
+    </div>)}
+    <small>缺少账户费率时用近 24 小时同角色实收，再用委托假设。实收偏差为实收减所列费率。负数为返佣。列出 RPI 费率不代表有挂单权限。</small>
+  </details>;
+}
+
+// 即使票据隐藏，工作台与收益卡也会收到盘口撤销和规格变化，不用旧盘继续估算。
+function ExitPortals({ vm, state }: { vm: CrossExVM; state: State }) {
   const books = useContext(MakerBookContext);
+  const { boardExitHost, earningsExitHost, activeKey } = vm;
+  if (!boardExitHost && !earningsExitHost) return null;
+  const row = state.portfolio?.pairs.find(r => r.key === activeKey);
+  if (!row || (row.ownedA === '0' && row.ownedB === '0')) return null;
+  const view = <CrossExExitEstimate row={row} vm={vm} state={state} books={books} />;
+  return <>
+    {boardExitHost && createPortal(view, boardExitHost)}
+    {earningsExitHost && createPortal(view, earningsExitHost)}
+  </>;
+}
+
+function CostTable({ vm, state, visible }: { vm: CrossExVM; state: State; visible: boolean }) {
   const [rates, setRates] = useState<CostRates>({ maker: '', taker: '', rpi: '' });
+  const custom = Object.values(rates).some(v => v.trim());
   const { activePair, draft } = vm;
   const labels = marginLegLabels(activePair);
-  const result = useMemo(() => visible ? entryCosts(books, activePair, draft, state, rates) : null,
-    [visible, books, activePair, draft, state, rates]);
-  if (!result) return null;
+  // 当前方式仅因行情被拒，仍可列出通过各自校验的同量方式；归属、输入或预览门禁照旧。
+  const pricing = vm.estimate?.pricing;
+  const alternatives = !!pricing && !vm.preview && !vm.unavailable && !vm.switchingShort && !vm.estimate?.error &&
+    vm.now < pricing.expiresAt && onlyMarketIssues(pricing);
+  const result = useEntryComparison(visible || alternatives, activePair, draft, state, custom ? rates : undefined);
+  if (!result || (!visible && (typeof result === 'string' || !result.best.length))) return null;
   if (typeof result === 'string') return <small className="muted">首批成本 · {result}</small>;
   const first = result.rows[0]?.value;
   const commonError = typeof first === 'string' && result.rows.every(row => row.value === first) ? first : null;
@@ -247,23 +292,26 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
       <h3><Scale size={15} aria-hidden="true" />首批成本 · USD</h3>
       {result.saving && <b className={tone(result.saving)}>较双 FOK {result.saving.lt(0) ? '多花' : '节省'} {money(result.saving.abs(), false, 4)}</b>}
     </div>
+    {!commonError && <CostLeader result={result} pair={activePair} custom={custom} />}
     {commonError ? <small className="cx-warn">各模式均无法试算。{commonError}</small> :
     <table className="cx-compare"><thead><tr><th>执行方式</th><th>手续费</th><th>盘口成本</th><th>合计</th></tr></thead>
       <tbody>{result.rows.map(({ mode, makerLeg, value }) => {
         const selected = draft.mode === mode && (mode === 'fok' || draft.makerLeg === makerLeg);
-        return <tr key={mode + makerLeg} data-selected={selected}>
-          <th>{mode === 'fok' ? '双 FOK' : (mode === 'rpi' ? 'RPI ' : '挂 ') + labels[makerLeg === 'A' ? 0 : 1]}
-            {selected && <small>已选</small>}</th>
+        const best = result.best.some(r => r.value === value);
+        return <tr key={mode + makerLeg} data-selected={selected} data-best={best}>
+          <th>{mode === 'fok' ? '双 FOK' : (mode === 'rpi' ? 'RPI ' : 'Maker ') + labels[makerLeg === 'A' ? 0 : 1]}
+            <small>{[selected && '已选', best && '最省'].filter(Boolean).join(' · ')}</small></th>
           {typeof value === 'string' ? <td colSpan={3}><small>{value}</small></td> : <>
             <td>{money(value.fee, false, 4)}</td><td>{money(value.impact, false, 4)}</td>
-            <td><b>{money(value.total, false, 4)}</b>{value.waiting && <small>等待价差</small>}</td>
+            <td><b>{money(value.total, false, 4)}</b>{value.waiting && <small>等待价差</small>}
+              {result.sizes && value.sizes !== result.sizes && <small>首批量不同</small>}</td>
           </>}
         </tr>;
       })}</tbody>
     </table>}
     {selected && typeof selected !== 'string' && selected.rates.map((r, i) =>
       <small key={i}>{labels[i]} · {rateLabel(r)}</small>)}
-    <details><summary>模拟费率与数量 · {Object.values(rates).some(Boolean) ? '自定义' : '近 24 小时实收优先，缺失按 ' + draft.feeBps + ' bp'}</summary>
+    <details><summary>模拟费率与数量 · {custom ? '自定义，仅影响此表' : '账户优先，缺失查实收或按 ' + draft.feeBps + ' bp'}</summary>
       <div className="cx-cost-rates">
         {(['maker', 'taker', 'rpi'] as const).map(k => <label key={k}>{k === 'rpi' ? 'RPI' : k === 'maker' ? 'Maker' : 'Taker'} (bp)
           <input inputMode="decimal" value={rates[k]} maxLength={15} placeholder={draft.feeBps}
@@ -273,7 +321,8 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
       {result.rows.map(r => typeof r.value !== 'string' && <p key={r.mode + r.makerLeg}>
         {r.mode === 'fok' ? '双 FOK' : r.mode + ' ' + labels[r.makerLeg === 'A' ? 0 : 1]}　A / B　{r.value.sizes}
         <br />{r.value.rates.map(rateLabel).join(' / ')}</p>)}
-      <p>费率留空时取本账户近 24 小时同合约、同角色最近结清订单的手续费 ÷ 成交额，缺失用委托假设。正数为扣费，负数为返佣。自定义仅用于此表，不更改委托或保证金。</p>
+      <p>留空时依次取本账户合约特例、场所默认、近 24 小时同合约同角色最近结清订单实收、委托假设。RPI 独立取费率，须有做市权限。</p>
+      <p>正数扣费，负数返佣。实收偏差 = 实收手续费 ÷ 成交额折算的 bp − 当前采用的 bp。自定义只影响本表，不更改挂单建议、委托或保证金。</p>
       <p>按普通盘口中价衡量双腿成交偏离，负值为改善。假设挂单按试算价成交，未计等待期间变化。各模式按各自首批量试算，仅同量比较节省。</p>
     </details>
   </section>;

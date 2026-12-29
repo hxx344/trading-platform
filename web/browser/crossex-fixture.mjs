@@ -107,6 +107,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         };
       } },
       clientFactory: (_credentials, _fetch, guard, _uid, _sock, trackedSymbols) => ({
+        ...(flags.loadFees && { accountFees: flags.loadFees }),
         async adlRank(symbol) {
           if (flags.adlRankError && symbol.startsWith('BINANCE')) throw new ReadFailure(flags.adlRankError);
           if (flags.adlRankError) return null;

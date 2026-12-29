@@ -1,0 +1,36 @@
+/* CrossEx 首批建议与成本表沿用委托区的数字和强调色。 */
+.cx-cost-leader {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-xs) var(--space-sm);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cx-cost-leader strong, .cx-cost-leader span, .cx-costs tr[data-best=true] td:last-child b {
+  color: var(--accent);
+}
+.cx-cost-leader span {
+  font-family: var(--font-number);
+  font-variant-numeric: tabular-nums;
+}
+.cx-cost-leader small {
+  flex-basis: 100%;
+  color: var(--text-secondary);
+}
+.cx-costs > small, .cx-costs details, .cx-account-rates {
+  overflow-wrap: anywhere;
+}
+.cx-account-rates summary {
+  cursor: pointer;
+  color: var(--info);
+}
+.cx-account-rates div {
+  padding-block: var(--space-sm);
+}
+.cx-account-rates small {
+  display: block;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+}

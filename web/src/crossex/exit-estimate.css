@@ -1,0 +1,28 @@
+.cx-exit-estimate {
+  min-width: 0;
+  padding-block: var(--space-sm);
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cx-exit-line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-xs) var(--space-sm);
+}
+.cx-exit-estimate small {
+  display: block;
+  color: var(--text-secondary);
+  line-height: 1.55;
+}
+.cx-exit-estimate summary {
+  width: fit-content;
+  max-width: 100%;
+  padding-block: var(--space-xs);
+  cursor: pointer;
+  color: var(--info);
+}
+.cx-exit-estimate details > * + *, .cx-exit-estimate > * + * { margin-top: var(--space-xs) }
+.cx-exit-maker { padding-top: var(--space-xs); border-top: 1px solid var(--border) }

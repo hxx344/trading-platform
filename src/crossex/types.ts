@@ -525,6 +525,7 @@ export type MarginSnapshot = Pick<Account, 'at' | 'equity' | 'initialMargin' | '
   'initialMarginRate' | 'maintenanceMarginRate'> & { positions: Record<string, PositionDetail> | null };
 
 export interface CrossExClient {
+  accountFees?(): Promise<import('./fees.ts').FeeSchedule>;
   marginSnapshot?(): Promise<MarginSnapshot>;
   /** 仅登录页面显式传 display。交易判断保留原始类型与严格同户校验。 */
   fundingPage?(from: number, to: number, page: number, closedSymbol?: string, mode?: 'display'): Promise<{
@@ -732,6 +733,12 @@ export interface FeeSample {
   at: number;
 }
 export const FEE_SAMPLE_TTL = 24 * 3600_000;
+export const ACCOUNT_FEE_TTL = 5 * 60_000;
+export interface AccountFees {
+  bindingVersion: string;
+  at: number;
+  entries: (Pick<FeeSample, 'symbol' | 'role' | 'bps'> & { source: 'special' | 'default' })[];
+}
 export interface PortfolioRow {
   dividendOwned?: boolean;
   pendingLeverage?: boolean;
@@ -777,6 +784,7 @@ export interface State {
   /** 仅供已登录页面的跨组冲突交接，不能替代实盘读数。 */
   conflictUid?: string;
   portfolio?: PortfolioView;
+  accountFees?: AccountFees;
   feeSamples?: { bindingVersion: string; entries: FeeSample[] };
   adl?: AdlView;
   now: number;

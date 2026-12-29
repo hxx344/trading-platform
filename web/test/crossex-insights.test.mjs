@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../src/crossex/pepe.ts';
 import { entryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
-import { feeRates, previewFees } from '../src/crossex/entry-costs.ts';
+import { ACCOUNT_FEE_TTL } from '../../src/crossex/types.ts';
+import { feeRates, previewFees, rateLabel } from '../src/crossex/entry-costs.ts';
 
 const pair = legacyKoruPair('BINANCE'), now = 123000;
 const row = { pair, key: pairKey(pair), ownedA: '2', ownedB: '-2', pnlUsd: '1',
@@ -57,6 +58,49 @@ test('预览按真实挂单腿与角色逐腿选取实收，未命中显示委�
   assert.deepEqual(values(feeRates({ ...snapshot, account: { ...account, at: next } }, pair, plan, next)), fallback);
   assert.equal(previewFees(snapshot, pair, plan, pricing, { ...account, assetPrices: { USDT: '0' } }, now).total, null);
   assert.equal(plan.feeBps, '7.5');
+});
+
+test('标准状态按合约、角色和绑定选费率，零费率与返佣有效，实收偏差逐腿计时，模拟隔离', () => {
+  const at = 1700000000000, bindingVersion = 'account-v1';
+  const plan = { mode: 'maker', makerLeg: 'A', feeBps: '7.5' };
+  const a = pair.legA.symbol, b = pair.legB.symbol;
+  const accountFees = { bindingVersion, at: at - 1000, entries: [
+    { symbol: a, role: 'maker', bps: '1', source: 'default' },
+    { symbol: a, role: 'maker', bps: '0', source: 'special' },
+    { symbol: b, role: 'taker', bps: '-0.01234567890123', source: 'default' },
+    { symbol: b, role: 'taker', bps: '', source: 'special' },
+    { symbol: b, role: 'rpi', bps: '4', source: 'special' },
+    { symbol: a, role: 'rpi', bps: ' ', source: 'default' },
+    { symbol: a, role: 'taker', bps: '10001', source: 'special' },
+  ] };
+  const feeSamples = { bindingVersion, entries: [
+    { symbol: a, role: 'maker', bps: '0.2', coin: 'USDT', at: at - 3000 },
+    { symbol: a, role: 'rpi', bps: '-0.3', coin: 'USDT', at: at - 5000 },
+  ] };
+  const snapshot = { configured: true, bindingVersion, account: { at }, accountFees, feeSamples };
+  const read = (change = {}, mode = plan, custom) => feeRates({ ...snapshot, ...change }, pair, mode, at, custom);
+  const values = rates => rates.map(r => [r.source, r.bps?.toFixed()]);
+  const original = structuredClone(snapshot);
+  const [first, second] = read();
+  assert.deepEqual(values([first, second]), [['合约特例', '0'], ['场所默认', '-0.01234567890123']]);
+  assert.equal(first.at, at - 1000);
+  assert.equal(first.sampleAt, at - 3000);
+  assert.equal(first.deviation.toFixed(), '0.2');
+  assert.match(rateLabel(first), /Maker 合约特例 0 bp.*实收偏差 \+0.2 bp/);
+  assert.equal(second.deviation, null);
+  assert.deepEqual(values(read({}, { ...plan, mode: 'rpi' }))[0], ['实收', '-0.3']);
+  assert.deepEqual(values(read({ feeSamples: undefined }, { ...plan, mode: 'rpi' }))[0], ['假设', '7.5']);
+  assert.deepEqual(values(read({}, { ...plan, mode: 'rpi', makerLeg: 'B' })), [['假设', '7.5'], ['合约特例', '4']]);
+  assert.deepEqual(values(read({}, plan, { maker: '-1', taker: '0' })), [['模拟', '-1'], ['模拟', '0']]);
+  assert.equal(read({}, plan, { maker: 'oops' })[0].bps, null);
+  assert.equal(read({}, plan, { maker: ' ' })[0].source, '合约特例');
+  assert.deepEqual(snapshot, original);
+  for (const change of [{ at: at - ACCOUNT_FEE_TTL }, { at: at + 1 }, { bindingVersion: 'old' }]) {
+    assert.deepEqual(values(read({ accountFees: { ...accountFees, ...change } })), [['实收', '0.2'], ['假设', '7.5']]);
+  }
+  for (const change of [{ bindingVersion: 'old' }, { accountError: '待核' }, { account: { at: at - 6000 } }]) {
+    assert.deepEqual(values(read(change)), [['假设', '7.5'], ['假设', '7.5']]);
+  }
 });
 
 test('同向数量配对缺少吃单均价时解释为何不合计手续费，不用保护限价替代', () => {

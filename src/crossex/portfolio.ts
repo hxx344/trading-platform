@@ -3,6 +3,7 @@ import type { RunContext } from '../executor-module.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { disarmAdl } from './adl-outcome.ts';
 import { makerBase, OrderRejected } from './client.ts';
+import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
@@ -23,6 +24,7 @@ import type { Account, CrossExClient, PairConfig, PortfolioLimits, Receipt, Shor
 
 export interface EngineHooks {
   store: LedgerStore;
+  fees: ReturnType<typeof createAccountFeeCache>;
   id: string;
   pair?: PairConfig;
   register(book: Book): void;
@@ -87,6 +89,7 @@ function stoppingChange(s: Ledger, halt: boolean, at: number) {
 /** 一个绑定、写者和订单命名空间。每个任务有独立的等待器、授权和证据。 */
 export function createPortfolio(options: ServiceOptions, make: Factory) {
   const store = ledgerStore(), now = options.now ?? Date.now;
+  const fees = createAccountFeeCache(now);
   const risk = portfolioRisk(store, now);
   const market = options.market ?? createMarket();
   const engines = new Map<string, Engine>();
@@ -119,7 +122,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     let waiting = false;
     let engine: Engine;
     const hooks: EngineHooks = {
-      id, store, pair,
+      id, store, pair, fees,
       selection: () => selected(engine),
       latest: risk.latest,
       historySymbols() {
@@ -304,6 +307,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     }
     const peers = risk.peers(idOf(engine)).map(([,r]) => r.state);
     result.leverageConflicts = leverageConflicts(peers);
+    // 杠杆提示会浅拷贝账户；先保留带持仓身份凭证的原对象。
+    const scopedAccount = result.account;
     if (result.account && !result.account.openBlocked && peers.some(s => s.leverage)) {
       // Opening still needs all prior adjustments settled. An unrelated leg can be adjusted independently.
       result.account = { ...result.account, openBlocked: pendingPeerLeverage };
@@ -311,18 +316,21 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict ||
         engine.book.state.rebalance?.pending?.conflict)) result.conflictUid = root().binding!.uid;
     result.portfolio = risk.view();
-    // 只复用本次状态读取已经核验的全户实仓和近期入账缓存，绝不为展示增加私有请求。
+    // 实收与本轮收益只复用已核验的实仓和近期入账缓存。
     const raw = risk.latest(), recent = store.recent;
-    if (raw && raw.uid === root().binding?.uid && raw.uid === result.account?.uid &&
-        raw.at === result.account.at && !result.accountError && recent && !store.blocked.get(idOf(engine))?.()) {
+    if (raw && raw.uid === root().binding?.uid && raw.uid === scopedAccount?.uid &&
+        raw.at === scopedAccount.at && !result.accountError && recent && !store.blocked.get(idOf(engine))?.()) {
       try {
         if (result.activePair) result.feeSamples = { bindingVersion: binding,
           entries: recentFeeSamples(recent.groups, root().bindingExecFloor, result.activePair, result.now) };
         const pairs = new Map(result.portfolio.pairs.map(row => [row.key, row]));
+        const selectedKey = result.activePair && pairKey(result.activePair);
         for (const [scope, { state: s }] of store.rows) {
           const p = currentPair(s), row = p && pairs.get(pairKey(p));
           if (!row || s.bindingVersion !== binding || store.blocked.get(scope)?.()) continue;
-          row.holding = holdingIncome(row, s, scope, raw, recent.groups, makerBase(raw)?.positionsBySymbol);
+          // 并发读取可能在同一毫秒得到不同标记价。当前组合的本轮盈亏与平仓估算必须使用同一份快照。
+          const source = row.key === selectedKey && scope === idOf(engine) ? scopedAccount : raw;
+          row.holding = holdingIncome(row, s, scope, source, recent.groups, makerBase(source)?.positionsBySymbol);
         }
       } catch { /* 可选费用凭证损坏时保持可查单，页面将缺项标记为待核。 */ }
     }
@@ -527,6 +535,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       const receipt = await engine.command(op, raw, subject);
       if (op === 'setup' && root().bindingVersion !== before) {
         viewed.clear();
+        fees.clear();
         risk.reset();
         if (!root().binding) primarySelection = undefined;
         for (const [key, e] of engines) if (key !== PRIMARY && !store.rows.has(key)) retire(key, e);
@@ -598,6 +607,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
   }
   function beginStop() {
     stopping = true;
+    fees.clear();
     risk.wakeQueue();
     generation++;
     for (const e of all()) e.beginStop();
@@ -684,6 +694,6 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       await Promise.all(entries.map(([,e]) => e.tick()));
     },
     pollAdl: async () => { await Promise.all(all().map(e => e.pollAdl())); },
-    run, beginStop, close() { stopping = true; generation++; for (const e of all().reverse()) e.close(); },
+    run, beginStop, close() { stopping = true; fees.clear(); generation++; for (const e of all().reverse()) e.close(); },
   };
 }

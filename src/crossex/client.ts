@@ -6,6 +6,7 @@ import { exchange, isRecord, type HttpReply } from '../live/http.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { gateAuthHeaders } from '../vendor/gate.mjs';
 import { validateCredentials } from './credentials.ts';
+import { parseAccountFees } from './fees.ts';
 import { historyRowKey } from './history.ts';
 import { diagnosticLabel, rejectionReason } from './rejection-reason.ts';
 import { HL_MAX_NOTIONAL } from './limit-orders.ts';
@@ -1721,7 +1722,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         const response = await fetchImpl(url, init);
         received = response.status;
         headers = response.headers;
-        if (received === 429) {
+        // 费用展示单独冷却，不能因为该接口被限频而拖延核单、对冲或账户恢复。
+        if (received === 429 && path !== 'fee') {
           const at = Date.now();
           limitedUntil.set(key, Math.max(limitedUntil.get(key) ?? 0, at + retryAfterMs(headers.get('retry-after'), at)));
         }
@@ -2347,6 +2349,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         capturedLists.set(result.trades, watch);
       }
       return result;
+    },
+    async accountFees() {
+      return parseAccountFees(dataOf(await request('GET', 'fee', '', undefined, 4000)));
     },
     async fundingPage(from, to, page, closedSymbol, mode) {
       const info = closedSymbol && parseSymbolInfo(closedSymbol);

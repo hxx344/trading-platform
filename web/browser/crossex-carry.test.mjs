@@ -35,6 +35,7 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   const pair = legacyKoruPair('BINANCE'), calls = [];
+  let feeMode = 'samples';
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
     s.activePair = pair;
@@ -44,6 +45,11 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
     s.account.assetPrices = { USDT: '1' };
     s.feeSamples = { bindingVersion: s.bindingVersion, entries: [pair.legA, pair.legB].map(({ symbol }) =>
       ({ symbol, role: 'taker', coin: 'USDT', bps: '2', at: s.now - 60_000 })) };
+    if (feeMode === 'samples') delete s.accountFees;
+    else s.accountFees = { at: s.now - 1000, bindingVersion: feeMode === 'bound' ? s.bindingVersion : 'old',
+      entries: [pair.legA, pair.legB].map(({ symbol }, i) => ({
+        symbol, role: 'taker', bps: i ? '1' : '0', source: i ? 'default' : 'special',
+      })) };
     for (const q of [s.market.gate, s.market.short]) Object.assign(q, {
       bid: '99.99', ask: '100.01', mark: '100', bids: [['99.99', '1000']], asks: [['100.01', '1000']],
     });
@@ -70,7 +76,19 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
   const days = panel.locator('output');
   await qty.fill('10');
   await days.filter({ hasText: '约 2.00 天' }).waitFor();
+  // 同一盘口与历史，合约零费率和场所 1 bp 将四笔手续费从 0.8 降至 0.2 USD。
+  const reloadState = page.locator('.cx-header').getByRole('button', { name: '刷新', exact: true });
+  feeMode = 'bound';
+  await reloadState.click();
+  await days.filter({ hasText: '约 1.00 天' }).waitFor();
+  await panel.getByText(/0 bp（合约特例）/).waitFor();
+  await panel.getByText(/1 bp（场所默认）/).waitFor();
   await layout(page, '1280-carry');
+  feeMode = 'mismatch';
+  await reloadState.click();
+  await days.filter({ hasText: '约 2.00 天' }).waitFor();
+  assert.equal(await panel.getByText(/合约特例|场所默认/).count(), 0);
+  assert.equal(calls.length, 1);
   await qty.fill('1001');
   await panel.getByText(/双向深度不足/).waitFor();
   assert.equal(await days.count(), 0);

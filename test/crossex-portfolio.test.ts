@@ -515,10 +515,20 @@ test('共享腿部分平仓后保留本组开仓参数，重启后加仓只发�
   assert.equal(before.account?.positionsBySymbol?.[btc.legA.symbol], '7');
   assert.equal(f.orders.length, 8);
   const add = { qty: '3', slice: '3' };
+  const old = [];
+  for (const p of [btc, sibling]) {
+    const { previewId } = await f.svc.preview({ ...plan(p), ...add }, 'mock');
+    old.push({ previewId, portfolioKey: pairKey(p), mode: 'fok' });
+  }
+  await f.command('setup', { bindingVersion: before.bindingVersion, credentials: { key: 'second-fixture-key', secret: 'second-fixture-secret' } });
+  assert.notEqual((await f.state(btc)).bindingVersion, before.bindingVersion);
+  for (const item of old) await assert.rejects(f.command('start', item), /预览失效/);
+  assert.deepEqual((await f.state(btc)).job?.previousOpen, saved);
   f.a.positionsBySymbol![btc.legA.symbol] = '18';
   await assert.rejects(f.launch(btc, 'open', add), /持仓|归属|仓位/);
   f.a.positionsBySymbol![btc.legA.symbol] = '17';
   assert.equal(f.orders.length, 8);
+  f.a.positionVersion = 'held';
   await f.launch(btc, 'open', add);
   const started = (await f.state(btc)).job!;
   assert.equal(started.startOwned, '7');
@@ -542,6 +552,31 @@ test('共享腿部分平仓后保留本组开仓参数，重启后加仓只发�
   await f.svc.tick();
   assert.match((await f.state(btc)).job!.message, /限额/);
   assert.equal(f.orders.length, 10);
+});
+
+test('加仓受理重读本组持仓，同量换仓、身份丢失、读取失败或预览过期均不能启动', async t => {
+  const f = await fixture(t);
+  await f.launch(koru);
+  await f.svc.tick();
+  const first = (await f.state(koru)).job!;
+  assert.equal(first.status, 'completed');
+  for (const change of ['replaced', 'missing', 'offline', 'expired']) {
+    f.a.positionVersion = 'original';
+    const { previewId } = await f.svc.preview(plan(koru), 'mock');
+    const confirm = () => f.command('start', { previewId, portfolioKey: pairKey(koru), mode: 'fok' });
+    f.flags.onRead = async () => {
+      if (change === 'offline') throw new Error('offline');
+      if (change === 'expired') f.a.at += 30001;
+      if (change === 'missing') delete f.a.positionVersion;
+      if (change === 'replaced') f.a.positionVersion = 'other';
+    };
+    await assert.rejects(confirm(), change === 'offline' ? /CrossEx 请求失败/ : change === 'expired' ? /预览失效/ : /持仓状态已变化/);
+    f.flags.onRead = undefined;
+    f.a.positionVersion = 'original';
+    await assert.rejects(confirm(), /预览失效/);
+    assert.equal((await f.state(koru)).job?.id, first.id);
+    assert.equal(f.orders.length, 2);
+  }
 });
 
 test('保存、独立暂停、急停与限额持久化，过期全局命令和未知委托不能放行', async t => {

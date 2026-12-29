@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { parsePlan } from '../../src/crossex/guards.ts';
 import { DEFAULT_REBALANCE_CONFIG, pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
@@ -95,13 +96,13 @@ test('加仓按开仓计划回填双腿、增量和条件，不带入原进度�
     capital: '4532', legALeverage: '50', legBLeverage: '25', gateLeverage: '50', shortLeverage: '25' };
   const job = { id: 'a', plan, status: 'stopped', done: '6', startOwned: '4', autoResume: { until: 20000 } };
   const row = { key: pairKey(pair), revision: 5, pair, job, ownedA: '-10', ownedB: '27' };
-  const draft = additionDraft(row, '42');
+  const draft = additionDraft(row, '42', 'original');
   assert.equal(draft.unit, 'quantity');
   assert.equal(draft.amount, '');
   assert.equal(draft.timed, true);
   assert.equal(draft.intervalSec, '23');
   assert.deepEqual(draft.conditions, { maxDiscountBps: '0', maxPremiumBps: '3.5', maxNakedSec: '8' });
-  const account = { uid: '42', leverage: { BINANCE: '8' }, leverageBySymbol: { [pair.legB.symbol]: '4' },
+  const account = { uid: '42', positionVersion: 'original', leverage: { BINANCE: '8' }, leverageBySymbol: { [pair.legB.symbol]: '4' },
     positionsBySymbol: { [pair.legA.symbol]: '-10', [pair.legB.symbol]: '27' } };
   const quotes = { gate: { ...market.gate, ...pair.legA }, short: { ...market.short, ...pair.legB } };
   assert.deepEqual(toPlan(draft, quotes, account, true), { ...plan, capital: DEFAULT_DRAFT.capital,
@@ -114,7 +115,31 @@ test('加仓按开仓计划回填双腿、增量和条件，不带入原进度�
     assert.equal(matchesAddition(draft, { ...state, ...patch }, account), false);
   }
   assert.equal(matchesAddition(draft, state, { ...account, uid: '99' }), false);
+  assert.equal(matchesAddition(draft, state, { ...account, positionVersion: 'different' }), false);
+  assert.equal(matchesAddition(draft, state, { ...account, positionVersion: undefined }), false);
+  assert.equal(matchesAddition(additionDraft(row, '42'), state, account), false);
   assert.equal(matchesAddition(draft, state, { ...account, positionsBySymbol: { ...account.positionsBySymbol, [pair.legB.symbol]: '28' } }), false);
+});
+
+test('金额开仓折算为万亿数量后可原样回填，增量和单批上限遵守实盘数量精度', () => {
+  const pair = { id: 'custom', ratioMode: 'qty', ratio: '0.001',
+    legA: { venue: 'GATE', symbol: 'GATE_FUTURE_PEPE_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'SHORT' } };
+  const quotes = {
+    gate: { ...pair.legA, mark: '0.000001', rule: { step: '1000' } },
+    short: { ...pair.legB, mark: '0.001', rule: { step: '1' } },
+  };
+  const original = parsePlan(toPlan({ ...entryDraft(pair), amount: '1000000', sliceAmount: '1000' }, quotes, null));
+  assert.equal(original.qty, '1000000000000');
+  assert.equal(original.slice, '1000000000');
+  const draft = additionDraft({ key: pairKey(pair), pair, ownedA: original.qty, ownedB: '-1000000000',
+    job: { status: 'completed', plan: original } }, '42', 'original');
+  assert.deepEqual(parsePlan(toPlan(draft, quotes, null)), original);
+  const tiny = '0.000000000000000000000001';
+  assert.equal(parsePlan(toPlan({ ...draft, slice: tiny }, quotes, null)).slice, tiny);
+  for (const patch of [{ qty: '1000000000001' }, { slice: tiny + '1' }, { qty: 'NaN' }, { qty: '-1' }]) {
+    assert.throws(() => toPlan({ ...draft, ...patch }, quotes, null), /请填写有效/);
+  }
 });
 
 test('部分平仓后加仓只取本组开仓参数，旧账缺参数时留空，残腿、未决和除息仓不放行', () => {

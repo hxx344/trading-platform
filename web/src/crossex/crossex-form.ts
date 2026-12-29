@@ -477,7 +477,11 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
     ? error.message + hint : null;
 }
 export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
-  addition?: Pick<PortfolioRow, 'key' | 'revision' | 'ownedA' | 'ownedB'> & { uid: string; jobId?: string; restored: boolean };
+  addition?: Pick<PortfolioRow, 'key' | 'revision' | 'ownedA' | 'ownedB'> & {
+    uid: string; jobId?: string; restored: boolean;
+    // 跨组时先等目标组快照。null 表示首次快照就没有交易所持仓标识。
+    positionVersion?: string | null; invalidated?: boolean;
+  };
   conditions?: Partial<Record<keyof NonNullable<Plan['korea']>, string>>;
   mode: NonNullable<Plan['mode']>;
   makerLeg: MakerLeg;
@@ -520,13 +524,13 @@ export function canAddToPair(row: PortfolioRow): boolean {
 }
 
 // 从已受理的数量计划重建表单。旧金额已经折算，不能按今天的价格反推或复用上一组的输入。
-export function additionDraft(row: PortfolioRow, uid: string): Draft | null {
+export function additionDraft(row: PortfolioRow, uid: string, positionVersion?: string | null): Draft | null {
   if (!canAddToPair(row)) return null;
   const { job, pair, key, revision, ownedA, ownedB } = row;
   const source = job?.plan.action === 'open' ? job.plan : job?.previousOpen;
   const draft: Draft = {
     ...entryDraft(pair), unit: 'quantity', timed: false, sliceAmount: '',
-    addition: { uid, key, revision, ownedA, ownedB, jobId: job?.id, restored: !!source },
+    addition: { uid, key, revision, ownedA, ownedB, jobId: job?.id, restored: !!source, positionVersion },
   };
   if (!source) return draft;
   const { qty, slice, intervalSec, mode, spreadBps, slippageBps, feeBps, dividend, korea } = source;
@@ -543,7 +547,8 @@ export function matchesAddition(draft: Draft, state: State, account: Account): b
   if (!base) return true;
   const pair = activePairOfDraft(draft);
   const row = state.portfolio?.pairs.find(r => r.key === base.key);
-  return draft.action === 'open' && account.uid === base.uid && pairKey(pair) === base.key &&
+  return !base.invalidated && base.positionVersion === (account.positionVersion ?? null) &&
+    draft.action === 'open' && account.uid === base.uid && pairKey(pair) === base.key &&
     !!state.activePair && samePair(state.activePair, pair) && (!state.ownedPair || samePair(state.ownedPair, pair)) &&
     !!row && canAddToPair(row) && row.revision === base.revision && row.job?.id === base.jobId &&
     state.revision === base.revision && state.job?.id === base.jobId && !state.rebalance?.pending &&
@@ -1769,6 +1774,14 @@ function field(text: string, title: string, low: number, high?: number, integer 
   return value;
 }
 
+// 金额折算后的数量可能超过普通手填框的位数。加仓按 parsePlan 的数量格式和上限核对。
+function quantityField(draft: Draft, key: 'qty' | 'slice', title: string) {
+  if (!draft.addition) return field(draft[key], title, 0);
+  const value = draft[key].trim();
+  if (!/^\d{1,18}(?:\.\d{1,24})?$/.test(value) || new D(value).gt(1e12)) throw new Error('请填写有效的' + title);
+  return value;
+}
+
 function marketMatchesDraft(
   draft: Pick<Draft, 'short' | 'pair' | 'mode' | 'makerLeg'>,
   market: State['market'],
@@ -1991,7 +2004,7 @@ function resolveSlice(
     }
     return Decimal.min(converted, qty).toFixed();
   }
-  const slice = field(draft.slice, '每批上限', 0);
+  const slice = quantityField(draft, 'slice', '每批上限');
   if (!new Decimal(slice).gt(0)) throw new Error('每批股数必须大于 0');
   return Decimal.min(slice, qty).toFixed();
 }
@@ -2004,7 +2017,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   if (isLegacy) {
     const qty = amountMode
       ? qtyForAmount(market, field(draft.amount, '每腿参考金额', 0))
-      : field(draft.qty, '每腿股数', 0);
+      : quantityField(draft, 'qty', '每腿股数');
     if (!qty || !new Decimal(qty).gt(0)) throw new Error(amountMode ? '无法折算股数，请核对标记价、步长和金额' : '每腿股数必须大于 0');
     const slice = resolveSlice(draft, market, pair, true, account, amountMode, qty);
     const intervalSec = draft.timed ? Number(field(draft.intervalSec, '间隔秒数', 1, 86400, true)) : 1;
@@ -2021,7 +2034,7 @@ export function toPlan(draft: Draft, market: State['market'], account: Account |
   }
   const qty = amountMode
     ? qtyForPairAmount(market, pair, field(draft.amount, '主腿参考金额', 0), account?.assetPrices)
-    : field(draft.qty, '主腿股数', 0);
+    : quantityField(draft, 'qty', '主腿股数');
   if (!qty || !new Decimal(qty).gt(0)) {
     throw new Error(amountMode ? '无法折算股数，请核对标记价、步长与计价币汇率' : '主腿股数必须大于 0');
   }

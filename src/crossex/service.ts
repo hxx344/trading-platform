@@ -1787,6 +1787,21 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               throw conflict('持仓状态已变化，请重新预览');
             }
           }
+          // 同量换仓不改变账本版本。确认时重读本组投影，不能以相同的数量代替原持仓身份。
+          if (!mandate && item.view.account.positionVersion && !new D(ownedQtyFor(s, pair.legA.symbol)).isZero()) {
+            try {
+              const current = await client(undefined, [pair.legA.symbol, pair.legB.symbol]).account();
+              assertNotPreempted();
+              if (blocked() || working || book.revision !== item.revision || item.view.expiresAt <= now()) {
+                throw conflict('预览失效，请重新核对账户和计划');
+              }
+              if (current.positionVersion !== item.view.account.positionVersion) throw conflict('持仓状态已变化，请重新预览');
+              hooks.validate(operation, body, false);
+              requirePlan(book.state, current, item.view.plan, now());
+            } finally {
+              previews.delete(item.view.previewId);
+            }
+          }
           const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), item.view.account.assetPrices);
           const fxB = fxRateForCoin(quoteCoinOf(pair.legB.symbol), item.view.account.assetPrices);
           const est = isLegacy

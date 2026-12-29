@@ -139,7 +139,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
         disabled={vm.additionDisabled || (selected && vm.marketOnly)}
         title={'填入加仓计划 · ' + title} onClick={() => {
           vm.fillAddition(row);
-          jump('.cx-ticket');
+          jump('.cx-ticket', row.key);
         }}>加仓</button>}
       {selected && !vm.switchingPair && job?.status === 'running' && <button type="button" className="button secondary"
         disabled={vm.stopBusy} onClick={() => void vm.control('pause')}>暂停本组</button>}

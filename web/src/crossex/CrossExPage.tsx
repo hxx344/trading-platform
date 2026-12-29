@@ -3,11 +3,11 @@ import { flushSync } from 'react-dom';
 import { DeskJump } from './desk-navigation.ts';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
-import { lazy, memo, Suspense, useState } from 'react';
+import { lazy, memo, Suspense, useLayoutEffect, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, limitOnlyVenue, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
-import Decimal from '../../../src/vendor/decimal.mjs';
+import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
 import { MakerAdvice } from './CrossExMakerAdvice.tsx';
@@ -83,7 +83,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
     : null;
   function field(key: TextField, label: string, unit: string) {
     return <label>{label}<span className="cx-control">
-      <input maxLength={22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} placeholder={key === 'amount' ? '输入金额' : undefined} onChange={event => edit({ [key]: event.target.value })} />
+      <input maxLength={adding && (key === 'qty' || key === 'slice') ? 43 : 22} inputMode={key === 'spreadBps' ? 'text' : 'decimal'} value={draft[key]} placeholder={key === 'amount' ? '输入金额' : undefined} onChange={event => edit({ [key]: event.target.value })} />
       <span>{unit}</span>
     </span></label>;
   }
@@ -201,7 +201,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
           : field('qty', adding ? (isLegacyPair ? '每腿加仓股数' : '主腿加仓数量') : isLegacyExec ? '每腿总股数' : equityUnits ? '主腿总股数' : '主腿总数量', legABase)}
         {adding && !preview && vm.existingQty && <small className="muted">
           {isLegacyPair ? '每腿' : '主腿'}现有 <b>{vm.existingQty}</b> {sizeUnit}
-          {estimate?.plan && <>，本次新增 <b>{estimate.plan.qty}</b> {sizeUnit}，完成后合计 <b>{new Decimal(vm.existingQty).plus(estimate.plan.qty).toFixed()}</b> {sizeUnit}</>}
+          {estimate?.plan && <>，本次新增 <b>{estimate.plan.qty}</b> {sizeUnit}，完成后合计 <b>{new D(vm.existingQty).plus(estimate.plan.qty).toFixed()}</b> {sizeUnit}</>}
         </small>}
         {adding && vm.additionRow?.adl && <Callout tone="warning">启动加仓后本组 ADL 保护会解除，需重新核对开启。</Callout>}
         {!emptyAmount && amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
@@ -239,7 +239,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
       {preview ? <div className="cx-preview">
         <b>{adding ? '实盘加仓预览' : '实盘预览'} · {remaining > 0 ? '剩余 ' + remaining + ' 秒' : '已失效，请重新预览'}</b>
         <p className="cx-pre">{summary(preview.plan, false, { portfolio: state.portfolio })}</p>
-        {opening && vm.existingQty && <p>{isLegacyPair ? '当前持仓' : '当前主腿持仓'} {vm.existingQty} {sizeUnit}，本次{adding ? '加仓' : '开仓'} {preview.plan.qty} {sizeUnit}，完成后{isLegacyPair ? '每腿' : '主腿'}合计 {new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} {sizeUnit}。</p>}
+        {opening && vm.existingQty && <p>{isLegacyPair ? '当前持仓' : '当前主腿持仓'} {vm.existingQty} {sizeUnit}，本次{adding ? '加仓' : '开仓'} {preview.plan.qty} {sizeUnit}，完成后{isLegacyPair ? '每腿' : '主腿'}合计 {new D(vm.existingQty).plus(preview.plan.qty).toFixed()} {sizeUnit}。</p>}
         <p>{previewLimits(preview)}</p>
         {isMakerMode(preview.plan.mode) && <p>
           {preview.plan.mode === 'rpi' ? '需 RPI 做市权限' : '无需 RPI 权限'}，拒单不换模式。
@@ -341,6 +341,14 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const vm = useCrossEx(onExpired, retired, showHistory, initialPair);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
+  const [pendingTicket, setPendingTicket] = useState<string>();
+  useLayoutEffect(() => {
+    if (!pendingTicket || vm.switchingPair) return;
+    setPendingTicket(undefined);
+    if (vm.activeKey === pendingTicket && vm.draft.addition?.key === pendingTicket) {
+      jumpTo(vm.marketOnly ? '.cx-header' : '.cx-ticket');
+    }
+  }, [pendingTicket, vm.switchingPair, vm.activeKey, vm.draft.addition, vm.marketOnly]);
   if (!state) {
     if (status === 'loading') return <StatePanel kind="loading" title={vm.isLegacyPair ? '正在读取 CrossEx 规则与 KORU 盘口…' : '正在读取 CrossEx 规则与双腿盘口…'} />;
     return <StatePanel kind="error" title="无法读取 CrossEx" detail={error?.message ?? '检查服务连接'}>
@@ -357,14 +365,15 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const risk = account && positionRiskThermometer(account);
   const row = state.portfolio?.pairs.find(item => item.key === vm.activeKey);
   const attention = row?.residual || row?.pending || row?.pendingLeverage || state.job?.status === 'review' || state.accountError;
-  function show(next: Pane, selector: string) {
+  function show(next: Pane, selector: string, ticketKey?: string) {
     flushSync(() => {
       setSelected(next);
+      setPendingTicket(ticketKey);
       if (next === 'history') setHistoryOpen(true);
     });
-    jumpTo(selector);
+    if (!ticketKey) jumpTo(selector);
   }
-  const jump = (selector: string) => show('all', selector);
+  const jump = (selector: string, ticketKey?: string) => show('all', selector, ticketKey);
   return <DeskJump.Provider value={jump}><div className="cx-desk" data-pane={pane} data-attention={!!attention}>
     <div className="cx-route">
       <strong><svg viewBox="0 0 32 28" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">

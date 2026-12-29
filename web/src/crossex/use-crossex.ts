@@ -2,7 +2,7 @@ import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, BalanceStrategy, Control, Credentials, Job, PairConfig, PortfolioRow, Preview, RebalanceConfig, RebalancePreview, Receipt, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import { isMakerMode, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
-import { computePairPricing } from '../../../src/crossex/pair-pricing.ts';
+import { computePairPricing, D } from '../../../src/crossex/pair-pricing.ts';
 import {
   accountLevFor, accountPosFor, baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLimitOnlyLeg, koreaPair, isTradingPair, legacyKoruSymbol, ownedSymbolMap, pairKey, READ_ONLY_MARKET, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
@@ -227,14 +227,27 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const additionDisabled = busy || unavailable || !freshAccount || !!freshAccount.openBlocked || !!state?.pendingLeverage;
   function fillAddition(row: PortfolioRow | undefined = additionRow) {
     if (!row || additionDisabled || !freshAccount || !state?.portfolio?.pairs.includes(row)) return;
-    const next = additionDraft(row, freshAccount.uid);
+    const next = additionDraft(row, freshAccount.uid, row.key === activeKey ? freshAccount.positionVersion ?? null : undefined);
     if (next) selectPair(row.pair, next);
   }
-  const additionChanged = !!draft.addition && !switchingPair &&
+  const addition = draft.addition;
+  const awaitingPosition = !!addition && addition.positionVersion === undefined;
+  const additionChanged = !!addition && !switchingPair && !awaitingPosition &&
     (!state || !account || !matchesAddition(draft, state, account));
-  useEffect(() => {
-    if (additionChanged) setPreview(null);
-  }, [additionChanged]);
+  useLayoutEffect(() => {
+    if (!addition || addition.invalidated || switchingPair || !state) return;
+    // 同一 UID 的不同组合会剔除不同的共享腿，不能用切组前的持仓标识。
+    if (awaitingPosition && freshAccount && !unavailable) {
+      updateDraft(current => current.addition === addition ? {
+        ...current, addition: { ...addition, positionVersion: freshAccount.positionVersion ?? null },
+      } : current);
+    } else if (additionChanged) {
+      setPreview(null);
+      updateDraft(current => current.addition === addition ? {
+        ...current, addition: { ...addition, invalidated: true },
+      } : current);
+    }
+  }, [addition, awaitingPosition, additionChanged, freshAccount, state, switchingPair, unavailable]);
 
   // A changing mark must not resize a plan that is already waiting for confirmation.
   const livePreview = !marketOnly && !additionChanged && preview && preview.account.uid === accountId &&
@@ -290,7 +303,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
             : !account || state.accountError ? '等待有效的账户快照'
               : busyJob ? '已有任务，请在上方查看进度'
                 : additionChanged ? '加仓前的持仓或任务已变化，请核对后重新填入'
-                : draft.addition && !freshAccount ? '等待最新账户快照'
+                : draft.addition && (awaitingPosition || !freshAccount) ? '等待最新账户快照'
                 : draft.action === 'open' && state.pendingLeverage ? '未核实杠杆，请先处理上次调整'
                   : draft.action === 'open' && account.openBlocked ? account.openBlocked
                     : estimate?.error ?? (estimate?.pricing?.waitForSpread ? null : estimate?.pricing?.errors[0]) ?? null;
@@ -421,8 +434,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const { previewId, plan, expiresAt } = livePreview;
     const planPair = plan.pair ?? activePairOfDraft({ short: plan.short });
     const base = plan.action === 'open'
-      ? new Decimal(isLegacyKoruPair(planPair) ? livePreview.account.positions.GATE : accountPosFor(livePreview.account, planPair.legA.symbol)).abs()
-      : new Decimal(0);
+      ? new D(isLegacyKoruPair(planPair) ? livePreview.account.positions.GATE : accountPosFor(livePreview.account, planPair.legA.symbol)).abs()
+      : new D(0);
     const unit = sizeLabel(baseCoinOf(planPair.legA.symbol) ?? '标的单位');
     const message = [
       `CrossEx 账户 ${livePreview.account.uid} · ${isLegacyKoruPair(planPair) ? 'KORU/USDT' : formatPairLabel(planPair)}`,

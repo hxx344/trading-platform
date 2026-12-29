@@ -3863,6 +3863,7 @@ test('#48 P2-6, P2-7 & P2-9: Shadow L2 滑点/部分成交、HL 429 指数退避
   let writeAttempts = 0;
   const delays: number[] = [];
   const cli429 = createHlXyzClient({
+    now: () => clock,
     sleep: async ms => { delays.push(ms); },
     fetchImpl: (async (urlRaw: string | URL) => {
       const url = String(urlRaw);

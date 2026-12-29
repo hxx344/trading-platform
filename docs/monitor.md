@@ -1,8 +1,8 @@
 # Monitor 模块：实施方案 v1.0
 
-## 合约价差独立入口（2026-12-30，R2，回滚版本 v0.417.1）
+## 合约价差独立入口（2026-12-30，R2，回滚版本 v0.418.0）
 
-「合约价差」已从「行情监控」（`#/monitor`）的子页签拆为左侧栏「市场与机会」下的独立入口 `#/perpetual`（见 [frontend.md](frontend.md#合约价差独立入口perpetual2026-12-30r2回滚版本-v04171)）。独立页复用相同的 `/api/monitor/state` 与 `/api/monitor/perpetual/control`「运行监控」开关状态机及代次核对逻辑，不改动后端接口与采集器；旧书签及站外深链 `?monitor=perpetual...#/monitor`、`#/monitor?monitor=perpetual...`（含图表、持仓跟踪与资金费率排行参数）在路由层无痕规范化至 `#/perpetual`。回滚至 `v0.417.1` 无需配置或数据迁移。
+「合约价差」已从「行情监控」（`#/monitor`）的子页签拆为左侧栏「市场与机会」下的独立入口 `#/perpetual`（见 [frontend.md](frontend.md#合约价差独立入口perpetual2026-12-30r2回滚版本-v04180)）。独立页复用相同的 `/api/monitor/state` 与 `/api/monitor/perpetual/control`「运行监控」开关状态机及代次核对逻辑，不改动后端接口与采集器；旧书签及站外深链 `?monitor=perpetual...#/monitor`、`#/monitor?monitor=perpetual...`（含图表、持仓跟踪与资金费率排行参数）在路由层无痕规范化至 `#/perpetual`。回滚至 `v0.418.0` 无需配置或数据迁移。
 
 ## PEPE 排行交易入口（2026-12-29，R3）
 

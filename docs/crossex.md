@@ -1,10 +1,10 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
-## 组合开仓实际价差与两腿均价展示（R2，回滚版本 v0.417.1）
+## 组合开仓实际价差与两腿均价展示（R2，回滚版本 v0.418.0）
 
 - **用户可见行为**　在 CrossEx「组合工作台」中，已配平且经实仓与成本账本交叉核实的有仓组合直接展示当前持仓周期的加权开仓均价与实际开仓价差：组合列表不增列，在「本组 A / B」列补充紧凑 `均价 A / B` 行（PEPE 或 `< 0.001` 低价币保留最多 12 位小数，`< 0.1` 保留 8 位，常规合约 6 位，跨计价币标注各自币种），在「开仓一档」列补充紧凑 `实成 +xx.xx bp`（带涨跌色）；「当前组合收益」卡片顶部新增 `.cx-entry-basis` 摘要带，并列展示「实际开仓价差」「A 腿开仓均价」「B 腿开仓均价」，不可用时显示 `—` 与精准短因，同时在「逐腿收支与口径」折叠区补充口径说明。空仓组合不渲染多余行。
 - **影响面与待改文件**　修改 `src/crossex/{types,ledger,portfolio-risk}.ts`、新建 `src/crossex/portfolio-entry.ts`，前端更新 `web/src/crossex/{desk-insights.ts,CrossExPortfolio.tsx,CrossExInsights.tsx,crossex-portfolio.css}` 及对应单元与浏览器测试。后端 `ledger.ts` 仅在内存补读 `_performanceBinding`、计算尾部连续无缺口下界 `contiguousFrom`（覆盖 `pruneExecs` 留存活跃旧行形成的中间断层）并提供只读 `readRecent()`（未开库时返回 `null` 不建文件）；`portfolio-entry.ts` 以双证据交叉核对与 fail-closed 口径回溯当前持仓周期（与 `history.ts` 一致的 `executedAmount` 0.1% 容差优先口径，部分减仓与对称 `cx-adl-`/`cx-reb-adl-` 保持移动加权均价，与 `s.costs.legs[sym].value` 偏差超 0.1% 拒算），等量同标的同计价币组合（含 `1000PEPE / PEPE` 按单位折算）计算 `spreadBps`，跨计价币标 `cross-quote`，名义配比、除息 NAV/Index 或非价差配比标 `non-spread-pair` 并仅展示两腿均价。
-- **失败路径与回滚版本**　未决单、进行中 Maker 暂存、`review`/冲突状态、残腿、账户快照缺失/过期/换绑/早于最后入账时间（L054）、或存在外部未追踪仓位（L205，合法跨组共享仓按全户合计放行）均降级为 `unverified`；成本基数缺失、开仓缺均价、非终态、方向矛盾或账本偏差超 0.1% 降级为 `missing-basis`；回溯未归零、跨越 `contiguousFrom` 断层或 `readRecent()` 不可用降级为 `history-truncated`（L093）；数量配比组合的开仓回滚 `koru-br-`/`cx-br-`、平仓回补 `koru-bh-`/`cx-bh-`、非 ADL 单腿 `cx-reb-` 或未抵消净额，以及名义/除息组合的 `koru-br-`/`cx-br-` 或减仓后 `koru-bh-`/`cx-bh-` 降级为 `repair-adjusted`。无 SQLite 表结构或账本持久化字段变更，不参与交易授权，可直接回滚至 [v0.417.1](https://github.com/hxx344/trading-platform/releases/tag/v0.417.1)。
+- **失败路径与回滚版本**　未决单、进行中 Maker 暂存、`review`/冲突状态、残腿、账户快照缺失/过期/换绑/早于最后入账时间（L054）、或存在外部未追踪仓位（L205，合法跨组共享仓按全户合计放行）均降级为 `unverified`；成本基数缺失、开仓缺均价、非终态、方向矛盾或账本偏差超 0.1% 降级为 `missing-basis`；回溯未归零、跨越 `contiguousFrom` 断层或 `readRecent()` 不可用降级为 `history-truncated`（L093）；数量配比组合的开仓回滚 `koru-br-`/`cx-br-`、平仓回补 `koru-bh-`/`cx-bh-`、非 ADL 单腿 `cx-reb-` 或未抵消净额，以及名义/除息组合的 `koru-br-`/`cx-br-` 或减仓后 `koru-bh-`/`cx-bh-` 降级为 `repair-adjusted`。无 SQLite 表结构或账本持久化字段变更，不参与交易授权，可直接回滚至 [v0.418.0](https://github.com/hxx344/trading-platform/releases/tag/v0.418.0)。详见[审查与验收记录](reviews/2026-12-30-perpetual-nav-and-crossex-entry-basis.md)。
 - **范围外事项**　不改下单、平仓、调仓、ADL、凭据鉴权、账本写入结构、`CrossExPage.tsx`、`web/src/styles.css` 与历史分析页；不连接真实账户或部署服务器。
 
 ## 第二批 · 费用、净收益与组合快捷操作（R3，回退 v0.417.2）

@@ -8,8 +8,8 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| 合约价差独立入口（左侧栏「市场与机会」`#/perpetual`、共享运行监控开关状态机、旧 `?monitor=perpetual#/monitor` 深链无痕重定向，R2，回滚 `v0.417.1`） | [docs/frontend.md](frontend.md#合约价差独立入口perpetual2026-12-30r2回滚版本-v04171)、[docs/monitor.md](monitor.md#合约价差独立入口2026-12-30r2回滚版本-v04171) |
-| CrossEx 组合工作台开仓加权实际成交价差与两腿均价展示（账本基数 + 连续成交双证据核验与 fail-closed 降级，R2，回滚 `v0.417.1`） | [docs/crossex.md](crossex.md#组合开仓实际价差与两腿均价展示r2回滚版本-v04171) |
+| 合约价差独立入口（左侧栏「市场与机会」`#/perpetual`、共享运行监控开关状态机、旧 `?monitor=perpetual#/monitor` 深链无痕重定向，R2，回滚 `v0.418.0`） | [docs/frontend.md](frontend.md#合约价差独立入口perpetual2026-12-30r2回滚版本-v04180)、[docs/monitor.md](monitor.md#合约价差独立入口2026-12-30r2回滚版本-v04180) · [审查与验收](reviews/2026-12-30-perpetual-nav-and-crossex-entry-basis.md) |
+| CrossEx 组合工作台开仓加权实际成交价差与两腿均价展示（账本基数 + 连续成交双证据核验与 fail-closed 降级，R2，回滚 `v0.418.0`） | [docs/crossex.md](crossex.md#组合开仓实际价差与两腿均价展示r2回滚版本-v04180) · [审查与验收](reviews/2026-12-30-perpetual-nav-and-crossex-entry-basis.md) |
 | 原生开平价差、金额折算、净收益与规则复制，CrossEx 费率、组合收益和行内操作，双腿参数模板 | [原生跨所](native-spread.md)、[CrossEx](crossex.md) · [审查与验证](reviews/2026-12-30-dual-desk-insights.md) |
 | CrossEx 拒单原因与首腿连续不明拒单暂停 | [CrossEx](crossex.md#拒单原因与连续拒单暂停2026-12-30r3) · [审查与验收](reviews/2026-12-30-crossex-reject.md) |
 | Alpha 老币二次窒息洗盘补充池（`>180d`，<=20 槽、K 线先行短路）与非 EVM（Sui/Solana）轻量晋级标注「非 EVM 需人工复核」（R2，回滚 `v0.414.1`） | [docs/token-regime.md](token-regime.md#alpha-老币二次窒息洗盘补充池与非-evm-轻量晋级2026-12-30r2回滚版本-v04141) · [审查与验收](reviews/2026-12-30-alpha-control-old-nonevm.md) |

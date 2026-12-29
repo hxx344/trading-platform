@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| CrossEx 通用双腿普通 Maker 挂单降频、原地保活与自动恢复提速（R3，回滚 `v0.414.1`） | [CrossEx](crossex.md#通用双腿挂单降频与自动恢复提速2026-12-30r3回滚版本-v04141) · [审查与验收](reviews/2026-12-30-crossex-generic-recovery-speed.md) |
 | Binance Alpha 45–90 天新币高控盘自动追踪（四桶控盘穿透、7 红线/6 硬门槛排雷、`#/token-regime` 猎手板块与默认关闭的入池飞书提醒，R2，回滚 `v0.412.2`） | [docs/token-regime.md](token-regime.md#binance-alpha-4590-天高控盘追踪2026-12-29r2回滚版本-v04122)、[docs/frontend.md](frontend.md) |
 | CrossEx 字号、任务卡、委托预览与风险提示 | [CrossEx](crossex.md#页面字号与任务提示2026-12-29r2) · [审查与验收](reviews/2026-12-29-crossex-display.md) |
 | CrossEx 当前持仓明细、归属差异与资费摘要 | [CrossEx](crossex.md#当前持仓只列非零实仓2026-12-29r2) |

@@ -310,18 +310,27 @@ test('同时提交仍只允许一个账户写者，指出占用的组合，完�
   const blocked = new Promise<void>(resolve => { release = resolve; });
   const reading = new Promise<void>(resolve => { onRead = resolve; });
   f.flags.onRead = async () => { onRead(); await blocked; };
-  const first = f.command('leverage', { portfolioKey: pairKey(koru), uid: f.a.uid,
-    venue: 'GATE', expectedLeverage: '5', leverage: '7' });
+  const owner = { portfolioKey: pairKey(koru), uid: f.a.uid, venue: 'GATE', expectedLeverage: '5', leverage: '7' };
+  const first = f.command('leverage', owner);
   await reading;
   const second = { portfolioKey: pairKey(eth), uid: f.a.uid, venue: 'GATE',
     symbol: eth.legA.symbol, expectedLeverage: '5', leverage: '6' };
   try {
     f.flags.onRead = undefined;
     await f.state(eth);
-    await assert.rejects(f.command('leverage', second, 'busy-second'), /Gate KORU.*Binance KORU.*正在提交账户操作/);
+    const denied = f.command('leverage', second, 'busy-second');
+    const third = f.command('leverage', owner, 'busy-third');
+    assert.equal(f.svc.status('leverage', 'busy-second', 'mock').state, 'unknown');
+    assert.throws(() => f.svc.seal({ operation: 'leverage', requestId: 'busy-second', confirm: true }, 'mock'), /仍在处理中/);
+    await Promise.all([
+      assert.rejects(denied, /Gate KORU.*Binance KORU.*正在提交账户操作/),
+      assert.rejects(third, /其他操作正在处理中，本次未派发/),
+    ]);
     assert.equal(f.svc.status('leverage', 'busy-second', 'mock').state, 'rejected');
+    assert.equal(f.svc.status('leverage', 'busy-third', 'mock').state, 'rejected');
   } finally { release(); await first; }
   await assert.rejects(f.command('leverage', second, 'busy-second'), /正在提交账户操作/);
+  await assert.rejects(f.command('leverage', owner, 'busy-third'), /其他操作正在处理中，本次未派发/);
   await assert.rejects(f.command('leverage', { ...second, leverage: '7' }, 'busy-second'), /请求编号/);
   await f.command('leverage', second);
   assert.deepEqual(f.flags.targets, [koru.legA.symbol, eth.legA.symbol]);

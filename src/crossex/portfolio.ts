@@ -89,7 +89,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
   const market = options.market ?? createMarket();
   const engines = new Map<string, Engine>();
   const runs = new Map<Engine, Promise<void>>();
-  const inflight = new Map<string, { op: Operation; subject: string; engine: Engine; hash: string }>();
+  const inflight = new Map<string, { op: Operation; subject: string; engine: Engine; hash: string; refusalOnly?: true }>();
   const viewed = new Map<string, PairConfig>();
   let primary: Engine;
   let primarySelection: PairConfig | undefined;
@@ -477,11 +477,11 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     const id = idOf(engine);
     if (accountWrite || (exclusive && inflight.size > 0)) {
       if (op === 'leverage') {
-        const writer = [...inflight.values()].find(item => item.engine !== engine);
+        const writer = [...inflight.values()].find(item => !item.refusalOnly && item.engine !== engine);
         const pair = writer && selected(writer.engine);
         const refusal = pair ? leverageConflictMessage('', pair, 'writing') : error.busyUndispatched;
-        // The browser may only show a refusal once the original request has a durable decision.
-        inflight.set(request, { op, subject, engine, hash });
+        // Protect this request ID until the decision is durable, without naming it as a writer.
+        inflight.set(request, { op, subject, engine, hash, refusalOnly: true });
         try { return await engine.command(op, raw, subject, refusal); }
         finally { inflight.delete(request); }
       }

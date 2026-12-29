@@ -31,7 +31,8 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   await preview.getByText(/挂单准入价差 5 bp/).waitFor();
   assert.match(await preview.innerText(), /IOC 试算限价/);
   assert.match(await preview.innerText(), /持续追价[\s\S]*优先补差/);
-  assert.doesNotMatch(await preview.innerText(), /最多追价 8 次/);
+  assert.match(await preview.innerText(), /无需 RPI 权限，拒单不换模式。单笔挂单最长 45 秒/);
+  assert.doesNotMatch(await preview.innerText(), /最多追价 8 次|零头最多累计/);
   await page.setViewportSize(mobile);
   await layout(page, '390-generic-maker-preview');
   await click('确认实盘计划');
@@ -219,6 +220,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await page.locator('.cx-ticket').getByText(/Binance 市价对冲（末档参考/).waitFor();
   await click('预览实盘开仓');
   await preview.getByText(/普通 Maker 挂单价.*Binance 市价立即对冲（当前吃单末档 .*无保护限价）/).waitFor();
+  assert.match(await preview.innerText(), /无需 RPI 权限，拒单不换模式。挂单最长 45 秒，零头最多累计 2 秒/);
   // Switching Binance <-> OKX clears active preview and updates mode label (+ 市价 <-> + IOC)
   await click('OKX');
   assert.equal(await preview.count(), 0);
@@ -452,6 +454,7 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   assert.equal(await preview.count(), 0);
   await click('预览实盘开仓');
   await preview.getByText(/Gate RPI 挂单价.*OKX IOC 保护价/).waitFor();
+  assert.match(await preview.innerText(), /需 RPI 做市权限，拒单不换模式。挂单最长 45 秒，零头最多累计 2 秒/);
   if (process.env.TP_CROSSEX_SCREENSHOTS) await page.evaluate(() => window.scrollTo(0, 0));
   await layout(page, '1280-rpi');
   await page.setViewportSize(mobile);

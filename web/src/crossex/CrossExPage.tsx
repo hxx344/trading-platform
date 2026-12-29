@@ -223,7 +223,15 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           ? `当前持仓 ${vm.existingQty} 股，本次开仓 ${preview.plan.qty} 股，完成后每腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} 股。`
           : `当前主腿持仓 ${vm.existingQty} ${sizeUnit}，本次开仓 ${preview.plan.qty} ${sizeUnit}，完成后主腿合计 ${new Decimal(vm.existingQty).plus(preview.plan.qty).toFixed()} ${sizeUnit}。`}</p>}
         <p>{previewLimits(preview)}</p>
-        {isMakerMode(preview.plan.mode) && <p>{koreaPair(activePair) ? '部分成交撤余，确认终态后按净成交对冲。' : isLegacyExecution(preview.plan) ? '每次重新挂单前按最新盘口定价。' : '单笔挂单最长 45 秒，超时或停止时撤余核单。'}单批最多可能有 {preview.plan.slice} {sizeUnit}（锚定主腿）尚未对冲，{usesMarketHedge(preview.plan) ? 'Binance 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。' : 'IOC 部分成交或零头不足起订时可能留下残腿。'}</p>}
+        {isMakerMode(preview.plan.mode) && <p>
+          {preview.plan.mode === 'rpi' ? '需 RPI 做市权限' : '无需 RPI 权限'}，拒单不换模式。
+          {koreaPair(activePair) ? '部分成交撤余，确认终态后按净成交对冲。' : isLegacyExecution(preview.plan)
+            ? `挂单最长 ${MAKER_TTL_MS / 1000} 秒，零头最多累计 ${MAKER_DUST_MS / 1000} 秒。每次重新挂单前按最新盘口定价。`
+            : `单笔挂单最长 ${MAKER_TTL_MS / 1000} 秒，超时或停止时撤余核单。`}
+          单批最多可能有 {preview.plan.slice} {sizeUnit}（锚定主腿）尚未对冲，{usesMarketHedge(preview.plan)
+            ? 'Binance 市价对冲无保护限价，极端行情下成交价可能偏离预估；对冲未足额成交、深度不足或零头不足起订时可能留下残腿。'
+            : 'IOC 部分成交或零头不足起订时可能留下残腿。'}
+        </p>}
         <p>可用保证金 {num(preview.account.available, 2)}，挂单 IM {num(preview.pricing.orderIM, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>
         {opening && <p>含缓冲所需保证金 {num(preview.pricing.requiredMargin, 2)} {isLegacyExec ? 'USDT' : 'USD'}。</p>}
         <div className="toolbar">

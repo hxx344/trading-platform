@@ -1877,18 +1877,24 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       }
     }));
     const count = (previous?.count ?? 0) + 1;
+    let pausedBeforeAdjustment = false;
     const check = () => {
       assertSendable();
       checkBook(book, now(), budgets.sendQuoteMaxAgeMs);
       const current = readJob(job.id);
       if (FINAL_JOB.has(current.status) || stopRequested(job.id) || now() > until ||
-          (!hedgeQuantity && (current.holdNewSends || current.leadWithdraw || now() >= current.deadlineAt))) {
+          (!hedgeQuantity && (current.leadWithdraw || now() >= current.deadlineAt))) {
         reject('binance_capacity', '任务停止、到期或依据过期，未调整杠杆', 409);
       }
       assertCapacityOwner(job);
       const ops = opsOf(job.id);
       if (ops.length !== own.length || ops.some(op => !SETTLED.has(op.state) || !originalOrder(job, op) || boundedFill(op) === null ||
           op.identityMismatchAt != null || op.releasedAt != null)) reject('binance_capacity', '原委托或成交量未核实，未调整杠杆', 409);
+      if (!hedgeQuantity && current.holdNewSends) {
+        // Only this local veto, before any order, can leave the paused rule resumable.
+        pausedBeforeAdjustment = current.nativeRulePaused === true && ops.length === 0;
+        reject(pausedBeforeAdjustment ? 'native_rule_paused' : 'binance_capacity', '已停止发送，未调整 Binance 杠杆', 409);
+      }
       return current;
     };
     write(() => {
@@ -1914,6 +1920,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           saveJob(current);
           event(job.id, 'binance-leverage-refused', { message });
         });
+        if (pausedBeforeAdjustment && error.kind === 'not-sent') reject('native_rule_paused', message, 409);
         reject('binance_capacity', message, 409);
       }
       // Transport loss is not a refusal. Only the following read-back can authorize the next order.

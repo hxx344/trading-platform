@@ -47,7 +47,7 @@ function setup(h: Harness) {
     if (error) { opts.beforeSend(); throw error; }
     return send(binding, order, opts);
   };
-  return state;
+  return Object.assign(state, { api });
 }
 async function fixture(run: (h: Harness, state: ReturnType<typeof setup>) => Promise<void>) {
   const h = createHarness({ nativeSpread: true, budgets: { callTimeoutMs: 1000 } });
@@ -120,6 +120,61 @@ async function startTimed(h: Harness) {
   } } }, SESSION);
   h.ex.startNative(confirm(plan.id), SESSION);
   return plan.id;
+}
+
+function pauseTimed(h: Harness, mode: 'all' | 'open') {
+  const { id, revision } = h.ex.nativeState().rules[0]!;
+  h.ex.pauseNative({ mode, rules: [{ id, revision }], requestId: randomUUID() }, SESSION);
+}
+
+for (const when of ['onTiers', 'preSend'] as const) {
+  test('首腿调档因主动暂停明确未发出，保留继续入口 · ' + when, () => fixture(async (h, state) => {
+    await startTimed(h);
+    state.config.maxNotional = '500';
+    const mode = when === 'onTiers' ? 'open' : 'all';
+    state[when] = () => pauseTimed(h, mode);
+    await h.ex.tickNative();
+    const result = await settle(h, h.ex.nativeState().jobs[0]!.id);
+    await h.ex.tickNative();
+    const rule = h.ex.nativeState().rules[0]!;
+    assert.deepEqual([state.tierReads, state.changes, state.orders.length, h.bybit.arrived.place], [1, [], 0, 0]);
+    assert.equal(result.events.some(e => e.type === 'binance-leverage-requested'), when === 'preSend');
+    assert.deepEqual([result.status, result.endCode, result.locked], ['failed', 'native_pre_send', false]);
+    assert.deepEqual([rule.phase, rule.paused, rule.held, rule.completed], ['waiting', mode, '0', 0]);
+    assert.ok(h.ex.previewNativeControl({ id: rule.id, revision: rule.revision, action: 'resume' }, SESSION).previewId);
+  }));
+}
+
+for (const failure of ['额度不足', 'rejected', 'uncertain'] as const) {
+  test('首腿调档时主动暂停不能掩盖真实失败 · ' + failure, () => fixture(async (h, state) => {
+    await startTimed(h);
+    state.config.maxNotional = '500';
+    if (failure === '额度不足') {
+      state.tiers = [];
+      state.onTiers = () => pauseTimed(h, 'all');
+    } else {
+      state.api.lower = async (_binding, _symbol, _previous, target, { beforeSend }) => {
+        beforeSend();
+        state.changes.push(target);
+        pauseTimed(h, 'all');
+        throw new VenueError(failure, '调档拒绝或结果未决');
+      };
+    }
+    await h.ex.tickNative();
+    const id = h.ex.nativeState().jobs[0]!.id;
+    await h.ex.tickJobs();
+    if (failure === 'uncertain') {
+      assert.equal(h.ex.jobView(id).locked, true);
+      h.advance(61_000);
+    }
+    const result = await settle(h, id);
+    await h.ex.tickNative();
+    assert.equal(result.nativeRulePaused, true);
+    assert.notEqual(result.endCode, 'native_pre_send');
+    assert.equal(result.status, failure === 'uncertain' ? 'attention' : 'failed');
+    assert.deepEqual([state.changes, state.orders.length, h.bybit.arrived.place], [failure === '额度不足' ? [] : [20], 0, 0]);
+    assert.equal(h.ex.nativeState().rules[0]!.phase, 'review');
+  }));
 }
 
 test('自动规则首腿 -2027 后 FOK 零成交仍按空批次处理', () => fixture(async (h, state) => {

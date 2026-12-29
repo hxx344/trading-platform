@@ -1,5 +1,12 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## 更新重载时合约目录定向查询与瞬态恢复（2026-12-30，R2，回滚版本 v0.416.0）
+
+- **用户可见行为**　在已打开 CrossEx 合约组合页（如 `#/crossex/BINANCE_FUTURE_1000PEPE_USDT/OKX_FUTURE_PEPE_USDT`）执行平台在线更新并自动刷新页面后，不再因服务端冷启动拉取全量合约目录失败而卡死在「无法带入 CrossEx 组合 / 执行器内部错误」。深链入口改为只查询目标两腿合约，遇到重启或上游瞬态故障时按 `1.5s / 3s / 6s` 自动重试最多 3 次并保持加载进度提示（支持点击「立即重试」或返回），连续失败后展示明确的「CrossEx 合约目录暂不可用，请稍后重试」。HTTP 200 下的失效目录、缺腿或合约不匹配仍立即阻断，不自动重试。
+- **影响面与待改文件**　修改 `src/crossex/{catalog,service,module}.ts`、`web/src/crossex/{crossex-entry.ts,CrossExPage.tsx}` 及对应单测与浏览器测试。后端 `GET /api/crossex/catalog` 新增可选 `symbols`（1–4 个有效合约、单项 `<= 80`、总长 `<= 256`，与 `q`/`venue` 互斥，`q <= 128`），未命中全量热缓存时按字面逗号定向请求 Gate 接口（6s 超时、1 次 400ms 退避重试、独立 64 条有界 LRU 缓存且不污染 `peek()`），全量拉取补齐 9s 超时与 1 次 500ms 退避重试；单调用方取消不中断共享 singleflight；非 `ContractError` 异常记脱敏单行日志并映射为 `503 catalog_unavailable` / `504 catalog_timeout`。前端改用 `?symbols=...`，增加瞬态错误判定、在途切后台/离线保护与手动重试清空旧无效目录。
+- **失败路径与回滚版本**　定向结果必经同一 `filterCatalogRows` 与 `resolveEntry` 全部严格校验（精确 symbol/venue/base/quote、Hyperliquid 主盘 `tag === ''` 与上限、PEPE `supportCross === true`、非 `stale`、剔除上游多余合约），定向缓存过期后上游失败拒绝回落陈旧 200。4xx、`CatalogFormatError`、`response_limit` 与 401/400/403/404 不重试；卸载、切页或手动点击清理定时器。无账本或配置迁移，可直接回滚至 [v0.416.0](https://github.com/hxx344/trading-platform/releases/tag/v0.416.0)。详见[审查与验收记录](reviews/2026-12-30-crossex-catalog-update-recovery.md)。
+- **范围外事项**　不改动下单、平仓、调仓、ADL、凭据鉴权、账本结构、`UpdateStatus.tsx`、`CrossExCustomPairPanel` 全量搜索与 `peekCatalog()` 语义；不部署服务器。
+
 ## Aster USDT 永续双腿交易（2026-12-30，R3）
 
 - **用户可见行为**　从合约价差带入或在自定义选择 Aster USDT 永续，可与 Bybit 等场所双向配对。MAGMA/USDT 等量多 Bybit 空 Aster 默认普通 Maker，允许互换挂单腿。挂单成交后按实际数量限价 IOC 对冲，保留开平仓、加仓、只减、调杠杆和调仓的预览及确认。含 Aster 的组合禁用双 FOK，Aster 不挂 RPI，不发市价单。只有对侧合约明确支持时才可在对侧挂 RPI。

@@ -8,7 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| CrossEx 账户手续费、退出估算、缩量对冲与执行质量、历史净费差 | [CrossEx](crossex.md#账户费用对冲执行与历史资金费2026-12-30r3) |
+| CrossEx 账户手续费、退出估算、缩量对冲与执行质量、历史净费差 | [CrossEx](crossex.md#账户费用对冲执行与历史资金费2026-12-30r3) · [账户费用](crossex-cost.md) · [路由拒单](crossex-repair.md) · [历史资金费](crossex-carry.md) · [集成验收](reviews/2026-12-30-crossex-integration.md) |
 | CrossEx 通用双腿首轮对冲误杀修复与可选市价对冲（R3，回滚 `v0.422.0`） | [CrossEx](crossex.md#通用双腿首轮对冲误杀修复与可选市价对冲2026-12-30r3回滚版本-v04220) · [审查与验收](reviews/2026-12-30-crossex-generic-market-hedge.md) |
 | 原生规则暂停改参、批量暂停开仓、分时挂单、未配平单腿，CrossEx 通用条件退出 | [原生跨所](native-spread.md)、[CrossEx](crossex.md)、[回退预览](update.md) · [审查与验证](reviews/2026-12-30-dual-desk-controls.md) |
 | CrossEx 三栏工作台、手机组合卡、双腿价格与开仓价差走势 | [CrossEx](crossex.md#三栏工作台与手机组合卡2026-12-30) · [审查与验收](reviews/2026-12-30-crossex-workbench.md) |

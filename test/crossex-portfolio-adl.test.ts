@@ -792,7 +792,7 @@ async function repricingFixture(t: TestContext, zeroFills: number, pair = left, 
   f.generic(maker);
   const { runtime, book } = f.a;
   const ws = { uid, alive: true, close() {}, request: () => undefined };
-  let update: ((venue: 'GATE') => void) | undefined;
+  let update: ((venue: LegSpec['venue']) => void) | undefined;
   let data = await runtime.market.readPair!(pair, true);
   const prices = {
     track(_feed: Runtime['market'], _plan: Job['plan'], m: typeof data) {
@@ -857,12 +857,19 @@ for (const isAster of [false, true]) test((isAster ? '已挂 Bybit 时 Aster ' :
         account.leverageBySymbol = { [magma.legA.symbol]: '2', [magma.legB.symbol]: '2' };
       };
     }
-    runtime.market.isBookCurrent = q => !revoked || q.venue !== pair.legB.venue;
+    let observed = false;
+    runtime.market.isBookCurrent = q => {
+      if (revoked && q.venue === pair.legB.venue) observed = true;
+      return !observed;
+    };
     f.flags.onPlace = o => {
       Object.assign(o, { status: 'OPEN', terminal: false });
       revoked = true;
       runtime.link!.prices.snapshot = () => undefined;
-      if (update) setup.update!('GATE');
+      if (update) {
+        setup.update!(pair.legB.venue);
+        assert.ok(observed);
+      }
     };
     const start = runtime.now();
     await executePairBatch(runtime);

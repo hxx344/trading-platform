@@ -75,10 +75,11 @@ test('Aster 目录、原生规格、交易模式或风险档失效，报价和�
   }
 });
 
-test('Aster 原生停牌迟于缓存展示返回也撤销旧授权，恢复后旧报价仍失效', async t => {
+for (const warm of [false, true]) test('Aster 原生停牌迟于' + (warm ? '已有缓存' : '首次缓存') +
+  '展示返回也撤销旧授权，恢复后旧报价仍失效', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 });
   const { feed, flags, native } = magmaFeed();
-  await feed.readPair!(magma, false);
+  if (warm) await feed.readPair!(magma, false);
   const original = (await feed.readPair!(magma, true)).short;
   assert.ok(feed.isBookCurrent!(original));
   let start!: () => void, release!: () => void;
@@ -87,18 +88,44 @@ test('Aster 原生停牌迟于缓存展示返回也撤销旧授权，恢复后�
   flags.beforeNative = async () => { start(); await held; };
   const pending = feed.readRuleBySymbol!(aster, true);
   await started;
+  flags.beforeNative = async () => {};
   const cached = await feed.readPair!(magma, false);
   assert.ok(cached.short.rule);
   native.status = 'HALT';
   release();
   assert.equal((await pending).rule, null);
   assert.equal(feed.isBookCurrent!(original), false);
+  assert.equal(feed.isBookCurrent!(cached.short), false);
   assert.equal((await feed.readPair!(magma, false)).short.rule, null);
   t.mock.timers.tick(1100);
   native.status = 'TRADING';
   const restored = (await feed.readPair!(magma, true)).short;
   assert.ok(restored.rule && feed.isBookCurrent!(restored));
   assert.equal(feed.isBookCurrent!(original), false);
+});
+
+test('Aster 首次缓存后迟到的目录收紧限额，ADL 不可复用旧上限', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 });
+  const { feed, flags, contract } = magmaFeed();
+  const original = (await feed.readPair!(magma, true)).short;
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  flags.beforeCatalog = async () => { start(); await held; };
+  const pending = feed.readPair!(magma, true);
+  await started;
+  flags.beforeCatalog = async () => {};
+  const cached = await feed.readPair!(magma, false);
+  assert.equal(cached.short.rule?.maxLimit, '1000000');
+  contract.max_limit_size = '8';
+  release();
+  assert.equal((await pending).short.rule, null);
+  assert.equal(feed.isBookCurrent!(original), false);
+  assert.equal(feed.isBookCurrent!(cached.short), false);
+  const adl = await feed.readAdlPair!(magma, 'legB', false);
+  assert.equal(adl.short.rule, null);
+  assert.equal(feed.isBookCurrent!(adl.short), false);
+  assert.equal((await feed.readPair!(magma, true)).short.rule?.maxLimit, '8');
 });
 
 test('Aster 跨币等量平仓两侧挂单都必须有估值，恢复后按折算价挂单', async () => {

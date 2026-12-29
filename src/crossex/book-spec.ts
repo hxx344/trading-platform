@@ -98,11 +98,14 @@ export function createTradingRuleHistory() {
       if (!proof || key !== proof.key) {
         // 不同入口可能复用同毫秒的旧响应。迟到的冲突只能撤销，不能复活旧证据。
         if (proof && (order < proof.order || at < proof.high || origin < proof.since)) key = null;
-        const since = Math.max(order, proof?.order ?? 0);
-        state.proofs[source] = proof = { order: since, high: Math.max(at, proof?.high ?? 0), key, since };
+        // 迟到的冲突也覆盖等待期间首次填入的缓存。只有撤销后新发起的读取才能重新授权。
+        const since = key === null ? serial + 1 : order;
+        state.proofs[source] = proof = { order: Math.max(order, proof?.order ?? 0),
+          high: Math.max(at, proof?.high ?? 0), key, since };
         state.revision++;
       } else {
         proof.order = Math.max(order, proof.order);
+        if (key === null) proof.since = serial + 1;
         proof.high = Math.max(at, proof.high);
       }
       if (proof.key && order >= proof.since) received.set(source, proof);

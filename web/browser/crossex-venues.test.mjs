@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { DEFAULT_REBALANCE_CONFIG } from '../../src/crossex/pair.ts';
+import { DEFAULT_REBALANCE_CONFIG, pairKey } from '../../src/crossex/pair.ts';
 import { magma, magmaFeed } from '../../test/crossex-aster-fixture.ts';
 import { filterCatalogRows } from '../../src/crossex/catalog.ts';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
@@ -228,6 +228,50 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await layout(page, '390-multi-pair-custom');
 });
 
+test('Aster 规则变动或停牌后拒绝旧预览与继续，暂停、停机始终可用', async t => {
+  const { service, flags, orders } = await tradingSite(t, { GATE: '2', BINANCE: '2', OKX: '2' });
+  const { feed, contract } = magmaFeed();
+  const subject = 'aster-confirm';
+  const send = (operation, requestId, body) => service.command(operation, { confirm: true, requestId, ...body }, subject);
+  const current = () => service.state('BINANCE', subject, { pair: magma });
+  await send('setup', 'aster-confirm-setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
+  flags.positionsBySymbol = { [magma.legA.symbol]: '0', [magma.legB.symbol]: '0' };
+  flags.readPair = pair => feed.readPair(pair, true);
+  flags.isBookCurrent = q => feed.isBookCurrent(q);
+  const preview = () => service.preview({ pair: magma, mode: 'maker', action: 'open', short: 'BINANCE',
+    qty: '100', slice: '100', intervalSec: 1, spreadBps: '-20', slippageBps: '20', capital: '1000',
+    gateLeverage: '2', shortLeverage: '2', feeBps: '5', dividend: '0' }, subject);
+  const start = (id, p) => send('start', id, { previewId: p.previewId, mode: 'maker', makerLeg: 'A' });
+  const first = await preview();
+  const max = contract.max_limit_size;
+  contract.max_limit_size = null;
+  await assert.rejects(start('aster-invalid-start', first), /Aster 交易规格/);
+  assert.ok(!(await current()).job);
+  contract.max_limit_size = max;
+  const earlier = await preview();
+  contract.max_limit_size = '8';
+  await feed.readRuleBySymbol(magma.legB.symbol, true);
+  contract.max_limit_size = max;
+  await assert.rejects(start('aster-revoked-start', earlier), /Aster 交易规格/);
+  assert.ok(!(await current()).job);
+  const { jobId } = await start('aster-good-start', await preview());
+  contract.max_limit_size = null;
+  await send('control', 'aster-pause', { action: 'pause', jobId });
+  const paused = await current();
+  const resume = { jobId, action: 'resume', mode: 'maker', makerLeg: 'A', uid: paused.account.uid,
+    revision: paused.revision, remaining: '100' };
+  await assert.rejects(send('control', 'aster-invalid-resume', resume), /Aster 交易规格/);
+  assert.equal((await current()).job.status, 'paused');
+  contract.max_limit_size = max;
+  await send('control', 'aster-good-resume', resume);
+  assert.equal((await current()).job.status, 'running');
+  contract.max_limit_size = null;
+  await send('control', 'aster-stop', { action: 'stop', jobId });
+  assert.equal((await current()).job.status, 'stopped');
+  assert.deepEqual(orders, []);
+});
+
 for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 Aster 空' : 'Lighter 多与 Bybit 空') +
   '，限价预览、挂单方切换及逐腿确认，1280 / 390', { timeout: 35000 }, async t => {
   const leverage = isAster ? '2' : '5';
@@ -348,6 +392,34 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     await btn('关闭自动调仓').click({ timeout: 5000 });
     await btn('关闭自动调仓').waitFor({ state: 'hidden', timeout: 5000 });
     assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).rebalance.config.enabled, false);
+    contract.max_limit_size = max;
+    flags.positionVersion = 'magma-positions';
+    flags.adlPositions = Object.fromEntries(items.map(({ symbol }) => [symbol, { identity: symbol, updated: Date.now() }]));
+    flags.isBookCurrent = q => feed.isBookCurrent(q);
+    await service.pollAdl();
+    const arm = async (requestId, adl) => {
+      const current = await service.state('BINANCE', 'fixture', { pair: magma });
+      return service.command('rebalance-config', { confirm: true, requestId, revision: current.revision,
+        bindingVersion: current.bindingVersion, config: { adl, pair: pairKey(current.ownedPair),
+          ...(adl && { positionVersion: current.account.positionVersion }) } }, 'fixture');
+    };
+    // 账户查询尚未返回时撤销旧限额。即使恢复原值，也不能继续使用旧确认。
+    let revoked = false;
+    flags.beforeAdlAccount = async () => {
+      contract.max_limit_size = '8';
+      await feed.readRuleBySymbol(items[1].symbol, true);
+      contract.max_limit_size = max;
+      await feed.readRuleBySymbol(items[1].symbol, true);
+      revoked = true;
+    };
+    await assert.rejects(arm('aster-deny-adl', true), /Aster 交易规格/);
+    assert.equal(revoked, true);
+    flags.beforeAdlAccount = null;
+    assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
+    await arm('aster-activate-adl', true);
+    contract.max_limit_size = null;
+    await arm('aster-disarm-adl', false);
+    assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
     assert.equal(orders.length, 2);
   }
 });

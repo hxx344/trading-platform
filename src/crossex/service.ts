@@ -33,7 +33,7 @@ import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { readFundingHistory } from './funding-history.ts';
 import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, digest, emptyEvidence, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
-import { createMarket, type MarketFeed } from './market.ts';
+import { createMarket, type Market, type MarketFeed } from './market.ts';
 import {
   accountLevFor,
   accountMaxLevFor,
@@ -319,7 +319,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   let killFence = 0;
   let openPauseFence = 0;
   let commandDone: (() => void) | undefined;
-  const previews = new Map<string, { subject: string; revision: number; view: Preview }>();
+  const previews = new Map<string, { subject: string; revision: number; view: Preview; asterMarket?: Market }>();
   const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
   const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview; positionVersion?: string }>();
   const rebalanceReads = new Map<string, symbol>();
@@ -922,7 +922,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const view: Preview = { plan, pricing, account, previewId: randomUUID(), expiresAt: now() + 30_000 };
     for (const [id, item] of previews) if (item.subject === subject || item.view.expiresAt <= now()) previews.delete(id);
     if (previews.size >= 32) throw conflict('预览较多，请稍后重试');
-    previews.set(view.previewId, { subject, revision, view: structuredClone(view) });
+    // 规则版本按原对象核对，只保存在服务内，预览返回值不携带该引用。
+    previews.set(view.previewId, { subject, revision, view: structuredClone(view), asterMarket: hasAsterLeg(pair) ? quotes : undefined });
     return view;
   }
 
@@ -1246,17 +1247,19 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       hooks.validate(operation, body, authorizesAutomation);
       if (blocked()) throw conflict('账本故障尚未恢复，不能启动或变更任务');
       // 新授权必须等到当前合约规格核实。停用、核单不依赖行情。
-      const confirmAsterRules = async (pair: PairConfig) => {
-        const fresh = await market.readPair?.(pair, true);
+      const confirmAsterRules = (pair: PairConfig, revision: unknown, ...markets: (Market | undefined)[]) => {
         assertActive();
         assertNotPreempted();
         hooks.validate(operation, body, authorizesAutomation);
-        if (blocked() || body.bindingVersion !== book.state.bindingVersion || body.revision !== book.revision) {
-          throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
+        if (blocked() || working || revision !== book.revision || s.bindingVersion !== book.state.bindingVersion ||
+            (authorizesAutomation && body.bindingVersion !== book.state.bindingVersion)) {
+          throw conflict('账户或任务状态已变化，请刷新后重新确认');
         }
-        for (const [leg, q] of [[pair.legA, fresh?.gate], [pair.legB, fresh?.short]] as const) {
-          if (leg.venue === 'ASTER' && (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false)) {
-            throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
+        for (const quotes of markets) {
+          for (const [leg, q] of [[pair.legA, quotes?.gate], [pair.legB, quotes?.short]] as const) {
+            if (leg.venue === 'ASTER' && (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false)) {
+              throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
+            }
           }
         }
       };
@@ -1287,10 +1290,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return checked;
         };
         requireMonitoring();
-        if (hasAsterLeg(s.activePair)) await confirmAsterRules(s.activePair);
+        const aster = hasAsterLeg(s.activePair);
+        const quotes = aster ? await market.readPair?.(s.activePair, true) : undefined;
         const snapshot = await client().adlAccount!();
         const checkedAt = requireMonitoring();
-        hooks.validate(operation, body, authorizesAutomation);
+        if (aster) confirmAsterRules(s.activePair, body.revision, quotes);
+        else hooks.validate(operation, body, authorizesAutomation);
         if (!positionVersion || positionVersion !== snapshot.account.positionVersion || body.revision !== book.revision) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
@@ -1509,12 +1514,16 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (resume) {
           confirmMode(job.plan.mode);
           confirmMakerLeg(job.plan);
+          const pair = resolvePair(job.plan);
+          const aster = hasAsterLeg(pair);
+          const quotes = aster ? await market.readPair?.(pair, true) : undefined;
           const account = await client().account();
           assertNotPreempted();
           if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
             throw conflict('账户或剩余股数已变化，请重新核对');
           }
           if (body.revision !== book.revision) throw conflict('暂停后任务已变化，请重新确认继续执行');
+          if (aster) confirmAsterRules(pair, body.revision, quotes);
           requirePlan(s, account, job.plan, now(), job.done, job.startOwned ?? '0');
           if (job.plan.action === 'open') guardL205Open(job.plan.short, null, false, resolvePair(job.plan));
         }
@@ -1713,7 +1722,9 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             (!s.binding || !nextPair || s.rebalance?.pending || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
-        if (nextConfig.enabled && hasAsterLeg(chosen)) await confirmAsterRules(chosen);
+        if (nextConfig.enabled && hasAsterLeg(chosen)) {
+          confirmAsterRules(chosen, body.revision, await market.readPair?.(chosen, true));
+        }
         const indexChanged = !!s.adl?.arm && koreaPair(currentActivePair()) && s.adl.arm.index !== !!nextConfig.indexTarget;
         const msg = (nextConfig.enabled
           ? `已开启自动调仓（${nextConfig.mode === 'close' ? '美股收盘前窗口' : `每 ${nextConfig.intervalMin} 分钟`}，超档保护：${nextConfig.tierGuard === 'trim_anchor' ? '减锚腿对齐' : '安全封顶'}）`
@@ -1800,6 +1811,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         const pair = resolvePair(item.view.plan);
         requireTradingPair(pair);
         const isLegacy = isLegacyExecution(item.view.plan);
+        const aster = hasAsterLeg(pair);
+        const quotes = aster ? await market.readPair?.(pair, true) : undefined;
         if (item.view.plan.action === 'open') {
           if (isLegacy) {
             if (hasNonLegacyOwned(s) || !matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE)) {
@@ -1835,6 +1848,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               : null)
             : estimatePairBatchUsd(pair, item.view.plan.slice, item.view.pricing.gateLimit, item.view.pricing.shortLimit, fxA, fxB);
           guardL205Open(item.view.plan.short, est !== null && Number.isFinite(est) && est > 0 ? est : null, false, pair);
+        }
+        if (aster) {
+          try {
+            if (item.view.expiresAt <= now()) throw conflict('预览失效，请重新核对账户和计划');
+            confirmAsterRules(pair, item.revision, item.asterMarket, quotes);
+          } finally {
+            previews.delete(item.view.previewId);
+          }
         }
         const jobId = randomUUID(), at = now();
         return accept({ message: '已受理，将在每批发送前重新核对', jobId }, draft => {

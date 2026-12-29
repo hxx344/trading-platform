@@ -64,7 +64,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
   const site = await serve(t, h => {
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
-      market: { read: async (short, fresh) => {
+      market: { isBookCurrent: q => flags.isBookCurrent?.(q) ?? true, read: async (short, fresh) => {
         const at = Date.now();
         const applyFunding = q => {
           const override = flags.funding?.[q.venue];
@@ -115,6 +115,8 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         async adlOrders() { return flags.adlEvents ?? []; },
         async adlDetail(id) { return (flags.adlEvents ?? []).find(e => e.id === id) ?? null; },
         async adlAccount() {
+          if (flags.beforeAdlAccount) await flags.beforeAdlAccount();
+          if (flags.adlPositions) return { account: await this.account(), positions: flags.adlPositions };
           return { account: await this.account(), positions: Object.fromEntries(['GATE', 'BINANCE'].map(v =>
             [v + '_FUTURE_KORU_USDT', { identity: v, updated: Date.now() }])) };
         },

@@ -634,7 +634,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const text = [
       `CrossEx 账户 ${account.uid} · 一键调仓对齐`,
       `组合：${formatPairLabel(rp.metrics.pair)}`,
-      `委托：${rp.metrics.targetSymbol} ${rp.metrics.orderSide === 'BUY' ? '买入' : '卖出'} ${rp.metrics.orderQty} ${baseCoinOf(rp.metrics.targetSymbol) ?? '股'}${rp.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC ${rp.metrics.limitPrice}`,
+      `委托：${rp.metrics.targetSymbol} ${rp.metrics.orderSide === 'BUY' ? '买入' : '卖出'} ${rp.metrics.orderQty} ${sizeLabel(baseCoinOf(rp.metrics.targetSymbol) ?? '标的单位')}${rp.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC ${rp.metrics.limitPrice}`,
       `预计名义 $${num(rp.metrics.estimatedNotionalUsd, 0)}，当前偏离 ${num(rp.metrics.driftPct, 2)}%`,
     ].join('\n');
     if (!await tradeDialog.confirm(text, { title: '确认一键调仓对齐', confirmLabel: '确认发送调仓委托', tone: 'danger' })) return;
@@ -704,7 +704,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       const isLegacyLev = isLegacyVenue(venue) && displaySym === legacyKoruSymbol(venue);
       const question = [
         'CrossEx 账户 ' + request.uid + ' · ' + VENUE[venue] + ' ' + displaySym,
-        '实仓 ' + request.expectedPosition + ' ' + (isLegacyLev ? '股' : baseCoinOf(displaySym)) + '，杠杆从 ' + (request.expectedLeverage || '—') + '× 调至 ' + value + '×。',
+        '实仓 ' + request.expectedPosition + ' ' + (sizeLabel(baseCoinOf(displaySym) ?? '标的单位')) + '，杠杆从 ' + (request.expectedLeverage || '—') + '× 调至 ' + value + '×。',
         detail, '当前可用保证金 ' + num(account.available, 4) + (isLegacyLev ? ' USDT。' : ' USD。'),
         '只修改该合约的交易所杠杆，不改变持仓数量。实际保证金以交易所回读为准。',
       ].filter(Boolean).join('\n');

@@ -1,14 +1,14 @@
 import { Copy, Check } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { pepeHedge } from '../../../src/crossex/pepe.ts';
-import { koreaPair, pairKey, DEFAULT_REBALANCE_CONFIG, formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
+import { baseCoinOf, koreaPair, pairKey, DEFAULT_REBALANCE_CONFIG, formatPairLabel, VENUE_SHORT_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, RebalanceConfig, State } from '../../../src/crossex/types.ts';
 import { copyTextSafe } from '../apyx-browser-utils.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
 import {
-  koreaCaps, checkRebalanceConfirmDrift, num, parseRebalanceConfigDraft, rebalanceConfigSignature,
+  koreaCaps, checkRebalanceConfirmDrift, num, sizeLabel, parseRebalanceConfigDraft, rebalanceConfigSignature,
   rebalanceDraftDirty, rebalanceDraftFromConfig,
   type RebalanceConfigDraft, type RebalanceDraftEnvelope,
 } from './crossex-form.ts';
@@ -53,6 +53,8 @@ export function CrossExRebalanceCard({
   onPersistedDraftChange?: (next: RebalanceDraftEnvelope | null) => void;
 }) {
   const dialog = useDialogGuard(vm.tradeScope?.activeKey);
+  const unit = (symbol: string | null) => sizeLabel((symbol && baseCoinOf(symbol)) || '标的单位');
+  const quantityRatio = pepeHedge(pair) || (pair.ratioMode === 'qty' && unit(pair.legA.symbol) !== '股');
   const reb = state.rebalance;
   const metrics = vm.marketOnly ? null : reb?.metrics ?? null;
   const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
@@ -289,8 +291,8 @@ export function CrossExRebalanceCard({
     {koreaPair(pair) && <small className="muted">调仓口径为{cfg.indexTarget ? '指数价折股' : '标记价'} · 今日 EWY 调仓新增按保护价计 ${reb?.dailyAdded ?? '0'} · 限额按美东日期累计</small>}
     {metrics && <div className="cx-rebalance-grid">
       <div className="cx-metric">
-        <span>{pepeHedge(pair) ? '数量比 / 目标' : pair.ratioMode === 'qty' ? '等股比 / 目标' : '当前名义比 / 目标'}</span>
-        <strong>{pepeHedge(pair) ? `1:${pair.ratio} 数量` : pair.ratioMode === 'qty' ? `1:${num(pair.ratio, 2)} 等股` : `${metrics.currentRatio ? `1:${num(metrics.currentRatio, 2)}` : '—'} / 1:${num(pair.ratio, 2)}`}</strong>
+        <span>{quantityRatio ? '数量比 / 目标' : pair.ratioMode === 'qty' ? '等股比 / 目标' : '当前名义比 / 目标'}</span>
+        <strong>{quantityRatio ? `1:${pair.ratio} 数量` : pair.ratioMode === 'qty' ? `1:${num(pair.ratio, 2)} 等股` : `${metrics.currentRatio ? `1:${num(metrics.currentRatio, 2)}` : '—'} / 1:${num(pair.ratio, 2)}`}</strong>
         <small>腿A ${num(metrics.legANotionalUsd, 0)} · 腿B ${num(metrics.legBNotionalUsd, 0)}</small>
       </div>
       <div className="cx-metric">
@@ -305,7 +307,7 @@ export function CrossExRebalanceCard({
         <strong>{ACTION_LABEL[metrics.action]}</strong>
         <small>
           {metrics.orderQty && metrics.targetSymbol
-            ? `${VENUE_SHORT_NAME[metrics.targetLeg === 'legA' ? pair.legA.venue : pair.legB.venue]} ${metrics.orderSide === 'BUY' ? '买' : '卖'} ${metrics.orderQty} 股${metrics.reduceOnly ? '（只减）' : ''}`
+            ? `${VENUE_SHORT_NAME[metrics.targetLeg === 'legA' ? pair.legA.venue : pair.legB.venue]} ${metrics.orderSide === 'BUY' ? '买' : '卖'} ${metrics.orderQty} ${unit(metrics.targetSymbol)}${metrics.reduceOnly ? '（只减）' : ''}`
             : (metrics.blockedReason ?? '当前无需下单')}
         </small>
       </div>
@@ -321,7 +323,7 @@ export function CrossExRebalanceCard({
     {metrics?.cappedReason && <Callout tone="warning">{metrics.cappedReason}</Callout>}
     {reb?.pending && <Callout tone={reb.pending.conflict ? 'error' : 'warning'}>
       <div className="cx-line">
-        <span>{reb.pending.clientOrderId.startsWith('cx-reb-adl-') ? (state.adl?.enabled && !reb.pending.conflict ? 'ADL 保护单自动核对中（核清后自动续减）：' : 'ADL 保护单待人工核对：') : '调仓委托待核对：'}{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} 股（原号 <code>{reb.pending.clientOrderId}</code>）。系统不会重复发单。</span>
+        <span>{reb.pending.clientOrderId.startsWith('cx-reb-adl-') ? (state.adl?.enabled && !reb.pending.conflict ? 'ADL 保护单自动核对中（核清后自动续减）：' : 'ADL 保护单待人工核对：') : '调仓委托待核对：'}{reb.pending.symbol} {reb.pending.side === 'BUY' ? '买' : '卖'} {reb.pending.qty} {unit(reb.pending.symbol)}（原号 <code>{reb.pending.clientOrderId}</code>）。系统不会重复发单。</span>
         <span className="toolbar">
           <button
             type="button"
@@ -345,7 +347,7 @@ export function CrossExRebalanceCard({
       {preview.metrics.needsRebalance && preview.metrics.orderQty && preview.metrics.targetSymbol ? (
         <p>
           {ACTION_LABEL[preview.metrics.action]}：{preview.metrics.targetSymbol}{' '}
-          {preview.metrics.orderSide === 'BUY' ? '买入' : '卖出'} {preview.metrics.orderQty} 股
+          {preview.metrics.orderSide === 'BUY' ? '买入' : '卖出'} {preview.metrics.orderQty} {unit(preview.metrics.targetSymbol)}
           {preview.metrics.reduceOnly ? '（只减）' : '（开仓）'} · 限价 IOC {preview.metrics.limitPrice}
           （约 ${num(preview.metrics.estimatedNotionalUsd, 0)}，偏离 {num(preview.metrics.driftPct, 2)}%）
         </p>

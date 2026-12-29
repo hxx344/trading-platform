@@ -3,6 +3,22 @@ import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts'
 import { pepeUnits } from '../../../src/crossex/pepe.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 
+export const CATALOG_ENTRY_RETRY_DELAYS_MS = [1500, 3000, 6000] as const;
+
+export function catalogEntryPath([long, short]: readonly [ParsedSymbol, ParsedSymbol]): string {
+  return '/api/crossex/catalog?symbols=' + encodeURIComponent(long.symbol + ',' + short.symbol);
+}
+
+export function isRetryableCatalogError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { status?: unknown; name?: unknown };
+  if (typeof candidate.status === 'number') {
+    return candidate.status === 408 || candidate.status === 429 || candidate.status >= 500;
+  }
+  if (candidate.name === 'AbortError') return false;
+  return error instanceof Error || candidate.name === 'TimeoutError';
+}
+
 // URL 只是合约选择。只从在售目录恢复同标的两腿，方向和数量比例固定。
 export function entrySymbols(contracts: string): [ParsedSymbol, ParsedSymbol] | null {
   const [a, b, extra] = contracts.split('/');

@@ -323,7 +323,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
   const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview; positionVersion?: string }>();
   const rebalanceReads = new Map<string, symbol>();
-  const catalogSvc = createCatalog();
+  const catalogSvc = createCatalog(undefined, { log });
   const dividendPosition = (s = book.state) => isFlat(s.owned, s.ownedBySymbol) ? undefined : s.dividendPosition;
   const currentActivePair = (override?: PairConfig): PairConfig => {
     if (override) return override;
@@ -3215,7 +3215,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const account = latestAccount()?.account;
       return { ...book.performanceOrders(), account: account?.uid === book.state.binding?.uid ? account : undefined };
     },
-    catalog: (q: CatalogQuery) => catalogSvc.search(q),
+    catalog: (q: CatalogQuery, signal?: AbortSignal) => catalogSvc.search(q, signal),
     peekCatalog: () => catalogSvc.peek(),
     async dividendFx() {
       const binding = book.state.binding;

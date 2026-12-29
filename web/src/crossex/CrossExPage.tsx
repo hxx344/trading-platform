@@ -3,7 +3,7 @@ import { flushSync } from 'react-dom';
 import { DeskJump } from './desk-navigation.ts';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
-import { lazy, memo, Suspense, useLayoutEffect, useState } from 'react';
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
@@ -17,8 +17,7 @@ import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
 import { availableToCloseForPair, closeSwitchPatch, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
-import { pepeUnits } from '../../../src/crossex/pepe.ts';
-import { entrySymbols, resolveEntry } from './crossex-entry.ts';
+import { CATALOG_ENTRY_RETRY_DELAYS_MS, catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from './crossex-entry.ts';
 import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import { clock } from '../labels.ts';
@@ -303,11 +302,78 @@ function HistorySection({
 type PageProps = { onExpired: () => void; retired: boolean };
 
 export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
-  const symbols = contracts && entrySymbols(contracts);
-  const base = symbols && (pepeUnits(symbols[0].symbol, symbols[1].symbol) ? 'PEPE' : symbols[0].base);
-  const catalog = useLiveResource<CatalogResponse>(base ? '/api/crossex/catalog?q=' + base + '&limit=200' : '', {
+  const symbols = contracts ? entrySymbols(contracts) : null;
+  const catalogPath = symbols ? catalogEntryPath(symbols) : '';
+  const catalog = useLiveResource<CatalogResponse>(catalogPath, {
     enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, onExpired: props.onExpired,
   });
+  const [retry, setRetry] = useState<{ path: string; attempts: number }>({ path: catalogPath, attempts: 0 });
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const scheduledError = useRef<Error | null>(null);
+  const attempts = retry.path === catalogPath ? retry.attempts : 0;
+  const maxRetries = CATALOG_ENTRY_RETRY_DELAYS_MS.length;
+  const retryableError = Boolean(
+    symbols && !catalog.data && catalog.status === 'error' && isRetryableCatalogError(catalog.error),
+  );
+  const canAutoRetry = retryableError && attempts < maxRetries;
+  const { status: catalogStatus, error: catalogError, data: catalogData, refresh: refreshCatalog } = catalog;
+
+  useEffect(() => {
+    scheduledError.current = null;
+  }, [catalogPath]);
+
+  useEffect(() => {
+    if (catalogStatus === 'loading' || catalogData) {
+      scheduledError.current = null;
+    }
+  }, [catalogStatus, catalogData]);
+
+  useEffect(() => {
+    if (!canAutoRetry || !catalogError || scheduledError.current === catalogError) return undefined;
+    const delay = CATALOG_ENTRY_RETRY_DELAYS_MS[attempts];
+    if (delay === undefined) return undefined;
+    let disposed = false;
+    let waitingResume = false;
+    const fire = () => {
+      if (disposed) return;
+      if ((typeof document !== 'undefined' && document.hidden) || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        waitingResume = true;
+        return;
+      }
+      retryTimer.current = undefined;
+      scheduledError.current = catalogError;
+      setRetry({ path: catalogPath, attempts: attempts + 1 });
+      void refreshCatalog();
+    };
+    const onWake = () => {
+      if (!waitingResume) return;
+      if ((typeof document !== 'undefined' && document.hidden) || (typeof navigator !== 'undefined' && navigator.onLine === false)) return;
+      waitingResume = false;
+      fire();
+    };
+    const timer = setTimeout(fire, delay);
+    retryTimer.current = timer;
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onWake);
+    if (typeof window !== 'undefined') window.addEventListener('online', onWake);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      if (retryTimer.current === timer) retryTimer.current = undefined;
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onWake);
+      if (typeof window !== 'undefined') window.removeEventListener('online', onWake);
+    };
+  }, [canAutoRetry, catalogPath, catalogError, attempts, refreshCatalog]);
+
+  function retryNow() {
+    if (retryTimer.current !== undefined) {
+      clearTimeout(retryTimer.current);
+      retryTimer.current = undefined;
+    }
+    scheduledError.current = null;
+    setRetry({ path: catalogPath, attempts: 0 });
+    void refreshCatalog();
+  }
+
   if (!contracts) return <CrossExDesk {...props} />;
   let detail = catalog.error?.message;
   if (symbols && catalog.data) {
@@ -316,10 +382,24 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
       return <CrossExDesk {...props} initialPair={pair} />;
     } catch (error) { detail = (error as Error).message; }
   }
-  if (symbols && catalog.status === 'loading') return <StatePanel kind="loading" title="正在核对 CrossEx 两腿合约…" />;
+  if (symbols && (catalog.status === 'loading' || canAutoRetry)) {
+    const retryStep = canAutoRetry ? attempts + 1 : attempts;
+    const retrying = retryStep > 0;
+    return <StatePanel
+      kind="loading"
+      title="正在核对 CrossEx 两腿合约…"
+      detail={retrying ? `合约目录暂时不可用，正在第 ${retryStep}/${maxRetries} 次自动重试…` : undefined}
+    >
+      {retrying && <div className="toolbar">
+        <button type="button" className="button secondary" disabled={catalog.status === 'loading'} onClick={retryNow}>立即重试</button>
+        <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
+        <a className="button secondary" href="#/crossex">打开默认组合</a>
+      </div>}
+    </StatePanel>;
+  }
   return <StatePanel kind="error" title="无法带入 CrossEx 组合" detail={detail ?? '请核对两腿的交易所、标的和计价币'}>
     <div className="toolbar">
-      {symbols && <button type="button" className="button secondary" onClick={() => void catalog.refresh()}>重试</button>}
+      {symbols && <button type="button" className="button secondary" onClick={retryNow}>重试</button>}
       <a className="button secondary" href="?monitor=perpetual#/monitor">返回合约价差</a>
       <a className="button secondary" href="#/crossex">打开默认组合</a>
     </div>

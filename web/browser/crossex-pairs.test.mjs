@@ -545,3 +545,113 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   await page.getByText(/调仓预览已失效，请重新预览/).waitFor();
   assert.equal(writes, 0);
 });
+
+test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败落错误页后可手动重试，1280 / 390', { timeout: 45_000 }, async t => {
+  const { site, service, flags } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'update-retry-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const writes = [];
+  page.on('request', req => {
+    const url = new URL(req.url());
+    if (url.pathname.startsWith('/api/crossex/') && req.method() !== 'GET') writes.push(url.pathname);
+  });
+
+  const pepeA = 'BINANCE_FUTURE_1000PEPE_USDT', pepeB = 'OKX_FUTURE_PEPE_USDT';
+  const ethA = 'BINANCE_FUTURE_ETH_USDT', ethB = 'BYBIT_FUTURE_ETH_USDT';
+  const solA = 'BINANCE_FUTURE_SOL_USDT', solB = 'BYBIT_FUTURE_SOL_USDT';
+  flags.readPair = pair => {
+    const book = ({ venue, symbol }) => {
+      const q = quote(venue, Date.now());
+      return { ...q, symbol, rule: { ...q.rule, supportCross: true } };
+    };
+    return { gate: book(pair.legA), short: book(pair.legB) };
+  };
+
+  let pepeCalls = 0, ethCalls = 0, solCalls = 0;
+  let releasePepeRetry;
+  const pepeRetryGate = new Promise(resolve => { releasePepeRetry = resolve; });
+  await page.route('**/api/crossex/catalog?*', async route => {
+    const url = new URL(route.request().url());
+    const syms = url.searchParams.get('symbols');
+    assert.equal(url.searchParams.get('q'), null);
+    if (syms === `${pepeA},${pepeB}`) {
+      pepeCalls++;
+      if (pepeCalls === 1) {
+        return route.fulfill({ status: 503, json: { code: 'catalog_unavailable', message: 'CrossEx 合约目录暂不可用，请稍后重试' } });
+      }
+      await pepeRetryGate;
+      return route.fulfill({
+        json: {
+          stale: false, error: null,
+          items: [
+            { venue: 'BINANCE', symbol: pepeA, base: '1000PEPE', quote: 'USDT', supportCross: true },
+            { venue: 'OKX', symbol: pepeB, base: 'PEPE', quote: 'USDT', supportCross: true },
+          ],
+        },
+      });
+    }
+    if (syms === `${ethA},${ethB}`) {
+      ethCalls++;
+      if (ethCalls <= 4) {
+        return route.fulfill({ status: 503, json: { code: 'catalog_unavailable', message: 'CrossEx 合约目录暂不可用，请稍后重试' } });
+      }
+      return route.fulfill({
+        json: {
+          stale: false, error: null,
+          items: [
+            { venue: 'BINANCE', symbol: ethA, base: 'ETH', quote: 'USDT', supportCross: true },
+            { venue: 'BYBIT', symbol: ethB, base: 'ETH', quote: 'USDT', supportCross: true },
+          ],
+        },
+      });
+    }
+    if (syms === `${solA},${solB}`) {
+      solCalls++;
+      return route.fulfill({ status: 400, json: { code: 'invalid_param', message: 'symbols 参数无效' } });
+    }
+    return route.fulfill({ json: { stale: false, error: null, items: [] } });
+  });
+
+  // 1) 首包 503：展示自动重试加载态（不闪烁错误页），验证 1280/390 无溢出，随后无需点击自动恢复
+  await page.goto(`${site.origin}/#/crossex/${pepeA}/${pepeB}`);
+  await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
+  assert.equal(await page.getByText('无法带入 CrossEx 组合').count(), 0);
+  assert.equal(await page.getByText('执行器内部错误').count(), 0);
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await page.setViewportSize(viewport);
+  releasePepeRetry();
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.locator('.cx-instrument').getByText('空 OKX').waitFor();
+  assert.equal(pepeCalls, 2);
+
+  // 2) 连续 4 次 503（初始 + 3 次自动重试）落错误页且不显示“执行器内部错误”，手动重试恢复
+  await page.goto(`${site.origin}/#/crossex/${ethA}/${ethB}`);
+  await page.getByText('无法带入 CrossEx 组合').waitFor({ timeout: 25_000 });
+  assert.equal(ethCalls, 4);
+  await page.getByText('CrossEx 合约目录暂不可用，请稍后重试').waitFor();
+  assert.equal(await page.getByText('执行器内部错误').count(), 0);
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+  await page.setViewportSize(viewport);
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  assert.equal(ethCalls, 5);
+
+  // 3) 400 非瞬态错误立即落错误页且不自动重试
+  await page.goto(`${site.origin}/#/crossex/${solA}/${solB}`);
+  await page.getByText('无法带入 CrossEx 组合').waitFor();
+  await page.getByText('symbols 参数无效').waitFor();
+  assert.equal(solCalls, 1);
+  assert.deepEqual(writes, []);
+});

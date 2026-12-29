@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parseRoute } from '../src/route-parse.ts';
 import { tabHref } from '../src/workspace-nav.ts';
-import { entrySymbols, resolveEntry } from '../src/crossex/crossex-entry.ts';
+import { catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from '../src/crossex/crossex-entry.ts';
+import { ApiError } from '../src/api.ts';
 import { entryDraft, activePairOfDraft, DEFAULT_DRAFT, STATE_PATH } from '../src/crossex/crossex-form.ts';
 import { prepareCrossExImport } from '../src/monitor-perpetual/crossex-import.ts';
 import { prepareNativeSpreadImport } from '../src/native-spread/native-spread-form.ts';
@@ -323,4 +324,38 @@ test('监控行和直链一致拒绝同名异物、股票币种冲突、倍率�
   }
   assert.ok(entrySymbols('BINANCE_FUTURE_EDGE_USDT/BYBIT_FUTURE_EDGE_USDT'));
   assert.equal(entrySymbols('BINANCE_FUTURE_BTC_USD/BYBIT_FUTURE_BTC_USDT'), null);
+});
+
+test('CrossEx 深链目录查询路径与瞬态重试错误判定', () => {
+  const pepe = entrySymbols('BINANCE_FUTURE_1000PEPE_USDT/OKX_FUTURE_PEPE_USDT');
+  assert.ok(pepe);
+  assert.equal(
+    catalogEntryPath(pepe),
+    '/api/crossex/catalog?symbols=BINANCE_FUTURE_1000PEPE_USDT%2COKX_FUTURE_PEPE_USDT',
+  );
+  for (const retryable of [
+    new ApiError('暂不可用', 503, 'catalog_unavailable'),
+    new ApiError('内部错误', 500, 'internal'),
+    new ApiError('网关超时', 504, 'catalog_timeout'),
+    new ApiError('限频', 429),
+    new ApiError('请求超时', 408),
+    new DOMException('数据读取超时，稍后自动重试', 'TimeoutError'),
+    new TypeError('Failed to fetch'),
+    new Error('响应无法解析，稍后自动重试'),
+  ]) {
+    assert.equal(isRetryableCatalogError(retryable), true, String(retryable));
+  }
+  for (const terminal of [
+    new ApiError('参数无效', 400, 'invalid_param'),
+    new ApiError('未登录', 401, 'unauthorized'),
+    new ApiError('无权限', 403, 'read_only'),
+    new ApiError('未启用', 404, 'not_configured'),
+    new ApiError('冲突', 409, 'conflict'),
+    new DOMException('已取消', 'AbortError'),
+    null,
+    undefined,
+    'error',
+  ]) {
+    assert.equal(isRetryableCatalogError(terminal), false, String(terminal));
+  }
 });

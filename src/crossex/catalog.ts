@@ -1,15 +1,79 @@
-// CrossEx 公共合约目录缓存（12,896 条全量过滤为 9 所永续 live 合约，标注 supportCross 全仓/逐仓，10 分钟 TTL，singleflight）。
-// 严禁挂入 GET /api/crossex/state 主体轮询，仅通过 GET /api/crossex/catalog 按需搜索。
+// CrossEx 公共合约目录缓存（全量过滤为 9 所永续 live 合约，支持按 symbols 定向轻查询，10 分钟 TTL，singleflight）。
+// 严禁挂入 GET /api/crossex/state 主体轮询，仅通过 GET /api/crossex/catalog 按需查询。
 import { readJsonResponse } from '../vendor/response.mjs';
-import { limitOnlyVenue, isHyperliquidTag, isMarketSupportedVenue, parseSymbolInfo, supportsQuote } from './pair.ts';
+import { limitOnlyVenue, isHyperliquidTag, isMarketSupportedVenue, isValidCrossExSymbol, parseSymbolInfo, supportsQuote } from './pair.ts';
 import { isTradingVenue, type CatalogItem, type CatalogResponse, type Venue } from './types.ts';
 
 const CATALOG_URL = 'https://api.gateio.ws/api/v4/crossex/rule/symbols';
 const CATALOG_TTL_MS = 10 * 60_000;
-const CATALOG_TIMEOUT_MS = 12_000;
+const CATALOG_FULL_TIMEOUT_MS = 9_000;
+const CATALOG_TARGETED_TIMEOUT_MS = 6_000;
+const CATALOG_FULL_RETRY_DELAY_MS = 500;
+const CATALOG_TARGETED_RETRY_DELAY_MS = 400;
 const CATALOG_MAX_BYTES = 24 * 1024 * 1024;
+const CATALOG_TARGETED_MAX_BYTES = 2 * 1024 * 1024;
+const TARGETED_CACHE_MAX = 64;
 const PINNED_BASES = ['KORU', 'EWY', 'BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'SOXL', 'SOXS', 'TQQQ', 'SQQQ', 'TSLA', 'NVDA'];
 const PINNED_RANK = new Map(PINNED_BASES.map((base, idx) => [base, idx]));
+
+class CatalogHttpError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super(`CrossEx 合约目录请求失败（HTTP ${status}）`);
+    this.status = status;
+  }
+}
+
+class CatalogFormatError extends Error {
+  constructor() {
+    super('CrossEx 合约目录格式无效');
+  }
+}
+
+function isRetryableUpstreamError(error: unknown): boolean {
+  if (error instanceof CatalogFormatError) return false;
+  if (error instanceof CatalogHttpError) {
+    return error.status === 408 || error.status === 429 || error.status >= 500;
+  }
+  if (error instanceof Error && error.message.includes('response_limit')) return false;
+  return true;
+}
+
+function sanitizeLogReason(error: unknown): string {
+  if (error instanceof CatalogHttpError) return `HTTP ${error.status}`;
+  if (error instanceof CatalogFormatError) return 'invalid_format';
+  if (error instanceof Error) {
+    if (error.name === 'TimeoutError' || error.name === 'AbortError') return 'timeout';
+    const cleaned = error.message.replace(/[\r\n\t]+/g, ' ').replace(/[^\x20-\x7e\u4e00-\u9fff]/g, ' ').trim();
+    return cleaned.slice(0, 120) || error.name || 'unknown';
+  }
+  return 'unknown';
+}
+
+function defaultPause(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+  });
+}
+
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new DOMException('aborted', 'AbortError');
+}
+
+function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      val => { signal.removeEventListener('abort', onAbort); resolve(val); },
+      err => { signal.removeEventListener('abort', onAbort); reject(err); },
+    );
+  });
+}
 
 const isTrue = (v: unknown) => v === true || v === 'true';
 const strOrNull = (v: unknown): string | null => {
@@ -20,7 +84,7 @@ const strOrNull = (v: unknown): string | null => {
 };
 
 export function filterCatalogRows(raw: unknown): CatalogItem[] {
-  if (!Array.isArray(raw)) throw new Error('CrossEx 合约目录格式无效');
+  if (!Array.isArray(raw)) throw new CatalogFormatError();
   const items: CatalogItem[] = [];
   for (const entry of raw) {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
@@ -74,56 +138,185 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
 export interface CatalogQuery {
   q?: string;
   venue?: Venue | 'ALL';
+  symbols?: readonly string[];
   limit?: number;
   refresh?: boolean;
 }
 
-export function createCatalog(fetchImpl: typeof fetch = fetch) {
-  let cached: { at: number; items: CatalogItem[] } | null = null;
-  let inFlight: Promise<{ at: number; items: CatalogItem[] }> | null = null;
-  let lastError: string | null = null;
+export interface CatalogOptions {
+  pause?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+}
 
-  async function load(force = false): Promise<{ at: number; items: CatalogItem[]; stale: boolean }> {
+type CatalogSnapshot = { at: number; items: CatalogItem[] };
+
+export function createCatalog(fetchImpl: typeof fetch = fetch, options: CatalogOptions = {}) {
+  const pause = options.pause ?? defaultPause;
+  const log = options.log;
+  let cached: CatalogSnapshot | null = null;
+  let inFlight: Promise<CatalogSnapshot> | null = null;
+  let lastError: string | null = null;
+  const targetedCache = new Map<string, CatalogSnapshot>();
+  const targetedInFlight = new Map<string, Promise<CatalogSnapshot>>();
+
+  const isFresh = (snap: CatalogSnapshot | null | undefined, now: number): snap is CatalogSnapshot =>
+    Boolean(snap && now >= snap.at && now - snap.at < CATALOG_TTL_MS);
+
+  function setTargetedCache(key: string, snap: CatalogSnapshot) {
+    targetedCache.delete(key);
+    targetedCache.set(key, snap);
+    while (targetedCache.size > TARGETED_CACHE_MAX) {
+      const oldest = targetedCache.keys().next().value;
+      if (oldest === undefined) break;
+      targetedCache.delete(oldest);
+    }
+  }
+
+  async function fetchCatalogOnce(url: string, timeoutMs: number, maxBytes: number): Promise<CatalogItem[]> {
+    const signal = AbortSignal.timeout(timeoutMs);
+    const res = await fetchImpl(url, {
+      redirect: 'error',
+      cache: 'no-store',
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) {
+      void res.body?.cancel().catch(() => {});
+      throw new CatalogHttpError(res.status);
+    }
+    const data = await readJsonResponse(res, {
+      maxBytes,
+      signal,
+      reviver: (_key, value, context) => typeof value === 'number' ? context?.source ?? value : value,
+    });
+    return filterCatalogRows(data);
+  }
+
+  async function fetchCatalogWithRetry(
+    url: string,
+    opts: { mode: string; timeoutMs: number; maxBytes: number; retryDelayMs: number },
+  ): Promise<CatalogItem[]> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await fetchCatalogOnce(url, opts.timeoutMs, opts.maxBytes);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < 2 && isRetryableUpstreamError(err)) {
+          await pause(opts.retryDelayMs);
+          continue;
+        }
+        log?.(`crossex catalog(${opts.mode}) failed after ${attempt} attempt(s): ${sanitizeLogReason(err)}`);
+        throw err;
+      }
+    }
+    throw lastErr;
+  }
+
+  async function loadFull(force = false, signal?: AbortSignal): Promise<{ at: number; items: CatalogItem[]; stale: boolean }> {
     const now = Date.now();
-    if (!force && cached && now >= cached.at && now - cached.at < CATALOG_TTL_MS) {
+    if (!force && isFresh(cached, now)) {
       return { at: cached.at, items: cached.items, stale: false };
     }
+    if (signal?.aborted) throw abortReason(signal);
     if (!inFlight) {
-      inFlight = (async () => {
-        const signal = AbortSignal.timeout(CATALOG_TIMEOUT_MS);
-        const res = await fetchImpl(CATALOG_URL, {
-          redirect: 'error',
-          cache: 'no-store',
-          signal,
-          headers: { Accept: 'application/json' },
-        });
-        if (!res.ok) {
-          void res.body?.cancel().catch(() => {});
-          throw new Error(`CrossEx 合约目录请求失败（HTTP ${res.status}）`);
+      const pending = (async () => {
+        try {
+          const items = await fetchCatalogWithRetry(CATALOG_URL, {
+            mode: 'full',
+            timeoutMs: CATALOG_FULL_TIMEOUT_MS,
+            maxBytes: CATALOG_MAX_BYTES,
+            retryDelayMs: CATALOG_FULL_RETRY_DELAY_MS,
+          });
+          const snap = { at: Date.now(), items };
+          cached = snap;
+          lastError = null;
+          return snap;
+        } catch (err) {
+          lastError = err instanceof Error ? err.message : 'CrossEx 合约目录不可用';
+          throw err;
         }
-        const data = await readJsonResponse(res, {
-          maxBytes: CATALOG_MAX_BYTES,
-          signal,
-          reviver: (_key, value, context) => typeof value === 'number' ? context?.source ?? value : value,
-        });
-        const items = filterCatalogRows(data);
-        const snap = { at: Date.now(), items };
-        cached = snap;
-        lastError = null;
-        return snap;
       })().finally(() => { inFlight = null; });
+      pending.catch(() => {});
+      inFlight = pending;
     }
+    const current = inFlight;
     try {
-      const snap = await inFlight;
+      const snap = await raceSignal(current, signal);
       return { at: snap.at, items: snap.items, stale: false };
     } catch (err) {
-      lastError = err instanceof Error ? err.message : 'CrossEx 合约目录不可用';
+      if (signal?.aborted) throw err;
       if (cached) return { at: cached.at, items: cached.items, stale: true };
       throw err;
     }
   }
 
-  async function search(query: CatalogQuery = {}): Promise<CatalogResponse> {
+  async function loadTargeted(requested: readonly string[], force = false, signal?: AbortSignal): Promise<CatalogSnapshot> {
+    const symbolSet = new Set(requested);
+    const now = Date.now();
+    if (!force && isFresh(cached, now)) {
+      return { at: cached.at, items: cached.items.filter(item => symbolSet.has(item.symbol)) };
+    }
+    const cacheKey = [...symbolSet].sort().join(',');
+    const hit = targetedCache.get(cacheKey);
+    if (!force && hit) {
+      if (isFresh(hit, now)) {
+        targetedCache.delete(cacheKey);
+        targetedCache.set(cacheKey, hit);
+        return hit;
+      }
+      targetedCache.delete(cacheKey);
+    }
+    if (signal?.aborted) throw abortReason(signal);
+    let pending = targetedInFlight.get(cacheKey);
+    if (!pending) {
+      const url = `${CATALOG_URL}?symbols=${encodeURIComponent(cacheKey)}`;
+      pending = (async () => {
+        const items = (await fetchCatalogWithRetry(url, {
+          mode: `symbols:${cacheKey}`,
+          timeoutMs: CATALOG_TARGETED_TIMEOUT_MS,
+          maxBytes: CATALOG_TARGETED_MAX_BYTES,
+          retryDelayMs: CATALOG_TARGETED_RETRY_DELAY_MS,
+        })).filter(item => symbolSet.has(item.symbol));
+        const snap = { at: Date.now(), items };
+        setTargetedCache(cacheKey, snap);
+        return snap;
+      })().finally(() => { targetedInFlight.delete(cacheKey); });
+      pending.catch(() => {});
+      targetedInFlight.set(cacheKey, pending);
+    }
+    return await raceSignal(pending, signal);
+  }
+
+  async function search(query: CatalogQuery = {}, signal?: AbortSignal): Promise<CatalogResponse> {
+    const rawLimit = query.limit;
+    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+      : 80;
+
+    if (query.symbols !== undefined) {
+      const requested = [...new Set(query.symbols.filter(isValidCrossExSymbol))];
+      if (requested.length === 0) {
+        return {
+          updatedAt: cached?.at ?? Date.now(),
+          stale: false,
+          error: null,
+          totalCrossPerps: cached?.items.length ?? 0,
+          totalMatches: 0,
+          items: [],
+        };
+      }
+      const snap = await loadTargeted(requested, Boolean(query.refresh), signal);
+      return {
+        updatedAt: snap.at,
+        stale: false,
+        error: null,
+        totalCrossPerps: cached?.items.length ?? snap.items.length,
+        totalMatches: snap.items.length,
+        items: snap.items.slice(0, limit),
+      };
+    }
+
     const venueFilter = query.venue && query.venue !== 'ALL' ? query.venue : null;
     if (venueFilter && !isMarketSupportedVenue(venueFilter)) {
       return {
@@ -135,13 +328,9 @@ export function createCatalog(fetchImpl: typeof fetch = fetch) {
         items: [],
       };
     }
-    const { at, items, stale } = await load(Boolean(query.refresh));
+    const { at, items, stale } = await loadFull(Boolean(query.refresh), signal);
     const rawQ = (query.q ?? '').trim().toUpperCase();
     const tokens = rawQ ? rawQ.split(/[\s_/:-]+/).filter(Boolean) : [];
-    const rawLimit = query.limit;
-    const limit = typeof rawLimit === 'number' && Number.isFinite(rawLimit)
-      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
-      : 80;
 
     const filtered: CatalogItem[] = [];
     for (const item of items) {

@@ -45,18 +45,37 @@ export function crossExModule(service?: CrossExService, books = createBookStream
         async handle(request) {
           const { service: active } = session(request);
           const params = request.url.searchParams;
-          const q = params.get('q') ?? undefined;
+          const rawQ = params.get('q');
+          const q = rawQ ?? undefined;
           const rawVenue = params.get('venue');
           const venue = !rawVenue || rawVenue === 'ALL'
             ? 'ALL'
             : isVenue(rawVenue) ? rawVenue : (() => { throw new ContractError(400, 'invalid_param', 'venue 参数无效'); })();
+          const rawSymbols = params.get('symbols');
+          let symbols: string[] | undefined;
+          if (rawSymbols !== null) {
+            const parts = rawSymbols.split(',');
+            if (!rawSymbols || parts.length > 4 || parts.some(part => !isValidCrossExSymbol(part))) {
+              throw new ContractError(400, 'invalid_param', 'symbols 须为 1 至 4 个有效 CrossEx 合约代码');
+            }
+            if ((rawQ !== null && rawQ.trim() !== '') || venue !== 'ALL') {
+              throw new ContractError(400, 'invalid_param', 'symbols 不能与 q 或 venue 同时使用');
+            }
+            symbols = [...new Set(parts)];
+          }
           const rawLimit = params.get('limit');
           if (rawLimit !== null && (!/^[1-9]\d{0,2}$/.test(rawLimit) || Number(rawLimit) > 200)) {
             throw new ContractError(400, 'invalid_param', 'limit 须为 1 至 200 的整数');
           }
           const limit = rawLimit !== null ? Number(rawLimit) : 80;
           const refresh = params.get('refresh') === '1';
-          return { status: 200, body: await active.catalog({ q, venue, limit, refresh }) };
+          try {
+            return { status: 200, body: await active.catalog({ q, venue, symbols, limit, refresh }, request.signal) };
+          } catch (error) {
+            if (error instanceof ContractError) throw error;
+            if (request.signal?.aborted) throw new ContractError(504, 'catalog_timeout', 'CrossEx 合约目录读取超时，请稍后重试');
+            throw new ContractError(503, 'catalog_unavailable', 'CrossEx 合约目录暂不可用，请稍后重试');
+          }
         },
       },
       {

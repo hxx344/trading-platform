@@ -24,3 +24,7 @@ Windows 原生，以下结果来自最终功能基线。
 - Playwright 执行 `web/browser/crossex-{venues,pairs,insights}.test.mjs` 中 PEPE 导入、实仓、组合实收与分期明细、持仓风险与资金费 4 个场景，全部通过。覆盖 1280 和 390 像素宽度。页面增量后已查看截图。
 - 隔离客户端模拟 30 天混合流水及 20 批 PEPE 成交，同期两腿 +0.0761 和 +0.0011 USDT 汇为已核 +0.0772 USDT。该测试不能据以确认实盘结算时的仓量。
 - 未读取真实私有账单、未运行实盘或部署。Linux 和全量测试由发布提交对应的主线 CI 验证。
+
+## 发布前浏览器校正（R1）
+
+首次候选 `v0.421.1` 的 [Linux 浏览器检查](https://github.com/hxx344/trading-platform/actions/runs/52614733637/job/162813744323) 显示 OKX 费率和下次时间，但英文环境按月、日、年排列，与测试写死的年、月、日顺序不符。仅调整 `web/browser/crossex-pairs.test.mjs`，给两腿固定同一结算时刻，在浏览器内按当地格式核对完整日期和时间。Windows 原生 `pnpm check`、共用该替身的两项 PEPE 浏览器测试及单独指定 `en-US` 和 UTC 的导入用例通过。生产代码未变，复用上述功能审查与构建。保留原标签，新版重新验证主线 CI 和签名发布。

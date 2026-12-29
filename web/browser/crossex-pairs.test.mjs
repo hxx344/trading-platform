@@ -19,10 +19,11 @@ async function pepeSite(t) {
     return { venue, symbol: venue + '_FUTURE_' + base + '_USDT', base, quote: 'USDT', supportCross: true };
   });
   await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items } }));
+  const nextFunding = Date.now() + 600_000;
   flags.readPair = pair => {
     const mk = ({ venue, symbol }, bid, ask, step, tick) => {
       const q = quote(venue, Date.now());
-      return { ...q, symbol, bid, ask, mark: ask, bids: [[bid, '50000000']], asks: [[ask, '50000000']],
+      return { ...q, symbol, bid, ask, mark: ask, nextFunding, bids: [[bid, '50000000']], asks: [[ask, '50000000']],
         ...(venue === 'OKX' && { fundingAt: q.markAt - 55_000, funding: '0.0000346' }),
         rule: { ...q.rule, step, min: step, tick, maxLimit: '50000000', maxMarket: '50000000', supportCross: true } };
     };
@@ -30,7 +31,7 @@ async function pepeSite(t) {
       : mk(leg, '0.0000101', '0.0000101001', '1000000', '0.0000000001');
     return { gate: book(pair.legA), short: book(pair.legB) };
   };
-  return { site, page, items, orders };
+  return { site, page, items, orders, nextFunding };
 }
 
 test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及账实差异，1280 / 390', async t => {
@@ -99,14 +100,15 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
 });
 
 test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
-  const { site, page, items, orders } = await pepeSite(t);
+  const { site, page, items, orders, nextFunding } = await pepeSite(t);
   await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
   await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
   await page.locator('.cx-instrument').getByText('空 OKX').waitFor();
   await page.getByText(/价差按每 PEPE 计算/).waitFor();
   const okx = page.locator('.cx-quote').filter({ hasText: 'OKX PEPE' });
   await okx.getByText('0.00346%', { exact: true }).waitFor();
-  assert.match(await okx.innerText(), /下次 \d{4}\/\d{2}\/\d{2}/);
+  const localTime = await page.evaluate(at => new Date(at).toLocaleString(), nextFunding);
+  await okx.getByText('下次 ' + localTime, { exact: true }).waitFor();
   const amount = page.getByLabel('主腿参考金额');
   assert.equal(await amount.inputValue(), '');
   assert.equal(await page.locator('[data-spread=open] strong').innerText(), '100 bp');

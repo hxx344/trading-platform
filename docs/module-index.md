@@ -19,7 +19,7 @@
 | CrossEx Hyperliquid 主盘跨所交易、限价与名义上限、双向选腿、价差预设与资金利用率对比（R3） | [CrossEx](crossex.md#hyperliquid-主盘跨所交易2026-12-29r3) · [合约价差](monitor.md#crossex-交易入口) · [资金费多腿](funding-arb.md#多腿求解的-crossex-对比范围2026-12-29r3) |
 | 永续监控 6 项数据完备性补齐（Lighter/rh-Lighter/Aster 单边 OI、rh-Lighter/Entropy 整点倒计时、全所加密 `identityVerified`、Binance `USD1`/Bybit TradFi 费率、Lighter 后台 REST 盘口、防限流辅助 `ticker/<id>` 分片，R2，回滚 `v0.404.1`） | [docs/monitor.md](monitor.md#永续监控数据完备性与防限流补齐2026-12-29r2回滚版本-v04041)、[docs/funding-arb.md](funding-arb.md#跨所套利精选默认筛选高-fdv低波动与双腿强流动性2026-12-29r2回滚版本-v04020) |
 | 跨所套利三板块精选筛选（`#/funding-arb` 机会榜与多腿求解、合约价差、资金费率排行默认高 FDV / 低波动 / 双腿强流动预设、`screen-meta`、OI 未披露按量核验、Variational 7d 采样降级与一键全市场切换，R2，回滚 `v0.402.0`） | [docs/funding-arb.md](funding-arb.md#跨所套利精选默认筛选高-fdv低波动与双腿强流动性2026-12-29r2回滚版本-v04020)、[docs/monitor.md](monitor.md#合约价差与资金费率排行精选默认筛选2026-12-29r2回滚版本-v04020) |
-| 双腿保证金与强平预警、原生 ADL 和规则通知、CrossEx 组合通知 | [飞书通知](feishu-alerts.md)、[原生跨所](native-spread.md)、[CrossEx](crossex.md) |
+| 双腿保证金与强平预警、原生 ADL 和规则通知、CrossEx 组合通知 | [飞书通知](feishu-alerts.md)、[原生跨所](native-spread.md)、[CrossEx](crossex.md) · [审查与验收](reviews/2026-12-30-dual-desk-alerts.md) |
 | 任何页面（新模块页面、已有页面改版） | [docs/frontend.md](frontend.md)《页面开发规则》 |
 | 全平台筛选、排序和时间窗记忆（8 个工作区，R2，回滚 `v0.406.0`） | [覆盖清单、时间与账户边界](frontend.md#全平台筛选记忆) |
 | 行情与机会列表的本机筛选记忆、临时跳转和重置（R2，回滚 `v0.405.0`） | [页面规则与覆盖列表](frontend.md#行情与机会列表的筛选记忆)、[合约价差](monitor.md)、[资金费套利](funding-arb.md) |

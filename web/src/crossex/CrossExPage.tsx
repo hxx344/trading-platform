@@ -324,7 +324,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
   );
   const alreadyTriggered = Boolean(catalogError && triggeredError === catalogError);
   const waitingNextRetry = retryableError && !alreadyTriggered && attempts < maxRetries;
-  const resumingInterruptedRetry = retryableError && alreadyTriggered && attempts > 0;
+  const resumingInterruptedRetry = retryableError && alreadyTriggered;
 
   useEffect(() => {
     if (!waitingNextRetry || !catalogError) return undefined;
@@ -363,7 +363,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
       clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
     }
-    setRetry({ path: catalogPath, attempts: 0, triggeredError: null });
+    setRetry({ path: catalogPath, attempts: 0, triggeredError: catalogError });
     void refreshCatalog();
   }
 
@@ -375,7 +375,9 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
       return <CrossExDesk {...props} initialPair={pair} />;
     } catch (error) { detail = (error as Error).message; }
   }
-  if (symbols && !catalogData && catalogStatus === 'offline') {
+  const canRecoverOnOnline = !catalogError
+    || (isRetryableCatalogError(catalogError) && (attempts < maxRetries || alreadyTriggered));
+  if (symbols && !catalogData && catalogStatus === 'offline' && canRecoverOnOnline) {
     return <StatePanel
       kind="loading"
       title="网络离线，恢复连接后自动核对 CrossEx 组合…"

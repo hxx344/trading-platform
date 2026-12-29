@@ -25,25 +25,29 @@ const clock = (time: number) => beijing(time).slice(11, 19);
 const date = (time: number) => beijing(time).slice(5, 10).replace('-', '/');
 const stamp = (time: number) => date(time) + ' ' + clock(time).slice(0, 5);
 type Selection = {
-  details: NativeSpreadDetails | null; symbol: string; longVenue: Venue; shortVenue: Venue;
+  details: NativeSpreadDetails | null; symbol: string; longVenue: Venue; shortVenue: Venue; quantity: string;
   hasPerpetualMonitor?: boolean; onExpired: () => void;
 };
 
-function useNativeSeries({ details, symbol, longVenue, shortVenue, hasPerpetualMonitor, onExpired }: Selection) {
+function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, hasPerpetualMonitor, onExpired }: Selection) {
   const normalized = normalizeNativeSymbol(symbol) ?? '';
   const pair = useMemo(() => nativePricePair(normalized, longVenue, shortVenue), [normalized, longVenue, shortVenue]);
   const current = details && matchesNativeDetails(details, normalized, longVenue, shortVenue) ? details : null;
   const hasVar = longVenue === 'variational' || shortVenue === 'variational';
-  const key = JSON.stringify([normalized, longVenue, shortVenue, hasVar ? current?.quantity : null]);
+  const varLeg = longVenue === 'variational' ? current?.long : current?.short;
+  const key = JSON.stringify([normalized, longVenue, shortVenue,
+    hasVar ? [quantity.trim(), current?.quantity, varLeg?.indicative?.qty] : null]);
   const now = useCoarseNow(1_000, current?.fetchedAt);
   const [stream, setStream] = useState({ key, trail: empty });
   const valid = pair && current && [current.long, current.short].every(leg =>
     !leg.assetClass || (leg.assetClass === 'equity') === pair.base.startsWith('EQUITY:'));
-  const sample = valid ? nativeSample(current, now) : null;
+  const sample = current && (hasVar || valid) ? nativeSample(current, now, quantity) : null;
   // Same-time paints cannot append a second point. Clear the trail synchronously on a pair change.
   const trail = appendNativeSample(key === stream.key ? stream.trail : empty, sample, now);
   if (trail !== stream.trail || stream.key !== key) setStream({ key, trail });
   const live = trail.gap ? null : trail.last ?? null;
+  const varLabel = live?.varQty
+    ? `Var 认证${current?.quantity === null ? '探测量' : '询价量'} ${live.varQty} ${current?.base}` : null;
   const supported = ![longVenue, shortVenue].some(v => ['variational', 'lighter', 'rh-lighter', 'hl-xyz'].includes(v));
   const read = useCallback(async (signal: AbortSignal) => {
     const raw = await api<unknown>(path, { body: { pair, days: 30 }, signal, timeoutMs: 12_000 });
@@ -69,12 +73,12 @@ function useNativeSeries({ details, symbol, longVenue, shortVenue, hasPerpetualM
     setIntervalMs(unsupported || error ? null : pending ? 5_000 : 60_000);
   }, [unsupported, pending, error]);
   const reason = !hasPerpetualMonitor ? '未启用合约价差监控'
-    : !pair || (current && !valid) ? '无法核对两腿合约' : unsupported ? '该组合暂无小时行情'
+    : unsupported ? '该组合暂无小时行情' : !pair || (current && !valid) ? '无法核对两腿合约'
     : !current ? '等待当前组合详情' : failed ? invalidHistory(error) ? '无法核对两腿历史合约' : '历史行情读取失败'
     : status === 'offline' ? '已离线' : status !== 'ready' || !data ? '正在读取小时行情'
     : pending ? '正在补齐小时行情' : stale ? '小时行情已过期' : !last ? '暂无同小时收盘价' : data.storageError;
   const retry = failed || stale ? refresh : null;
-  return { windows, reason, retry, live, rows: trail.rows, hasVar, key };
+  return { windows, reason, retry, live, rows: trail.rows, hasVar, varLabel, key };
 }
 
 const Series = createContext<ReturnType<typeof useNativeSeries> | null>(null);
@@ -91,6 +95,7 @@ export function NativeQuantiles() {
     <div className="ns-chart-line">
       <span className="ns-chart-open">当前开仓 {pct(live?.open)}</span>
       <span className="ns-chart-close">当前平仓 {pct(live?.close)}</span>
+      {series.varLabel && <span>{series.varLabel}</span>}
     </div>
     <strong>小时收盘价差分位 · 仅供参考</strong>
     {reason || !windows ? <span>{reason}</span> : <>
@@ -160,7 +165,7 @@ export function NativeSpreadChart() {
       </div>
       {rows.length > 1 ? <Plot rows={rows} hourly={false} key={key} />
         : live ? <small>已记录首个报价，下一次同步后开始绘图。</small> : null}
-      <small>本页近 15 分钟 · 约 5 秒采样 · 北京时间{hasVar && ' · Var 仅用认证询价'}<br />
+      <small>本页近 15 分钟 · 约 5 秒采样 · 北京时间{hasVar && ' · ' + (series.varLabel ?? 'Var 仅用认证询价')}<br />
         开仓（空买一 − 多卖一）÷ 多卖一 · 平仓（空卖一 − 多买一）÷ 多买一</small>
     </> : <>
       {reason && <Callout role="status" tone={retry ? 'warning' : 'info'}

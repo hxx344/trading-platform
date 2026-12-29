@@ -481,7 +481,7 @@ export function confirmedRefusal(requestId: string, hint: string | undefined, er
     ? error.message + hint : null;
 }
 export type Draft = Omit<Plan, 'dividendMandate' | 'intervalSec' | 'mode' | 'makerLeg' | 'korea'> & {
-  closeBasis?: { pct: 25 | 50 | 100; fingerprint: string };
+  closeBasis?: { pct: 25 | 50 | 100; fingerprint: string; positionVersion?: string | null };
   addition?: Pick<PortfolioRow, 'key' | 'revision' | 'ownedA' | 'ownedB'> & {
     uid: string; jobId?: string; restored: boolean;
     // 跨组时先等目标组快照。null 表示首次快照就没有交易所持仓标识。
@@ -838,7 +838,8 @@ export function rowCloseDraft(state: State, row: PortfolioRow): Draft | null {
   if (!state.portfolio?.pairs.includes(row) || !state.account?.uid || !canAddToPair(row)) return null;
   const qty = new D(row.ownedA).abs().toFixed();
   return { ...entryDraft(row.pair), action: 'close', unit: 'quantity', qty, slice: qty, timed: false,
-    closeBasis: { pct: 100, fingerprint: closeFingerprint(state, row.pair, row) } };
+    closeBasis: { pct: 100, fingerprint: closeFingerprint(state, row.pair, row),
+      positionVersion: state.activePair && samePair(state.activePair, row.pair) ? state.account.positionVersion ?? null : undefined } };
 }
 
 // 快捷比例只填主腿计划。名义组合平仓按两腿实际归属比例折回对冲腿，不能用当前标记价反算。

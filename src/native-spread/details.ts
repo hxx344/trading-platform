@@ -21,7 +21,7 @@ import {
 import {
   VARIATIONAL_USER_AGENT, requestVariational, type VariationalFetcher,
 } from '../vendor/variational-market.mjs';
-import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../live/native-symbols.ts';
+import { isDynamicNativeSymbol, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../live/native-symbols.ts';
 
 export interface DepthLevel {
   price: string;
@@ -184,6 +184,9 @@ export interface NativeSpreadDetails {
 }
 
 export interface PerpetualQuoteSnapshot {
+  assetClass?: string | null;
+  identitySource?: string | null;
+  identityVerified?: boolean | null;
   takerFeeRate?: number | null;
   takerFeeSource?: string | null;
   takerFeeAt?: number | null;
@@ -1286,9 +1289,16 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
       && (monitor.multiplier ?? 1) === (scaled ? 1000 : 1) && monitor.contractKind !== 'quanto'
       && (monitor.quoteCurrency === settleAsset || (venue === 'hyperliquid' && monitor.quoteCurrency === 'USDT')) ? monitor : null;
     if (funding.source === 'monitor') funding.observedAt = listed?.fundingAt ?? listed?.receivedAt ?? null;
-    const takerFee = resolveTakerFee(listed ?? {
-      exchange: venue, symbol: venueSymbol, base: instrument?.assetClass === 'equity' ? `EQUITY:${base}` : base, quoteCurrency: settleAsset,
-    }, {}, currentNow);
+    // Static crypto schedules require affirmative classification. An unqualified ticker alone
+    // is ambiguous when execution metadata is unavailable, even with a matching market symbol.
+    const staticVenue = venue === 'binance' || venue === 'gate' || venue === 'hyperliquid';
+    const crypto = !verifiedEquityBase(venue, venueSymbol) && !listed?.base.startsWith('EQUITY:')
+      && (!instrument?.assetClass || instrument.assetClass === 'crypto') && (!listed?.assetClass || listed.assetClass === 'crypto')
+      && ((spec.catalogVersion && instrument?.assetClass === 'crypto')
+        || (listed?.assetClass === 'crypto' && listed.identityVerified === true && listed.identitySource?.trim()));
+    const takerFee: TakerFee = staticVenue && !crypto
+      ? { basis: 'missing', percent: null, source: null, checkedAt: null, detail: '该合约未核实适用加密永续费率，请填写账户费率' }
+      : resolveTakerFee(listed ?? { exchange: venue, symbol: venueSymbol, base, quoteCurrency: settleAsset }, {}, currentNow);
 
     return {
       side,
@@ -1515,13 +1525,19 @@ export function createNativeSpreadDetails(deps: NativeSpreadDetailsDeps) {
     const bid = indicative?.bid ?? refTier?.bid ?? null;
     const ask = indicative?.ask ?? refTier?.ask ?? null;
     const spreadStats = computeSpreadPairStats(bid, ask);
-    const quoteTime = indicative?.receivedAt ?? detail?.quotes?.updatedAt ?? listing?.quoteUpdatedAt ?? null;
+    // Match an authenticated quote by the exchange timestamp. Neither receipt nor the
+    // public tier's timestamp can establish when the quoted prices were observed.
+    const quoteTime = indicative ? liveQuote?.sourceTime ?? null : detail?.quotes?.updatedAt ?? listing?.quoteUpdatedAt ?? null;
     const quoteSource = indicative
-      ? (targetQty ? `Variational 认证询价 (${targetQty} ${base})` : 'Variational 认证实时询价')
+      ? `Variational ${targetQty ? '认证询价' : '认证探测询价'} (${indicative.qty} ${base})`
       : refTier ? `Variational 公开 OLP (${refTier.label})` : null;
+    const checkedAt = now();
     const quoteStale = indicative
-      ? now() - indicative.receivedAt > CEX_STALE_MS
-      : quoteTime === null ? true : now() - quoteTime > VAR_STALE_MS;
+      ? quoteTime === null || !Number.isSafeInteger(quoteTime) || !Number.isSafeInteger(indicative.receivedAt)
+        || checkedAt - quoteTime > CEX_STALE_MS || checkedAt - indicative.receivedAt > CEX_STALE_MS
+        || quoteTime > checkedAt + 5_000 || indicative.receivedAt > checkedAt + 5_000
+        || quoteTime > indicative.receivedAt + 2_000
+      : quoteTime === null || checkedAt - quoteTime > VAR_STALE_MS;
 
     const fundingFromRest = fundingRes.status === 'fulfilled' && fundingRes.value.rate !== null ? fundingRes.value : null;
     const statsHours = intervalSecondsToHours(listing?.fundingIntervalS);

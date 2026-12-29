@@ -19,6 +19,14 @@ test('模板只保存白名单参数，按组合、模块、单位、方向、�
   for (const change of [{ interval: '86401' }, { interval: 3 }, { batch: '0' }, { batch: 'NaN' }, { slippage: '-1' }, { slippage: '0.5' }]) {
     assert.equal(orderParameters(template, { ...extra, ...change }), null);
   }
+  const cross = { ...template, desk: 'crossex', sizing: 'amount' };
+  const tiny = { ...params, batch: '0.000000001' };
+  assert.equal(orderParameters(cross, tiny), null);
+  assert.equal(orderParameters({ ...cross, sizing: 'quantity' }, tiny), null);
+  const close = { ...cross, action: 'close', sizing: 'quantity' };
+  assert.deepEqual(orderParameters(close, tiny), tiny);
+  assert.equal(orderParameters(close, { ...params, batch: '1000000000000.0000001' }), null);
+  assert.equal(orderParameters(template, { ...params, batch: '0.0000000000000000001' }), null);
   assert.equal(orderParameters({ ...template, desk: 'crossex' }, { ...params, slippage: '501' }), null);
 });
 

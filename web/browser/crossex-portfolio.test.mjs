@@ -338,7 +338,7 @@ test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除
 });
 
 test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板不覆盖总额，1280 / 390', { timeout: 45000 }, async t => {
-  const { page, panel, button, confirm, open, service, orders } = await desk(t);
+  const { page, panel, button, confirm, open, service, orders, flags } = await desk(t);
   const plan = { action: 'open', short: 'OKX', pair: okx, qty: '20', slice: '20', intervalSec: 17,
     spreadBps: '-31', slippageBps: '14', capital: '100000', gateLeverage: '25', shortLeverage: '12', feeBps: '3.5', dividend: '0' };
   async function start(requestId) {
@@ -394,6 +394,7 @@ test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板
   await service.command('control', { action: 'stop', jobId: job.id, portfolioKey: pairKey(okx), confirm: true, requestId: 'row-stop-1' }, 'fixture');
   await start('row-open-2');
   await service.tick();
+  flags.positionVersion = 'row-original';
   await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   await page.setViewportSize(mobile);
   await panel.getByRole('button', { name: /^平仓 · / }).click();
@@ -403,6 +404,23 @@ test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板
   assert.equal(writes.length, 1);
   assert.equal(orders.length, 2);
   await layout(page, '390-row-close');
+  await page.route('**/api/crossex/preview', async route => {
+    const response = await route.fetch(), preview = await response.json();
+    preview.account.positionVersion = 'different-position';
+    await route.fulfill({ response, json: preview });
+  }, { times: 1 });
+  await ticket.getByLabel('最低价差').fill('-50');
+  await button('预览实盘平仓').click();
+  await page.getByText(/平仓预览与当前持仓或数量不一致/).first().waitFor();
+  assert.equal(await ticket.locator('.cx-preview').count(), 0);
+  await button('预览实盘平仓').click();
+  await button('确认实盘计划').waitFor();
+  flags.positionVersion = 'row-reopened';
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.getByText(/请重新选择平仓比例或手填数量/).first().waitFor();
+  assert.equal(await ticket.locator('.cx-preview').count(), 0);
+  assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '');
+  assert.equal(writes.length, 1);
 });
 
 test('CrossEx 切到已有配对加仓，回填原参数、拒绝旧底仓并只发送确认增量，1280 / 390', { timeout: 40000 }, async t => {

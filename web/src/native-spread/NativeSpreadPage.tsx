@@ -1430,7 +1430,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
     </section> : null}
 
     <div className="ns-workspace-box"><div className="ns-workspace">
-      <NativeHistoryProvider hasPerpetualMonitor={hasPerpetualMonitor} details={details} symbol={form.symbol} longVenue={form.longVenue} shortVenue={form.shortVenue} onExpired={sessionExpired}>
+      <NativeHistoryProvider quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
+        hasPerpetualMonitor={hasPerpetualMonitor} details={details} symbol={form.symbol} longVenue={form.longVenue} shortVenue={form.shortVenue} onExpired={sessionExpired}>
       <Ticket
         form={form}
         details={details}

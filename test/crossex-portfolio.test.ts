@@ -580,7 +580,7 @@ test('共享腿部分平仓后保留本组开仓参数，重启后加仓只发�
   assert.equal(f.orders.length, 10);
 });
 
-test('加仓受理重读本组持仓，同量换仓、身份丢失、读取失败或预览过期均不能启动', async t => {
+for (const action of ['open', 'close'] as const) test((action === 'close' ? '平仓' : '加仓') + '受理重读本组持仓，同量换仓、身份丢失、读取失败或预览过期均不能启动', async t => {
   const f = await fixture(t);
   await f.launch(koru);
   await f.svc.tick();
@@ -588,7 +588,7 @@ test('加仓受理重读本组持仓，同量换仓、身份丢失、读取失�
   assert.equal(first.status, 'completed');
   for (const change of ['replaced', 'missing', 'offline', 'expired']) {
     f.a.positionVersion = 'original';
-    const { previewId } = await f.svc.preview(plan(koru), 'mock');
+    const { previewId } = await f.svc.preview(plan(koru, action), 'mock');
     const confirm = () => f.command('start', { previewId, portfolioKey: pairKey(koru), mode: 'fok' });
     f.flags.onRead = async () => {
       if (change === 'offline') throw new Error('offline');

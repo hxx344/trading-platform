@@ -181,7 +181,15 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     const base = draft.closeBasis;
     if (!base || !state || switchingPair || unavailable) return;
     if (draft.action === 'close' && base.fingerprint === closeFingerprint(state, activePair) &&
-        closeQuickAmounts(state, activePair, now)?.[base.pct] === draft.qty) return;
+        closeQuickAmounts(state, activePair, now)?.[base.pct] === draft.qty) {
+      const positionVersion = state.account?.positionVersion ?? null;
+      if (base.positionVersion === undefined) {
+        // The previously selected group's projection does not identify this position.
+        updateDraft(current => current.closeBasis === base ? { ...current, closeBasis: { ...base, positionVersion } } : current);
+        return;
+      }
+      if (base.positionVersion === positionVersion) return;
+    }
     setPreview(null);
     updateDraft(current => current.closeBasis === base ? { ...current, closeBasis: undefined, qty: '' } : current);
     setBanner({ tone: 'info', text: '持仓归属或规格已更新，请重新选择平仓比例或手填数量。' });
@@ -193,7 +201,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     revision.current++;
     if (pct && state) {
       const qty = !unavailable && closeQuickAmounts(state, activePair, now)?.[pct];
-      patch = { ...patch, qty: qty || '', closeBasis: qty ? { pct, fingerprint: closeFingerprint(state, activePair) } : undefined };
+      patch = { ...patch, qty: qty || '', closeBasis: qty ? { pct, fingerprint: closeFingerprint(state, activePair), positionVersion: state.account?.positionVersion ?? null } : undefined };
     } else if ('qty' in patch || patch.action || patch.pair || patch.short) {
       patch = { ...patch, closeBasis: undefined };
     }
@@ -278,6 +286,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   // A changing mark must not resize a plan that is already waiting for confirmation.
   const livePreview = !marketOnly && !additionChanged && preview && preview.account.uid === accountId &&
+    (draft.action !== 'close' || preview.account.positionVersion === account?.positionVersion) &&
     samePair(preview.plan.pair ?? activePairOfDraft({ short: preview.plan.short }), activePair) &&
     preview.plan.action === draft.action &&
     (preview.plan.mode ?? 'fok') === draft.mode &&
@@ -328,6 +337,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         : unavailable ? '等待服务刷新'
           : !state?.configured ? '连接专用账户后可预览实盘'
             : !account || state.accountError ? '等待有效的账户快照'
+              : draft.closeBasis && (draft.closeBasis.positionVersion === undefined || draft.closeBasis.positionVersion !== (account.positionVersion ?? null))
+                ? '等待核对本组平仓持仓身份'
               : busyJob ? '已有任务，请在上方查看进度'
                 : additionChanged ? '加仓前的持仓或任务已变化，请核对后重新填入'
                 : draft.addition && (awaitingPosition || !freshAccount) ? '等待最新账户快照'
@@ -445,6 +456,9 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         !Number.isFinite(response.expiresAt)) {
       throw new Error('预览与当前账户、组合、挂单腿或执行模式不一致，请重新预览');
     }
+    if (draft.action === 'close' && (response.account.positionVersion !== latest.current.state?.account?.positionVersion ||
+        (draft.closeBasis && (draft.closeBasis.positionVersion !== (response.account.positionVersion ?? null) ||
+          !new D(response.plan.qty).eq(draft.qty))))) throw new Error('平仓预览与当前持仓或数量不一致，请重新核对');
     if (draft.addition && (!latest.current.state || latest.current.deny ||
         !matchesAddition(draft, latest.current.state, response.account) || !new Decimal(response.plan.qty).eq(estimate.plan.qty))) {
       throw new Error('加仓预览与当前持仓或本次增量不一致，请重新核对');

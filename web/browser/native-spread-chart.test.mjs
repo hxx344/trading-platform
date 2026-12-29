@@ -107,3 +107,46 @@ for (const size of [viewport, mobile]) test('原生开平价差与小时分位 �
   assert.doesNotMatch(await quantiles.innerText(), /P50/);
   assert.equal(await chart.locator('svg[role="graphics-document"]').count(), 0);
 });
+
+test('Var 股票认证探测量、输入防抖与双向报价只显示当前量，不请求小时线', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({
+    modules: { nativeSpread: true }, monitor: { perpetual: { enabled: true, revision: 1 } },
+  }) }));
+  const page = await openPage(t, browser, site, mobile);
+  const venues = ['variational', 'okx'];
+  let historical = 0;
+  await page.route('**/api/monitor/perpetual/price-history', route => {
+    historical++;
+    return json(route, {}, 400);
+  });
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], jobs: [], error: null, portfolio: summarizeNativePortfolio([], [], venues, Date.now()), transport: 'simulated',
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: ['AAPLUSDT'] }));
+  await page.route('**/api/native-spread/details*', route => {
+    const q = new URL(route.request().url()).searchParams;
+    const data = snapshot(q.get('longVenue'), q.get('shortVenue'), false);
+    Object.assign(data, { base: 'AAPL', symbol: 'AAPLUSDT', quantity: q.get('quantity') });
+    const [leg, peer] = data.longVenue === 'variational' ? [data.long, data.short] : [data.short, data.long];
+    Object.assign(leg, { venueName: 'Variational', venueSymbol: 'AAPL', settleAsset: 'USDC', assetClass: 'equity',
+      depthKind: 'olp_tiers', authRequired: false, bid: '99', ask: '100',
+      indicative: { qty: data.quantity ?? '1', bid: '99', ask: '100', mid: '99.5', markPrice: '99.5', spreadBps: 100, receivedAt: data.fetchedAt } });
+    Object.assign(peer, { venueName: 'OKX', venueSymbol: 'AAPL-USDT-SWAP', assetClass: 'equity' });
+    return json(route, data);
+  });
+  await page.goto(site.origin + '/#/native-spread/AAPLUSDT/variational/okx');
+  const chart = page.locator('.ns-spread-chart');
+  await chart.getByText(/Var 认证探测量 1 AAPL/).waitFor();
+  await chart.getByText('开仓 +1.0000%').waitFor();
+  const input = page.getByLabel('每腿数量（AAPL）');
+  await input.fill('2');
+  assert.doesNotMatch(await chart.innerText(), /认证探测量|开仓 \+1\.0000%/);
+  await chart.getByText(/Var 认证询价量 2 AAPL/).waitFor();
+  await page.getByRole('button', { name: '互换多空交易所方向' }).click();
+  await chart.getByText('开仓 -2.9412%').waitFor();
+  await chart.getByRole('button', { name: '7 天' }).click();
+  await chart.getByText('该组合暂无小时行情').waitFor();
+  assert.equal(historical, 0);
+});

@@ -226,6 +226,7 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
   const token = fakeVariationalToken(now + 3_600_000, 'd1', addr);
   const seenVarCookies: { path: string; cookie: string | null }[] = [];
   let lastIndicativeReqQty: string | null = null;
+  let quoteClock: { sourceTime?: number | null; receivedAt?: number } = {};
 
   const varFetch = async (url: string, init: RequestInit = {}) => {
     const u = new URL(url);
@@ -288,7 +289,7 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
     fetchImpl: publicFetch as never,
     variationalFetch: varFetch as never,
     variationalSession: session,
-    connectors: [bnConn, varConn],
+    connectors: [bnConn, { ...varConn, quote: async (symbol, options) => ({ ...await varConn.quote(symbol, options), ...quoteClock }) }],
     accounts: () => [
       { venue: 'binance', environment: 'mainnet', accountId: bn.binding().accountId, accountMode: 'standard', credentialVersion: 1 },
       ...(session.tradingCredentials()?.address ? [{ venue: 'variational' as const, environment: 'mainnet' as const, accountId: session.tradingCredentials()!.address!, accountMode: 'one-way' as const, credentialVersion: 1 }] : []),
@@ -344,6 +345,21 @@ test('跨所详情：计算 Binance L2 深度与滑点、Var OLP 三档、公开
     const defaultSize = await readDetails({ symbol: 'KAITOUSDT', longVenue: 'binance', shortVenue: 'variational' });
     assert.equal(defaultSize.short.indicative?.qty, lastIndicativeReqQty);
     assert.equal(defaultSize.short.indicative?.qty, '100');
+    assert.match(defaultSize.short.quoteSource!, /探测询价.*100 KAITO/);
+    const readTimed = () => readDetails({ symbol: 'KAITOUSDT', longVenue: 'binance', shortVenue: 'variational', quantity: '2000' });
+    quoteClock = { sourceTime: now - 20_000 };
+    const delayed = await readTimed();
+    assert.equal(delayed.short.quoteTime, now - 20_000);
+    assert.equal(delayed.short.indicative?.receivedAt, now);
+    assert.equal(delayed.short.quoteStale, false, '单腿仍在 30 秒内，双腿必须按实际源时间判断同步性');
+    assert.ok(delayed.long.quoteTime! - delayed.short.quoteTime! > 5_000);
+    for (quoteClock of [{ sourceTime: null }, { sourceTime: now - 30_001 },
+      { sourceTime: now - 29_000, receivedAt: now - 30_001 }, { receivedAt: now + 5_001 }]) {
+      const expired = await readTimed();
+      assert.ok(expired.short.indicative);
+      assert.equal(expired.short.quoteTime, 'sourceTime' in quoteClock ? quoteClock.sourceTime : now);
+      assert.equal(expired.short.quoteStale, true);
+    }
   } finally {
     session.stop();
     rmSync(dir, { recursive: true, force: true });
@@ -1324,6 +1340,27 @@ test('P1-4 / P2-5 / #60 契约：fundingInfo 失败不猜 8h 不缓存空表、V
     session.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('原生详情不为股票或未核实身份套用加密合约静态吃单费', async () => {
+  const now = Date.UTC(2026, 11, 30);
+  const read = (base: string, verified?: boolean) => createNativeSpreadDetails({
+    fetchImpl: async () => json({}, 503), variationalFetch: async () => json({}, 503),
+    variationalSession: { tradingCredentials: () => null }, connectors: [], accounts: () => [], now: () => now,
+    perpetualQuotes: () => verified === undefined ? [] : ['binance', 'gate'].map(exchange => ({
+      exchange, symbol: base + (exchange === 'gate' ? '_USDT' : 'USDT'), base, quoteCurrency: 'USDT',
+      assetClass: 'crypto', identityVerified: verified, identitySource: 'official-instrument-metadata',
+      bid: 99, ask: 100, mark: 100, fundingRate: null, fundingIntervalHours: null, nextFundingAt: null, receivedAt: now,
+    })),
+  })({ symbol: base + 'USDT', longVenue: 'binance', shortVenue: 'gate' });
+  for (const market of [await read('INTC'), await read('INTC', true), await read('BTC'), await read('BTC', false)]) {
+    for (const leg of [market.long, market.short]) {
+      assert.equal(leg.takerFee?.basis, 'missing');
+      assert.equal(leg.takerFee?.percent, null);
+    }
+  }
+  const crypto = await read('BTC', true);
+  assert.deepEqual([crypto.long.takerFee?.percent, crypto.short.takerFee?.percent], [0.05, 0.05]);
 });
 
 test('#89 P1-4：native-spread/details 过期或超前监控资金费不得击穿缺周期/REST失败的 fail-closed 保护', async () => {

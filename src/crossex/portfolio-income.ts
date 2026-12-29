@@ -46,6 +46,19 @@ function fillValue(o: Order) {
   return reported?.gt(0) && reported.minus(value).abs().lte(value.mul('0.001')) ? reported : null;
 }
 
+// 常规调仓在 rebalance.ts 核对原单后独立入账，没有任务号。只认它的完整原号和限价 IOC，
+// 排除 cx-adl-* 合成记录、cx-reb-adl-* 保护单及带分摊后缀的交易所号。
+function eligibleFill(rec: ExecutionRecord) {
+  const o = rec.order;
+  if (rec.jobId) return !/^cx-(?:adl|reb)-/.test(o.text);
+  if (rec.jobId !== null || !/^cx-reb-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(o.text) ||
+      !/^[1-9]\d{0,39}$/.test(o.id) || o.tif !== 'IOC' || (o.orderType ?? 'LIMIT') !== 'LIMIT' ||
+      o.rejection || o.rejectionCode || o.confirmedFokMiss) return false;
+  const limit = decimal(o.price), average = decimal(o.average);
+  return !!limit?.gt(0) && !!average?.gt(0) &&
+    (o.side === 'BUY' ? average.lte(limit) : o.side === 'SELL' && average.gte(limit));
+}
+
 // 只用本绑定下的本地原单终态。普通挂单与 RPI 分开，主动腿含 FOK、IOC 和市价单。
 export function recentFeeSamples(groups: Executions, floor: number | undefined, pair: PairConfig, now: number) {
   const samples: FeeSample[] = [];
@@ -54,10 +67,10 @@ export function recentFeeSamples(groups: Executions, floor: number | undefined, 
     const latest = new Map<FeeSample['role'], FeeSample>();
     const list = indexOf(groups).symbols.get(symbol) ?? [];
     for (let i = list.length - 1; i >= 0; --i) {
-      const { rowid, order: o, jobId } = list[i]!;
-      if (rowid <= floor || !jobId || o.at > now || now - o.at >= FEE_SAMPLE_TTL) continue;
+      const rec = list[i]!, o = rec.order;
+      if (rec.rowid <= floor || o.at > now || now - o.at >= FEE_SAMPLE_TTL) continue;
       const role = o.tif === 'POC' ? 'maker' : o.tif === 'RPI' ? 'rpi' : 'taker';
-      if ((latest.get(role)?.at ?? 0) >= o.at) continue;
+      if ((latest.get(role)?.at ?? 0) >= o.at || !eligibleFill(rec)) continue;
       const fee = decimal(o.fee), value = fillValue(o);
       if (!fee || !value || !o.feeCoin || o.feeCoin !== quoteCoinOf(symbol) || fee.abs().gt(value)) continue;
       latest.set(role, { role, symbol, coin: o.feeCoin, bps: fee.mul(10000).div(value).toFixed(8), at: o.at });
@@ -77,15 +90,21 @@ function legCycle(list: Fill[], floor: number, scope: string, leg: PairConfig['l
   const fx = fxRateForCoin(quoteCoinOf(symbol), account.assetPrices);
   if (!mark?.gt(0) || !fx) return;
   const ids = new Set<string>();
-  let opening: string | undefined;
+  let opening: Fill | undefined;
+  let rebalanceRow = Infinity, rebalanceAt = Infinity;
   let qty = new D(0), cash = new D(0), fees = new D(0);
   for (const rec of list) {
     const o = rec.order;
     if (rec.rowid <= floor || o.at < from) continue;
-    if (rec.scope !== scope || !rec.jobId || o.at > account.at || ids.has(o.id) ||
+    if (rec.scope !== scope || !eligibleFill(rec) || o.at > account.at || ids.has(o.id) ||
         o.reduceOnly !== (o.side !== openOrderSide(leg.side))) return;
     ids.add(o.id);
-    opening ??= rec.jobId;
+    if (rec.jobId) opening ??= rec;
+    else {
+      if (!opening) return;
+      rebalanceRow = Math.min(rebalanceRow, rec.rowid);
+      rebalanceAt = Math.min(rebalanceAt, o.at);
+    }
     const value = fillValue(o), fee = decimal(o.fee);
     const feeFx = fee?.isZero() ? '1' : fxRateForCoin(o.feeCoin ?? null, account.assetPrices);
     if (!value || !fee || !feeFx) return;
@@ -96,7 +115,7 @@ function legCycle(list: Fill[], floor: number, scope: string, leg: PairConfig['l
     fees = fees.plus(fee.times(feeFx));
   }
   if (!opening || !qty.eq(accountPosFor(account, symbol))) return;
-  return { opening, from, gross: cash.plus(mark.times(qty)).times(fx), fees };
+  return { opening, rebalanceRow, rebalanceAt, from, gross: cash.plus(mark.times(qty)).times(fx), fees };
 }
 
 export function holdingIncome(row: PortfolioRow, s: Ledger, scope: string, account: Account,
@@ -121,7 +140,9 @@ export function holdingIncome(row: PortfolioRow, s: Ledger, scope: string, accou
   const { symbols, first } = indexOf(groups);
   const [a, b] = [pair.legA, pair.legB].map(leg =>
     legCycle(symbols.get(leg.symbol) ?? [], floor, scope, leg, account, positions[leg.symbol]));
-  if (!first || !a || !b || a.opening !== b.opening) return view;
+  if (!first || !a || !b || a.opening.jobId !== b.opening.jobId ||
+      Math.min(a.rebalanceRow, b.rebalanceRow) <= Math.max(a.opening.rowid, b.opening.rowid) ||
+      Math.min(a.rebalanceAt, b.rebalanceAt) < Math.max(a.opening.order.at, b.opening.order.at)) return view;
   const from = Math.min(a.from, b.from);
   if (first.rowid > floor + 1 && first.order.at >= from) return view;
   view.cycle = { from, grossUsd: a.gross.plus(b.gross).toFixed(), feesUsd: a.fees.plus(b.fees).toFixed() };

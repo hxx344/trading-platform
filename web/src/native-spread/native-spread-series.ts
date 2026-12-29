@@ -1,5 +1,6 @@
 import { VENUE_SETTLE_ASSET, type Venue } from '../../../src/core/venues.ts';
-import { nativeBaseOf, nativeVenueSymbol, isVenueExcludedTicker, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
+import { decimal } from '../../../src/decimal.ts';
+import { knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, isVenueExcludedTicker, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { BINANCE_PEPE, nativePairSupported } from '../../../src/live/pepe-units.ts';
 import { spreadPercent } from '../../../src/native-contracts.ts';
 import type { NativeSpreadDetails } from '../../../src/native-spread/details.ts';
@@ -13,16 +14,17 @@ export function matchesNativeDetails(data: NativeSpreadDetails, symbol: string, 
       && leg.settleAsset === VENUE_SETTLE_ASSET[leg.venue]);
 }
 
+function venueTicker(venue: Venue, symbol: string) {
+  const native = nativeVenueSymbol(venue, symbol);
+  const exchange = venue === 'hyperliquid' && native.startsWith('io:') ? 'entropy' : venue;
+  return { key: exchange + ':' + native, ticker: verifiedEquityBase(exchange, native) };
+}
+
 export function nativePricePair(symbol: string, long: Venue, short: Venue) {
   const base = nativeBaseOf(symbol);
-  if (!base || long === short || !nativePairSupported(symbol, long, short)) return null;
-  const leg = (venue: Venue) => {
-    const native = nativeVenueSymbol(venue, symbol);
-    const exchange = venue === 'hyperliquid' && native.startsWith('io:') ? 'entropy' : venue;
-    const ticker = verifiedEquityBase(exchange, native);
-    return { key: exchange + ':' + native, ticker };
-  };
-  const a = leg(long), b = leg(short);
+  if (!base || long === short || !nativePairSupported(symbol, long, short)
+    || long === 'variational' || short === 'variational') return null;
+  const a = venueTicker(long, symbol), b = venueTicker(short, symbol);
   if (a.ticker !== b.ticker || (a.ticker && a.ticker !== base)
     || [long, short].some(venue => isVenueExcludedTicker(venue, base))) return null;
   return { base: a.ticker ? 'EQUITY:' + base : base, longKey: a.key, shortKey: b.key };
@@ -46,9 +48,30 @@ export function readNativeHistory(value: unknown, pair: Pair, now: number) {
 }
 
 export type NativePoint = { time: number; open?: number; close?: number; reference?: number };
-export type NativeSample = { time: number; open: number; close: number; longAt: number; shortAt: number };
+export type NativeSample = { time: number; open: number; close: number; longAt: number; shortAt: number; varQty?: string };
 
-export function nativeSample(data: NativeSpreadDetails, now: number): NativeSample | null {
+// Var is absent from the static equity table. Only the authenticated, size-specific
+// quote for the service-confirmed asset and the verified peer is a live sample.
+function varSampleQuantity(data: NativeSpreadDetails, quantity: string, now: number) {
+  const { symbol, base, longVenue, shortVenue } = data;
+  const [leg, peer] = longVenue === 'variational' ? [data.long, data.short] : [data.short, data.long];
+  const quote = leg.indicative;
+  if (!matchesNativeDetails(data, symbol, longVenue, shortVenue) || !nativePairSupported(symbol, longVenue, shortVenue)
+    || isVenueExcludedTicker(peer.venue, base) || leg.authRequired !== false || !quote || !leg.assetClass
+    || (peer.assetClass && leg.assetClass !== peer.assetClass)
+    || leg.depthKind !== 'olp_tiers' || leg.bid !== quote.bid || leg.ask !== quote.ask
+    || !Number.isSafeInteger(quote.receivedAt) || now - quote.receivedAt > 30_000
+    || quote.receivedAt > Math.min(now, data.fetchedAt) + 5_000
+    || !leg.quoteTime || leg.quoteTime > quote.receivedAt + 2_000) return null;
+  const { ticker } = venueTicker(peer.venue, symbol);
+  if (leg.assetClass === 'equity' ? knownEquityTickerOf(base) !== base || ticker !== base : ticker !== null) return null;
+  const actual = decimal(quote.qty, 'positive');
+  if (!quantity.trim()) return data.quantity === null ? actual : null;
+  const expected = decimal(quantity.trim(), 'positive');
+  return data.quantity === expected && actual === expected ? actual : null;
+}
+
+export function nativeSample(data: NativeSpreadDetails, now: number, quantity = ''): NativeSample | null {
   const { long, short } = data;
   const longAt = long.quoteTime, shortAt = short.quoteTime;
   if (!longAt || !shortAt || !Number.isSafeInteger(data.fetchedAt) || !Number.isFinite(now)
@@ -60,8 +83,12 @@ export function nativeSample(data: NativeSpreadDetails, now: number): NativeSamp
       || !(Number(leg.bid) > 0 && Number(leg.ask) >= Number(leg.bid)))) return null;
   const books = [{ bid: long.bid!, ask: long.ask! }, { bid: short.bid!, ask: short.ask! }] as const;
   try {
+    const hasVar = long.venue === 'variational' || short.venue === 'variational';
+    const varQty = hasVar ? varSampleQuantity(data, quantity, now) : null;
+    if (hasVar && !varQty) return null;
     return {
       time: Math.max(longAt, shortAt), longAt, shortAt,
+      ...(varQty ? { varQty } : {}),
       open: Number(spreadPercent('open', books)), close: Number(spreadPercent('close', books)),
     };
   } catch { return null; }

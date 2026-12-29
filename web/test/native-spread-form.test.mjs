@@ -12,6 +12,7 @@ import { nativeAmountIssue, nativeOpenAmount } from '../src/native-spread/native
 import { nativeCost, nativeMakerSuggestion } from '../src/native-spread/native-cost.ts';
 import { fromUnits, units } from '../../src/decimal.ts';
 import { nativeVenueSymbol } from '../../src/live/native-symbols.ts';
+import { publicFeeCheckedAt } from '../../src/vendor/perpetual-fees.ts';
 
 const NOW = 1_800_000_000_000;
 const options = { connected: true, now: NOW, staleAfterMs: 30_000, priceMode: 'book', opportunityKind: 'spread' };
@@ -793,6 +794,31 @@ test('挂单建议按开平买卖方向、允许的首腿、整批对冲深度�
   assert.equal(passive.quantity, '1.99');
   const none = nativeCostFixture('bybit', 'bitget');
   assert.equal(nativeMakerSuggestion(none.form, '2', none.data, NOW), null);
+});
+
+test('挂单建议按整批对冲最差档核对开仓最小名义额，等于门槛可用，平仓不套开仓门槛', () => {
+  const { form, data } = nativeCostFixture('binance', 'bybit');
+  data.long.bid = data.long.topBids[0].price = '98';
+  data.short.bid = '100';
+  data.short.topBids = [{ price: '100', quantity: '0.03' }, { price: '99.9', quantity: '0.02' }];
+  data.short.spec.minNotional = '5';
+  assert.equal(nativeMakerSuggestion(form, '0.05', data, NOW), null);
+  data.short.spec.minNotional = '4.995000000000000001';
+  assert.equal(nativeMakerSuggestion(form, '0.05', data, NOW), null, '按最差价而非均价判定');
+  data.short.spec.minNotional = '4.995';
+  assert.equal(nativeMakerSuggestion(form, '0.05', data, NOW).vwap, '99.96');
+  data.short.spec.minNotional = '6';
+  assert.equal(nativeMakerSuggestion({ ...form, mode: 'close' }, '0.05', data, NOW).side, 'long');
+});
+
+test('股票合约身份优先于加密合约静态费率，未补齐两腿费用不展示净收益', () => {
+  const { preview, portfolio, data } = nativeCostFixture('binance', 'gate', 'INTC');
+  for (const leg of [data.long, data.short]) leg.takerFee.checkedAt = publicFeeCheckedAt;
+  const calc = draft => nativeCost(preview, data, portfolio, draft, false);
+  assert.equal(calc({}).netSpread, null);
+  assert.equal(calc({ longFee: '5' }).outcome, null);
+  assert.equal(calc({ shortFee: '5' }).outcome, null);
+  assert.equal(calc({ longFee: '5', shortFee: '5' }).outcome.net, units('0.8436'));
 });
 
 test('首批双腿测算按实际基础币数量、逐腿名义和 8 小时资金费区分净收益、回本和退出平衡点', () => {

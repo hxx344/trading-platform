@@ -58,6 +58,58 @@ test('平仓按空卖一相对多买一，同向保留升贴水，过滤过期�
   }
 });
 
+function varDetails(reverse = false) {
+  const d = details();
+  const [varSide, peerSide] = reverse ? ['short', 'long'] : ['long', 'short'];
+  Object.assign(d, { base: 'AAPL', symbol: 'AAPLUSDT', quantity: '2', [varSide + 'Venue']: 'variational', [peerSide + 'Venue']: 'okx' });
+  const leg = d[varSide];
+  Object.assign(leg, { venue: 'variational', venueSymbol: 'AAPL', settleAsset: 'USDC', assetClass: 'equity',
+    depthKind: 'olp_tiers', authRequired: false, indicative: { qty: '2', bid: leg.bid, ask: leg.ask, receivedAt: now } });
+  Object.assign(d[peerSide], { venue: 'okx', venueSymbol: 'AAPL-USDT-SWAP', assetClass: 'equity' });
+  return d;
+}
+
+test('Var 股票双向按认证数量采样，历史不支持，拒绝同名错类、公开档和未核对股票', () => {
+  for (const reverse of [false, true]) {
+    const d = varDetails(reverse);
+    assert.equal(nativePricePair(d.symbol, d.longVenue, d.shortVenue), null);
+    assert.equal(nativeSample(d, now, '2.00').varQty, '2');
+    const leg = reverse ? d.short : d.long;
+    const peer = reverse ? d.long : d.short;
+    for (const patch of [{ authRequired: true }, { indicative: null }, { assetClass: 'crypto' }, { assetClass: null },
+      { bid: '1' }, { venueSymbol: 'MSFT' }]) {
+      const rejected = { ...d, [leg.side]: { ...leg, ...patch } };
+      assert.equal(nativeSample(rejected, now, '2'), null);
+    }
+    peer.assetClass = 'crypto';
+    assert.equal(nativeSample(d, now, '2'), null);
+    peer.assetClass = 'equity';
+    d.base = leg.venueSymbol = 'FAKEEQ';
+    peer.venueSymbol = 'FAKEEQ-USDT-SWAP';
+    d.symbol = 'FAKEEQUSDT';
+    assert.equal(nativeSample(d, now, '2'), null);
+  }
+});
+
+test('Var 认证报价源时间不能用收件时间代替，独立校验两者新鲜度与实际询价量', () => {
+  const d = varDetails();
+  d.long.quoteTime = now - 20_000;
+  assert.equal(nativeSample(d, now, '2'), null);
+  d.long.quoteTime = now;
+  d.long.indicative.receivedAt = now - 30_001;
+  assert.equal(nativeSample(d, now, '2'), null);
+  d.long.indicative.receivedAt = now;
+  assert.equal(nativeSample(d, now, '3'), null);
+  assert.equal(nativeSample(d, now, ''), null);
+  d.quantity = '3';
+  assert.equal(nativeSample(d, now, '3'), null);
+  d.quantity = null;
+  assert.equal(nativeSample(d, now, '2'), null);
+  assert.equal(nativeSample(d, now, '').varQty, '2');
+  d.long.indicative.qty = '0';
+  assert.equal(nativeSample(d, now, ''), null);
+});
+
 test('去重、拒绝来源回退、断流后不跨缺口连线，滚动窗口清空旧点', () => {
   const sample = nativeSample(details(), now);
   const first = appendNativeSample({ rows: [], gap: true }, sample, now);

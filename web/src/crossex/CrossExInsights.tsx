@@ -199,6 +199,7 @@ export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
     </table>
     {preview && <>
       <div className="cx-line"><span>首批手续费参考</span><b>{money(preview.total, false, 4)} USD</b></div>
+      {preview.note && <small>{preview.note}</small>}
       {preview.rates.map((r, i) => <small key={i}>{view.rows[i]?.name} · {rateLabel(r)}</small>)}
       <small>优先取近 24 小时同合约同角色实收，负数为返佣。委托费率假设仍为每腿 {source.plan.feeBps} bp。</small>
     </>}

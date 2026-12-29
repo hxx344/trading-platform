@@ -218,7 +218,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
         {adding && vm.additionRow?.adl && <Callout tone="warning">启动加仓后本组 ADL 保护会解除，需重新核对开启。</Callout>}
         {!emptyAmount && amountDisplay && <small className="muted">{amountDisplay.totalLead} <b>{amountDisplay.totalQty}</b> {amountDisplay.totalUnit}{amountDisplay.totalSuffix}</small>}
         {draft.timed && <div className="cx-two">{amount ? field('sliceAmount', '每批上限', isLegacyExec ? 'USDT' : 'USD') : field('slice', '每批上限', sizeUnit)}{field('intervalSec', '批次间隔', '秒')}</div>}
-        <OrderPreset scope={{ desk: 'crossex', pair: vm.activeKey, action: draft.action,
+        <OrderPreset scope={{ desk: 'crossex', pair: vm.activeKey, action: adding ? 'increase' : draft.action,
           unit: amount ? isLegacyExec ? 'USDT' : 'USD' : sizeUnit, timed: draft.timed, sizing: amount ? 'amount' : 'quantity' }}
           values={{ slippage: draft.slippageBps, batch: amount ? draft.sliceAmount : draft.slice, interval: draft.intervalSec }}
           apply={p => edit({ slippageBps: p.slippage, ...(p.batch && p.interval && {

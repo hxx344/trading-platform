@@ -1,6 +1,7 @@
 import { VENUE_SETTLE_ASSET } from '../../../src/contracts.ts';
 import { cmp, decimal, fromUnits, units } from '../../../src/decimal.ts';
 import type { NativePortfolioView } from '../../../src/dual-leg/native-portfolio.ts';
+import { verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { nativeMakerLeadIsShort, supportsFirstLegMaker } from '../../../src/native-contracts.ts';
 import type { NativeLegDetail, NativeSpreadDetails } from '../../../src/native-spread/details.ts';
 import { contractFeeMaxAgeMs, publicFeeCheckedAt } from '../../../src/vendor/perpetual-fees.ts';
@@ -41,6 +42,9 @@ export function nativeMakerSuggestion(form: NativeForm, quantity: string | null,
         if (!remaining) break;
       }
       if (remaining) return [];
+      // Match protectedExecution: a sell hedge must still clear the floor at the worst level swept.
+      const hedgeMinimum = side === 'long' ? sizing.shortMinimum : sizing.longMinimum;
+      if (form.mode !== 'close' && qty * last < units(hedgeMinimum) * scale) return [];
       const score = buy ? cash - own * qty : own * qty - cash;
       return [{ side, buy, score, price: fromUnits(own), hedge: hedge.venue, vwap: fromUnits(cash / qty) }];
     });
@@ -62,6 +66,7 @@ function currentRate(leg: NativeLegDetail | undefined, now: number) {
 
 function feeValue(leg: NativeLegDetail | undefined, now: number) {
   const fee = leg?.takerFee;
+  if (leg && fee?.checkedAt === publicFeeCheckedAt && (leg.assetClass === 'equity' || verifiedEquityBase(leg.venue, leg.venueSymbol))) return '';
   if (!fee || fee.basis !== 'public' || !Number.isFinite(fee.percent) || fee.percent! < 0 || fee.percent! > 10
     || (fee.checkedAt !== publicFeeCheckedAt && !recent(fee.checkedAt, now, contractFeeMaxAgeMs))) return '';
   return decimal((fee.percent! * 100).toFixed(10));

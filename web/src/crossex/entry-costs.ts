@@ -40,7 +40,9 @@ export function previewFees(state: State, pair: PairConfig, plan: Plan, pricing:
     return fx && bps && price && qty && new D(price).gt(0) && new D(qty).gt(0)
       ? new D(price).times(qty).times(fx).times(bps).div(10000) : null;
   });
-  return { rates, total: costs[0] && costs[1] ? costs[0].plus(costs[1]) : null };
+  const note = !trade && pair.ratioMode === 'qty' && pair.legA.side === pair.legB.side
+    ? '同向数量配对的预览缺少吃单均价，仅显示各腿费率。' : null;
+  return { rates, total: costs[0] && costs[1] ? costs[0].plus(costs[1]) : null, note };
 }
 
 function quote(q: Quote, book: Book | null, now: number) {

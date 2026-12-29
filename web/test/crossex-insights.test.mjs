@@ -43,6 +43,7 @@ test('预览按真实挂单腿与角色逐腿选取实收，未命中显示委�
   const snapshot = { ...state, configured: true, bindingVersion: 'bound', feeSamples };
   const preview = previewFees(snapshot, pair, plan, pricing, account, now);
   assert.equal(preview.total.toFixed(), '0.06');
+  assert.equal(preview.note, null);
   assert.deepEqual(preview.rates.map(r => [r.role, r.source]), [['taker', '实收'], ['maker', '实收']]);
   const values = rates => rates.map(r => [r.source, r.bps.toFixed()]);
   const fallback = [['假设', '7.5'], ['假设', '7.5']];
@@ -55,6 +56,18 @@ test('预览按真实挂单腿与角色逐腿选取实收，未命中显示委�
   assert.deepEqual(values(feeRates({ ...snapshot, account: { ...account, at: next } }, pair, plan, next)), fallback);
   assert.equal(previewFees(snapshot, pair, plan, pricing, { ...account, assetPrices: { USDT: '0' } }, now).total, null);
   assert.equal(plan.feeBps, '7.5');
+});
+
+test('同向数量配对缺少吃单均价时解释为何不合计手续费，不用保护限价替代', () => {
+  const same = { ...pair, legB: { ...pair.legB, side: pair.legA.side } };
+  const pricing = { next: '10', nextB: '10', gateLimit: '100', shortLimit: '99', open: null, close: null };
+  for (const action of ['open', 'close']) {
+    const plan = { mode: 'maker', makerLeg: 'A', action, pair: same, short: 'BINANCE', feeBps: '7.5' };
+    const fees = previewFees(state, same, plan, pricing, account, now);
+    assert.equal(fees.total, null);
+    assert.match(fees.note, /同向数量配对.*缺少吃单均价/);
+    assert.equal(fees.rates[1].bps.toFixed(), '7.5');
+  }
 });
 
 test('组合净额减手续费含返佣，缺凭证、无汇率和未决不臆算，未混入持仓累计资金费', () => {

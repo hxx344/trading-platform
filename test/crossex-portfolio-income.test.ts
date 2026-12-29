@@ -68,6 +68,54 @@ test('双腿本轮毛盈亏含已平部分，仅减本轮实收，资金费正�
     cycle: { from, grossUsd: '6', feesUsd: '0.081' } });
 });
 
+const adjustment = 'cx-reb-11111111-1111-4111-8111-111111111111';
+function rebalanced(patch: Partial<Order> = {}) {
+  const f = fixture();
+  const rec = f.records[4]!;
+  rec.jobId = null;
+  Object.assign(rec.order, { text: adjustment, tif: 'IOC', status: 'CANCELLED', qty: '2',
+    executedAmount: '103', fee: '0.0206' }, patch);
+  return f;
+}
+
+test('同绑定常规调仓 IOC 部成终态按实付计入吃单样本，双腿开仓后按本组成交额和费用记账', () => {
+  const f = rebalanced();
+  const sample = recentFeeSamples(f.groups, 0, pair, now).find(e => e.role === 'taker');
+  assert.deepEqual(sample, { role: 'taker', symbol: a, coin: 'USDT', bps: '2.00000000', at: from + 5 });
+  assert.equal(recentFeeSamples(f.groups, 5, pair, now).some(e => e.role === 'taker'), false);
+  assert.deepEqual(f.read()?.cycle, { from, grossUsd: '6', feesUsd: '0.0716' });
+  const added = rebalanced({ status: 'FILLED', qty: '1', side: 'BUY', reduceOnly: false, price: '104' });
+  added.row.ownedA = added.account.positions.GATE = added.account.positionDetails!.GATE!.qty = '4';
+  assert.deepEqual(added.read()?.cycle, { from, grossUsd: '4', feesUsd: '0.0716' });
+});
+
+test('调仓不充当开仓凭证，跨组、早于另一腿开仓或本组开仓时点均不计入本轮', () => {
+  for (const edit of [
+    f => { f.records[2]!.jobId = null; Object.assign(f.records[2]!.order, { text: adjustment, tif: 'IOC' }); },
+    f => { f.records[3]!.order.at = from + 6; },
+    f => { f.records[3]!.rowid = 5; f.records[4]!.rowid = 4; },
+    f => { f.groups.set('other', f.records.splice(4, 1)); },
+    f => { f.state.bindingExecFloor = 3; },
+  ] as ((f: ReturnType<typeof fixture>) => void)[]) {
+    const f = rebalanced();
+    edit(f);
+    assert.equal(f.read()?.cycle, undefined);
+  }
+});
+
+test('无任务号不猜单，ADL、无效原号、非限价 IOC、越限、非终态与成交额冲突不作实收费率或收益证据', () => {
+  for (const patch of [
+    { text: 'cx-adl-' + adjustment.slice(7) }, { text: 'cx-reb-adl-' + adjustment.slice(7) },
+    { text: 'cx-reb-bad' }, { text: 'other' }, { id: '5#primary' }, { tif: 'POC' }, { tif: undefined },
+    { orderType: 'MARKET' }, { price: '104' }, { terminal: false }, { average: null },
+    { executedAmount: '104' }, { fee: undefined }, { status: 'FILLED' },
+  ] as Partial<Order>[]) {
+    const f = rebalanced(patch);
+    assert.equal(f.read()?.cycle, undefined);
+    assert.equal(recentFeeSamples(f.groups, 0, pair, now).some(e => e.role === 'taker' || e.at === from + 5), false);
+  }
+});
+
 test('当前资金费与交易期间不明时不合成综合净收益，缺币种、换仓、异组、缺单与截断均降级', () => {
   for (const edit of [
     f => { f.identities[a]![1] = String(now - 1); },

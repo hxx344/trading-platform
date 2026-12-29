@@ -583,9 +583,11 @@ test('原生按金额开仓仅预览绝对数量，挂单和费用假设不改�
   await button('确认双腿委托').click();
   await page.getByRole('dialog').getByText(/每腿 0.01 BTC/).waitFor();
   stale = true;
-  await page.keyboard.press('Escape');
-  await page.getByRole('button', { name: '刷新详情' }).click();
-  await ticket.getByText(/双腿盘口缺失或已过期/).waitFor();
+  // Keep the modal open across the scheduled details refresh and submit the original confirmation.
+  await ticket.locator('.ns-plan-review [role="alert"]').filter({ hasText: '双腿盘口缺失或已过期' }).waitFor({ timeout: 12_000 });
+  await page.getByRole('dialog').getByRole('button', { name: '确定发送' }).click();
+  await ticket.locator('.execution-message.warning').filter({ hasText: '双腿盘口缺失或已过期，请返回修改后重新预览。' }).waitFor();
+  assert.equal(writes.length, 0, '确认期间行情过期必须在交易写入前拦截');
   assert.equal(await button('确认双腿委托').isDisabled(), true);
   await button('返回修改').click();
   assert.equal(await button('预览双腿委托').isDisabled(), true);

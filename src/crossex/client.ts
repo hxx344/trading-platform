@@ -1596,6 +1596,11 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     }
     const fact = observation(row, trade);
     if (!trade && genericHedge) {
+      // 全成回报即使缺少累计量，也不能让后到的较少成交通过原号核对。
+      if (row.state === 'FILLED') {
+        if (fact.filled !== undefined && cmp(fact.filled, intent.qty) !== 0) fact.conflict = conflict = true;
+        else fact.filled = intent.qty;
+      }
       if (typeof row.state === 'string' && FINISHED.has(row.state)) {
         fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
       }

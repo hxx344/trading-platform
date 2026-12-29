@@ -2,7 +2,7 @@ import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, col
 import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
-import { intentSymbol, resolveMakerLeg, resolvePair, resolveRoleSpecs } from './pair.ts';
+import { intentSymbol } from './pair.ts';
 import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
@@ -17,11 +17,11 @@ type RouterObserver = {
 };
 const routerObservers = new WeakMap<Book, RouterObserver>();
 // 按当前绑定查询所有已开始的近期读取。它们可能早于首腿意图，不能在读起点固定观察者。
-// 只在已有路由拒单时加入修复和关账的等待，首腿和普通结算不额外等待别组。
+// 首腿核实后，任何对冲原号的反证都可能改变尚可补差的数量。
 function routerReads(book: Book) {
   const { binding, bindingVersion, job } = book.state;
   const waits: Promise<void>[] = [];
-  if (!binding || !job?.genericRepair?.routerRejects?.length) return waits;
+  if (!binding || !job?.genericRepair?.first) return waits;
   for (const [wait, read] of book.accountReads) {
     if (read.uid === binding.uid && read.bindingVersion === bindingVersion) waits.push(wait);
   }
@@ -97,7 +97,9 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const ambiguous = !old.pendingId && ids.size > 1;
+  const vetoId = old.pendingVetoId ?? rows.find(o => o.vetoId)?.vetoId;
   const identityConflict = Boolean(old.pendingIdentityConflict || overflow || ambiguous ||
+    (vetoId && ((pendingId && pendingId !== vetoId) || rows.some(o => o.vetoId && o.vetoId !== vetoId))) ||
     rows.some(row => row.identityConflict || (old.pendingId && row.orderId && row.orderId !== old.pendingId)));
   if (identityConflict) dispute();
   for (const row of rows) {
@@ -164,6 +166,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     else floor = D.max(floor, total);
   }
   const next: PendingEvidence = {
+    pendingVetoId: vetoId,
     pendingRouterOutcome: routerOutcome,
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest,
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
@@ -175,7 +178,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
   if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || routerOutcome !== old.pendingRouterOutcome ||
-      next.orderEvidence !== old.orderEvidence || (identityConflict && !old.pendingIdentityConflict) ||
+      next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
       latestOrder !== (old.pendingOrderUpdate ?? 0) || latestOrderFill !== (old.pendingOrderFill ?? '0') ||
       latestOrderAvg !== (old.pendingOrderAvg ?? null) || orderRegressed !== Boolean(old.pendingOrderRegressed) ||
@@ -208,26 +211,49 @@ function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: Evidence
   } catch { /* Incomplete frames do not supply display text. */ }
 }
 
-// The next slice may already be pending when contrary evidence arrives for a
-// settled router refusal. Preserve both originals and revoke automatic action.
-export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
-  const { binding, job } = book.state;
-  const rejects = job?.genericRepair?.routerRejects;
-  if (!binding || !job || !rejects?.length || (row.user_id != null && row.user_id !== binding.uid)) return;
-  const pair = resolvePair(job.plan);
-  const { hedgeSpec } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
-  const prior = rejects.find(r => row.text === r.text || row.client_order_id === r.text ||
-    (row.order_id === r.id && (row.symbol == null || row.symbol === hedgeSpec.symbol) &&
-      (row.exchange_type == null || row.exchange_type === hedgeSpec.venue)));
-  if (!prior) return;
-  const order = book.currentMakerExecution('text', prior.text);
-  if (order && order.id === prior.id) {
-    const watch = { uid: binding.uid, intent: order, orderId: order.id, record() {} };
-    const result = classify(watch, [{ row, trade }]);
-    if (!result.conflict && !result.seen.some(o => o.positive || o.routerOutcome === 'other' ||
-        (o.at && o.at > order.at && row.state !== 'FAIL'))) return;
+// 一笔普通撤单或部分成交也会决定下一单的数量。只验证反证，绝不据此改写原账。
+function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>, trade: boolean) {
+  const { binding, job, hedgeVeto } = book.state;
+  const batch = job!.genericRepair!;
+  const watch = { uid: binding!.uid, intent: order, orderId: order.id, record() {} };
+  const { seen, conflict } = classify(watch, [{ row, trade }]);
+  const fact = seen[0];
+  if (conflict || !fact) return conflict;
+  const filled = new D(order.filled);
+  if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
+  if (!trade) {
+    if (fact.routerOutcome === 'other' && batch.routerRejects?.some(r => r.text === order.text)) return true;
+    if (fact.routerOutcome && (row.state !== order.status ||
+        (fact.filled !== undefined && !filled.eq(fact.filled)))) return true;
+    return !!(fact.at && fact.at > order.at && row.state !== order.status);
   }
-  if (!job.autoResume?.generic && (!order || order.id !== prior.id || book.hedgeDisputed(prior.text))) return;
+  if (filled.eq(order.qty)) return false;
+  if (!fact.tradeId || !fact.filled || !new D(fact.filled).gt(0)) return true;
+  const key = 'trade-' + fact.tradeId;
+  const prior = hedgeVeto?.trades?.[order.text] ?? {};
+  if (prior[key]) return !new D(prior[key]).eq(fact.filled);
+  const amounts = Object.values(prior);
+  if (amounts.length >= MAX_ALIASES || amounts.reduce((sum, q) => sum.plus(q), new D(fact.filled)).gt(filled)) return true;
+  const quantity = fact.filled;
+  book.update(s => {
+    const veto = s.hedgeVeto ??= { batch: batch.batch };
+    ((veto.trades ??= {})[order.text] ??= {})[key] = quantity;
+  });
+  return false;
+}
+
+export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
+  const { binding, bindingVersion, job, hedgeVeto } = book.state;
+  const batch = job?.genericRepair;
+  if (!binding || !job || !batch?.first || batch.binding !== bindingVersion ||
+      (row.user_id != null && row.user_id !== binding.uid)) return;
+  const matches = (text: string) => row.text === text || row.client_order_id === text;
+  const refused = hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
+  // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
+  const prior = refused ? batch.first : book.batchHedges(batch.batch).find(o =>
+    (matches(o.text) || (row.order_id === o.id && (row.symbol == null || row.symbol === intentSymbol(o)) &&
+      (row.exchange_type == null || row.exchange_type === o.venue))) && contradictsHedge(book, o, row, trade));
+  if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text))) return;
   book.update(s => {
     const j = s.job!;
     markDisputedHedge(s, prior);
@@ -236,7 +262,7 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
     j.status = 'review';
     j.nextAt = null;
     j.updatedAt = now;
-    j.message = '对冲原号迟到回报与路由拒单记录冲突，已停止自动恢复，请人工核对原单及持仓';
+    j.message = '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
   });
 }
 
@@ -328,23 +354,23 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     if (!job?.genericRepair) return;
     try {
       const rows = evidenceRows(data, trade);
-      if (job.genericRepair.routerRejects?.length) {
+      if (job.genericRepair.first) {
         for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
       }
-      if (!book.state.job?.autoResume?.generic || !job.pending || !/^cx-[ih]-/.test(job.pending.text)) return;
+      if (!job.pending || !/^cx-[ih]-/.test(job.pending.text) ||
+          !job.pending.text.slice(5).startsWith(job.genericRepair.batch + '-')) return;
       const target = watchEvidence(book);
       if (!target) return;
-      const { seen, conflict: disputed } = classify(target, rows);
-      const positive = seen.some(o => o.positive);
-      const other = seen.some(o => o.routerOutcome === 'other');
-      // 无客户号的线索先按候选受理号保留，只在本组后续独立确认相同受理号时否决。
-      // 不传入成交量、成交价、交易流水号或任何可授权重发的原因。
-      const aliases: Observation[] = keepAliases && !target.orderId ? candidateAliases(target, rows).flatMap(o =>
-        o.positive || o.conflict || o.routerOutcome === 'other'
-          ? [{ orderId: o.orderId, at: o.at, positive: o.positive, conflict: o.conflict, identityConflict: o.identityConflict,
-              ...(o.routerOutcome === 'other' && { routerOutcome: 'other' as const }) }] : []) : [];
-      if (disputed || positive || other || aliases.length) target.record(disputed || positive || other
-        ? [{ conflict: disputed, positive, ...(other && { routerOutcome: 'other' as const }) }] : [], aliases);
+      // 下限只否决少报，不能绑定 ID 或确认拒单。逐笔与订单累计取较大值。
+      const negative = ({ orderId, routerOutcome, ...fact }: Observation): Observation => ({
+        ...fact, ...(orderId && { vetoId: orderId }),
+        ...(routerOutcome === 'other' && { routerOutcome }),
+        ...(trade && (!fact.tradeId || !fact.filled || fact.filled === '0') && { conflict: true }),
+      });
+      const seen = classify(target, rows).seen.map(negative);
+      const aliases = keepAliases && !target.orderId ? candidateAliases(target, rows).map(o =>
+        ({ ...negative(o), orderId: o.orderId })) : [];
+      if (seen.length || aliases.length) target.record(seen, aliases);
     } catch (error) { onRouterError?.(); throw error; }
   }
 
@@ -386,13 +412,14 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
         if (share && book.state.binding?.uid === uid && book.state.bindingVersion === bindingVersion) {
           try { routerVeto(data, trade); }
           catch { /* 对应组合已停发，本组仍需采集当前委托证据。 */ }
-          if (slot !== 'pending' || book.state.job?.id !== jobId) veto(data, trade, true);
+          if (slot !== 'pending' || book.state.job?.id !== jobId ||
+              (text && text !== book.state.job?.pending?.text)) veto(data, trade, true);
         }
         // A reviewed job still receives history with no pending intent, or
         // with a different one. Check prior IDs before filtering on current().
         const live = book.state;
         if (slot === 'pending' && live.job?.id === jobId && live.binding?.uid === uid &&
-            live.bindingVersion === bindingVersion && live.job?.genericRepair?.routerRejects?.length) {
+            live.bindingVersion === bindingVersion && live.job?.genericRepair?.first) {
           try {
             for (const { row } of evidenceRows(data, trade)) checkLateRouterEvidence(book, row, trade, now());
           } catch (error) { onRouterError?.(); throw error; }
@@ -496,9 +523,12 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   }
 
   async function settle<T>(text: string, commit: () => T): Promise<T> {
-    const { job, binding, rebalance } = book.state;
+    const { job, binding, bindingVersion, rebalance } = book.state;
     const slot = rebalance?.pending?.intent.text === text ? 'rebalance' : job?.ioc?.text === text ? 'ioc' : 'pending';
+    const batch = slot === 'pending' && /^cx-[ih]-/.test(text) && job?.genericRepair?.first &&
+      text.slice(5).startsWith(job.genericRepair.batch + '-') ? job.genericRepair.batch : undefined;
     const current = () => binding && book.state.binding?.uid === binding.uid && intentFor(book, slot)?.text === text
+      && (!batch || (book.state.bindingVersion === bindingVersion && book.state.job?.genericRepair?.batch === batch))
       && (slot === 'rebalance' || (job && book.state.job?.id === job.id));
     if (closing || !current()) throw conflict('未决原号已变化，请重新核对');
     closing = true;
@@ -507,13 +537,14 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       const pending = [...active].filter(([, read]) => slot === 'rebalance'
         ? read.slot === 'rebalance' && read.uid === binding?.uid
         : read.jobId === job?.id).map(([wait]) => wait);
+      if (batch) pending.push(...routerReads(book));
       if (pending.length) await Promise.race([
         Promise.all(pending),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
         }),
       ]);
-      if (book.blocked || evidence(book, slot)?.pendingReads || !current()) {
+      if (book.blocked || evidence(book, slot)?.pendingReads || !current() || (batch && routerReads(book).length)) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }
       return commit();

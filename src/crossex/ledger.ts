@@ -25,6 +25,7 @@ export const digest = (text: string) => createHash('sha256').update(text).digest
 export type FillSample = { first: number; last: number; average: string | null };
 
 export interface PendingEvidence {
+  pendingVetoId?: string;
   pendingRouterOutcome?: Observation['routerOutcome'];
   pendingId: string | null;
   pendingFill: string;
@@ -49,11 +50,14 @@ export interface PendingEvidence {
 }
 export type EvidenceSlot = 'pending' | 'ioc' | 'rebalance';
 export const emptyEvidence = (): PendingEvidence => ({
+  pendingVetoId: undefined,
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
+  /** 只用于本批反证。同步拒绝无交易所号，部分成交保留按逐笔号去重的下限。 */
+  hedgeVeto?: { batch: string; refused?: string[]; trades?: Record<string, Record<string, string>> };
   /** 独立于交易请求和授权。只给同一原号的本地执行记录补充参考价。 */
   hedgeReference?: { text: string; px: string };
   costs?: PortfolioCost;
@@ -365,6 +369,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const draft = structuredClone(state);
     change(draft);
     if (draft.hedgeReference && draft.hedgeReference.text !== draft.job?.pending?.text) delete draft.hedgeReference;
+    if (draft.hedgeVeto && (draft.hedgeVeto.batch !== draft.job?.genericRepair?.batch ||
+        draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion)) delete draft.hedgeVeto;
     if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
     if (!draft.inBatch && !makerCloseReview(draft.closeReview)) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
@@ -826,7 +832,24 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     }
   }
   if (primary && !store.rows.has(id)) store.rows.set(id, { state, revision });
+  // 历史一页有许多无关行。按不可变的本地账本快照缓存，提交后重新核对该批。
+  let hedgeIndex: { snapshot: Ledger; batch: string; orders: readonly Order[] } | undefined;
+  function batchHedges(batch: string): readonly Order[] {
+    assertOpen();
+    if (!db || !state.job) return [];
+    if (hedgeIndex?.snapshot === state && hedgeIndex.batch === batch) return hedgeIndex.orders;
+    const rows = db.prepare('SELECT jobId, payload FROM executions WHERE text GLOB ? OR text GLOB ?')
+      .all('cx-i-' + batch + '-*', 'cx-h-' + batch + '-*');
+    const orders = rows.flatMap(row => {
+      if (row.jobId !== state.job!.id) return [];
+      const { order, binding, scope } = readExecution(String(row.payload));
+      return binding === state.bindingVersion && scope === id && order.text.slice(5).startsWith(batch + '-') ? [order] : [];
+    });
+    hedgeIndex = { snapshot: state, batch, orders };
+    return orders;
+  }
   return {
+    batchHedges,
     updateAll(change: ChangeAll, result?: Decision, forceRevisions = false) {
       if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
       commit(() => {}, result, undefined, undefined, change, forceRevisions);
@@ -880,16 +903,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     hasBatchHedgeId(batch: string, report: Order) {
       assertOpen();
       if (!db || !state.job) return true;
-      // Two fixed prefixes let SQLite seek on the text primary key even when
-      // one long-running job owns many thousands of prior batches.
-      const rows = db.prepare('SELECT jobId, payload FROM executions WHERE text GLOB ? OR text GLOB ?')
-        .all('cx-i-' + batch + '-*', 'cx-h-' + batch + '-*');
-      return rows.some(row => {
-        if (row.jobId !== state.job!.id) return false;
-        const { order, binding, scope } = readExecution(String(row.payload));
-        return binding === state.bindingVersion && scope === id && order.id === report.id && order.venue === report.venue &&
-          intentSymbol(order) === intentSymbol(report);
-      });
+      return batchHedges(batch).some(order => order.id === report.id && order.venue === report.venue &&
+        intentSymbol(order) === intentSymbol(report));
     },
     // 仅在已按原号确认当前任务、绑定和组合后查询，重复反证不产生新的写入。
     hedgeDisputed(text: string) {

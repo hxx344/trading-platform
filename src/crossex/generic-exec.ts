@@ -550,6 +550,14 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
         repair.reductions = Math.max(0, repair.reductions - 1);
       }
     } else if (repairHedge) {
+      if (partialRepair) {
+        const trades = Object.entries(s.pendingTrades).flatMap(([id, fact]) =>
+          fact.filled && fact.tradeId && new D(fact.filled).gt(0) ? [[id, fact.filled]] : []);
+        if (trades.length) {
+          const veto = s.hedgeVeto ??= { batch: repair.batch };
+          (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
+        }
+      }
       repair.hedged = new D(repair.hedged).plus(filled).toFixed();
       if (confirmedRouterFailure(order) && s.pendingRouterOutcome === 'busy' &&
           job.autoResume?.generic && job.autoResume.until === repair.until && job.validUntil === repair.until &&
@@ -918,6 +926,11 @@ async function submitAndWait(
           s.job!.pending = null;
           if (opts?.firstCheck) delete s.job!.hedgeCheck;
           if (opts?.start) delete s.job!.genericRepair;
+          const repair = s.job!.genericRepair;
+          if (repair?.first && isGenericHedgeText(intent.text) && intent.text.slice(5).startsWith(repair.batch + '-')) {
+            const veto = s.hedgeVeto ??= { batch: repair.batch };
+            (veto.refused ??= []).push(intent.text);
+          }
           if (shrinking) {
             // No verified new exchange order exists to derive another size.
             // Never silently re-expand to the original amount on the next tick.
@@ -2302,7 +2315,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
         (rejected.tif ?? 'FOK') !== (prev.text.startsWith('cx-i-') ? 'IOC' : 'FOK')) return;
   }
   const api = client(), revision = book.revision;
-  if (rejects?.length && hasPrivateRead(book)) await runtime.reads.settleJob(job.id, authorize);
+  if (hasPrivateRead(book)) await runtime.reads.settleJob(job.id, authorize);
   authorize();
   const [quotes, account] = await Promise.all([
     market.readPair ? market.readPair(pair, true) : market.read(plan.short, true), api.account(),
@@ -2434,11 +2447,10 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       const cur = book.state;
       if (cur.job?.genericRepair?.batch !== batch.batch || cur.job.id !== job.id || cur.bindingVersion !== batch.binding ||
           cur.job.validUntil !== batch.until || cur.job.autoResume?.until !== batch.until || cur.job.autoResume.generic !== true ||
-          (rejects?.length && hasPrivateRead(book)) ||
+          hasPrivateRead(book) || cur.pendingId || cur.pendingPositive || cur.pendingConflict || cur.pendingIdentityConflict ||
           (rejected && (cur.leverage || cur.job.genericRepair.hedged !== batch.hedged ||
             cur.job.genericRepair.reduced !== batch.reduced || cur.job.genericRepair.target !== batch.target ||
-            cur.job.genericRepair.slices !== batch.slices || cur.job.genericRepair.routerRejects?.at(-1)?.text !== rejected.text ||
-            cur.pendingId || cur.pendingPositive || cur.pendingConflict || cur.pendingIdentityConflict)) ||
+            cur.job.genericRepair.slices !== batch.slices || cur.job.genericRepair.routerRejects?.at(-1)?.text !== rejected.text)) ||
           (cur.job.pending && cur.job.pending.text !== intent.text) || cur.job.ioc || cur.rebalance?.pending ||
           now() >= expires || (api.readBackoff?.() ?? 0) > 0 || quoteErrors(q, now(), add).length ||
           (add ? [quotes.gate, quotes.short] : [q]).some(v => market.isBookCurrent?.(v) === false || market.isMarkCurrent?.(v) === false)) {
@@ -2614,12 +2626,12 @@ export async function reconcileGenericAccount(runtime: Runtime) {
   const { book, client, now } = runtime;
   const api = client();
   const wasGranted = book.state.job?.autoResume?.generic;
-  // The last fill can balance the batch. Retain the rejected IDs until
+  // The last fill can balance the batch. Retain all hedge IDs until
   // overlapping private history has finished and a subsequent account read
   // still agrees. A newly started read or revoked grant defers finalization.
   const routerFence = () => {
     const job = book.state.job, revision = book.revision;
-    if (!job?.genericRepair?.routerRejects?.length) return;
+    if (!job?.genericRepair?.first) return;
     const check = () => {
       if (book.blocked || book.revision !== revision || hasPrivateRead(book) ||
           (wasGranted && !book.state.job?.autoResume?.generic)) {

@@ -548,7 +548,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             const trade = channel === 'usertrades';
             checkLateRouterEvidence(book, row, trade, now());
             // Repair and idle reconciliation have no batch listener of their own.
-            if (!runtime.link?.notify && book.state.job?.pending?.text.startsWith('cx-i-')) capturePush(book, row, trade);
+            if (!runtime.link?.notify && /^cx-[ih]-/.test(book.state.job?.pending?.text ?? '')) capturePush(book, row, trade);
           } catch { holdRouterReview(); }
         }
         if (makerClose && (channel === 'order' || channel === 'usertrades') &&

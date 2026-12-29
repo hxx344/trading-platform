@@ -1650,6 +1650,7 @@ test('CrossEx candidateAccount uses ReadBatch capture without throwing OrderEvid
   // Verify real privateReads ReadBatch records conflict from conflicting open order without blocking key rotation
   let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: order.order_id };
   const book = {
+    accountReads: new Map(),
     get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', plan: {}, pending: intent } }; },
     get evidence() { return evidence; },
     blocked: false,
@@ -1679,6 +1680,7 @@ test('CrossEx ReadBatch persists pendingConflict on second matching order_id bot
   const makeBook = (initialPendingId: string | null) => {
     let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: initialPendingId };
     const book = {
+      accountReads: new Map(),
       get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', plan: {}, pending: intent } }; },
       get evidence() { return evidence; },
       blocked: false,
@@ -1718,6 +1720,7 @@ test('CrossEx ReadBatch persists pendingConflict on second matching order_id bot
 
 function rpiBook(evidence = emptyEvidence(), iocEvidence?: PendingEvidence) {
   return {
+    accountReads: new Map(),
     state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'rpi' }, pending: maker, ioc: iocEvidence && hedge } },
     get evidence() { return evidence; },
     get iocEvidence() { return iocEvidence; },
@@ -2547,6 +2550,7 @@ test('CrossEx Post-Only refusal labels, prefix matching, and safe rejectionCode 
 
 test('双 FOK 回号前已结束读取保留无 text 候选，去重、上限、隔离与新鲜足量终态校验', async () => {
   const fokBook = (evidence = emptyEvidence()) => ({
+    accountReads: new Map(),
     blocked: false,
     state: { binding: { uid: '19' }, job: { id: 'j1', plan: { mode: 'fok' }, pending: intent } },
     get evidence() { return evidence; },

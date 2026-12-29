@@ -91,7 +91,7 @@ function aggregate(recent: RecentExecutions, binding: string, floor: number) {
         if (found) { found.conflict = true; continue; }
         if (!positive(order.filled)) continue;
         const expected = start[1] === 'f' ? 'FOK' : start[1] === 'r' ? 'RPI' : 'POC';
-        const batch: Batch = { rowid, first: order, hedges: [], rollback: false, conflict: (order.tif ?? 'FOK') !== expected };
+        const batch: Batch = { rowid, first: order, hedges: [], rollback: false, conflict: !!hedgeConflict || (order.tif ?? 'FOK') !== expected };
         batches.push(batch);
         byKey.set(key, batch);
       } else if (found) {

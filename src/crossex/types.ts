@@ -370,6 +370,8 @@ export interface Account {
   openBlocked: string | null;
 }
 export interface Observation {
+  /** 跨组原号只用于核对本组随后独立确认的受理号。 */
+  vetoId?: string;
   /** 通用对冲终态之间的冲突检查。推送和列表不能授予缩量。 */
   routerOutcome?: 'busy' | 'other';
   identityConflict?: boolean;

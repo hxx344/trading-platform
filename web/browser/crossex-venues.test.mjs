@@ -174,7 +174,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   assert.doesNotMatch(await page.locator('.cx-positions-metrics').innerText(), /KORU|三腿/);
   await page.locator('.cx-rebalance').waitFor();
   await page.getByRole('button', { name: '一键立即对齐' }).waitFor();
-  await page.getByText('调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）').waitFor();
+  await page.getByText('调仓规则设置').waitFor();
 
   // 切换到 BN KORU 空 + Gate EWY 多 (1:3)，验证真实档数(20/100)、右列 Gate 含 RPI、折算股数均价、实时杠杆与 Maker 文案
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());

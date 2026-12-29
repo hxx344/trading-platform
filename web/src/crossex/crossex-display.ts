@@ -4,6 +4,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import { isMakerMode, isMarketOrder, LEGACY_VENUES, MAKER_MODES, MAKER_TTL_MS, type Job, type State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
+import { formatDecimal } from './crossex-form.ts';
 
 const ProgressDecimal = Decimal.clone({ precision: 64 });
 
@@ -12,6 +13,11 @@ export function verifiedLeverageNotice({ notice, pendingLeverage }: Pick<State, 
   if (pendingLeverage || !notice) return false;
   const match = /^(\S+) 杠杆已核实为 ([1-9]\d*(?:\.\d+)?) 倍，其他(?:场所|合约)未调整$/.exec(notice);
   return Boolean(match && (isLegacyVenue(match[1]) || parseSymbolInfo(match[1])));
+}
+
+// 数量只加千分位，不能把未完成的进度四舍五入成已完成。
+export function taskQuantity(value: string) {
+  return formatDecimal(value, new Decimal(value).dp());
 }
 
 export function taskPercent(done: string, target: string) {
@@ -32,7 +38,7 @@ export function routineMaker(job: Job, state: State, unavailable: boolean, now: 
   const { plan, pending } = job;
   const account = currentTaskAccount(state, now);
   const ttl = isLegacyExecution(plan) ? MAKER_TTL_MS : Math.min(MAKER_TTL_MS, (plan.korea?.maxNakedSec ?? 45) * 1000);
-  if (unavailable || !account || state.pendingLeverage ||
+  if (unavailable || !account || state.pendingLeverage || state.autoRecovering || job.genericRepair?.first ||
       !Number.isSafeInteger(job.validUntil) || now >= job.validUntil ||
       !Number.isSafeInteger(job.updatedAt) || now < job.updatedAt || now >= job.updatedAt + ttl ||
       job.status !== 'running' || job.stopRequested || job.pendingHedge || job.ioc ||
@@ -56,4 +62,11 @@ export function routineMaker(job: Job, state: State, unavailable: boolean, now: 
       /^Gate (?:普通 Maker|RPI) (?:批内自动追价)?挂单，按已成交股数对冲$/.test(job.message);
   }
   return true;
+}
+
+// 通用挂单回号后，上一轮的等待文案可能还没刷新。只把确定过时的原文留在任务记录。
+export function taskMessage(job: Job, routine: boolean) {
+  if (routine && (isLegacyExecution(job.plan) || job.message === '等待首批检查' ||
+      job.message === '盘口变化，已核清撤单，等待重挂')) return null;
+  return job.message;
 }

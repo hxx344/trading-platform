@@ -52,13 +52,13 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
   const anyRpiSupported = isLegacyPair || rpiSupportedA || rpiSupportedB;
   const makerRpiSupported = makerLeg === 'A' ? rpiSupportedA : rpiSupportedB;
   const rpiHint = !anyRpiSupported
-    ? '当前组合两条腿均不支持 RPI，已禁用该选项。'
+    ? '双腿均不支持 RPI。'
     : draft.mode === 'rpi' && !makerRpiSupported
-      ? `${makerLabel} 不支持 RPI，请切换至支持 RPI 的腿。`
+      ? `${makerLabel} 不支持 RPI，请切换挂单腿。`
       : draft.mode !== 'rpi' && (!isLegacyPair || rpiSupportedA) && (!rpiSupportedA || !rpiSupportedB)
-        ? `${!rpiSupportedA ? labelA : labelB} 不支持 RPI，点 RPI + ${hedgeTag} 将自动选用支持 RPI 的腿。`
+        ? `选 RPI 将自动在 ${rpiSupportedA ? labelA : labelB} 挂单。`
         : draft.mode === 'rpi' && (!rpiSupportedA || !rpiSupportedB)
-          ? `${!rpiSupportedA ? labelA : labelB} 不支持 RPI，已仅开放支持 RPI 的挂单腿。`
+          ? `仅 ${makerLabel} 支持 RPI。`
           : null;
   const live = !!state.account;
   const p = estimate?.pricing;
@@ -109,7 +109,13 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
     plan: estimate?.plan, pricing: p,
   }) : null;
   return <section className="panel cx-ticket" tabIndex={-1}>
-    <div className="panel-heading"><h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2><small className="cx-ticket-mode"><span className={live ? 'cx-live' : 'muted'}>{live ? '实盘' : '公开试算'}</span> · {modeLabel(draft.mode, draft.short, undefined, makerLeg, activePair)}</small></div>
+    <div className="panel-heading">
+      <h2>双腿委托{vm.busyJob ? '草稿' : ''}</h2>
+      <small className="cx-ticket-mode">
+        {maker && modeLabel(draft.mode, draft.short, undefined, makerLeg, activePair)}
+        <span className={live ? 'cx-live' : 'muted'}>{live ? '实盘' : '公开试算'}</span>
+      </small>
+    </div>
     <form
       className="panel-body cx-ticket-form"
       onSubmit={event => {
@@ -134,7 +140,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>
             <button key={v} type="button" aria-pressed={draft.short === v} onClick={() => setShort(v)}>{VENUE[v]}</button>)}</div>
         </div>}
-        {isolatedLeg && <Callout tone="warning">所选组合含逐仓合约，仅逐仓、不与全仓互抵保证金。</Callout>}
+        {isolatedLeg && <Callout tone="warning">含逐仓合约，保证金不与全仓互抵。</Callout>}
         <div className="cx-seg cx-modes" role="group" aria-label="执行模式">
           <button type="button" aria-pressed={draft.mode === 'fok'} disabled={!!limitLabel} title={limitLabel ? limitLabel + ' 永续不支持 FOK' : undefined} onClick={() => edit({ mode: 'fok' })}>双 FOK</button>
           <button type="button" aria-pressed={draft.mode === 'maker'} aria-label={'普通 Maker 挂单 + ' + hedgeTag + ' 对冲'} onClick={() => edit({ mode: 'maker' })}>Maker + {hedgeTag}</button>
@@ -142,7 +148,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         </div>
         {limitLabel && <small className="muted">{limitLabel} 永续支持普通挂单和限价 IOC 对冲，不支持双 FOK。</small>}
         {maker && <div className="cx-line">
-          <b>挂单腿（Maker）</b>
+          <b>挂单腿</b>
           <div className="cx-seg" role="group" aria-label="挂单腿">
             <button
               type="button"
@@ -162,8 +168,12 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         </div>}
         {maker && !preview && !vm.unavailable && !switchingShort && (draft.mode !== 'rpi' || (state.market.gate.rule?.supportRpi && rpiSupportedA && rpiSupportedB)) &&
           <MakerAdvice pair={activePair} draft={draft} pricing={p ?? null} state={state} now={now} />}
-        {maker && rpiHint && <small className="muted">{rpiHint}</small>}
-        {maker && <small className="muted">在 {makerLabel} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}拒单不换模式，{wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {hedgeLabel} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}，单次挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒{wsMaker ? '。私有 WS 监测成交' + makerRepriceHint(estimate?.plan) : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。</small>}
+        {maker && !preview && <div className="cx-maker-guide">
+          <small>在 {makerLabel} 挂{draft.mode === 'maker' ? '普通限价单（POC），无需 RPI 权限。' : ' RPI 单，需 RPI 做市权限。'}
+            {wsMaker ? '部分成交即撤余，核清后' : '成交后'}立即在 {hedgeLabel} {marketHedge ? '市价对冲（无保护限价）' : '限价 IOC 对冲'}。</small>
+          <small className="muted">挂单最长 {koreaPair(activePair) ? draft.conditions?.maxNakedSec || 45 : MAKER_TTL_MS / 1000} 秒，拒单不换模式{wsMaker
+            ? makerRepriceHint(estimate?.plan) : isLegacyExec ? `，零头最多累计 ${MAKER_DUST_MS / 1000} 秒` : ''}。{rpiHint}</small>
+        </div>}
         <div className="cx-line cx-amount-row">
           {opening ? <div className="cx-seg">
             <button type="button" aria-pressed={amount} onClick={() => edit({ unit: 'amount' })}>按金额折算</button>
@@ -180,7 +190,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         {!emptyAmount && amountDisplay && draft.timed && <small className="muted">{amountDisplay.batchLead} <b>{amountDisplay.batchQty}</b> {amountDisplay.batchUnit}{amountDisplay.batchSuffix}</small>}
         {koreaPair(activePair) && <KoreaConditions vm={vm} state={state} />}
         {!spread ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
-        {spread?.hint && !preview && <small className="muted">{spread.hint}</small>}
+        {spread?.admissionOnly && !preview && <small className="muted">门槛只限挂单。成交后重算 IOC 限价，实际成交价差可能低于门槛。</small>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">
           <summary>费率{!live || isLegacyExec ? '与模拟参数' : '假设'}</summary>
@@ -193,7 +203,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
           visible={!preview && !vm.unavailable && !switchingShort && !emptyAmount && !!estimate?.plan && !estimate.error &&
             !!p && (!p.errors.length || p.waitForSpread)} />
       </fieldset>
-      {emptyAmount ? <small className="muted">填入金额后，按本批深度试算成交均价与费用。</small> : <div className="cx-line cx-estimate">
+      {!emptyAmount && <div className="cx-line cx-estimate">
         <span>预计 {p?.batches ?? '—'} 批{batchUsd !== null ? ` · 单批约 $${num(batchUsd, 2)}` : ''}</span>
         <span>{notionalPair ? '配比偏差' : spread?.admissionOnly ? '挂单时预估价差' : marketHedge ? '预估吃单价差' : '限价最差价差'} <b>{num(p?.worstBps, 2)} bp</b></span>
       </div>}
@@ -201,7 +211,7 @@ function Ticket({ state, vm }: { state: State; vm: CrossExVM }) {
         <div className="cx-line"><span>试算挂单价 <b>{previewMakerPx}</b> {quoteCoinOf(makerSpec.symbol) ?? 'USD'}</span><span>{marketHedge ? <>{VENUE[draft.short]} 市价对冲（末档参考 <b>{previewHedgePx}</b> USDT）</> : <>{hedgeLabel} {spread?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价'} <b>{previewHedgePx}</b> {quoteCoinOf(hedgeSpec.symbol) ?? 'USD'}</>}</span></div>}
       {live && !vm.switchingPair && <div className="cx-line cx-leverage"><span>可用 <b>{num(state.account?.available, 2)} USD</b></span>
         <span>当前杠杆 <b>{levA}× / {levB}×</b></span></div>}
-      {opening && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
+      {opening && !emptyAmount && <OpeningMargin plan={estimate?.plan} state={state} vm={vm} />}
       <ImpactTable state={state} vm={vm} />
       {!vm.busyJob && p?.waitForSpread && <Callout tone="warning">{koreaPair(activePair) ? p.errors[0] : '价差未达'}。启动后按间隔复查，满 24 小时仍未达时暂停。</Callout>}
       {!emptyAmount && !vm.busyJob && !vm.switchingShort && (estimate?.error || errors.length > 0) && <Callout tone="warning">{estimate?.error || errors.join(' · ')}</Callout>}
@@ -369,7 +379,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     </CrossExPairBar>
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
       : vm.hyperliquidUnavailable ? <Callout tone="warning">当前组合仅供查看行情。请确认 Hyperliquid 主盘合约及交易规格，刷新后再试。</Callout>
-      : vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调整杠杆和调仓。切换行情不会更改已保存的自动调仓设置。</Callout>}
+      : vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调杠杆和调仓。已有调仓设置不变。</Callout>}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && !vm.reviewing && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}

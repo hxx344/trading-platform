@@ -70,6 +70,13 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
   await page.setViewportSize(mobile);
   push('500');
   await advice.getByText('深度不足').waitFor();
+  const costs = ticket.getByRole('region', { name: '首批成本比较' });
+  await costs.getByText(/各模式均无法试算.*盘口深度不足/).waitFor();
+  assert.equal(await costs.getByText(/盘口深度不足/).count(), 1);
+  assert.equal(await costs.getByRole('table').count(), 0);
+  await costs.locator('summary').click();
+  await costs.getByLabel('Maker (bp)').waitFor();
+  await costs.locator('summary').click();
   await layout(page, '390-maker-advice');
   // 保证撤盘晚于在途状态快照，随后用更新的普通盘恢复，不依赖下一次轮询。
   const withdrawnAt = Date.now() + 800;

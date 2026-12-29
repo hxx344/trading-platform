@@ -254,7 +254,7 @@ export function CrossExRebalanceCard({
         <small className="cx-cell-note">
           {cfg.enabled
             ? `已开启：${cfg.mode === 'close' ? '美股收盘前窗口（含半日市 13:00 ET）' : `每 ${cfg.intervalMin} 分钟`} · 偏离 ≥ ${cfg.minDriftPct}% 且 ≥ ${cfg.minDeltaUsd}，或 ≥ ${cfg.forceDeltaUsd}`
-            : '当前关闭，可随时点「一键立即对齐」或打开开关自动对齐'}
+            : '自动调仓已关闭'}
         </small>
       </div>
       <div className="cx-rebalance-actions">
@@ -373,7 +373,7 @@ export function CrossExRebalanceCard({
 
     {!vm.marketOnly && <details className="cx-advanced" open={persistedDraft?.dirty ? true : undefined}>
       <summary>
-        调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）
+        调仓规则设置
         {dirty ? <span className="cx-warn"> · 有未保存修改</span> : null}
       </summary>
       {serverUpdated && (

@@ -1,11 +1,11 @@
 import { useMemo, useState } from 'react';
 import { useDeskJump } from './desk-navigation.ts';
 import './crossex-task.css';
-import { ChevronDown, Clock3, History, Info, Pause, ReceiptText, SlidersHorizontal, Square } from 'lucide-react';
+import { ChevronDown, Info, Pause, Square } from 'lucide-react';
 import type { Job, State } from '../../../src/crossex/types.ts';
 import { isJobFok, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, usesMarketHedge } from '../../../src/crossex/types.ts';
 import {
-  baseCoinOf, canReadOpeningHistory, formatLegShort, formatPairLabel, isLegacyExecution, isLegacyKoruPair,
+  baseCoinOf, canReadOpeningHistory, formatLegShort, isLegacyExecution, isLegacyKoruPair,
   ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -20,7 +20,7 @@ import {
 import { OrderRows } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
-import { routineMaker } from './crossex-display.ts';
+import { routineMaker, taskMessage, taskQuantity } from './crossex-display.ts';
 import { handoffReady, heldRows } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -82,6 +82,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
   const remaining = vm.unavailable && !vm.reviewing ? null : checkRemainingMargin(computedRemaining, state, vm.now);
   const [detail, setDetail] = useState<'order' | 'plan' | 'log' | null>(null);
   const routine = routineMaker(job, state, vm.unavailable || vm.stopBusy, vm.now);
+  const message = taskMessage(job, routine);
   const conflict = state.pendingConflict || state.iocConflict;
   const unit = sizeLabel(baseCoinOf(pair.legA.symbol) ?? '标的单位');
   const pendingUnit = pending?.symbol ? sizeLabel(baseCoinOf(pending.symbol) ?? '标的单位') : unit;
@@ -153,7 +154,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         <span>{plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓'
           : recovery === 'restore' || job.autoResume?.restoreClose ? '分批平仓' : '只减平仓'}</span>
         <span className="cx-state" data-tone={tone}>{recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status]}</span>
-        <small>{isLegacyPair ? `Gate / ${VENUE[plan.short]}` : formatPairLabel(pair)} · {modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)}</small>
+        {!routine && <small>{isLegacyPair && `Gate / ${VENUE[plan.short]} · `}{modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair)}</small>}
       </h2>
       <div className="toolbar">
         {(status === 'running' || recovering) && <button type="button" className="button secondary" disabled={vm.stopBusy} onClick={() => void vm.control('pause')}><Pause size={14} aria-hidden="true" />暂停</button>}
@@ -175,7 +176,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
       </div>
     </div>
     <div className="panel-body">
-      {(!routine || !isLegacy) && <p className={review ? 'err' : 'cx-job-message'} role="status">{job.message}</p>}
+      {message && <p className={review ? 'err' : 'cx-job-message'} role="status">{message}</p>}
       {draft && <form className="cx-ticket-form" aria-label="修改暂停任务" onSubmit={e => {
         e.preventDefault();
         if (!locked && editable) void vm.savePlan(draft);
@@ -199,11 +200,11 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
           </div>
         </div>
       </form>}
-      {recovery === 'generic' && <small className="muted">
+      {recovery === 'generic' && (job.genericRepair?.first || recovering) && <small className="cx-warn">
         {job.genericRepair?.first && '本批首腿成交已核实，后续委托及剩余差额待核对。'}{genericResidualRule(plan)}
       </small>}
-      {state.portfolio && !isLegacy && recovery === 'prior' && <small className="muted">
-        当前沿用原授权，出现单腿转人工。暂停并重新确认继续后才启用本批自动补差。
+      {state.portfolio && !isLegacy && recovery === 'prior' && <small className="cx-warn">
+        旧授权遇单腿需人工处理。暂停并重新确认继续后，才会自动补差。
       </small>}
       {recovering && !conflict && <Callout tone="warning">
         <p>系统正在按原号核清委托和两腿持仓，通过后自动继续。{!isLegacy || unsettled || residual.isZero() ? ''
@@ -211,16 +212,16 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
             : plan.action === 'open' ? '先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉。'
             : recovery === 'restore' && residual.lt(0) ? '先只减 Binance 空仓，规则明确拒单且零成交后尝试在 Gate 按差额重新开多。'
             : '将只减仓平掉。'}`}</p>
-        <p>需要人工处理时，点「暂停」退出自动恢复。</p>
+        <p>点「暂停」可退出自动恢复。</p>
       </Callout>}
       {waitingHedge && job.pendingHedge && <Callout tone="warning">
         <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。{job.autoResume && !job.pendingHedge.manual ? '等满 60 秒仍未补齐，将改按任务滑点上限自动处理单腿。' : ''}</p>
-        <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可随时暂停，并在下方「当前持仓情况」使用双腿一键平衡。</p>
+        <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可暂停后到持仓区一键平衡。</p>
       </Callout>}
-      {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对最新账户、委托和持仓。未核实前不能继续执行。</Callout>}
-      {paused && canResumeHedge && <Callout tone="warning">已暂停自动补对冲，当前仍有未对冲残腿 {canResumeHedge.residualQty} 股。可点击「继续等价差补对冲」，或在下方「当前持仓情况」使用一键平衡。</Callout>}
+      {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对账户、委托和持仓，未核实前不能继续执行。</Callout>}
+      {paused && canResumeHedge && <Callout tone="warning">自动补对冲已暂停，仍有未对冲残腿 {canResumeHedge.residualQty} 股。可继续等价差补对冲，或到持仓区一键平衡。</Callout>}
       {review && !unsettled && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在组合工作台交接整户。</Callout>}
-      {review && !unsettled && !multiHeld && !isLegacyPair && <Callout tone="error">本任务处于待核对状态（无未决委托），请核对两腿持仓是否符合目标比例；可点击「核对订单与持仓」，确认无未决后「核实归属并停止」再修复持仓，或在 CrossEx 人工平仓全部归属合约后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && !multiHeld && !isLegacyPair && <Callout tone="error">请核对两腿配比。确认无未决委托后，选择「核实归属并停止」再修复持仓。若已在 CrossEx 平掉全部归属合约，选择「已在外部全平」。</Callout>}
       {review && !unsettled && !multiHeld && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
       {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={(conflict && !recovering) || review ? 'error' : 'warning'}>
         {pending && !conflict && !review && !recovering && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
@@ -259,30 +260,32 @@ export function CrossExProgressPanel({ vm, job, state, onExpired }: { vm: CrossE
         key={state.sessionScope + ':' + state.bindingVersion + ':' + job.id}
         state={state} jobId={job.id} onExpired={onExpired} />}
       <CrossExTaskOverview job={job} state={state} vm={vm} routine={routine} />
-      {remaining && <p className="cx-job-message">本任务剩余 {remaining.qty} {unit}，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
-      <div className="cx-line cx-task-info">
-        {routine && <span><Info size={15} aria-hidden="true" />挂单未结，请勿重复下单。</span>}
+      {remaining && <p className="cx-job-message">本任务剩余 {taskQuantity(remaining.qty)} {unit}，含缓冲所需保证金 {num(remaining.margin, 2)} USDT。</p>}
+      <div className="cx-task-info">
+        {routine && <span className="cx-task-caution"><Info size={14} aria-hidden="true" />实际敞口待核，请勿重复下单。</span>}
         <span>{!isLegacy ? `对冲成交 ${job.batches} 笔` : maker ? `${formatLegShort(makerSpec)} 已结成交单 ${job.batches} 笔` : job.batches + ' 批'}</span>
-        {status === 'running' && <span>{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
+        {!routine && recovery === 'generic' && !job.genericRepair?.first && !recovering &&
+          <span>{plan.action === 'open' ? '单腿优先补差' : '平仓补差只减仓'}</span>}
+        {status === 'running' && <span className="cx-task-deadline">{!unsettled && job.nextAt ? '下次检查 ' + stamp(job.nextAt) + ' · ' : ''}有效至 {stamp(job.validUntil)}</span>}
       </div>
-      {!routine && <div className="cx-line">每批最多 {plan.slice} {unit} · 间隔 {plan.intervalSec} 秒{spread ? ` · ${spread.label} ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
+      {!routine && detail !== 'plan' && <div className="cx-line">每批最多 {taskQuantity(plan.slice)} {unit} · 间隔 {plan.intervalSec} 秒{spread ? ` · ${spread.label} ${plan.spreadBps} bp` : ''} · {usesMarketHedge(plan) ? '挂单前滑点 ' : '滑点 '}{plan.slippageBps} bp</div>}
       <div className="cx-task-footer">
-        {([['order', '委托详情', ReceiptText], ['plan', '执行参数', SlidersHorizontal], ['log', '任务记录', History]] as const).map(([key, label, Icon]) =>
+        {([['order', '委托详情'], ['plan', '执行参数'], ['log', '任务记录']] as const).map(([key, label]) =>
           <button type="button" key={key} aria-expanded={detail === key} onClick={() => setDetail(detail === key ? null : key)}>
-            <Icon size={15} aria-hidden="true" />{label}<ChevronDown size={13} aria-hidden="true" />
+            {label}<ChevronDown size={13} aria-hidden="true" />
           </button>)}
-        <small><Clock3 size={13} aria-hidden="true" />更新于 {stamp(job.updatedAt)}</small>
+        <small>更新于 {stamp(job.updatedAt)}</small>
       </div>
       {detail && <div className="cx-job-detail">
         {detail === 'order' && <>
-          {routine && <MakerProgress job={job} state={state} />}
+          {routine && pending && <p>原号 {pending.text}，订单号 {state.pendingId}，已知成交下限 {state.pendingFill} {pendingUnit}。</p>}
           {!routine && unsettled && <p>当前未决委托和核对方式见上方提示。</p>}
-          <OrderRows rows={job.lastOrders} />
+          {(!unsettled || job.lastOrders.length > 0) && <OrderRows rows={job.lastOrders} />}
         </>}
         {detail === 'plan' && <p className="cx-pre">{summary(plan, job.exitTriggered, { portfolio: state.portfolio, recovery, job })}</p>}
         {detail === 'log' && <>
           <p>任务 {job.id}</p>
-          <p>创建于 {stamp(job.createdAt)} · 更新于 {stamp(job.updatedAt)}</p>
+          <p>创建于 {stamp(job.createdAt)}</p>
           <p>{job.message}</p>
           {!!job.pushChecks?.length && <section aria-label="委托与私有推送复查记录">
             <strong>委托与私有推送复查记录</strong>

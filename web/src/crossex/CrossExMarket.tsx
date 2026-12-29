@@ -163,7 +163,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     </div>}
     {marketOnly && cards}
     <div className="panel-body">
-      {sizes && <small className="muted">1 份 Binance 1000PEPE = 1,000 PEPE。盘口和委托使用各腿原单位，价差按每 PEPE 计算。</small>}
+      {sizes && <small className="muted">1 份 1000PEPE = 1,000 PEPE。盘口和委托沿用原单位，价差按每 PEPE 计算。</small>}
       {!marketOnly && !bbo && <div className="cx-line"><b>{previewQty ? '预览首批' : '试算本批'} {next === '0' ? '—' : num(next, 8)} {a.unit}{!isLegacy && next !== '0' && nextB ? ` / ${num(nextB, 8)} ${b.unit}` : ''}</b>
         <span>{isLegacy ? `开仓买 Gate、卖 ${VENUE[short]}，平仓反向` : pair ? `${formatLegShort(pair.legA)} + ${formatLegShort(pair.legB)}（1:${pair.ratio} ${pair.ratioMode === 'notional' ? '名义' : sizes ? '数量' : '同量'}）` : ''}</span></div>}
       <div className="table-wrap">
@@ -196,7 +196,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
       {(skew || gateSkew) && <small className="cx-warn">{skew ? '两腿相差超过 2 秒，已隐藏对应价差。' : ''}{gateSkew ? '两套 Gate 盘口相差超过 2 秒。' : ''}</small>}
       {mixed && <small className="muted">两腿计价币不同，原生盘口仅显示各腿价格与深度。</small>}
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
-      {showRpiCol && <small className="muted">含 RPI 为完整盘口，已含普通量，仅供参考。CrossEx 实盘按普通盘复核。</small>}
+      {showRpiCol && <small className="muted">含 RPI 的深度已包含普通盘。实盘只按普通盘复核。</small>}
     </div>
     {trend && !retired && <CrossExSpreadChart key={trendKey} pair={trend} a={gate.book} b={hedge.book}
       now={time} paused={switching || status === '已暂停'} onExpired={onExpired} />}
@@ -204,7 +204,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     {showSpreadRows && <details className="cx-fees">
       <summary>价差口径与费用{!bbo && <span>本批往返 {value(fee)} {currency}</span>}</summary>
       {!bbo && <div className="cx-line"><span>开仓手续费 {value(regular.open?.fee)} {currency}</span><span>平仓手续费 {value(regular.close?.fee)} {currency}</span></div>}
-      <p>价差按（卖价 − 买价）÷ 买价计算。未填金额时仅参考普通盘买一和卖一，试算时按本批成交均价。点差按中间价计算。净额不含股息差及资金费。</p>
+      <p>价差 =（卖价 − 买价）÷ 买价。未填金额时取普通盘买一和卖一，试算时取本批均价。点差按中间价计算，净额不含股息差和资金费。</p>
     </details>}
     {!showSpreadRows && <div className="panel-body"><small className="muted">{marketOnly ? '展示每侧前五档，点差按本腿中间价计算。' : notionalPair ? '异标的名义对冲模式按各腿标记价与实时汇率折算 USD 后核对比例。' : '各腿点差按本腿中间价计算。'}</small></div>}
   </section>
@@ -254,7 +254,7 @@ export const Risk = memo(function Risk({ market, pricing, now, live, busyJob, ex
     </div>
     <div className="panel-body">
       {pricing && now >= pricing.expiresAt && <Callout tone="warning">行情、账户或规则已过期，等待下一次刷新。</Callout>}
-      {busyJob ? <small className="muted">{existingQty ? '按已有持仓与委托草稿总量试算' : '按委托草稿总量试算'}。任务进度单独核对，未决时不估算剩余保证金。</small>
+      {busyJob ? <small className="muted">{existingQty ? '按已有持仓与草稿合计试算' : '按草稿总量试算'}。任务有未决委托时，不估算剩余保证金。</small>
         : <div className="cx-line"><span>草稿开仓估算（含缓冲）</span><b>{num(pricing?.requiredMargin, 2)} {marginUnit}</b></div>}
       <details className="cx-rules"><summary>查看各腿限额与保证金规则</summary>
         <table className="cx-compare">

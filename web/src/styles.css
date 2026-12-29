@@ -249,8 +249,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .cx-earnings h3 svg,.cx-costs h3 svg { color:var(--info) }
 .cx-earning-values {display:grid;grid-template-columns:repeat(5,minmax(0,1fr));margin:0;gap:var(--space-md)}
 .cx-earning-values dt,.cx-funding-history caption { font-size:.75rem;color:var(--text-secondary);text-align:left }
-.cx-earning-values dd { margin:var(--space-xs) 0;font-size:1.125rem;font-weight:600;letter-spacing:-.02em }
-.cx-earning-values div:first-child dd {font-size:1.25rem}
+.cx-earning-values dd { margin:var(--space-xs) 0;font-size:var(--cx-title);font-weight:600 }
 .cx-earnings details { min-width:0;flex:1 }
 .cx-earnings summary,.cx-costs summary {cursor:pointer;color:var(--info)}
 .cx-desk :is(.cx-earnings,.cx-costs,.cx-impact) :is(p,small) { font-size:.75rem;line-height:1.55 }
@@ -258,7 +257,7 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .cx-funding-history {display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-sm);border-top:1px solid var(--border);padding-top:var(--space-md)}
 .cx-funding-history .toolbar {display:flex;gap:var(--space-sm);align-items:center}
 .cx-funding-total span {display:flex;flex-wrap:wrap;align-items:baseline;gap:var(--space-sm)}
-.cx-funding-total b {font-size:1.0625rem;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.cx-funding-total b {font-size:var(--cx-title);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .cx-funding-history .table-wrap {max-height:23rem;overflow:auto}
 .cx-funding-history td small {display:block}
 .cx-funding-history caption {padding-bottom:var(--space-sm)}
@@ -300,7 +299,6 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .cx-earning-values {grid-template-columns:repeat(2,minmax(0,1fr))}
   .cx-desk .cx-earnings {padding-inline:var(--space-md)}
   .cx-earning-values div:first-child {grid-column:1/-1}
-  .cx-earning-values dd {font-size:1rem}
 }
 @media(max-width:860px) {
   .cx-desk .cx-route {padding:0 var(--space-md);gap:0 var(--space-sm)}
@@ -312,7 +310,6 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 @media(max-width:520px) {
   .cx-desk .cx-costs,.cx-desk .cx-impact {padding:var(--space-sm)}
   .cx-cost-rates input {font-size:1rem}
-  .cx-route .cx-desk-status {font-size:.6875rem}
 }
 
 /* 系统更新 · 确认前的服务与策略影响 */

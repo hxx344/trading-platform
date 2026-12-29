@@ -4,7 +4,7 @@ import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from '
 import { pumpFeed, gate, hl } from '../../test/crossex-hyperliquid-fixture.ts';
 import { layout, quote, tradingSite } from './crossex-fixture.mjs';
 
-test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
+async function pepeSite(t) {
   const { site, service, flags, orders } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'pepe-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
@@ -28,6 +28,76 @@ test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始
       : mk(leg, '0.0000101', '0.0000101001', '1000000', '0.0000000001');
     return { gate: book(pair.legA), short: book(pair.legB) };
   };
+  return { site, page, items, orders };
+}
+
+test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及账实差异，1280 / 390', async t => {
+  const { site, page, items, orders } = await pepeSite(t);
+  const [a, b] = items.map(x => x.symbol);
+  const pair = { id: 'custom', ratioMode: 'qty', ratio: '1000',
+    legA: { venue: 'BINANCE', symbol: a, side: 'LONG' }, legB: { venue: 'OKX', symbol: b, side: 'SHORT' } };
+  const plan = { pair, action: 'open', short: 'OKX', mode: 'maker', makerLeg: 'B', qty: '100000', slice: '10000',
+    intervalSec: 1, spreadBps: '0', slippageBps: '10', capital: '100000', gateLeverage: '20', shortLeverage: '12',
+    feeBps: '7.5', dividend: '0' };
+  const createdAt = Date.now() - 10000, validUntil = createdAt + 86400000;
+  const message = '盘口变化，已核清撤单，等待重挂';
+  let mode = 'normal';
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    body.job = { id: 'pepe-task', plan, status: 'running', createdAt, validUntil, updatedAt: Date.now() - 500,
+      done: '40000', batches: 4, message, lastOrders: [],
+      autoResume: { until: validUntil, generic: true, continuousRepriceUntil: validUntil },
+      pending: { venue: 'OKX', symbol: b, side: 'SELL', tif: 'POC', qty: '10000000', price: '0.0000101001', text: 'pepe-making' } };
+    body.pendingId = 'pepe-1';
+    body.pendingFill = '0';
+    body.ownedBySymbol = { [a]: '40000', [b]: '-40000000' };
+    body.account.positionsBySymbol = { ...body.ownedBySymbol };
+    if (mode === 'mismatch') body.account.positionsBySymbol[b] = '-41000000';
+    if (mode === 'stale') body.account.at -= 7000;
+    await route.fulfill({ json: body });
+  });
+  await page.goto(site.origin + '/#/crossex/' + a + '/' + b);
+  const task = page.locator('.cx-progress');
+  const toggle = name => task.getByRole('button', { name, exact: true }).click();
+  await task.getByText('挂单在途').waitFor();
+  assert.equal(await task.getByRole('progressbar').getAttribute('aria-valuetext'), '40%');
+  assert.equal(await task.getByText('本模块 = 实仓').count(), 2);
+  assert.equal(await task.getByText(/1:1000/).count(), 1);
+  assert.match(await task.innerText(), /实际敞口待核，请勿重复下单/);
+  assert.doesNotMatch(await task.innerText(), /等待重挂|pepe-making|连续至少 3 次/);
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await task.getByText('卖出 10,000,000 PEPE').waitFor();
+    await task.getByText('@ 0.0000101001 USDT').waitFor();
+    await task.getByText('+40,000 1000PEPE').waitFor();
+    await task.getByText('-40,000,000 PEPE').waitFor();
+    assert.ok(await task.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.ok(await page.locator('.cx-depth').evaluate(el => el.scrollWidth <= el.parentElement.clientWidth));
+    await layout(page, size.width + '-pepe-active');
+  }
+  await toggle('执行参数');
+  await task.getByText(/优先补差.*至少 3 次.*至少 3 秒.*证据不全转人工/).waitFor();
+  await toggle('任务记录');
+  await task.getByText(message).waitFor();
+  await toggle('委托详情');
+  await task.getByText(/原号 pepe-making，订单号 pepe-1/).waitFor();
+  await toggle('委托详情');
+  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  mode = 'mismatch';
+  await refresh();
+  await task.getByText('与本模块不一致').waitFor();
+  await task.getByText('-41,000,000 PEPE').waitFor();
+  await task.locator('.callout').getByText(/原号 pepe-making，订单号 pepe-1/).waitFor();
+  assert.equal(await task.getByText('本模块 = 实仓').count(), 0);
+  mode = 'stale';
+  await refresh();
+  await task.getByText('上次实仓').first().waitFor();
+  assert.equal(await task.getByText('本模块 = 实仓').count(), 0);
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
+  const { site, page, items, orders } = await pepeSite(t);
   await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
   await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
   await page.locator('.cx-instrument').getByText('空 OKX').waitFor();

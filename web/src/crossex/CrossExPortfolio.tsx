@@ -5,7 +5,7 @@ import { baseCoinOf, formatLegShort, isLegacyExecution, quoteCoinOf } from '../.
 import type { PortfolioLimits, PortfolioRow, PortfolioView, State } from '../../../src/crossex/types.ts';
 import { clock } from '../labels.ts';
 import { TableEmpty } from '../StateViews.tsx';
-import { currentTaskAccount, taskPercent } from './crossex-display.ts';
+import { currentTaskAccount, taskPercent, taskQuantity } from './crossex-display.ts';
 import { formatDecimal, sizeLabel, VENUE } from './crossex-form.ts';
 import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, showAccountHandoff, type LimitsDraft } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
@@ -56,7 +56,7 @@ function PortfolioLimitsForm({ vm, limits }: { vm: CrossExVM; limits: PortfolioL
       {dirty && <button type="button" className="button secondary" disabled={vm.busy} onClick={() => setEdit(null)}>
         {conflict ? '载入最新限额' : '还原'}</button>}
     </div>
-    <small className="muted">名义按双腿绝对值之和计算，0 表示未另设限额。等待条件不占发单名额，共用合约轮流发单。</small>
+    <small className="muted">名义按双腿绝对值相加，0 表示未另设限额。等待时不占发单名额，共用合约轮流发单。</small>
     {conflict ? <small className="cx-warn" role="alert">服务端限额已变化，请重新核对。</small>
       : 'error' in parsed && <small className="cx-warn" role="alert">{parsed.error}</small>}
   </form>;
@@ -126,7 +126,7 @@ function PairRow({ row, vm, fresh }: { row: PortfolioRow; vm: CrossExVM; fresh: 
       </span>
       {job && pct && <>
         <progress aria-label={title + ' 进度'} value={pct.value} max={100} aria-valuetext={pct.label} />
-        <small>{isLegacyExecution(job.plan) ? '配对' : '主腿'} {job.done} / {job.plan.qty} {sizeLabel(baseCoinOf(pair.legA.symbol) ?? '')} · {pct.label}</small>
+        <small>{isLegacyExecution(job.plan) ? '配对' : '主腿'} {taskQuantity(job.done)} / {taskQuantity(job.plan.qty)} {sizeLabel(baseCoinOf(pair.legA.symbol) ?? '')} · {pct.label}</small>
       </>}
       {waiting && <small>下次检查 {clock(job.nextAt!)}</small>}
       {row.notice && attention(row) && <small className="cx-warn">{row.notice}</small>}
@@ -158,7 +158,7 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
   return <section className="panel cx-portfolio" tabIndex={-1} aria-label="组合工作台">
     <div className="panel-heading">
       <h2><Layers3 size={17} aria-hidden="true" />组合工作台
-        <small>{pairs.length} 组 · 运行 {running.length}</small>
+        <small>{pairs.length ? `${pairs.length} 组 · 运行 ${running.length}` : '暂无组合'}</small>
         {alerts.length > 0 && <small className="cx-warn">需关注 {alerts.length}</small>}
       </h2>
       <div className="toolbar">
@@ -188,7 +188,7 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
     {settings && <PortfolioLimitsForm limits={limits} vm={vm} />}
     {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined)
       ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
-      : <small className="cx-earnings-empty muted">切换到已有交易记录的组合，可查看交易损益和逐期资金费。</small>}
+      : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>}
     {pairs.length > 0 && <div className="cx-portfolio-note">
       <small className={!account || portfolio.exposureUsd == null ? 'cx-warn' : 'muted'}>
         {!account ? '账户待刷新' : portfolio.exposureUsd == null ? '全户估值不完整' : '本组可用已扣除其他组预留'} · 持仓按本组已入账数量列示 · 交易净额不含资金费
@@ -204,6 +204,6 @@ export function CrossExPortfolio({ state, portfolio, vm, onExpired }: {
           <th className="num">预留保证金 · USD</th><th>任务与进度</th><th>操作</th></tr></thead>
         <tbody>{items.map(row => <PairRow key={row.key} vm={vm} row={row} fresh={!!account} />)}</tbody>
       </table>
-    </div> : <TableEmpty>{pairs.length ? '没有符合条件的组合' : '收藏当前组合后，可在这里切换查看。运行中的任务会自动列出。'}</TableEmpty>}
+    </div> : pairs.length > 0 && <TableEmpty>没有符合条件的组合</TableEmpty>}
   </section>;
 }

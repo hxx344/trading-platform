@@ -77,7 +77,13 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
                   <span>{state.trades.length ? `共 ${state.trades.length} 笔` : '逐笔未返回，以上按委托记录统计'}</span>
                 </div>
                 {state.trades.length > 0 && <TradeRows rows={state.trades} />}
-                <small className="muted">仅统计最近 100 条委托与成交。普通 Maker、RPI 挂单与关联对冲按原号汇总，仅将已结清且双腿等量的完整批次计入配对成本。差价损失 = 买入金额 − 卖出金额（正为损失、负为收益），实际价差 =（卖出 − 买入）÷ 买入。手续费按交易所原符号统计（正为扣费、负为返佣），缺费或非 USDT 币种不折算计入合计成本，不含资金费率与股息。如需跨页查看全部历史，请切换至「全部成交」标签。</small>
+                <small className="muted">最近 100 条委托与成交，不含资金费和股息。更早记录见「全部成交」。</small>
+                <details className="cx-notes">
+                  <summary>配对成本怎么算</summary>
+                  <p>普通 Maker、RPI 和关联对冲按原号汇总。只计已结清且双腿等量的完整批次。</p>
+                  <p>差价损失 = 买入金额 − 卖出金额。实际价差 =（卖出金额 − 买入金额）÷ 买入金额。</p>
+                  <p>手续费为正表示扣费，为负表示返佣。缺费或币种非 USDT 时不折算合计成本。</p>
+                </details>
               </div> : state.historyError ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
                 : limitText ? <div className="cx-history-trades">
                   <Callout tone="info" action={{ label: '查看全部成交', onClick: showAll }}>

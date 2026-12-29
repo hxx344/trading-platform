@@ -67,7 +67,7 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor();
   await service.tick();
   await refresh();
-  await page.locator('.cx-progress').getByText(/已配对 1000 \/ 1000 股（起仓 2000 股）/).waitFor();
+  await page.locator('.cx-progress').getByText(/已配对 1,000 \/ 1,000 股（起仓 2,000 股）/).waitFor();
   assert.deepEqual(positions, { GATE: '3000', BINANCE: '-3000', OKX: '0' });
   await page.locator('.cx-risk').getByText(/含已有 3,000 股 · 两腿相加 · USDT/).waitFor();
 
@@ -407,7 +407,7 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   await page.locator('.callout-body').getByText(/已人工核实并结清冲突委托/).waitFor();
   assert.equal(await button('核实并结清冲突委托').count(), 0);
-  await page.locator('.cx-progress').getByText('已配对 10 / 1000 股（起仓 175.8 股）').waitFor();
+  await page.locator('.cx-progress').getByText('已配对 10 / 1,000 股（起仓 175.8 股）').waitFor();
 
   // 4. Unresolvable conflict with externally flattened positions after >=120s -> handoff-conflict transitions to 已停止 on 390 mobile
   positions.GATE = '0';

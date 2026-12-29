@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_REBALANCE_CONFIG, PAIR_PRESETS } from '../../src/crossex/pair.ts';
-import { routineMaker, taskPercent, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
+import { routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
@@ -57,11 +57,23 @@ test('CrossEx 仅正常已回号且时限内账实一致的 Maker 收起长编�
   const reverse = { ...job, plan: { ...job.plan, makerLeg: 'B', pair: PAIR_PRESETS[0] },
     pending: { ...job.pending, side: 'SELL', venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT' } };
   assert.ok(routineMaker(reverse, state, false, now));
+  assert.equal(routineMaker({ ...reverse, genericRepair: { first: {} } }, state, false, now), false);
+  assert.equal(routineMaker(reverse, { ...state, autoRecovering: true }, false, now), false);
+  assert.equal(taskMessage(job, true), null);
+  for (const message of ['等待首批检查', '盘口变化，已核清撤单，等待重挂']) {
+    assert.equal(taskMessage({ ...reverse, message }, true), null);
+    assert.equal(taskMessage({ ...reverse, message }, false), message);
+    const warning = message + '，委托回报冲突';
+    assert.equal(taskMessage({ ...reverse, message: warning }, true), warning);
+  }
   assert.equal(routineMaker({ ...reverse, updatedAt: now - 5000, plan: { ...reverse.plan, korea: { maxNakedSec: 5 } } }, state, false, now), false);
   assert.equal(routineMaker({ ...reverse, pending: { ...reverse.pending, symbol: 'BINANCE_FUTURE_EWY_USDT' } }, state, false, now), false);
 });
 
 test('CrossEx 进度向下截断，24 位小数也不把未完成显示为已完成', () => {
+  assert.equal(taskQuantity('40000000'), '40,000,000');
+  assert.equal(taskQuantity('99999.999999999999999999999999'), '99,999.999999999999999999999999');
+  assert.equal(taskQuantity('0.00000000000000000001'), '0.00000000000000000001');
   assert.deepEqual(taskPercent('1.6', '1000'), { label: '0.16%', value: 0.16 });
   assert.deepEqual(taskPercent('0.001', '1000'), { label: '<0.01%', value: 0.0001 });
   assert.deepEqual(taskPercent('999.9999', '1000'), { label: '99.99%', value: 99.99 });

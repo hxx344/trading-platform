@@ -64,7 +64,7 @@ export function CrossExAdlPools({ held, pair, onExpired }: { held: string[]; pai
     </div>
     {data && <>
       <div className="cx-pool-grid">{data.pools.map(pool => <PoolCard key={pool.symbol} pool={pool} />)}</div>
-      <small className="muted">{total > symbols.length && '共持有 ' + total + ' 个合约，此处优先当前组合，只显示 ' + symbols.length + ' 个。'}保险基金难以承接强平亏损时才会触发 ADL。容量越小、同池持仓越大，缓冲越薄。交易所未公布全部触发阈值，此处只作参考，不影响下单和 ADL 自动只减。</small>
+      <small className="muted">{total > symbols.length && '持有 ' + total + ' 个合约，显示 ' + symbols.length + ' 个，优先当前组合。'}同池持仓越大、容量越小，缓冲越少。触发阈值未完全公开，数据仅供参考，不影响下单和 ADL 自动只减。</small>
     </>}
   </section>;
 }

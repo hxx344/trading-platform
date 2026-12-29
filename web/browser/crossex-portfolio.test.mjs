@@ -273,7 +273,9 @@ test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除
     { concurrency: 4, maxTotalUsd: '125000', maxPairUsd: '20000.25' });
   await button('移除组合').click();
   await confirm('确认移除组合');
-  await panel.getByText(/收藏当前组合后/).waitFor();
+  await panel.getByText('暂无组合', { exact: true }).waitFor();
+  assert.equal(await panel.locator('.cx-portfolio-table tbody tr').count(), 0);
+  assert.ok(await button('收藏当前组合').isEnabled());
   assert.deepEqual(writes.map(body => body.action), ['save', 'limits', 'remove']);
   assert.equal(new Set(writes.map(body => body.requestId)).size, 3);
   for (const body of writes) {

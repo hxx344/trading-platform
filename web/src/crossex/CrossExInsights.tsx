@@ -80,7 +80,11 @@ function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: St
         <small>{page + 1} / {Math.ceil(data.periods.length / 12)}</small>
         <button type="button" className="button secondary" disabled={offset + 12 >= data.periods.length} onClick={() => setPage(page + 1)}>下页</button>
       </div>}
-      <small>按本组两腿合约及方向核对，历史配比不另拆分。单腿缺单时仅列已入账金额，缺少期次的实收按入账时间单列。未归属行是合约流水，未按当前仓位分摊。股息调整可能并入资金费。</small>
+      <details className="cx-notes">
+        <summary>资金费归属与缺单</summary>
+        <p>按本组合约和方向核对，不拆分历史配比。未归属的流水不按当前仓位分摊。</p>
+        <p>单腿缺单只列已入账金额。期次不明时按入账时间单列。股息调整可能计入资金费。</p>
+      </details>
     </>}
   </div>;
 }
@@ -117,7 +121,7 @@ export function PairEarnings({ row, vm, state, onExpired }: {
       <details><summary>逐腿收支与口径</summary>
         {view && [view.a, view.b].map(leg => <p key={leg.name}>{leg.name}　本组 {money(leg.qty, true, 8)}　
           在仓资金费 {money(leg.paid, true, 4)}　下期 {money(leg.next?.value, true, 4)}　{stamp(leg.next?.at)}</p>)}
-        <p>交易损益按本组已实现毛盈亏加浮盈减手续费计算，按账户汇率折算。下期预估仅在两腿结算时间相差不超过 60 秒时汇总。缺证或缺汇率显示 —。</p>
+        <p>交易损益 = 已实现毛盈亏 + 浮盈 − 手续费，按账户汇率折算。两腿结算相差不超过 60 秒才汇总下期预估。缺数据或汇率时显示 —。</p>
       </details>
       <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && waiting}
         onClick={() => setExpanded(!expanded)}>历史已实现资金费 <ChevronDown size={14} aria-hidden="true" /></button>
@@ -145,7 +149,7 @@ export function ImpactTable({ state, vm }: { state: State; vm: CrossExVM }) {
     {view.buffer ? <div className="cx-line"><span>整笔预留后可用 · {view.unit}</span>
       <span>{money(view.available)} − {money(view.required)} → <b className={view.buffer.lt(0) ? 'cx-down' : ''}>{money(view.buffer)}</b></span>
     </div> : source.plan.action === 'close' && <small>只减仓，释放保证金以成交后账户回报为准。</small>}
-    <small>仓位按标的数量，正多负空。{batched && '后续批次以当时试算为准。'}{vm.preview && '以上为生成预览时的读数。'}</small>
+    <small>标的数量，正多负空。{batched && '后续逐批试算。'}{vm.preview && '数值取自预览快照。'}</small>
   </section>;
 }
 
@@ -158,11 +162,14 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
     [visible, books, activePair, draft, state, rates]);
   if (!result) return null;
   if (typeof result === 'string') return <small className="muted">首批成本 · {result}</small>;
+  const first = result.rows[0]?.value;
+  const commonError = typeof first === 'string' && result.rows.every(row => row.value === first) ? first : null;
   return <section className="cx-costs" aria-label="首批成本比较">
     <div className="cx-line">
       <h3><Scale size={15} aria-hidden="true" />首批成本 · USD</h3>
       {result.saving && <b className={tone(result.saving)}>较双 FOK {result.saving.lt(0) ? '多花' : '节省'} {money(result.saving.abs(), false, 4)}</b>}
     </div>
+    {commonError ? <small className="cx-warn">各模式均无法试算。{commonError}</small> :
     <table className="cx-compare"><thead><tr><th>执行方式</th><th>手续费</th><th>盘口成本</th><th>合计</th></tr></thead>
       <tbody>{result.rows.map(({ mode, makerLeg, value }) => {
         const selected = draft.mode === mode && (mode === 'fok' || draft.makerLeg === makerLeg);
@@ -175,7 +182,7 @@ export function CostComparison({ vm, state, visible }: { vm: CrossExVM; state: S
           </>}
         </tr>;
       })}</tbody>
-    </table>
+    </table>}
     <details><summary>模拟费率与数量 · {Object.values(rates).some(Boolean) ? '自定义' : draft.feeBps + ' bp / 腿'}</summary>
       <div className="cx-cost-rates">
         {(['maker', 'taker', 'rpi'] as const).map(k => <label key={k}>{k === 'rpi' ? 'RPI' : k === 'maker' ? 'Maker' : 'Taker'} (bp)

@@ -24,7 +24,12 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await page.setViewportSize(mobile);
   await layout(page, 'adl-rank-error-390');
   await page.setViewportSize(viewport);
-  await panel.getByText(/三档自适应保护限价只减（LIMIT\/IOC）/).waitFor();
+  const rules = panel.getByText(/三档自适应保护限价只减（LIMIT\/IOC）/);
+  const tiers = panel.getByRole('table', { name: 'ADL 只减保护参数' });
+  assert.equal(await tiers.count(), 0);
+  await rules.click();
+  assert.deepEqual(await tiers.locator('tbody tr').allInnerTexts(), ['1\t12 bp\t10,000', '2\t25 bp\t20,000', '3\t50 bp\t30,000']);
+  await rules.click();
   assert.equal(await panel.locator('[style]').count(), 0);
   await button('开启 ADL 自动只减').click();
   await page.locator('#tp-dialog-message').getByText(/保护限价只减单（LIMIT\/IOC）/).waitFor();

@@ -86,8 +86,21 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
           </div>;
         })}
       </div>
-      <small className="muted">排名查询{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'} · 上游先触发才会按 CrossEx 内部（5最高）分摊；Gate 1最高、BN 4最高、OKX/Bybit 5最高。排名仅预警。</small>
-      <small className="muted">保护规则：三档自适应保护限价只减（LIMIT/IOC），按安全深度 85% 拆批 · 1/2/3 档冲击 12/25/50 bp、单批 ≤ 10,000/20,000/30,000 USD（不超 maxLimit） · 最多 100 批 · 执行窗 ≤ 300 秒（单事件 360 秒 / 同侧合并 50 笔 · 600 秒） · 点差/偏离 ≤ 100 bp · 订单 WS 极速重连与满成快结、L234 挂单滞留与瞬时抖动自动短退避续跑。</small>
+      <small className="muted">排名{fresh(a.rankAt, 30_000) ? ' ' + clock(a.rankAt!) : '待更新'}，仅作预警。上游触发后按 CrossEx 内部排名分摊。</small>
+      <details className="cx-notes">
+        <summary>三档自适应保护限价只减（LIMIT/IOC）</summary>
+        <p>最高风险档为 Gate 1、Binance 4、OKX 和 Bybit 5、CrossEx 内部 5。</p>
+        <table className="cx-compare" aria-label="ADL 只减保护参数">
+          <thead><tr><th>档位</th><th>冲击上限</th><th>单批上限（USD）</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">1</th><td>12 bp</td><td>10,000</td></tr>
+            <tr><th scope="row">2</th><td>25 bp</td><td>20,000</td></tr>
+            <tr><th scope="row">3</th><td>50 bp</td><td>30,000</td></tr>
+          </tbody>
+        </table>
+        <p>按安全深度的 85% 拆批，不超过合约限额。点差和偏离均不超过 100 bp。</p>
+        <p>最多 100 批，执行窗口 300 秒，单次事件上限 360 秒。同侧最多合并 50 笔，合并上限 600 秒。</p>
+      </details>
     </>}
     {incident && (() => {
       const recovering = a.enabled && (incident.status === 'checking' || incident.status === 'pending') && Boolean(incident.phase);
@@ -286,7 +299,7 @@ function RiskThermometer({
         <b>统一账户风险温度计</b>
         <span className={`cx-thermo-pill cx-thermo-pill-${thermo.overall}`}>{OVERALL_RISK_LABEL[thermo.overall]}</span>
       </div>
-      <small className="muted">越接近 100% 风险越高（与上方原生倒数 IMR/MMR 互为倒数）</small>
+      <small className="muted">占用越接近 100%，风险越高。原生 IMR / MMR 为倒数。</small>
     </div>
     <div className="cx-thermo-grid">
       <RiskMeterTrack
@@ -452,7 +465,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
       <CrossExAdlPools held={state.adl?.symbols ?? []} pair={[pair.legA.symbol, pair.legB.symbol]} onExpired={onExpired} />
     </LazyBoundary>
     <div className="panel-body">
-      {state.portfolio && !vm.marketOnly && <small className="muted">本组实仓已扣除其他组合归属的数量，可用保证金已扣除其他组预留。净值和保证金率按全户计算。</small>}
+      {state.portfolio && !vm.marketOnly && <small className="muted">本组实仓、可用保证金分别扣除其他组持仓和预留。净值和保证金率按全户计算。</small>}
       {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}</p>}
       {unconfirmed.length > 0 && <Callout tone="warning">
         {account ? '实仓中未见以下持仓，请核对本模块记录。' : '实仓待核，以下仅为本模块持仓记录。'}

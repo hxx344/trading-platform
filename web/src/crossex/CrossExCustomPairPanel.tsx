@@ -201,6 +201,6 @@ export function CrossExCustomPairPanel({
       <button type="button" className="button primary" onClick={applyCustom}>应用组合</button>
     </div>
     {customErr && <small className="cx-warn" role="alert">{customErr}</small>}
-    <small className="muted">目录来自 Gate CrossEx 永续清单，已接入 {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Aster 和 Kraken 仅供查看行情。输入标的名称可搜索更多合约。</small>
+    <small className="muted">Gate CrossEx 永续 · {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Aster、Kraken 仅供查看行情。</small>
   </div>;
 }

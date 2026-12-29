@@ -131,9 +131,9 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
     await confirm('确认暂停');
     await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   } finally { held.resolve(); }
-  await page.getByText(/已配对 1000 \/ 2000 股/).waitFor();
+  await page.getByText(/已配对 1,000 \/ 2,000 股/).waitFor();
   // Remaining margin is based on the live job, independent of the editable 2,000-share draft.
-  await page.getByText(/本任务剩余 1000 股，含缓冲所需保证金 1,016\.68 USDT/).waitFor();
+  await page.getByText(/本任务剩余 1,000 股，含缓冲所需保证金 1,016\.68 USDT/).waitFor();
   const jobMargin = page.locator('.cx-progress').getByRole('group', { name: '预计占用保证金' });
   await jobMargin.getByText('1,982.38 USDT').waitFor();
   assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次开仓进度不一致/).count(), 0);
@@ -187,7 +187,7 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
   await refresh();
-  await page.getByText(/已配对 2000 \/ 2000 股/).waitFor();
+  await page.getByText(/已配对 2,000 \/ 2,000 股/).waitFor();
   assert.deepEqual(positions, { GATE: '2000', BINANCE: '-2000', OKX: '0' });
   await page.locator('.cx-history').getByText('展开后加载最近 100 条委托与成交').waitFor();
   const historyResponse = page.waitForResponse(res =>
@@ -211,7 +211,7 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await start('平仓');
   await service.tick();
   await refresh();
-  await page.getByText(/已配对 1000 \/ 2000 股/).waitFor();
+  await page.getByText(/已配对 1,000 \/ 2,000 股/).waitFor();
   await click('停止任务');
   await confirm('确认停止任务');
   await page.locator('.cx-progress').getByText('已停止', { exact: true }).waitFor();

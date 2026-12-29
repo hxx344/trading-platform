@@ -246,7 +246,11 @@ export function CrossExAllTrades({
         </div>
       </div>
 
-      <small className="muted">按各合约的历史委托和逐笔成交分流分页拉取，每批每条流最多 5 页，单流上限 50 页、单类上限 10,000 条。不含资金费率与股息，不替代成交核对或订单查无判断。</small>
+      <small className="muted">不含资金费和股息。请按原号核对成交，不能据此判定订单不存在。</small>
+      <details className="cx-notes">
+        <summary>加载范围</summary>
+        <p>各合约的历史委托和逐笔成交分别加载。每批最多 5 页，每个来源最多 50 页，每类最多 10,000 条。</p>
+      </details>
     </>}
   </div>;
 }

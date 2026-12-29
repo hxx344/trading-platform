@@ -180,6 +180,8 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
   assert.deepEqual(lookups, [lookup, lookup]);
   assert.equal(writes.length, 1, '核对原号不会重新启动计划');
   assert.equal(previews.length, 1);
+  // 核对成功后还需等新一轮账户快照 ready，此时才能再次预览。
+  await ticket.locator('button[type="submit"]:enabled').waitFor();
   assert.equal(await button('预览双腿委托').isEnabled(), true);
   const opening = page.locator('.execution-job').filter({ hasText: '分时开仓' });
   await opening.getByText(/价差未达标，继续等待/).waitFor();

@@ -515,6 +515,11 @@ test('比例平仓使用合约原生数量，1000PEPE 与 PEPE 双向换算，�
   assert.deepEqual(fromPair({ ...pair, legA: legB, legB: legA, ratio: '0.001' }, '-19000', '19', '500', '1'),
     { 25: '4000', 50: '9000', 100: '19000' });
   for (const b of ['-18000', '19000', '0', 'NaN', 'bad']) assert.equal(fromPair(pair, '19', b, '1', '500'), null);
+  for (const invalid of ['0', '-1', 'NaN', 'Infinity', '']) {
+    assert.equal(fromPair(PAIR_PRESETS[2], '-100.3', '0.3', invalid, '0.1'), null);
+    assert.equal(fromPair(PAIR_PRESETS[2], '-100.3', '0.3', '0.1', invalid), null);
+  }
+  assert.equal(fromPair(PAIR_PRESETS[2], undefined, '0.3', '0.1', '0.1'), null);
   assert.deepEqual(fromPair(PAIR_PRESETS[2], '-100.3', '0.3', '0.1', '0.1'), { 25: '', 50: '50.1', 100: '100.3' });
   assert.deepEqual(fromPair(PAIR_PRESETS[2], '-100.3', '0.3', '0.1', '0.1', '0.2'), { 25: '', 50: '', 100: '100.3' });
   const tiny = '0.000000000000000000000001';

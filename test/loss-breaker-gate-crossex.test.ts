@@ -134,7 +134,12 @@ for (const mode of ['fok', 'rpi'] as const) {
 
     const { length } = f.orders, noticed = f.notices.length, checks = f.checks.length;
     await f.run(600);
-    assert.ok(noticed <= 1);
+    // 任务确认、状态转暂停、熔断终止自动恢复是三个不同事件，分别只报一次。
+    assert.equal(noticed, 3);
+    assert.match(f.notices[0]!, /^【CrossEx 开仓】已确认/);
+    assert.match(f.notices[1]!, /^【CrossEx 开仓】已暂停/);
+    assert.match(f.notices[2]!, /^【CrossEx 分批任务】当日亏损熔断.*已停止自动恢复/);
+    assert.equal(f.notices.filter(text => text.includes('当日亏损熔断')).length, 1);
     assert.deepEqual([f.orders.length, f.notices.length, f.checks.length], [length, noticed, checks], '熔断期间不反复恢复、不刷通知');
     await assert.rejects(f.resume(), refused);
 

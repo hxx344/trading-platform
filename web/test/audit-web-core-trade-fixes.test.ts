@@ -551,8 +551,10 @@ test('#10 CrossEx displayBook rejects malformed/zero REST fallback levels & useC
 test('#11 & #12 CrossExKorea & CrossExCustomPairPanel guard invalid index/step/missing KORU key, reset stale state, and canonicalize custom ratios', () => {
   const koreaSrc = readFileSync(join(SRC_DIR, 'crossex/CrossExKorea.tsx'), 'utf8');
   assert.match(koreaSrc, /if \(!Number\.isFinite\(na\) \|\| na <= 0 \|\| !Number\.isFinite\(nb\) \|\| nb <= 0\) return;/);
-  assert.match(koreaSrc, /new Decimal\(owned\[KORU\] \?\? '0'\)/);
-  assert.match(koreaSrc, /if \(!stepDec\.isFinite\(\) \|\| stepDec\.lte\(0\)\) return;/);
+  assert.match(koreaSrc, /owned\[KORU\] \?\? '0'/);
+  // 比例计算已由两端共用的 closeQuickAmounts 校验，异常输入在 crossex-form.test.mjs 直接覆盖。
+  assert.match(koreaSrc, /closeQuickAmounts\(state, activePair, now\)/);
+  assert.match(koreaSrc, /if \(!qty\) return;/);
 
   const customSrc = readFileSync(join(SRC_DIR, 'crossex/CrossExCustomPairPanel.tsx'), 'utf8');
   assert.match(customSrc, /setStale\(false\)/);

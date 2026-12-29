@@ -103,7 +103,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
         flags.calls++;
         await flags.before?.(sym);
         const id = String(1 + orders.length);
-        if (flags.resting && intent.tif === 'POC') {
+        if (flags.resting && (intent.tif === 'POC' || intent.tif === 'RPI')) {
           const o = { ...intent, id, at: a.at, terminal: false, status: 'OPEN', filled: '0', average: null };
           orders.push(o);
           flags.resting(o);
@@ -151,37 +151,44 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     restart() { svc.close(); svc = openCrossEx(opts); } };
 }
 
-async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, secondary = false) {
+async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, secondary = false, positionPair = btc) {
   const f = await fixture(t, onAdlRead);
   f.flags.fee = '0.01';
+  if (positionPair !== btc) {
+    f.a.leverageBySymbol = { ...f.a.leverageBySymbol, [positionPair.legB.symbol]: '5' };
+    f.a.assetPrices = { USDT: '1', USDC: '1.001' };
+    f.a.assetCoins = ['USDT', 'USDC'];
+    f.flags.editQuotes = m => { m.short.quoteCoin = 'USDC'; };
+  }
   if (secondary) { await f.launch(eth); await f.svc.tick(); }
-  await f.launch(btc);
+  await f.launch(positionPair);
   await f.svc.tick();
   const {uid} = f.a;
   const position = { id: '701', from: f.a.at - 1000, fundingA: '0', fundingB: '0' };
-  const portfolioKey = pairKey(btc);
+  const portfolioKey = pairKey(positionPair);
   const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
     const rows = Object.entries(f.a.positionsBySymbol!).map(([symbol, qty], i) => ({
       symbol, position_qty: qty, user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
-      position_id: symbol === btc.legA.symbol ? position.id : symbol === btc.legB.symbol ? '702' : String(800 + i),
+      position_id: symbol === positionPair.legA.symbol ? position.id : symbol === positionPair.legB.symbol ? '702' : String(800 + i),
       create_time: String(position.from), update_time: String(f.a.at), leverage: '5', max_leverage: '25',
-      mark_price: symbol === btc.legA.symbol ? '20' : '5', funding_fee: symbol === btc.legA.symbol ? position.fundingA : position.fundingB,
+      mark_price: symbol === positionPair.legA.symbol ? '20' : '5', funding_fee: symbol === positionPair.legA.symbol ? position.fundingA : position.fundingB,
     })).filter(p => p.position_qty !== '0');
     return Response.json(path === 'positions/leverage' ? f.a.leverageBySymbol : path === 'positions' ? rows :
       path === 'accounts' ? { user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
         initial_margin: '0', maintenance_margin: '0', maintenance_margin_rate: '0', initial_margin_rate: '0',
         available_margin: '10000', margin_balance: '10000' } : []);
   }, undefined, uid, undefined, () => Object.keys(f.a.leverageBySymbol!));
-  f.flags.readAccount = async (...args) => Object.assign(await api.account(...args), { at: f.a.at });
+  f.flags.readAccount = async (...args) => Object.assign(await api.account(...args), { at: f.a.at },
+    positionPair === btc ? {} : {assetPrices: f.a.assetPrices, assetCoins: f.a.assetCoins});
   const preview = (rules: NonNullable<Plan['exit']>, patch: Partial<Plan> = {}) =>
-    f.svc.preview({ ...plan(btc, 'close'), slice: '5', ...patch, exit: rules }, 'mock');
+    f.svc.preview({ ...plan(positionPair, 'close'), slice: '5', ...patch, exit: rules }, 'mock');
   const start = async (rules: NonNullable<Plan['exit']>, patch: Partial<Plan> = {}) => {
     const {previewId, exitUntil} = await preview(rules, patch);
     await f.command('start', { previewId, exitUntil, portfolioKey, mode: patch.mode ?? 'fok' });
     return exitUntil!;
   };
-  const job = async () => (await f.state(btc)).job!;
+  const job = async () => (await f.state(positionPair)).job!;
   return { f, position, preview, start, job, portfolioKey };
 }
 
@@ -236,6 +243,41 @@ test('条件退出价差按卖多买空的首批深度锁存，24 小时后仍�
   assert.equal((await job()).status, 'completed', (await job()).message);
   assert.deepEqual(f.orders.slice(2).map(o=>[o.side, o.qty, o.reduceOnly]),
     [['SELL','5',true],['BUY','5',true],['SELL','5',true],['BUY','5',true]]);
+});
+
+test('跨币条件退出首批后缺汇率，不得按等价假设触发余批', async t => {
+  const mixed: PairConfig = { ...btc, legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_BTC_USDC', side: 'SHORT' } };
+  const {f, start, job} = await exitFixture(t, undefined, false, mixed);
+  await start({ days: 3, closeSpreadBps: '-50' });
+  await f.svc.tick();
+  const first = await job();
+  assert.equal(first.done, '5', first.message);
+  assert.equal(f.orders.length, 4);
+  f.a.at += 11_000;
+  f.a.assetPrices = {USDT: '1'};
+  await f.svc.tick();
+  const stopped = await job();
+  assert.equal(stopped.status, 'paused', stopped.message);
+  assert.match(stopped.message, /汇率/);
+  assert.equal(stopped.done, '5');
+  assert.equal(f.orders.length, 4);
+});
+
+test('跨日条件触发缩短执行窗不使已打开的全户急停失效，旧版本不能停止新任务', async t => {
+  const {f, start, job} = await exitFixture(t);
+  const prior = f.svc.readonlyState().portfolio!.version;
+  await start({days: 7, closeSpreadBps: '-40'});
+  const version = f.svc.readonlyState().portfolio!.version;
+  assert.notEqual(prior, version);
+  await f.svc.tick();
+  assert.equal((await job()).done, '5');
+  assert.equal(f.svc.readonlyState().portfolio!.version, version);
+  await assert.rejects(f.manage('halt', { version: prior }));
+  await f.manage('halt', { version });
+  f.a.at += 11_000;
+  await f.svc.tick();
+  assert.notEqual((await job()).status, 'running');
+  assert.equal(f.orders.length, 4);
 });
 
 test('条件退出净收益不采信标记价，整仓深度、双腿费用或资金费证据缺失不触发', async t => {
@@ -315,8 +357,9 @@ test('条件退出重启和降级不续跑，主组和次组均持久化停止�
   }
 });
 
-test('条件退出仅用最近同周期双腿净额，单腿缺失、错期、重复流水、未结算和分页不全均不触发', async t => {
-  const {f, start, job} = await exitFixture(t);
+for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '条件退出查账期间' + replaced + '不得触发或发首腿' :
+  '条件退出仅用最近同周期双腿净额，单腿缺失、错期、重复流水、未结算和分页不全均不触发', async t => {
+  const {f, start, job, position} = await exitFixture(t);
   const hour = 3600000;
   f.a.at += 3 * hour;
   const last = Math.floor(f.a.at / hour) * hour;
@@ -337,6 +380,13 @@ test('条件退出仅用最近同周期双腿净额，单腿缺失、错期、�
     if (mode === 'single') rows.pop();
     if (mode === 'duplicate') rows.push({...rows[0]!, id: '99'});
     if (mode === 'repeat') rows.push(rows[0]!);
+    if (mode === 'both' && replaced === '同量换仓') position.id = '711';
+    if (mode === 'both' && replaced === '出现挂单') {
+      const read = f.flags.readAccount!;
+      f.flags.readAccount = async (...args) => Object.assign(await read(...args), {
+        openOrders: [{...f.orders[0]!, id: 'external-1', text: 'external', status: 'OPEN', terminal: false, filled: '0'}],
+      });
+    }
     return {rows, headers: { total: rows.length, offset: 0, limit: 100, headerInvalid: mode === 'page', hasContentRange: false }};
   };
   await start({ days: 1, negativePeriods: 2 });
@@ -353,6 +403,12 @@ test('条件退出仅用最近同周期双腿净额，单腿缺失、错期、�
   mode = 'both';
   await f.svc.tick();
   const j = await job();
+  if (replaced) {
+    assert.equal(j.conditionalExit?.trigger, undefined);
+    assert.equal(j.status, 'paused', j.message);
+    assert.equal(f.orders.length, 2);
+    return;
+  }
   assert.equal(j.done, '5', j.message);
   assert.match(j.conditionalExit!.trigger!.reason, /净资金费连续 2 期为负/);
 });
@@ -411,6 +467,78 @@ test('条件退出 Maker 等待期遇 ADL、原号核零后迟到成交或到期
     const j = await job();
     assert.equal(j.status, mode === 'adl' ? 'paused' : mode === 'late' ? 'review' : 'stopped', j.message);
     assert.equal(f.orders.length, mode === 'adl' ? 2 : 3);
+  }
+});
+
+test('条件退出 RPI 核零后原号或交易所编号出现迟到成交，批间锁定待核，重启和写库失败不丢失', async t => {
+  for (const via of ['text', 'id', 'hold', 'partial']) {
+    const {f, start, job, portfolioKey} = await exitFixture(t);
+    let push!: PrivatePush;
+    f.flags.editQuotes = ({gate}) => { gate.rule!.supportRpi = true; };
+    f.flags.openMaker = async notify => {
+      push = notify;
+      return { ws: { uid: f.a.uid, alive: true, close() {}, request: () => undefined },
+        prices: { track() {}, onUpdate: () => () => {}, close() {} } as unknown as ExecutionPrices };
+    };
+    f.flags.resting = o => push('position', { user_id: f.a.uid, symbol: o.symbol }, f.a.at);
+    await start({ days: 1, closeSpreadBps: '-40' }, {mode: 'rpi'});
+    await f.svc.tick();
+    const active = await job();
+    assert.equal(active.status, 'running', active.message);
+    const o = f.orders[2]!;
+    assert.equal(o.tif, 'RPI');
+    assert.match(o.text, /^cx-r-/);
+    assert.equal(o.reduceOnly, true);
+    assert.equal(o.status, 'CANCELLED');
+    assert.equal(o.filled, '0');
+    const row = { user_id: f.a.uid, order_id: o.id, symbol: o.symbol, exchange_type: o.venue, qty: '1' };
+    push('usertrades', { ...row, symbol: eth.legA.symbol }, f.a.at);
+    assert.equal((await job()).status, 'running');
+    const fail = via === 'hold' || via === 'partial';
+    const lock = fail ? new DatabaseSync(join(f.dir, 'crossex-koru.sqlite')) : undefined;
+    try {
+      lock?.exec('BEGIN IMMEDIATE');
+      push('usertrades', via === 'id' ? row : {user_id: f.a.uid, text: o.text, qty: '1'}, f.a.at);
+    } finally { lock?.close(); }
+    if (fail) {
+      const markers = readdirSync(f.dir).filter(name => name.endsWith('.hold'));
+      assert.equal(markers.length, 1);
+      if (via === 'partial') truncateSync(join(f.dir, markers[0]!));
+    } else {
+      f.a.at += 20000;
+      await f.svc.tick();
+      assert.equal((await job()).status, 'review');
+      assert.equal(f.orders.length, 3);
+    }
+    f.restart();
+    f.a.at += 20000;
+    await f.svc.tick();
+    const s = await f.state(btc);
+    assert.equal(s.job!.status, 'review', s.job!.message);
+    assert.ok(s.job!.message.includes(via === 'partial' ? '全部挂单' : o.text), s.job!.message);
+    assert.equal(s.job!.autoResume, undefined);
+    assert.equal(f.orders.length, 3);
+    const stop = {action: 'stop', jobId: active.id, portfolioKey, revision: s.revision};
+    await assert.rejects(f.command('control', {...stop, revision: s.revision - 1}), /账户或任务状态已变化/);
+    await f.command('control', stop);
+    assert.equal((await job()).status, 'stopped');
+  }
+});
+
+test('条件退出运行、暂停及停止后均不能据此开启 ADL 自动只减', async t => {
+  const {f, start, job, portfolioKey} = await exitFixture(t, async () => {});
+  await start({days: 1, closeSpreadBps: '40'});
+  const jobId = (await job()).id;
+  for (const action of ['', 'pause', 'stop']) {
+    if (action) await f.command('control', {action, jobId, portfolioKey});
+    await f.svc.pollAdl();
+    const s = await f.state(btc);
+    assert.equal(s.adl?.canArm, false);
+    await assert.rejects(f.command('rebalance-config', {portfolioKey, bindingVersion: s.bindingVersion,
+      revision: s.revision, authorizationEpoch: s.portfolio!.authorizationEpoch,
+      config: {adl: true, pair: portfolioKey, positionVersion: s.account!.positionVersion}}), /均不能开启 ADL 自动只减/);
+    assert.equal((await f.state(btc)).adl?.enabled, false);
+    assert.equal(f.orders.length, 2);
   }
 });
 

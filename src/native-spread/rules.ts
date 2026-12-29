@@ -116,11 +116,14 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     const row = db.prepare(`SELECT ${ruleColumns} FROM native_spread_rules WHERE id=?`).get(id) as StoredRow | undefined;
     return row ? decode(row) : reject('native_rule', '找不到这条原生规则', 404);
   };
+  const currentGeneration = () => (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number } | undefined)?.generation;
   const update = (rule: Rule, control = false) => {
     const revision = rule.revision ?? 0;
     const next = control || revision ? { ...rule, revision: revision + 1 } : rule;
-    const generation = inFlight(rule.phase) && !rule.stopping && (next.revision || rule.ticket.automation.timed || rule.ticket.automation.funding || rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s' || rule.ticket.firstLegMaker)
-      ? (db.prepare('SELECT generation FROM writer WHERE id=1').get() as { generation: number } | undefined)?.generation : undefined;
+    const generation = (next.revision || (rule.ticket.automation.timed && rule.ticket.firstLegMaker) ||
+      (inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.timed || rule.ticket.automation.funding ||
+        rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s' || rule.ticket.firstLegMaker)))
+      ? currentGeneration() : undefined;
     const result = db.prepare("UPDATE native_spread_rules SET ended=?,json=? WHERE id=? AND ended=0 AND coalesce(json_extract(json,'$.revision'),0)=?")
       .run(rule.phase === 'ended' ? 1 : 0, encodeRule(next, generation), rule.id, revision);
     if (result.changes !== 1) reject('native_revision', '规则版本已变化，请重新核对', 409);
@@ -195,7 +198,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         rule.fundingIdentity = signal.identity;
       }
       try {
-        db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule));
+        db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule, rule.ticket.automation.timed && rule.ticket.firstLegMaker ? currentGeneration() : undefined));
       } catch (error) { rethrowCommandWrite(error); }
       return { rule: view(rule), duplicate: false };
     });
@@ -312,7 +315,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
           : job.endCode === 'native_quote' ? '盘口失效，未发送'
           : job.endCode === 'native_pre_send' ? '发送前条件暂未满足，未发送'
           : job.endCode === 'native_budget' ? '超出开仓额度，未发送' : '首腿零成交';
-        rule.note = (empty ? reason + '，' : '') + timedWaiting(action);
+        rule.note = rule.paused ? '原任务已核清，后续批次已暂停' : (empty ? reason + '，' : '') + timedWaiting(action);
       }
       save(rule);
       return;
@@ -326,14 +329,15 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
       end(rule);
       if (rule.fundingSwitch && rule.positionVerified) rule.note += ` · ${rule.fundingSwitch.note}`;
     } else {
-      rule.note = rule.phase === 'waiting' ? '等待开仓阈值' + switchHint : rule.closeOnly ? '只平不开，等待减仓价差'
+      rule.note = rule.paused === 'all' ? '原任务已核清，规则仍暂停' : rule.paused === 'open' ? '已暂停开仓，保留平仓'
+        : rule.phase === 'waiting' ? '等待开仓阈值' + switchHint : rule.closeOnly ? '只平不开，等待减仓价差'
         : spec.ladder ? '按实际成交量等待下一档开平条件' : '等待平仓阈值';
     }
     save(rule);
   }
   let flight: Promise<void> | null = null, closed = false, pollGeneration = 0;
   const lastVarPollAt = new Map<string, { wallAt: number; monotonicAt: number }>();
-  const controls = createRuleControls(db, hooks, { read, update, monotonicNow, invalidate(id, delaySec) {
+  const controls = createRuleControls(db, hooks, { read, ruleSession, update, monotonicNow, invalidate(id, delaySec) {
     if (delaySec) timedDeadlines.set(id, monotonicNow() + delaySec * 1000);
     observations.delete(id);
     openChecks.delete(id);
@@ -439,6 +443,8 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     // passes below provide no evidence of recovery.
     if (inFlight(rule.phase)) { reconcile(rule); return true; }
     if (rule.phase === 'review') { observeRule(db, hooks.fence, rule, hooks.now); return; }
+    // Only a new writer that understands this envelope may renew a waiting plan.
+    if (rule.renewContinuation) save(rule);
     if (skipEvaluation(rule)) return;
     const venues = [rule.ticket.longVenue, rule.ticket.shortVenue];
     const throttle = scheduled && !strategy.needsContinuity && venues.includes('binance') && venues.includes('bybit');

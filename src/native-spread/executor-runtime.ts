@@ -175,6 +175,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       db.exec("CREATE INDEX IF NOT EXISTS read_native_jobs_created ON jobs(created_at) WHERE json_extract(json,'$.market')='native'");
       const hooks = {
         now, fence: pairExecution.fence, confirmInTransaction, confirmedJob, job: jobView, checkBooks: checkPairBooks,
+        prepareNativePause: pairExecution.prepareNativePause,
         boundVenues: () => activeNativeBindings().map(binding => binding.venue),
         checkMaintenance({ ticket, principals }: Rule) {
           if (pairExecution.draining || pairExecution.closed) reject('shutting_down', '服务正在停止', 503);
@@ -396,7 +397,8 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       venues: activeVenues, error: nativeError,
       transport: environment === 'mainnet' ? 'live' as const : 'simulated' as const, rules,
       jobs: jobs.map(job => {
-        const waiting = rules.some(rule => !rule.stopping && rule.lastJob === job.id && (rule.phase === 'waiting' || rule.phase === 'holding'));
+        const waiting = rules.some(rule => !rule.stopping && rule.lastJob === job.id && (rule.phase === 'waiting' || rule.phase === 'holding') &&
+          rule.paused !== 'all' && !(rule.paused === 'open' && (job.action === 'open' || rule.phase === 'waiting')));
         return waiting ? { ...job, ruleWaiting: true } : job;
       }),
       portfolio: portfolioView(rules, activeVenues),

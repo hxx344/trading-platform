@@ -387,6 +387,7 @@ test('CrossEx 条件退出只减预览、授权期限、取消和触发前停发
   const dialog = page.getByRole('dialog');
   await dialog.getByText(/任一满足.*25 bp.*1 USD.*2 期/).waitFor();
   assert.match(await dialog.innerText(), /授权 3 天，截至/);
+  assert.match(await dialog.innerText(), /暂停、停止或待核时，均不能开启 ADL 自动只减/);
   await confirm('取消');
   assert.deepEqual(writes, []);
   await button('确认实盘计划').click();

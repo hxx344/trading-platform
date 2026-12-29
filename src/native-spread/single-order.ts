@@ -2,9 +2,9 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { quantityForBarrels } from '../barrels.ts';
 import { accountKey, decimalField, exactKeys, integer, oneOf, orderSideOf, positionOf, reject, text, VENUES, VENUE_NAMES,
   VENUE_SETTLE_ASSET, type AccountBinding, type Action, type Instrument, type Venue } from '../contracts.ts';
-import type { VenueConnector } from '../connector.ts';
+import type { NativePositionRow, VenueConnector } from '../connector.ts';
 import { bandEdge, cmp, isZero, mul, sub } from '../decimal.ts';
-import { matchesNativePositionSize, type createNativePortfolio, type NativePortfolioView, type NativeUnmatchedPosition } from '../dual-leg/native-portfolio.ts';
+import { matchesNativePositionSize, nativePositionBase, type createNativePortfolio, type NativePortfolioView, type NativeUnmatchedPosition } from '../dual-leg/native-portfolio.ts';
 import { jobNotional, type createExecutorCore, type NativeSingleOrder, type NativeSinglePlan, type NativeSinglePreview, type PlannedLeg, type SendEvidence } from '../legs/executor.ts';
 import { binanceDemand } from '../legs/binance-capacity.ts';
 import { isNativeSymbol, nativeVenueSymbol } from '../live/native-symbols.ts';
@@ -51,6 +51,17 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
   }
   const available = (binding: AccountBinding) => pair.venueAvailable(binding.venue)
     && connectors.get(binding.venue)?.matchesBinding?.(binding) !== false;
+  // Use the same identity for the displayed residual and for direct, all-account reads.
+  // Mark price, PnL and notional change without a trade and do not identify a position.
+  function baseline(item: NativeUnmatchedPosition, bindings: AccountBinding[], positions: (NativePositionRow[] | null)[]) {
+    const identity = bindings.map((binding, index) => {
+      const rows = positions[index] ?? changed();
+      return rows.filter(row => cmp(row.quantity, '0') !== 0 && relatedRow(row, binding.venue, item))
+        .map(row => [row.symbol, row.venueSymbol, nativePositionBase(row), row.side, row.quantity, row.contracts,
+          row.contractSize, row.marginMode, row.assetClass, row.tradableNative, row.quoteCurrency, row.entryPrice, row.updatedAt, row.leverage]);
+    });
+    return createHmac('sha256', key).update(JSON.stringify([bindings, item.symbol, identity])).digest('hex');
+  }
   function describe(portfolio: NativePortfolioView, bound: Positions, occupied: ReadonlySet<string>) {
     if (!portfolio.unmatched.length) return;
     const complete = portfolio.summary.complete && ready(bound) && bound.length === VENUES.filter(pair.boundAccount).length
@@ -77,15 +88,16 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
       }
       const targets = bindings.map(b => b.venue).filter(v => v !== item.venue && supported(v)
         && (!peer || v === peer.venue) && nativePairSupported(item.symbol, item.venue, v));
-      const identity = rows.map(row => [row.venue, row.venueSymbol, row.side, row.quantity, row.contractSize, row.marginMode,
-        row.assetClass, row.entryPrice, row.updatedAt, row.leverage]);
-      const baselineId = createHmac('sha256', key).update(JSON.stringify([bindings, item.symbol, identity])).digest('hex');
+      const baselineId = baseline(item, bindings, bound.map(slot => slot.positions.data));
       const busy = bindings.some(b => !!lock.get(accountKey(b) + ':' + item.symbol));
       item.single = { baselineId, targets, reduce: supported(item.venue), ...(busy ? { reason: '该合约仍有在途或待核任务' } : {}) };
     }
   }
+  function relatedRow(row: NativePositionRow, venue: Venue, item: NativeUnmatchedPosition) {
+    return row.symbol === item.symbol || nativePositionBase(row) === item.base || row.venueSymbol === nativeVenueSymbol(venue, item.symbol);
+  }
   function related(portfolio: NativePortfolioView, item: NativeUnmatchedPosition) {
-    return portfolio.legs.filter(row => row.symbol === item.symbol || row.base === item.base);
+    return portfolio.legs.filter(row => relatedRow(row, row.venue, item));
   }
 
   // Called after each await, in the confirmation transaction and again from the connector's synchronous beforeSend.
@@ -121,7 +133,7 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
       if (row && (!original?.tradableNative || cmp(original.quantity, row.quantity) !== 0 || original.side !== row.side)) changed();
       return { binding, row, side: venue === order.source ? item.side : opposite(item.side) };
     });
-    return { symbol, item, action, venues, legs };
+    return { symbol, item, action, venues, legs, bound };
   }
   function verifyOwner(leg: PlannedLeg, plan: NativeSinglePlan, jobId?: string) {
     const context = resolve(plan.single, jobId);
@@ -135,10 +147,10 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
     return context;
   }
   async function inspect(order: NativeSingleOrder, prior?: { leg: PlannedLeg; plan: NativeSinglePlan; jobId: string }, signal?: AbortSignal) {
-    const { symbol, item, action, venues, legs } = resolve(order, prior?.jobId);
+    const { symbol, item, action, venues, legs, bound } = resolve(order, prior?.jobId);
     const checkBinance = action === 'open' && order.target === 'binance'
       && (legs[0]!.binding.environment === 'mainnet' || connectors.get('binance')?.binanceLeverage);
-    const [accounts, quote, risk] = await Promise.all([
+    const [accounts, quote, risk, snapshots] = await Promise.all([
       Promise.all(legs.map(async ({ binding, row, side }) => {
         const [instrument, snapshot] = await Promise.all([
           pair.readInstrument(binding.venue, symbol, signal, true), checks.readPairAccount(binding, symbol, signal, true),
@@ -147,10 +159,14 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
       })),
       pair.readExecutionQuote(order.target, symbol, order.quantity, signal, venues),
       checkBinance ? checks.readBinanceCapacity(legs[0]!.binding, symbol, signal) : undefined,
+      // An unselected venue can already have hedged the residual. Read full positions
+      // so that alternate contracts on the same underlying are also visible.
+      Promise.all(bound.map(slot => checks.readNativePositions(slot.binding, signal))),
     ]);
     signal?.throwIfAborted();
-    resolve(order, prior?.jobId);
+    if (baseline(item, bound.map(slot => slot.binding), snapshots.map(snapshot => snapshot.positions)) !== order.baselineId) changed();
     const maxAge = prior ? budgets.sendQuoteMaxAgeMs : budgets.previewQuoteMaxAgeMs;
+    const accountsValidUntil = Math.min(...accounts.map(r => r.snapshot.receivedAt), ...snapshots.map(s => s.receivedAt)) + maxAge;
     const target = accounts[0]!, peer = accounts[1];
     const { side, binding, instrument } = target;
     const quantity = quantityForBarrels(order.quantity, instrument) ?? reject('native_step', '标的数量不符合委托合约的数量步长', 409);
@@ -185,6 +201,10 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
         || JSON.stringify(prior.plan.binance) !== JSON.stringify(plan.binance)) changed();
     }
     function verify() {
+      const current = prior ? verifyOwner(prior.leg, prior.plan, prior.jobId) : resolve(order);
+      // Do not combine direct reads with a new or partially refreshed portfolio during signing.
+      if (current.bound.some((slot, i) => slot.positions !== bound[i]?.positions)) changed();
+      if (now() > accountsValidUntil) reject('venue_read_failed', '单腿账户或原生持仓快照已过期', 409);
       const latest = depth?.owns(book) ? depth.latest(book) : book;
       checks.checkBook(latest, now(), maxAge);
       const worst = depth?.sweep(latest, orderSide, order.quantity)?.worst ?? (orderSide === 'buy' ? latest.ask : latest.bid);
@@ -197,15 +217,13 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
         }
       }
       if (prior) {
-        verifyOwner(prior.leg, prior.plan, prior.jobId);
         if (action === 'open' && cmp(jobNotional([{ ...leg, quote: latest }]), jobNotional([prior.leg])) > 0) {
           reject('native_budget', '当前名义金额超过已占额度，请重新预览', 409);
         }
       }
     }
     verify();
-    const evidence: SendEvidence = { books: [book], execution: { limit: priceBound, verify },
-      accountsValidUntil: Math.min(...accounts.map(r => r.snapshot.receivedAt)) + maxAge };
+    const evidence: SendEvidence = { books: [book], execution: { limit: priceBound, verify }, accountsValidUntil };
     return { action, leg, plan, evidence };
   }
   async function preview(input: unknown, session: string, signal?: AbortSignal) {

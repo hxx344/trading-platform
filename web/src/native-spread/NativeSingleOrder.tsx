@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { VENUE_NAMES, type Venue } from '../../../src/contracts.ts';
+import { VENUE_NAMES, VENUE_SETTLE_ASSET, type Venue } from '../../../src/contracts.ts';
 import type { NativePortfolioView } from '../../../src/dual-leg/native-portfolio.ts';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
@@ -47,7 +47,7 @@ export function NativeSingleOrder({ draft, portfolio, stale, live, onClose, onRe
       },
     });
   }
-  const source = `${VENUE_NAMES[row.venue]} ${row.accountId} · ${row.side === 'long' ? '多仓' : '空仓'}未配平 ${row.quantity} ${row.base}`;
+  const source = `${VENUE_NAMES[row.venue]} ${row.accountId} · ${row.quoteCurrency} 结算 · ${row.side === 'long' ? '多仓' : '空仓'}未配平 ${row.quantity} ${row.base}`;
   async function confirm(preview: SinglePreview) {
     await executeOrderConfirm({
       previewId: preview.id, confirmTitle: '确认' + title, confirmText: (live ? '实盘账户。' : '模拟账户。') + source + '。\n' + singleDescription(preview, row),
@@ -67,9 +67,10 @@ export function NativeSingleOrder({ draft, portfolio, stale, live, onClose, onRe
     {!plan && message?.tone !== 'ok' && !issue && <div className="ns-form-grid">
       {add && <label className="execution-choice ns-span-all">补齐交易所 · {row.side === 'long' ? '卖出开空' : '买入开多'}
         <select disabled={busy} value={target} onChange={event => setTarget(event.target.value as Venue)}>
-          {row.single!.targets.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} · {portfolio.accounts.find(a => a.venue === venue)?.accountId}</option>)}
+          {row.single!.targets.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} · {portfolio.accounts.find(a => a.venue === venue)?.accountId} · {VENUE_SETTLE_ASSET[venue]} 结算</option>)}
         </select>
       </label>}
+      {add && row.quoteCurrency !== VENUE_SETTLE_ASSET[target] && <p className="ns-span-all">跨币补齐只按标的数量配平，不换汇。</p>}
       <label className="execution-choice">单腿数量（{row.base}）<input inputMode="decimal" value={quantity} disabled={busy} onChange={e => setQuantity(e.target.value)} /></label>
       <label className="execution-choice">价格保护（基点）<input inputMode="numeric" value={bps} disabled={busy} onChange={e => setBps(e.target.value)} /></label>
     </div>}

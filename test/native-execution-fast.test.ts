@@ -123,6 +123,43 @@ test('Bybit 签名期间 Binance 卖一突破持仓上限，买一仍符合保�
   } finally { h.ex.close(); h.dispose(); }
 });
 
+for (const stage of ['thin', 'spread', 'signed', 'repost'] as const) {
+  test('普通分时挂单的两腿主动深度须覆盖整批，' + stage, async () => {
+    const { depth, sockets, warm, counts } = feed();
+    const h = createHarness({ nativeSpread: true, nativeDepth: depth });
+    try {
+      bindAccounts(h.ex);
+      h.binance.setBook(symbol, { bid: '99000', ask: '99001' });
+      const plan = await h.ex.nativePreview({ ...timed,
+        automation: { timed: { ...timed.automation.timed, spreadPercent: '0.99' } },
+        firstLegMaker: true, makerLeadSide: 'long' }, SESSION);
+      warm();
+      h.ex.startNative(command(plan.id), SESSION);
+      await h.ex.tickNative();
+      const id = h.ex.nativeState().jobs[0]!.id;
+      const thin = () => sockets[0]!.push({ ...bn(11), a: [['99001', '0.005']] });
+      if (stage === 'signed') {
+        const place = h.binance.place.bind(h.binance);
+        h.binance.place = (...args) => { thin(); return place(...args); };
+      } else if (stage === 'repost') {
+        await h.ex.tickJobs();
+        assert.equal(h.binance.arrived.place, 1);
+        h.advance(2100);
+        counts.now += 2100;
+        h.binance.setBook(symbol, { bid: '98999', ask: '99001' });
+        sockets[0]!.push({ ...bn(11, counts.now), b: [['98999', '1']], a: [['99001', '0.005']] });
+        sockets[1]!.push(by(21, counts.now));
+      } else if (stage === 'spread') {
+        sockets[0]!.push({ ...bn(11), a: [['99001', '0.005'], ['99040', '1']] });
+      } else thin();
+      for (let i = 0; i < 4; i++) await h.ex.tickJobs();
+      if (stage === 'repost') assert.equal(h.binance.arrived.cancel, 1);
+      assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [stage === 'repost' ? 1 : 0, 0]);
+      assert.equal(h.ex.jobView(id).legs[0]!.filledQuantity, '0');
+    } finally { h.ex.close(); h.dispose(); }
+  });
+}
+
 for (const moved of [false, true]) {
   test('空腿挂单加仓签名期间更新深度，' + (moved ? '卖一变化拦住原价' : '同价刷新仍可挂单'), async () => {
     const { depth, sockets, warm } = feed();

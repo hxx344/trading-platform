@@ -50,6 +50,8 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
             a.stream === 'connecting' ? '订单 WS 连接中' : current ? '订单 WS 离线，REST 监测中' : '订单 WS 离线'}
         </span>}
         {missingCross && !a.enabled && !a.restoring && !vm.marketOnly && ' · 开启 ADL 自动只减需要两腿均支持全仓'}
+        {state.job?.plan.exit && (state.job.status !== 'completed' || state.job.stopRequested) && !a.enabled && !a.restoring &&
+          ' · 条件退出任务运行、暂停、停止或待核时，均不能开启 ADL 自动只减'}
         {!missingCross && inactiveOpen && current && !a.enabled && !a.restoring && !canArm && !vm.marketOnly &&
           (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}

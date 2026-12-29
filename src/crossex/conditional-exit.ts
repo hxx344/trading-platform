@@ -13,6 +13,10 @@ import type { Account, CrossExClient, Job, PairConfig } from './types.ts';
 function requireExclusive(s: Ledger, pair: PairConfig, account: Account) {
   if (s.adl?.arm || s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') throw conflict('条件退出与 ADL 保护冲突，请先核实并手动处理 ADL');
   if (s.rebalance?.config.enabled || s.rebalance?.pending || s.leverage) throw conflict('条件退出前请先停用自动调仓并核清调仓与杠杆变更');
+  const a = quoteCoinOf(pair.legA.symbol), b = quoteCoinOf(pair.legB.symbol);
+  if (!a || !b || (a !== b && (!fxRateForCoin(a, account.assetPrices) || !fxRateForCoin(b, account.assetPrices)))) {
+    throw conflict('跨币条件退出缺少有效汇率，请核对后重新预览');
+  }
   if (!s.activePair || pairKey(s.activePair) !== pairKey(pair) || s.dividendPosition || s.job?.plan.dividendMandate ||
       !supportsExit(pair) || !account.positionVersion || account.uid !== s.binding?.uid ||
       [pair.legA, pair.legB].some(({symbol}) => account.peerPositionsBySymbol?.[symbol] || s.sharedSymbols?.includes(symbol))) {
@@ -155,10 +159,11 @@ export async function evaluateExit(book: Book, scope: string, account: Account, 
             executions: book.recentExecutions(10_000).groups, from, to, observedAt: to, check });
           check();
           negative = negativeFunding(history, market, account, pair, rules.negativePeriods, now());
+          if (negative) return { reason: '双腿已结算净资金费连续 ' + rules.negativePeriods + ' 期为负',
+            history, fundingCheckAt };
         } catch { /* 限频、空答、归属不明均不触发 */ }
       }
     }
-    if (negative) return { reason: '双腿已结算净资金费连续 ' + rules.negativePeriods + ' 期为负' };
     messages.push(negative === false ? '净资金费未连续为负' : '等待完整双腿结算周期');
   }
   return { message: '等待条件退出 · ' + messages.join(' · '), fundingCheckAt };

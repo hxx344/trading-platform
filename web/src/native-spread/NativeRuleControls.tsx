@@ -46,7 +46,7 @@ export function PauseRules({ rules, batch, ...props }: ControlProps & { rules: R
   const pause = async () => {
     const details = candidates.map(ruleLabel).join('\n');
     const effect = batch ? '仅暂停以上规则的新开仓。已有平仓条件继续生效。' : '暂停这条规则后续的开仓和平仓触发，持仓仍归原规则管理。';
-    if (!await dialog.confirm([details, effect, '在途任务继续结清，不中断核单、对冲和 ADL 减仓。'].join('\n'),
+    if (!await dialog.confirm([details, effect, '暂停范围内的首腿不再新发或追挂，撤销余单并核对原单，继续对冲已成交量和执行 ADL 减仓。'].join('\n'),
       { title: label, confirmLabel: '确认暂停', tone: 'danger' }) || !available()) return;
     const result = await tradeRequests.submit({
       domain: 'execution', label, operation: 'native-pause', slot: 'native-pause:' + (batch ? 'opening' : candidates[0]!.id),

@@ -49,6 +49,7 @@ export interface NativeRuleExecution {
 export type NativeRuleBooks = readonly [Quote, Quote];
 
 export interface NativeRuleHooks extends NativeRuleExecution {
+  prepareNativePause?(jobId: string, action: Action, session: string, mode: 'all' | 'open'): () => void;
   checkMaintenance?(rule: Rule): void;
   funding?(pair: NativePair): import('./funding-guard.ts').FundingSignal | null;
   fundingSwitch?(pair: NativePair, currentGapPct: number): import('./funding-guard.ts').FundingSwitchSignal | null;

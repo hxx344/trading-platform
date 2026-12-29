@@ -2,7 +2,7 @@ import './crossex.css';
 import { flushSync } from 'react-dom';
 import { DeskJump } from './desk-navigation.ts';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
-import { supportsExit, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
+import { EXIT_FUNDING_UNAVAILABLE, supportsExit, supportsExitFunding, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
@@ -245,16 +245,17 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
                 <input inputMode="decimal" maxLength={21} placeholder="未设置" value={draft.exit.netProfitUsd ?? ''}
                   onChange={e => edit({ exit: { ...draft.exit!, netProfitUsd: e.target.value } })} /></label>
               <label>净资金费连续为负（期）
-                <input inputMode="numeric" maxLength={2} placeholder="2–7 期" value={draft.exit.negativePeriods ?? ''}
+                <input disabled={!supportsExitFunding(activePair)} inputMode="numeric" maxLength={2} placeholder="2–7 期" value={draft.exit.negativePeriods ?? ''}
                   onChange={e => edit({ exit: { ...draft.exit!, negativePeriods: e.target.value } })} /></label>
               <label>授权有效期
                 <select value={draft.exit.days} onChange={e => edit({ exit: { ...draft.exit!, days: Number(e.target.value) as 1 | 3 | 7 } })}>
                   <option value={1}>1 天</option><option value={3}>3 天</option><option value={7}>7 天</option>
                 </select></label>
             </div>
+            {!supportsExitFunding(activePair) && <small className="muted">{EXIT_FUNDING_UNAVAILABLE}。</small>}
             {supportsExitSpread(activePair) && <small className="muted">按首批深度算平仓价差，卖出多腿均价 ÷ 买回空腿均价 − 1。</small>}
             <small className="muted">净收益按整组平仓深度、已收付资金费、实际手续费及每腿 {draft.feeBps || '—'} bp 平仓费估算。资金费只看两腿同期、同间隔的连续结算。缺数据时对应条件不触发。</small>
-            <small className="muted">触发后最多执行 24 小时且不超授权期限。暂停或服务重启后须重新预览。</small>
+            <small className="muted">触发后最多执行 24 小时且不超授权期限。暂停或服务重启后须重新预览。条件退出期间及暂停、停止后均不能开启 ADL 自动只减。</small>
           </div>}
         </>}
         {!spread ? field('slippageBps', maker && !marketHedge ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}

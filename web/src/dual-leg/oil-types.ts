@@ -63,7 +63,8 @@ export interface OilJobLeg {
 }
 export interface OilJob {
   endCode?: string | null; ruleWaiting?: boolean;
-  nativeLead?: { tif: 'ioc' | 'fok'; automatic: boolean; threshold?: string };
+  nativeRulePaused?: true;
+  nativeLead?: { tif: 'ioc' | 'fok' | 'gtx'; automatic: boolean; threshold?: string };
   id: string; market?: 'oil' | 'hynix' | 'goldoil' | 'native'; preset: 'same-exchange' | 'cross-exchange' | 'rebalance'; action: 'open' | 'close'; status: string; reason: string | null; stopRequested: boolean;
   createdAt: number; deadlineAt: number; holdNewSends: boolean; locked: boolean; acknowledgedAt: number | null; strategyPending: boolean;
   /** current: 1-based batch of the latest lead order, 0 before the first; null when the job is not batched. */

@@ -1,6 +1,6 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
-import { evaluateExit, requireExitWindow, requireRemainingIdentity } from './conditional-exit.ts';
+import { evaluateExit, negativeFunding, requireExitOwnership, requireExitWindow, requireRemainingIdentity } from './conditional-exit.ts';
 import { EXIT_DAY } from './exit-conditions.ts';
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import { validAsterQuote } from './aster-rules.ts';
@@ -981,13 +981,16 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (job.openRetry?.checkAt !== undefined) book.update(s => finishOpenCheck(s.job!, '通过，账户和持仓已核实，继续试算'));
     const ownedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const plan = job.exitTriggered && closing ? { ...job.plan, korea: { maxNakedUsd: job.plan.korea?.maxNakedUsd } } : job.plan;
-    const pricing = computePairPricing(freshMarket, plan, account, ownedMap, now(), job.done);
+    let pricing = computePairPricing(freshMarket, plan, account, ownedMap, now(), job.done);
     try {
       checkWindow(account);
-      if (conditional && [freshMarket.gate, freshMarket.short].some((q, i) => {
-        const leg = i ? legB : legA;
-        return q.symbol !== leg.symbol || q.venue !== leg.venue || q.halted;
-      })) throw conflict('条件退出行情与所选合约不符');
+      const checkExitBooks = () => {
+        if ([freshMarket.gate, freshMarket.short].some((q, i) => {
+          const leg = i ? legB : legA;
+          return q.symbol !== leg.symbol || q.venue !== leg.venue || q.halted;
+        })) throw conflict('条件退出行情与所选合约不符');
+      };
+      if (conditional) checkExitBooks();
       if (conditional && !job.conditionalExit?.trigger) {
         if (onlyMarketIssues(pricing) && !pricing.waitForSpread) {
           waitForExit('等待条件退出 · ' + pricing.errors[0]);
@@ -1008,6 +1011,27 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           if (!decision.reason || now() >= pricing.expiresAt) {
             waitForExit(decision.message ?? '条件退出核对时盘口已过期，等待新报价', decision.fundingCheckAt);
             return {};
+          }
+          if (decision.history) {
+            // Funding pagination may outlive the private position snapshot. Rebind the
+            // trigger and the first order to the same post-read positions and books.
+            try {
+              [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)), book.state);
+            } catch (err) {
+              if (notRunning() || book.revision !== revision) return {};
+              throw err;
+            }
+            if (notRunning() || book.revision !== revision) return {};
+            checkWindow(account);
+            requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
+            requireExitOwnership(book, runtime.portfolioScope, pair, account);
+            checkExitBooks();
+            pricing = computePairPricing(freshMarket, plan, account, ownedMap, now(), job.done);
+            if ((pricing.errors.length && !pricing.waitForSpread) || now() >= pricing.expiresAt ||
+                !negativeFunding(decision.history, freshMarket, account, pair, job.plan.exit.negativePeriods!, now())) {
+              waitForExit('查账后的资金费、账户或盘口待核', decision.fundingCheckAt);
+              return {};
+            }
           }
           check();
           const at = now(), reason = decision.reason;

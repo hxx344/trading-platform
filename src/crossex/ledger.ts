@@ -6,7 +6,7 @@ import { ContractError } from '../contracts.ts';
 import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import { isIncrementalOrder, isMakerMode, makerBatch, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
+import { isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { ownedSymbolMap } from './pair.ts';
 import type { PairLeverageProgress } from './pair-leverage.ts';
@@ -14,6 +14,9 @@ import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio
 import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { alertPair, reportTaskTransition, type CrossExNotify } from './task-alerts.ts';
+
+export const makerCloseReview = (text?: string) =>
+  !!text && (text.startsWith(MAKER_MODES.maker.cxPrefix) || text.startsWith(MAKER_MODES.rpi.cxPrefix));
 
 export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
@@ -180,7 +183,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   const closeMarker = () => marker(JSON.stringify(['maker-close', state.bindingVersion, id, state.job?.id]));
   // Only the generated order reference is stored. A missing or partial reference
   // still fences the entire job if the database or the lookup failed.
-  function holdCloseReview(text = 'cx-m-') {
+  function holdCloseReview(text: string = state.job?.plan?.mode === 'rpi' ? MAKER_MODES.rpi.cxPrefix : MAKER_MODES.maker.cxPrefix) {
     if (closed || !state.job || unsavedCloseReview) return;
     const firstBlock = !blocked();
     unsavedCloseReview = text;
@@ -262,6 +265,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         CREATE INDEX IF NOT EXISTS idx_executions_jobId ON executions(jobId);
         CREATE INDEX IF NOT EXISTS idx_executions_maker_id ON executions(jobId, json_extract(payload,'$.id'))
           WHERE text GLOB 'cx-m-*';
+        CREATE INDEX IF NOT EXISTS idx_executions_rpi_id ON executions(jobId, json_extract(payload,'$.id'))
+          WHERE text GLOB 'cx-r-*';
         CREATE TRIGGER IF NOT EXISTS portfolio_writer_guard BEFORE UPDATE ON ledger
         WHEN json_type(OLD.payload, '$._portfolio') IS NOT NULL AND
           (json_type(NEW.payload, '$.binding') IS NOT 'null' OR json_type(NEW.payload, '$._portfolio') IS NOT NULL) AND
@@ -348,7 +353,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const draft = structuredClone(state);
     change(draft);
     if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
-    if (!draft.inBatch && !draft.closeReview?.startsWith('cx-m-')) delete draft.closeReview;
+    if (!draft.inBatch && !makerCloseReview(draft.closeReview)) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
     // 平仓回补仅为本笔买开占额。明确未发或原号核零后仍有只减残腿，不能随 inBatch 重挂预留。
     const clearedRestore = previous.job?.plan?.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&
@@ -410,11 +415,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       // Settling that newer order cannot clear the earlier conflict or restart the job.
       if (job?.id !== before.job?.id) delete row.state.closeReview;
       const prior = row.state.closeReview;
-      if (job && prior?.startsWith('cx-m-')) {
+      if (job && makerCloseReview(prior)) {
         delete job.autoResume;
         job.status = 'review';
         job.nextAt = null;
-        job.message = prior === 'cx-m-'
+        job.message = prior === MAKER_MODES.maker.cxPrefix || prior === MAKER_MODES.rpi.cxPrefix
           ? '平仓原号核对中断，请人工核对本任务全部挂单及持仓后停止或交接'
           : '平仓原号 ' + prior + ' 的迟到推送与核零记录冲突，请人工核对原单及持仓后停止或交接';
       }
@@ -453,7 +458,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     // 条件授权仅在本进程有效。所有组对旧版也必须是停发状态，未决原号和进度原样保留。
     const persist = (row: Entry): Entry => {
       const { state } = row, job = state.job;
-      if (!job?.plan.exit && !job?.conditionalExit) return row;
+      if (!job?.plan?.exit && !job?.conditionalExit) return row;
       const pending = (state.inBatch && !state.rebalance?.pending) || job.pending || job.ioc || job.pendingHedge;
       if (job.status === 'completed' && !pending) return row;
       const status = pending || job.status === 'review' ? 'review' : 'stopped';
@@ -726,12 +731,13 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }
       }
       if (primary || store.rows.has(id)) store.rows.set(id, { state, revision });
-      if (state.job?.plan.action === 'close' && state.job.plan.mode === 'maker') {
+      if (state.job?.plan?.action === 'close' && isMakerMode(state.job.plan.mode)) {
         const path = closeMarker();
         const file = lstatSync(path, { throwIfNoEntry: false });
         if (file) {
           const text = file.isFile() && file.size <= 64 ? readFileSync(path, 'utf8') : '';
-          unsavedCloseReview = makerBatch(text, 'POC')?.prefix === 'cx' ? text : 'cx-m-';
+          const { tif, cxPrefix } = MAKER_MODES[state.job.plan.mode];
+          unsavedCloseReview = makerBatch(text, tif)?.prefix === 'cx' ? text : cxPrefix;
           recover(() => {});
         }
       }
@@ -850,9 +856,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     currentMakerExecution(key: 'text' | 'id', value: string): Order | undefined {
       assertOpen();
       if (!db || !state.job) return;
+      // Keep the literal predicate in sync with the partial index for each maker mode.
+      const scopeFilter = state.job.plan?.mode === 'rpi' ? "text GLOB 'cx-r-*'" : "text GLOB 'cx-m-*'";
       const row = key === 'text'
         ? db.prepare('SELECT payload FROM executions WHERE text=? AND jobId=?').get(value, state.job.id)
-        : db.prepare(`SELECT payload FROM executions WHERE jobId=? AND text GLOB 'cx-m-*'
+        : db.prepare(`SELECT payload FROM executions WHERE jobId=? AND ${scopeFilter}
             AND json_extract(payload,'$.id')=? ORDER BY rowid DESC LIMIT 1`).get(state.job.id, value);
       if (!row) return;
       const { order, binding, scope } = readExecution(String(row.payload));

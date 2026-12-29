@@ -53,5 +53,6 @@ export function verifySingle(plan: SinglePreview, order: NativeSingleOrder, row:
 export function singleDescription(plan: SinglePreview, row: NativeUnmatchedPosition) {
   const leg = plan.legs[0]!, order = plan.intent.single, unit = leg.instrument.settleAsset;
   const side = leg.side === 'long' ? '多' : '空';
-  return `${VENUE_NAMES[leg.venue]} ${leg.accountId} · ${leg.symbol} · ${leg.orderSide === 'buy' ? '买入' : '卖出'}${leg.reduceOnly ? '平' : '开'}${side} ${order.quantity} ${row.base}${leg.reduceOnly ? '（只减仓）' : ''}。IOC 保护限价 ${leg.priceBound} ${unit}，预计名义金额 ${plan.notional} ${unit}。只发一笔，未成交部分不补发。`;
+  const settlement = row.quoteCurrency === unit ? '' : `原仓以 ${row.quoteCurrency} 结算，补齐仓以 ${unit} 结算，按标的数量补齐，不换汇。`;
+  return `${settlement}${VENUE_NAMES[leg.venue]} ${leg.accountId} · ${leg.symbol} · ${leg.orderSide === 'buy' ? '买入' : '卖出'}${leg.reduceOnly ? '平' : '开'}${side} ${order.quantity} ${row.base}${leg.reduceOnly ? '（只减仓）' : ''}。IOC 保护限价 ${leg.priceBound} ${unit}，预计名义金额 ${plan.notional} ${unit}。只发一笔，未成交部分不补发。`;
 }

@@ -731,6 +731,33 @@ test('分时开仓显式选择空腿，降级不续跑，重启保留挂单腿�
   assert.equal(h.binance.position(SIM_ACCOUNTS.binance, symbol, 'short'), '0.004');
 }));
 
+test('普通分时挂单的旧版待核标记、缺失授权代次或跨代不能自动复活', () => fixture(async h => {
+  quote(h, 'open', true);
+  const plan = await h.ex.nativePreview({ ...ticket('open'), firstLegMaker: true, makerLeadSide: 'long' }, SESSION);
+  h.ex.startNative(command(plan.id), SESSION);
+  const record = () => JSON.parse(String(h.store.db.prepare('SELECT json FROM native_spread_rules').get()!.json));
+  const raw = record(), generation = raw.passiveTimedPlan.resume.generation;
+  assert.ok(Number.isSafeInteger(generation));
+  assert.equal(decodeRule(JSON.stringify(raw), 0, generation + 2).phase, 'review');
+  const noEpoch = record();
+  delete noEpoch.passiveTimedPlan.resume.generation;
+  assert.equal(decodeRule(JSON.stringify(noEpoch), 0, generation).phase, 'review');
+  restart(h);
+  quote(h, 'open', false);
+  await h.ex.tickNative();
+  assert.equal(record().passiveTimedPlan.resume.generation, generation + 1);
+  const reviewed = { ...record(), alert: { reviewed: true } };
+  h.store.db.prepare('UPDATE native_spread_rules SET json=?').run(JSON.stringify(reviewed));
+  restart(h);
+  quote(h, 'open', true);
+  await h.ex.tickNative();
+  await h.ex.tickJobs();
+  assert.equal(rule(h).phase, 'review');
+  assert.equal(rule(h).positionVerified, false);
+  assert.equal(h.ex.nativeState().jobs.length, 0);
+  assert.deepEqual([h.binance.arrived.place, h.bybit.arrived.place], [0, 0]);
+}));
+
 test('分时开仓临发毛价差低于阈值，即使被动价达标也不挂单', () => fixture(async h => {
   quote(h, 'open', true);
   const plan = await h.ex.nativePreview({ ...ticket('open'), firstLegMaker: true, makerLeadSide: 'long' }, SESSION);

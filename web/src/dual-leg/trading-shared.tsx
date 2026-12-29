@@ -1,5 +1,6 @@
 import { ArrowRightLeft, ChevronDown, Clock3, LoaderCircle, RefreshCw, Square } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { VENUE_SETTLE_ASSET, type Venue } from '../../../src/core/venues.ts';
 import { api, writeTradeRequest } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { clock, label, stamp } from '../labels.ts';
@@ -241,12 +242,18 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
   // Hynix and gold-oil legs are sized in contract quantities; oil in barrels.
   const hynix = job.market === 'hynix', goldoil = job.market === 'goldoil', byQuantity = hynix || goldoil || job.market === 'native';
   const rebalance = isRebalance(job);
-  const title = rebalance ? `${venueName(job.legs[0]?.venue ?? '')} 调平 · ${job.rebalance?.method === 'add' ? '加仓' : '减仓'}`
+  const single = rebalance && job.market === 'native';
+  const priceUnit = (venue: string) => job.market === 'native' ? ' ' + (VENUE_SETTLE_ASSET[venue as Venue] ?? '币种未知') : '';
+  const title = single ? `${venueName(job.legs[0]?.venue ?? '')} 单腿${job.action === 'open' ? '补齐' : '减仓'}`
+    : rebalance ? `${venueName(job.legs[0]?.venue ?? '')} 调平 · ${job.rebalance?.method === 'add' ? '加仓' : '减仓'}`
     : `${job.preset === 'same-exchange' ? `${venueName(job.legs[0]?.venue ?? '')} 同所${hynix ? '溢价' : goldoil ? '金油比' : '价差'}` : '跨所同合约'}${job.action === 'open' ? '开仓' : '平仓'}`;
-  const role = (index: number): string => rebalance ? '调平腿' : index === 0 ? '首腿' : '对冲腿';
+  const role = (index: number): string => single ? '单腿' : rebalance ? '调平腿' : index === 0 ? '首腿' : '对冲腿';
   const legName = (symbol: string): string => hynix ? HYNIX_CONTRACT[symbol] ?? short(symbol) : short(symbol);
   const empty = nativeEmptyBatch(job);
   const statusText = empty ?? label(JOB_STATUS, job.status);
+  const holdText = job.nativeRulePaused
+    ? (!job.stopRequested && (job.status === 'accepted' || job.status === 'running') ? '首腿已停发，继续核单与对冲' : null)
+    : job.holdNewSends ? '恢复中，不再发送新委托' : null;
   const prepared = job.nativeLead && job.events.find(e => e.type === 'operation-prepared' && e.leg === 0);
   const estimate = (index: number) => {
     if (!prepared || !Array.isArray(prepared.executionPrices)) return null;
@@ -257,27 +264,28 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
   const strategyLeg = job.legs.find(leg => leg.operation?.kind === 'strategy');
   return <article className={`execution-job ${job.status}`} data-oil-job={job.id} aria-label={`${title} ${statusText}`}>
     <header><div>
-      <h3>{title} <span className={`execution-badge ${empty ? '' : JOB_BADGE[job.status] ?? ''}`}>{statusText}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{job.holdNewSends ? <span className="execution-badge">恢复中，不再发送新委托</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
+      <h3>{title} <span className={`execution-badge ${empty ? '' : JOB_BADGE[job.status] ?? ''}`}>{statusText}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{holdText ? <span className="execution-badge">{holdText}</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
       <p>任务 {job.id.slice(0, 8)} · 创建 {stamp(job.createdAt)} · 最迟 {clock(job.deadlineAt)}（北京时间）{job.batches ? ` · 分 ${job.batches.count} 批，${job.batches.current ? `第 ${job.batches.current} 批` : '未开始'}` : ''}</p>
     </div>{actions.stop ? <button className="button secondary execution-stop" type="button" data-oil-stop={job.id} disabled={busy} onClick={() => onAction(job, 'stop')}><Square size={14} aria-hidden="true" />停止并撤销余单</button> : null}</header>
     {job.reason ? <p className={empty ? 'execution-job-info' : 'execution-job-reason'} role={job.status === 'attention' ? 'alert' : undefined}>{empty && job.endCode === 'lead_unfilled'
       ? '首腿在保护价内零成交，未发送对冲腿。' : job.reason}</p> : null}
     {prepared && prepared.at >= job.createdAt && <p className="execution-job-info">受理至首腿准备 {prepared.at - job.createdAt} 毫秒{job.nativeLead?.threshold !== undefined ? ' · 毛价差阈值 ' + job.nativeLead.threshold + '%' : ''}</p>}
     <div className="execution-table-wrap"><table className="execution-progress-table">
-      <thead><tr><th scope="col">交易腿</th><th scope="col">已成交 / 计划<small>{byQuantity ? '合约数量' : '桶'}</small></th><th scope="col">成交均价<small>USDT</small></th><th scope="col">当前委托 / 策略</th><th scope="col">价格保护界限<small>USDT</small></th></tr></thead>
+      <thead><tr><th scope="col">交易腿</th><th scope="col">已成交 / 计划<small>{byQuantity ? '合约数量' : '桶'}</small></th><th scope="col">成交均价{job.market !== 'native' && <small>USDT</small>}</th><th scope="col">当前委托 / 策略</th><th scope="col">价格保护界限{job.market !== 'native' && <small>USDT</small>}</th></tr></thead>
       <tbody>{job.legs.map((leg, index) => <tr key={index}>
         <th scope="row"><strong>{venueName(leg.venue)} {legName(leg.symbol)}</strong><span className={`execution-side ${leg.side}`}>{operation(job.action, leg.side)}</span></th>
         <td data-label="已成交 / 计划">{byQuantity
           ? <span><strong>{leg.filledQuantity}</strong> / {leg.plannedQuantity}<small>{job.market === 'native' ? `${leg.filledBarrels} / ${leg.plannedBarrels} ${leg.symbol.slice(0, -4)}` : leg.symbol}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>
           : <span><strong>{leg.filledBarrels}</strong> / {leg.plannedBarrels} 桶<small>合约 {leg.filledQuantity} / {leg.plannedQuantity}{leg.attempts > 1 ? ` · ${leg.attempts} 笔` : ''}</small></span>}</td>
-        <td data-label="成交均价">{leg.averagePrice ?? '—'}</td>
+        <td data-label="成交均价">{leg.averagePrice ? leg.averagePrice + priceUnit(leg.venue) : '—'}</td>
         <td data-label="当前委托 / 策略"><span className={leg.operation?.state === 'unknown' ? 'execution-warning' : undefined}>{operationStatus(leg.operation)}</span>
-          <small>{role(index)} · {index === 0 && job.nativeLead ? job.nativeLead.tif.toUpperCase() + (leg.venue === 'lighter' || leg.venue === 'rh-lighter' ? ' 保护市价' : leg.venue === 'variational' ? ' 询价' : ' 限价') : label(ORDER_TYPE, leg.orderType)}
-            {index === 0 && job.nativeLead && leg.operation?.limitPrice ? ' · 委托价 ' + leg.operation.limitPrice : ''}
-            {leg.orderType === 'local-chase' && leg.operation?.limitPrice ? ` · 委托价 ${leg.operation.limitPrice}` : ''}
+          <small>{role(index)} · {index !== 0 || !job.nativeLead ? label(ORDER_TYPE, leg.orderType)
+            : job.nativeLead.tif === 'gtx' ? (leg.venue === 'hyperliquid' || leg.venue === 'hl-xyz' ? 'Alo 只挂单' : 'Post-Only 只挂单')
+            : job.nativeLead.tif.toUpperCase() + (leg.venue === 'lighter' || leg.venue === 'rh-lighter' ? ' 保护市价' : leg.venue === 'variational' ? ' 询价' : ' 限价')}
+            {((index === 0 && job.nativeLead) || leg.orderType === 'local-chase') && leg.operation?.limitPrice ? ' · 委托价 ' + leg.operation.limitPrice : ''}
             {index === 1 && leg.orderType === 'local-chase' && leg.operation?.limitPrice === null ? ' · 剩余已转市价' : ''}
             {' · 账户 '}{leg.accountId}{strategyText(leg)}</small>{leg.operation?.note ? <small>{leg.operation.note}</small> : null}</td>
-        <td data-label="价格保护界限"><span>{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}<small>自填追价界限</small></> : leg.priceBound ?? '—'}{estimate(index)}</span></td>
+        <td data-label="价格保护界限"><span>{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}{priceUnit(leg.venue)}<small>自填追价界限</small></> : leg.priceBound ? leg.priceBound + priceUnit(leg.venue) : '—'}{estimate(index)}</span></td>
       </tr>)}</tbody>
     </table></div>
     {actions.strategy ? <div className="execution-reconcile" role="group" aria-label="追价策略核对">
@@ -292,10 +300,10 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
     </div> : null}
     {actions.acknowledge ? <div className="execution-reconcile" role="group" aria-label="人工处理">
       <strong>需要人工处理</strong>
-      <p>{rebalance ? '请在交易所核对海力士 ADR 与正股的持仓与挂单，处理完后释放合约；释放前这两个合约不能再下单。' : '请在交易所核对两腿敞口与挂单，处理完后释放合约；释放前这两个合约不能再下单。'}</p>
+      <p>{single ? '请按原委托编号核对单腿成交、持仓与挂单，处理完后释放相关合约。' : rebalance ? '请在交易所核对海力士 ADR 与正股的持仓与挂单，处理完后释放合约；释放前这两个合约不能再下单。' : '请在交易所核对两腿敞口与挂单，处理完后释放合约；释放前这两个合约不能再下单。'}</p>
       <div className="execution-actions"><button type="button" className="button secondary" data-oil-ack={job.id} disabled={busy} onClick={() => onAction(job, 'acknowledge')}>已人工处理，释放合约</button></div>
     </div> : null}
-    <footer><span>{job.locked ? rebalance ? '合约锁占用中：ADR 与正股合约暂不能再下单。' : '合约锁占用中：这两个合约暂不能再下单。' : '合约锁已释放。'}{job.acknowledgedAt ? `已人工处理 ${stamp(job.acknowledgedAt)}。` : ''}</span><span>停止只撤销余单，已成交仓位保留。</span></footer>
+    <footer><span>{job.locked ? single ? '单腿任务占用中，相关合约暂不能再下单。' : rebalance ? '合约锁占用中：ADR 与正股合约暂不能再下单。' : '合约锁占用中：这两个合约暂不能再下单。' : '合约锁已释放。'}{job.acknowledgedAt ? `已人工处理 ${stamp(job.acknowledgedAt)}。` : ''}</span><span>停止只撤销余单，已成交仓位保留。</span></footer>
     <details className="execution-events"><summary>执行记录与编号（{job.events.length}）</summary><p>任务编号：{job.id} · 最迟结束：{stamp(job.deadlineAt)}（北京时间）</p>
       <ul>{job.events.map((event, index) => {
         const note = ['reason', 'message', 'note'].map(key => event[key]).find(value => typeof value === 'string') as string | undefined;

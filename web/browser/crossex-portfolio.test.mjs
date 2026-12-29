@@ -115,7 +115,7 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
 });
 
 async function desk(t) {
-  const { site, service, orders, changes } = await tradingSite(t);
+  const { site, service, orders, changes, flags } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'portfolio-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -126,11 +126,11 @@ async function desk(t) {
   const panel = page.getByRole('region', { name: '组合工作台' });
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
-  return { service, orders, changes, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex') };
+  return { service, orders, changes, flags, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex') };
 }
 
 test('CrossEx 调杠杆逐腿提示冲突组合和原因，另一腿可确认并单独修改，1280 / 390', { timeout: 30000 }, async t => {
-  const { page, button, confirm, open, service, orders, changes } = await desk(t);
+  const { page, button, confirm, open, service, orders, changes, flags } = await desk(t);
   const { previewId } = await service.preview({
     action: 'open', short: 'OKX', pair: okx, qty: '2000', slice: '2000', intervalSec: 60,
     spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '12', feeBps: '7.5', dividend: '0',
@@ -158,6 +158,43 @@ test('CrossEx 调杠杆逐腿提示冲突组合和原因，另一腿可确认并
   assert.deepEqual(changes, [['BINANCE', '15']]);
   assert.equal((await service.state('OKX', 'fixture', { pair: okx })).job.status, 'running');
   assert.deepEqual(orders, []);
+  flags.accountOffline = true;
+  await button('刷新').click();
+  await select.waitFor({ state: 'hidden' });
+  await issue.waitFor();
+  assert.equal(await button('修改杠杆').count(), 0);
+});
+
+test('CrossEx 跨组并发写入会显示已确认的拒绝原因且可重新提交', { timeout: 30000 }, async t => {
+  const { page, button, confirm, open, service, changes, flags } = await desk(t);
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  flags.beforeChange = () => { entered.resolve(); return release.promise; };
+  await service.state('OKX', 'fixture', { pair: okx });
+  const other = service.command('leverage', { confirm: true, requestId: 'change-okx', portfolioKey: pairKey(okx),
+    uid: '31415', venue: 'OKX', expectedLeverage: '12', leverage: '10' }, 'fixture');
+  const writes = [];
+  page.on('request', req => {
+    if (new URL(req.url()).pathname.endsWith('/write/crossex/leverage')) writes.push(req.postDataJSON().requestId);
+  });
+  const submit = async () => {
+    await page.getByLabel('目标倍数').fill('15');
+    await button('修改杠杆').click();
+    await confirm('确认修改杠杆');
+  };
+  try {
+    await Promise.race([entered.promise, other]);
+    await open();
+    await button('账户与杠杆').click();
+    await page.getByLabel('调整实盘杠杆').selectOption('BINANCE');
+    await submit();
+    await page.getByText(/已被拒绝，未派发.*OKX KORU.*正在提交账户操作/).waitFor();
+    assert.equal(writes.length, 1);
+  } finally { flags.beforeChange = undefined; release.resolve(); await other; }
+  await submit();
+  await page.locator('.cx-setup').getByText(/Binance · 15×/).waitFor();
+  assert.deepEqual(changes, [['OKX', '10'], ['BINANCE', '15']]);
+  assert.equal(writes.length, 2);
+  assert.notEqual(writes[0], writes[1]);
 });
 
 test('CrossEx 自动调仓和 ADL 共用授权代次，确认期间变化中止，兼容旧投影', { timeout: 30000 }, async t => {

@@ -1068,7 +1068,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     return { state: 'rejected' } as const;
   }
 
-  async function command(operation: Operation, raw: unknown, subject: string): Promise<Receipt> {
+  async function command(operation: Operation, raw: unknown, subject: string, portfolioRefusal?: string): Promise<Receipt> {
     const entryFence = killFence;
     const entryOpenPause = openPauseFence;
     const conflictVersion = hooks.store.sequence;
@@ -1118,8 +1118,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       }
     };
     assertActive();
-    if (commanding) {
-      const refusal = '其他操作正在处理中，本次未派发';
+    if (commanding || portfolioRefusal !== undefined) {
+      const refusal = portfolioRefusal ?? '其他操作正在处理中，本次未派发';
       book.refuse(cmd, refusal, now());
       throw conflict(refusal);
     }
@@ -1852,6 +1852,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         let additionalMargin = '0';
         if (isLegacyLev) {
           const { error, additionalIM } = leverageCheck(targetQuote, account, venue, target, at);
+          if (error && additionalIM) guardMargin(new D(additionalIM).minus(account.available));
           if (error) throw conflict(error);
           additionalMargin = additionalIM ?? '0';
         } else {
@@ -1882,6 +1883,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             const addIM = notionalUsd.times(new D(1).div(target).minus(new D(1).div(liveLev)));
             additionalMargin = addIM.toFixed();
             if (new D(account.available).lt(addIM)) {
+              guardMargin(addIM.minus(account.available));
               throw conflict(`可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}`);
             }
           }

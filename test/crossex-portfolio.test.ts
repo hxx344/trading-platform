@@ -318,10 +318,42 @@ test('同时提交仍只允许一个账户写者，指出占用的组合，完�
   try {
     f.flags.onRead = undefined;
     await f.state(eth);
-    await assert.rejects(f.command('leverage', second), /Gate KORU.*Binance KORU.*正在提交账户操作/);
+    await assert.rejects(f.command('leverage', second, 'busy-second'), /Gate KORU.*Binance KORU.*正在提交账户操作/);
+    assert.equal(f.svc.status('leverage', 'busy-second', 'mock').state, 'rejected');
   } finally { release(); await first; }
+  await assert.rejects(f.command('leverage', second, 'busy-second'), /正在提交账户操作/);
+  await assert.rejects(f.command('leverage', { ...second, leverage: '7' }, 'busy-second'), /请求编号/);
   await f.command('leverage', second);
   assert.deepEqual(f.flags.targets, [koru.legA.symbol, eth.legA.symbol]);
+});
+
+test('命令历史裁剪和重启保留每组未决杠杆的受理回执，禁止误封存和异载重放', async t => {
+  const f = await fixture(t);
+  const change = (p: PairConfig) => ({ portfolioKey: pairKey(p), uid: f.a.uid, venue: 'GATE',
+    symbol: p.legA.symbol, expectedLeverage: '5', leverage: '6' });
+  const pending = [];
+  for (const p of [koru, btc]) {
+    await f.state(p);
+    const id = 'pending-' + p.legA.symbol;
+    pending.push({ id, p, receipt: await f.command('leverage', change(p), id) });
+  }
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    const insert = db.prepare('INSERT INTO commands VALUES(?,?,?,?,?,?,?)');
+    for (let n = 0; n < 510; n++) insert.run('pad-' + n, 'start', digest('mock'), 'sealed', f.a.at, null, '原请求已封存，不得派发');
+    db.exec('COMMIT');
+  } finally { db.close(); }
+  for (let i = 0; i < 64; i++) await f.manage('save', { pair: eth });
+  f.restart();
+  assert.equal(f.svc.status('start', 'pad-0', 'mock').state, 'unknown');
+  for (const { id, p, receipt } of pending) {
+    assert.equal(f.svc.status('leverage', id, 'mock').state, 'accepted', id);
+    assert.equal(f.svc.seal({ operation: 'leverage', requestId: id, confirm: true }, 'mock').state, 'accepted');
+    assert.deepEqual(await f.command('leverage', change(p), id), receipt);
+    await assert.rejects(f.command('leverage', change(eth), id), /请求编号/);
+  }
+  assert.equal(f.flags.changes, 2);
 });
 
 test('共享同向持仓逐组提示，旧 KORU 省略合约也不能调其他组持有的腿', async t => {
@@ -377,7 +409,7 @@ test('不同合约的未决降杠杆跨重启扣减新增保证金，逐个原�
   assert.equal(s.account?.available, '20');
   assert.equal(s.portfolio!.reservedUsd, '30.00');
   assert.match(s.leverageConflicts![btc.legA.symbol][0], /BTC.*杠杆变更待核实/);
-  await assert.rejects(lower(koru, 'insufficient'), /可用保证金不足/);
+  await assert.rejects(lower(koru, 'insufficient'), /Gate BTC.*已预留保证金.*可用保证金不足/);
   assert.equal(f.flags.changes, 1);
   f.a.available = '61';
   await lower(koru, 'koru-lower');

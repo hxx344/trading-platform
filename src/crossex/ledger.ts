@@ -245,7 +245,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         insertExec: handle.prepare('INSERT INTO executions VALUES(?,?,?)'),
         maxExecRowid: handle.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM executions'),
         pruneCmds: handle.prepare(`
-          DELETE FROM commands WHERE requestId IS NOT ? AND requestId IS NOT ? AND rowid NOT IN (
+          DELETE FROM commands WHERE requestId NOT IN (SELECT value FROM json_each(?)) AND requestId IS NOT ? AND rowid NOT IN (
             SELECT rowid FROM commands ORDER BY rowid DESC LIMIT 500
           )
         `),
@@ -435,7 +435,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }));
       }
       if ((commits + 1) % 64 === 0) {
-        s.pruneCmds.run([...next.values()].find(row => row.state.leverage)?.state.leverage?.requestId ?? null, result?.requestId ?? reject?.requestId ?? null);
+        const pendingIds = [...next.values()].flatMap(({ state }) => state.leverage ? [state.leverage.requestId] : []);
+        s.pruneCmds.run(JSON.stringify(pendingIds), result?.requestId ?? reject?.requestId ?? null);
         s.pruneExecs.run(main.state.job?.id ?? null);
       }
       handle.exec('COMMIT');

@@ -1,3 +1,4 @@
+import Decimal from '../vendor/decimal.mjs';
 import type { Ledger } from './ledger.ts';
 import { activeOwnedSymbols, isLegacyVenue, isTradingSymbol, legacyKoruSymbol, parseSymbolInfo,
   resolvePair, VENUE_NAME } from './pair.ts';
@@ -16,6 +17,7 @@ const reasons = {
   opening: '开仓任务执行中', closing: '平仓任务执行中', paused: '任务已暂停', review: '任务待核对',
   owned: '持有该合约仓位', unknown: '合约归属待核实',
   margin: '未决操作的保证金占用待核实', writing: '正在提交账户操作，请稍后重试',
+  reserved: '已预留保证金，本组可用保证金不足以降低杠杆',
 } as const;
 type Reason = keyof typeof reasons;
 
@@ -44,6 +46,20 @@ export const isLeverageConflict = (text: string) => message.test(text);
 
 export function leverageConflictMessage(symbol: string, pair: PairConfig | undefined, reason: Reason) {
   return (contract(symbol) ?? '目标合约') + ' 暂不能调杠杆，' + group(pair) + reasons[reason];
+}
+
+export function leverageReserveConflict(symbol: string, shortage: Decimal,
+  peers: readonly { pair?: PairConfig; reservedUsd: string }[]) {
+  const reserved = peers.filter(row => new Decimal(row.reservedUsd).gt(0));
+  // A low balance alone does not establish that another group caused the shortfall.
+  if (!shortage.gt(0) || reserved.reduce((sum, row) => sum.plus(row.reservedUsd), new Decimal(0)).lt(shortage)) return;
+  const messages = reserved.map(row => leverageConflictMessage(symbol, row.pair, 'reserved'));
+  return conflictSummary(messages);
+}
+
+export function conflictSummary(messages: string[]) {
+  const details = messages.join('；');
+  return messages.length <= 12 && details.length <= 512 ? details : messages[0];
 }
 
 /** One actionable reason per peer and contract, with pending evidence ahead of job status and holdings. */

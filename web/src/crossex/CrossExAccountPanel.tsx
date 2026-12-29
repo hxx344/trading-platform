@@ -61,6 +61,9 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
     Object.values(account.positionsBySymbol ?? {}).some(q => !new Decimal(q).isZero()));
   const change = leverageDraft(state, venue, value, vm.now, effectiveSym);
   const blocked = vm.unavailable ? '等待服务刷新' : vm.busy ? '正在处理操作，请稍候' : change.error;
+  const unavailableConflicts = !account && !vm.marketOnly && !vm.switchingPair && state.leverageConflicts
+    ? [...new Set(['*', effectiveSym, vm.activePair.legA.symbol, vm.activePair.legB.symbol])]
+      .flatMap(sym => state.leverageConflicts?.[sym] ?? []) : [];
   if (!state.configured) return <section className="panel cx-setup">
     <div className="panel-heading"><h2>连接专用 Gate CrossEx 账户</h2></div>
     <div className="panel-body">
@@ -73,6 +76,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
       <button type="button" className="button secondary" disabled={removeLocked || !!exposure} onClick={() => void vm.setup(null, version)}>移除连接</button>
     </div>
     <div className="panel-body">
+      {unavailableConflicts.length > 0 && <div className="cx-line cx-warn" role="status">{unavailableConflicts.join('；')}</div>}
       {account && <>
         {!vm.switchingPair && <div className="cx-line">
           <span>账户净值 <b>{num(account.equity, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>

@@ -1,7 +1,7 @@
 import { pepeHedge } from './pepe.ts';
 import { active, D, isFlat } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore } from './ledger.ts';
-import { leverageConflictMessage, leverageSymbol } from './leverage-conflicts.ts';
+import { leverageConflictMessage, leverageReserveConflict, leverageSymbol } from './leverage-conflicts.ts';
 import { accountDetailFor, accountPosFor, fxRateForCoin, intentSymbol, isLegacyKoruPair, ownedQtyFor, ownedSymbolMap,
   pairKey, quoteCoinOf, resolvePair, signedFactor, supportsMinSpread } from './pair.ts';
 import { defaultLimits, portfolioErrors as error } from './portfolio-policy.ts';
@@ -257,8 +257,13 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   function guardLeverageMargin(id: string, symbol: string) {
     // A batch already running before the account write lock can still reserve during the read.
     const epoch = reservationEpoch;
-    return () => {
+    return (shortage?: Amount) => {
       if (epoch !== reservationEpoch) throw conflict(error.changed);
+      if (shortage) {
+        const reason = leverageReserveConflict(symbol, shortage, peers(id).map(([key, { state }]) =>
+          ({ pair: currentPair(state), reservedUsd: reservedMargin(key).toFixed() })));
+        if (reason) throw conflict(reason);
+      }
       for (const [key, { state }] of peers(id)) {
         const pending = state.leverage;
         const legacy = pending && pending.additionalMargin === undefined &&

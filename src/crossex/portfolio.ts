@@ -7,7 +7,7 @@ import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
 import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
-import { leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
+import { conflictSummary, leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
 import { createMarket, type Market } from './market.ts';
 import { activeOwnedSymbols, isLegacyVenue, isTradingPair,
   legacyKoruSymbol, ownedSymbolMap, pairKey, parsePairConfig, resolvePair } from './pair.ts';
@@ -32,7 +32,7 @@ export interface EngineHooks {
   priceRisk(pricing: Pricing, market: Market, account: Account): void;
   reserve(pair: PairConfig, amount: number | null, reserve: boolean, acquire: () => (() => void) | void, singleMargin?: string): (() => void) | void;
   validate(op: Operation, body: Record<string, unknown>, authorizesAutomation: boolean): void;
-  guardLeverageMargin(symbol: string): () => void;
+  guardLeverageMargin(symbol: string): (shortage?: InstanceType<typeof D>) => void;
   settledMargin(amount: string): void;
   enter(state: Ledger): boolean;
   waiting(): boolean;
@@ -211,10 +211,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
           const symbol = leverageTarget(body);
           const conflicts = leverageConflicts(risk.peers(id).map(([,r]) => r.state));
           const reason = conflicts['*'] ?? (Object.hasOwn(conflicts, symbol) ? conflicts[symbol] : undefined);
-          if (reason) {
-            const details = reason.join('；');
-            throw conflict(reason.length <= 12 && details.length <= 512 ? details : reason[0]);
-          }
+          if (reason) throw conflict(conflictSummary(reason));
         }
         if (op === 'setup') {
           for (const e of all()) {
@@ -479,11 +476,14 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     const dispatch = op === 'rebalance' || op === 'balance';
     const id = idOf(engine);
     if (accountWrite || (exclusive && inflight.size > 0)) {
-      if (op === 'leverage' && !engine.currentCommand()) {
+      if (op === 'leverage') {
         const writer = [...inflight.values()].find(item => item.engine !== engine);
-        if (writer && selected(writer.engine)) {
-          throw conflict(leverageConflictMessage('', selected(writer.engine), 'writing'));
-        }
+        const pair = writer && selected(writer.engine);
+        const refusal = pair ? leverageConflictMessage('', pair, 'writing') : error.busy;
+        // The browser may only show a refusal once the original request has a durable decision.
+        inflight.set(request, { op, subject, engine, hash });
+        try { return await engine.command(op, raw, subject, refusal); }
+        finally { inflight.delete(request); }
       }
       if (portfolioHandoff || !engine.currentCommand()) throw conflict(error.busy);
       return engine.command(op, raw, subject);

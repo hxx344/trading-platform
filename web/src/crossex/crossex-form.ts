@@ -1,6 +1,6 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
-import { isLeverageConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
+import { isLeverageConflict, leverageReserveConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
 import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
@@ -785,6 +785,13 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
   const conflicts = state.leverageConflicts?.['*'] ?? state.leverageConflicts?.[effectiveSymbol];
   const blocked = state.pendingLeverage ? '请先核实上次杠杆调整' : conflicts?.join('；') || leverageBarrier(state, now);
   if (!account || blocked) return { error: blocked, detail: '', request: null };
+  const marginIssue = (amount: string | null) => {
+    if (!amount || !new D(amount).gt(0) || !new D(amount).gt(account.available)) return null;
+    const peers = state.portfolio?.pairs.filter(row => !state.activePair || !samePair(row.pair, state.activePair)) ?? [];
+    return leverageReserveConflict(effectiveSymbol, new D(amount).minus(account.available), peers) ??
+      '可用保证金不足以降低杠杆';
+  };
+  const marginBlocked = account.openBlocked && account.openBlocked !== pendingPeerLeverage;
   const isLegacy = isLegacyVenue(venue) && effectiveSymbol === legacyKoruSymbol(venue);
   if (!isLegacy) {
     if (!effectiveSymbol) return { error: '请选择有效合约', detail: '', request: null };
@@ -814,7 +821,8 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
         }
       }
     }
-    const error = tierErr ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
+    const error = marginBlocked && !new D(expectedPosition).isZero() ? '账户保证金率不足，暂不能带仓调整杠杆' :
+      tierErr ?? marginIssue(additionalIM) ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
     const detail = [
       maxLev ? `当前档位上限 ${maxLev}×` : (new Decimal(expectedPosition).isZero() ? '空仓，提交时核对首档上限' : ''),
       additionalIM && new Decimal(additionalIM).gt(0)
@@ -829,15 +837,17 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
     return { error, detail, request };
   }
   const expectedPosition = account.positions[venue], expectedLeverage = account.leverage[venue];
-  // A flat, unselected short has no quote on this page. Keep its original server-side tier check.
-  const offscreen = venue !== 'GATE' && venue !== market.short.venue && new Decimal(expectedPosition).isZero();
-  const check = offscreen
-    ? { error: /^[1-9]\d{0,2}$/.test(target) ? null : '目标杠杆须为 1 至 999 的整数', maxLeverage: null, additionalIM: null }
-    : leverageCheck(market, account.openBlocked === pendingPeerLeverage ? { ...account, openBlocked: null } : account,
-      venue, target, now);
-  const error = check.error ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
+  // In a custom pair KORU may be either leg, even when both contracts use the same venue.
+  const quote = koruQuote(market, venue);
+  if (!quote && !new Decimal(expectedPosition).isZero()) {
+    return { error: '请先切换到目标合约对应的行情', detail: '', request: null };
+  }
+  const check = quote
+    ? leverageCheck(quote, marginBlocked ? account : { ...account, openBlocked: null }, venue, target, now)
+    : { error: /^[1-9]\d{0,2}$/.test(target) ? null : '目标杠杆须为 1 至 999 的整数', maxLeverage: null, additionalIM: null };
+  const error = marginIssue(check.additionalIM) ?? check.error ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
   const detail = [
-    offscreen ? '空仓，提交时核对首档上限' : check.maxLeverage && '当前档位上限 ' + check.maxLeverage + '×',
+    !quote ? '空仓，提交时核对首档上限' : check.maxLeverage && '当前档位上限 ' + check.maxLeverage + '×',
     check.additionalIM && check.additionalIM !== '0' &&
       '预计新增初始保证金 ' + new Decimal(check.additionalIM).toDecimalPlaces(4, Decimal.ROUND_CEIL).toFixed() + ' USDT',
   ].filter(Boolean).join(' · ');

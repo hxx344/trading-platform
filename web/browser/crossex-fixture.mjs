@@ -135,6 +135,7 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         ...(flags.historyPage ? { historyPage: flags.historyPage } : {}),
         async setLeverage(venue, next) {
           guard();
+          if (flags.beforeChange) await flags.beforeChange();
           changes.push([venue, next]);
           leverage[venue] = next;
           flags.afterChange?.();

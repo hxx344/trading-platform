@@ -236,3 +236,37 @@ test('杠杆提示逐组合匹配完整合约，未决与任务只显示可信�
   assert.equal(leverageDraft(state, 'BYBIT', '6', now, usdc).request.symbol, usdc);
   assert.equal(canSettleLeverage({ ...state, pendingLeverage: { venue: 'GATE', requestedAt: 1 } }, now), true);
 });
+
+test('带仓调杠杆从两腿精确选取 KORU 行情，同交易所 EWY 不能替代，也保留真实保证金拦截', () => {
+  const now = 123456;
+  const quote = (venue, symbol, mark) => ({ venue, symbol, mark, markAt: now, ruleAt: now,
+    rule: { tiers: [{ min: '0', max: '100000', leverage: '20' }] } });
+  const koru = 'BINANCE_FUTURE_KORU_USDT';
+  const gate = quote('BINANCE', koru, '100');
+  const account = { uid: '1', at: now, positions: { GATE: '0', BINANCE: '-10', OKX: '0' },
+    leverage: { BINANCE: '20' }, openBlocked: pendingPeerLeverage, available: '1000', risks: {} };
+  for (const venue of ['GATE', 'BINANCE']) {
+    const short = quote(venue, venue + '_FUTURE_EWY_USDT', '50');
+    const state = { account, revision: 1, leverageBlocked: null, market: { gate, short } };
+    const result = leverageDraft(state, 'BINANCE', '10', now, koru);
+    assert.equal(result.error, null);
+    assert.match(result.detail, /50 USDT/);
+    assert.equal(result.request.expectedPosition, '-10');
+    assert.match(leverageDraft({ ...state, account: { ...account, openBlocked: '维持保证金率不足' } },
+      'BINANCE', '10', now, koru).error, /保证金率不足/);
+  }
+  const symbol = 'BYBIT_FUTURE_TRX_USDT';
+  const state = { revision: 2, leverageBlocked: null, market: { gate: quote('BYBIT', symbol, '10'), short: gate },
+    account: { ...account, available: '20', positionsBySymbol: { [symbol]: '10' }, leverageBySymbol: { [symbol]: '5' },
+      assetPrices: { USDT: '1' } } };
+  const change = () => leverageDraft(state, 'BYBIT', '2', now, symbol);
+  assert.match(change().error, /可用保证金不足/);
+  assert.equal(change().request, null);
+  state.portfolio = { pairs: [{ pair: PAIR_PRESETS[1], reservedUsd: '30' }] };
+  assert.match(change().error, /OKX KORU.*已预留保证金/);
+  state.account.available = '30';
+  assert.equal(change().request.symbol, symbol);
+  state.account.openBlocked = '真实保证金保护';
+  assert.equal(change().request, null);
+  assert.match(change().error, /保证金率不足/);
+});

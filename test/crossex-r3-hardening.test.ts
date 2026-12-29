@@ -1141,8 +1141,8 @@ test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停
     requests++;
     throw new Error('unexpected network');
   });
-  for (const v of ['DERIBIT', 'ASTER', 'KRAKEN'] as const) {
-    const symbol = v + '_FUTURE_BTC_' + (v === 'KRAKEN' ? 'USD' : v === 'ASTER' ? 'USDT' : 'USDC');
+  for (const v of ['DERIBIT', 'KRAKEN'] as const) {
+    const symbol = v + '_FUTURE_BTC_' + (v === 'KRAKEN' ? 'USD' : 'USDC');
     const leg = { venue: v, symbol, side: 'LONG' as const };
     const pair = parsePairConfig({ ...EWY_PAIR, legB: leg });
     const swapped = parsePairConfig({ ...pair, legA: leg, legB: pair.legA });
@@ -1255,7 +1255,7 @@ test('P1-11/P1-13/P1-14/P1-15: 只读行情拒绝交易、24h 窗口自动暂停
     confirm: true, requestId: 'p13-setup', bindingVersion: (await svc.state('BINANCE')).bindingVersion,
     credentials: { key: 'k-0123456789', secret: 's-0123456789' },
   }, 'tester');
-  const leg = { venue: 'ASTER', symbol: 'ASTER_FUTURE_BTC_USDT', side: 'LONG' } as const;
+  const leg = { venue: 'DERIBIT', symbol: 'DERIBIT_FUTURE_BTC_USDC', side: 'LONG' } as const;
   const pair = { ...EWY_PAIR, legB: leg };
   await assert.rejects(svc.preview(basePlan({ pair }), 'tester'), /仅供查看行情/);
   await assert.rejects(svc.rebalancePreview({ pair }, 'tester'), /仅供查看行情/);

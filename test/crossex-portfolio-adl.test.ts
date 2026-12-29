@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { magma, magmaFeed } from './crossex-aster-fixture.ts';
 import { gate, hl, pumpFeed, pumpPair } from './crossex-hyperliquid-fixture.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -66,6 +67,8 @@ function fixture(t: TestContext, left = defaultPair) {
     ask: '100.01', bid: '99.99', asks: [['100.01', '200']], bids: [['99.99', '200']], funding: null,
     nextFunding: null, ruleAt: time, capacityAt: time, capacity: null, capacityError: null, error: null,
     ...(leg.venue === 'HYPERLIQUID' ? { quoteCoin: 'USDC', bookSpec: { at: time, native: leg.symbol.split('_')[2], value: '1', tick: '0.01', step: '0.1' } } : {}),
+    ...(leg.venue === 'ASTER' ? { quoteCoin: 'USDT', bookSpec: { at: time, native: 'MAGMAUSDT', value: '1', tick: '0.01', step: '0.1',
+      aster: { minPrice: '0.01', maxPrice: '200', minQty: '0.1', maxQty: '1000', minQuote: '5', up: '1.1', down: '0.9' } } } : {}),
     ...(leg.venue === 'LIGHTER' ? { bookSpec: { at: time, native: 'TRUMP:15', value: '1',
       lighter: { minQuote: '10', maxQuote: '2000', maxPrice: '100000', maxBase: '1000', reduceOnly: false } } } : {}),
     rule: { ...(leg.venue === 'HYPERLIQUID' ? { hlMaxNotional: '5000000' } : {}),
@@ -290,27 +293,79 @@ test('共享 ADL 写入失败不留下分配或唤醒，冲突、超额、反向
   }
 });
 
-test('Lighter 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原批差额，保留共享仓位', async t => {
+for (const pair of [lighterPair, magma]) test((pair === magma ? 'Aster MAGMA' : 'Lighter') + ' 与 Bybit 双向挂单开平，IOC 部分成交重启后只补原批差额，保留共享仓位', async t => {
   for (const maker of ['A', 'B'] as const) for (const close of [false, true]) {
-    const f = fixture(t, lighterPair);
+    const f = fixture(t, pair);
     f.generic(maker, close);
     f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
     await executePairBatch(f.a.runtime);
-    const a = lighterPair.legA.symbol, b = lighterPair.legB.symbol;
+    const a = pair.legA.symbol, b = pair.legB.symbol;
     assert.deepEqual(f.orders.map(o => [o.symbol, o.tif, o.reduceOnly, o.filled]),
       [[maker === 'A' ? a : b, 'POC', close, '10'], [maker === 'A' ? b : a, 'IOC', close, '3']], f.a.book.state.job?.message);
     f.restart();
     f.flags.fill = o => o.qty;
     await f.recover();
     const last = f.orders.at(-1)!;
-    assert.deepEqual([last.symbol, last.qty, last.reduceOnly, last.tif],
-      [maker === 'A' ? b : a, '7', close, maker === 'A' ? 'FOK' : 'IOC'], f.a.book.state.job?.message);
+    const hedge = maker === 'A' ? pair.legB : pair.legA;
+    assert.deepEqual([last.symbol, last.venue, last.qty, last.reduceOnly, last.tif],
+      [hedge.symbol, hedge.venue, '7', close, hedge.venue === 'BYBIT' ? 'FOK' : 'IOC'], f.a.book.state.job?.message);
     assert.equal(f.a.book.state.job?.done, '10');
     assert.equal(f.a.book.state.job?.batches, 1);
     assert.equal(ownedQtyFor(f.b.book.state, a), '10');
     await f.recover();
     assert.equal(f.a.book.state.job?.status, 'running', f.a.book.state.job?.message);
     assert.equal(f.orders.length, 3);
+  }
+});
+
+test('Aster 在排队时收紧限额则不发 Bybit 首腿，保持另一组仓位', async t => {
+  const f = fixture(t, magma);
+  const { feed, contract } = magmaFeed();
+  t.mock.method(Date, 'now', () => f.a.runtime.now());
+  f.a.runtime.market = feed;
+  f.generic('A');
+  f.a.book.update(s => {
+    const plan = s.job!.plan;
+    plan.gateLeverage = plan.shortLeverage = '2';
+    grantAutoResume(s.job!);
+  });
+  f.flags.changeAccount = account => {
+    account.leverageBySymbol = { [magma.legA.symbol]: '2', [magma.legB.symbol]: '2' };
+  };
+  let tightened = false;
+  f.flags.beforeSend = async () => {
+    contract.max_limit_size = '8';
+    tightened = (await feed.readRuleBySymbol!(magma.legB.symbol, true)).rule?.maxLimit === '8';
+  };
+  await executePairBatch(f.a.runtime);
+  assert.ok(tightened, f.a.book.state.job?.message);
+  assert.equal(f.orders.length, 0);
+  assert.equal(ownedQtyFor(f.b.book.state, magma.legA.symbol), '10');
+});
+
+test('Aster IOC 丢回执重启按原号核对不重发，只减回退按已成差额', async t => {
+  for (const problem of ['lost', 'rollback'] as const) {
+    const f = fixture(t, magma);
+    f.generic(problem === 'rollback' ? 'B' : 'A');
+    f.flags.fill = o => o.tif === 'IOC' ? '3' : o.qty;
+    f.flags.onPlace = o => { if (problem === 'lost' && o.tif === 'IOC') f.flags.hidden = true; };
+    await executePairBatch(f.a.runtime);
+    assert.equal(f.orders.length, 2, f.a.book.state.job?.message);
+    f.restart();
+    f.flags.blocked = true;
+    f.flags.fill = o => o.qty;
+    for (let i = 0; i < 4 && f.orders.length < 3; i++) await f.recover();
+    if (problem === 'lost') {
+      assert.equal(f.orders.length, 2);
+      const original = f.orders[1]!.text;
+      assert.equal(f.a.book.state.job?.pending?.text, original);
+      assert.ok(f.lookups.includes(original));
+    } else {
+      const order = f.orders.at(-1)!;
+      assert.deepEqual([order.venue, order.tif, order.reduceOnly, order.qty], ['ASTER', 'IOC', true, '7']);
+      assert.match(order.text, /^cx-br-/);
+      assert.equal(f.a.book.state.job!.done, '3');
+    }
   }
 });
 
@@ -424,6 +479,19 @@ test('Lighter 和 Hyperliquid 任一侧补差或只减回退不发 FOK', async t
     assert.deepEqual([o.venue, o.tif, o.qty, o.reduceOnly], ['HYPERLIQUID', 'IOC', '7', rollback]);
     assert.match(o.text, rollback ? /^cx-br-/ : /^cx-i-/);
     assert.equal(f.a.book.state.job?.done, rollback ? '3' : '10');
+  }
+});
+
+test('Aster 在 Bybit 遭 ADL 后只减本组份额，缺失原生限额时不发保护单', async t => {
+  for (const missing of [false, true]) {
+    const f = fixture(t, magma);
+    f.fire('4');
+    await f.a.monitor.poll();
+    if (missing) f.flags.changeQuote = q => { if (q.venue === 'ASTER') delete q.bookSpec; };
+    await f.a.monitor.execute();
+    if (missing) assert.equal(f.orders.length, 0);
+    else assert.deepEqual(f.orders.map(o => [o.venue, o.side, o.tif, o.reduceOnly, o.qty]), [['ASTER', 'BUY', 'IOC', true, '4']]);
+    assert.equal(ownedQtyFor(f.b.book.state, magma.legA.symbol), '10');
   }
 });
 

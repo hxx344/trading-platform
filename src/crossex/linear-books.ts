@@ -1,5 +1,6 @@
 // Deribit USDC 和 Aster USDT 线性永续直接以标的数量报盘。两者都只订前 20 档全量频道。
 import Decimal from '../vendor/decimal.mjs';
+import { asterLimits } from './aster-rules.ts';
 import type { BookSpec, Quote } from './market.ts';
 import { bookDepth, decimal, requireData, row, timestamp, unique, type PublicAdapter, type Row } from './public-adapter.ts';
 
@@ -114,7 +115,7 @@ export const aster: PublicAdapter = {
       && d.baseAsset === info.base && info.quote === 'USDT' && d.marginAsset === info.quote && d.quoteAsset === info.quote);
     const lot = unique(d.filters, f => f.filterType === 'LOT_SIZE');
     const price = unique(d.filters, f => f.filterType === 'PRICE_FILTER');
-    return specOf(rule, native, meta.at, lot.stepSize, price.tickSize, lot.minQty);
+    return { ...specOf(rule, native, meta.at, lot.stepSize, price.tickSize, lot.minQty), aster: asterLimits(d, lot, price) };
   },
   async quote(q, spec, load) {
     const query = '?symbol=' + encodeURIComponent(spec.native!);

@@ -20,7 +20,7 @@ function contractLabel(item: CatalogItem) {
   const margin = item.supportCross ? ' · 全仓' : ' · 仅逐仓';
   const title = name + ' · ' + item.defaultLeverage + '×' + margin;
   if (item.venue === 'HYPERLIQUID') return title + (item.tag === '' ? ' · 主盘限价交易' : ' · 分市场仅供查看行情');
-  if (item.venue === 'LIGHTER') return title + ' · 限价交易';
+  if (item.venue === 'LIGHTER' || item.venue === 'ASTER') return title + ' · 限价交易';
   return title + (item.supportRpi ? ' · RPI' : '');
 }
 
@@ -201,6 +201,6 @@ export function CrossExCustomPairPanel({
       <button type="button" className="button primary" onClick={applyCustom}>应用组合</button>
     </div>
     {customErr && <small className="cx-warn" role="alert">{customErr}</small>}
-    <small className="muted">Gate CrossEx 永续 · {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Aster、Kraken 仅供查看行情。</small>
+    <small className="muted">Gate CrossEx 永续 · {MARKET_SUPPORTED_VENUES.length} 家交易所。Deribit、Kraken 仅供查看行情。</small>
   </div>;
 }

@@ -97,7 +97,7 @@ export function newestChange(now: number, ...observations: (SeenChange | undefin
 export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: SeenChange) {
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
-  const nativeSpec = rest?.venue && (rest.venue === 'LIGHTER' || !isTradingVenue(rest.venue));
+  const nativeSpec = rest?.venue && (rest.venue === 'LIGHTER' || rest.venue === 'ASTER' || !isTradingVenue(rest.venue));
   const validSpec = (s?: BookSpec) => s?.native && s.at <= now + 1000 && now - s.at < 30_000;
   if ((ws?.native && expected?.native && ws.native !== expected.native)
     || (nativeSpec && ws && (!validSpec(spec) || ws.native !== spec?.native))

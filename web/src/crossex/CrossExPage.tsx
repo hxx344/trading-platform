@@ -6,7 +6,7 @@ import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useLayoutEffect, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
-import { accountLevFor, baseCoinOf, limitOnlyVenue, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
+import { accountLevFor, baseCoinOf, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
@@ -37,7 +37,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
   const opening = draft.action === 'open', amount = opening && draft.unit === 'amount';
   const adding = draft.addition;
   const limitVenues = [...new Set([activePair.legA.venue, activePair.legB.venue].filter(limitOnlyVenue))];
-  const limitLabel = limitVenues.map(v => v === 'LIGHTER' ? 'Lighter' : 'Hyperliquid').join(' 和 ');
+  const limitLabel = limitVenues.map(v => VENUE_NAME[v]).join(' 和 ');
   const maker = isMakerMode(draft.mode);
   const makerLeg = maker ? draft.makerLeg : 'A';
   const { makerSpec, hedgeSpec } = resolveRoleSpecs(activePair, makerLeg);

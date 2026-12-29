@@ -950,7 +950,7 @@ for (const venue of ['DERIBIT', 'ASTER'] as const) {
     assert.equal(q.funding, deribit ? '-0.000000141' : '0.0001');
     assert.equal(q.nextFunding, deribit ? null : mark.nextFundingTime);
     assert.equal(q.rule, null);
-    assert.equal(q.capacityAt, 0);
+    assert.equal(q.capacityAt, deribit ? 0 : at);
     assert.equal(feed.isBookCurrent!(q), false);
     assert.match(q.error!, /仅供查看行情/);
     if (deribit) {

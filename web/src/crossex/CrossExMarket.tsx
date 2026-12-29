@@ -237,7 +237,7 @@ export const Risk = memo(function Risk({ market, pricing, now, live, busyJob, ex
     ['持仓 IM / MM', q => num(risk(q)?.positionIM, 2) + ' / ' + num(risk(q)?.positionMM, 2)],
     ['可开额度', q => capacity(q, now)],
     ['单笔限价上限 · ' + unit, q => num(q.rule?.maxLimit, 8)],
-    ['单笔市价上限 · ' + unit, q => q.venue === 'LIGHTER' ? '不支持' : num(q.rule?.maxMarket, 8)],
+    ['单笔市价上限 · ' + unit, q => q.venue === 'LIGHTER' || q.venue === 'ASTER' ? '不支持' : num(q.rule?.maxMarket, 8)],
     ['最小数量 / 步长', q => num(q.rule?.min, 8) + ' / ' + num(q.rule?.step, 8)],
     ['最低金额 / 价格步长', q => num(q.rule?.minNotional) + ' / ' + (q.symbol === OK_PEPE_CONTRACT ? formatDecimal(q.rule?.tick, 12) : num(q.rule?.tick, 8))],
   ];

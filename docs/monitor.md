@@ -1438,7 +1438,7 @@ node scripts/perpetual-equities.mjs           # 重写清单，随后跑 test/pe
 
 ## CrossEx 交易入口
 
-启用 CrossEx 后，合约价差工作区显示直达入口。价格套利、资金费套利的机会表和组合详情可将已核对的同标的等量合约按当前多空方向带入 [CrossEx](crossex.md)。只读场所标注「CrossEx 行情」。Hyperliquid 主盘可作多腿或空腿，按 USDC 结算币还原跨所合约。点击组合时重查行情时效，到达后复核合约目录。监控金额、费率、目标价和账户信息不随链接传递。
+启用 CrossEx 后，合约价差工作区显示直达入口。价格套利、资金费套利的机会表和组合详情可将已核对的同标的等量合约按当前多空方向带入 [CrossEx](crossex.md)。只读场所标注「CrossEx 行情」。Aster USDT 永续可作任一腿，带入后默认普通 Maker 与限价 IOC。Hyperliquid 主盘可作多腿或空腿，按 USDC 结算币还原跨所合约。点击组合时重查行情时效，到达后复核合约目录。监控金额、费率、目标价和账户信息不随链接传递。
 
 CrossEx 稳定资金费与价差预设默认选择 Binance、Bybit、OKX 和 Gate。在预设菜单勾选「含 Hyperliquid」可将主盘加入这两种预设，并启用跨币换算。保留手选范围、搜索、自选和原生跨所入口。
 

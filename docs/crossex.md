@@ -1,5 +1,14 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## Aster USDT 永续双腿交易（2026-12-30，R3）
+
+- **用户可见行为**　从合约价差带入或在自定义选择 Aster USDT 永续，可与 Bybit 等场所双向配对。MAGMA/USDT 等量多 Bybit 空 Aster 默认普通 Maker，允许互换挂单腿。挂单成交后按实际数量限价 IOC 对冲，保留开平仓、加仓、只减、调杠杆和调仓的预览及确认。含 Aster 的组合禁用双 FOK，Aster 不挂 RPI，不发市价单。只有对侧合约明确支持时才可在对侧挂 RPI。
+- **影响范围**　修改 `src/crossex/` 的 types、pair、catalog、linear-books、aster-rules、book-spec、market、limit-orders、pair-pricing、generic-exec、client、service、pair-leverage、pair-leverage-command、rebalance、adl 和执行行情校验，及 `web/src/crossex/` 的自定义、委托、盘口和提示。核对两处在售合约、交易单位、步长、最小量、名义额、单笔限额、价格范围、档位和方向容量。回退预览登记在 `src/service/rollback-rules.ts`，补对应执行、表单、入口和浏览器测试。
+- **失败与回滚**　身份、规格、风险档或行情无效时阻断相应发送。换规撤销旧报价，已挂委托按原号撤查。发单前持久化意图及进度，部分成交只记实成，超时、查无、撤单回执或仓位变化均不能单独解除未决。回退前暂停任务与自动操作，逐组合核清在途、残腿与持仓，移除含 Aster 的空闲组合和收藏，保留账本后退回 `v0.414.1`。旧版本仅能查看 Aster 行情，无法接管订单。
+- **范围外**　沿用 Gate CrossEx 专户、同 UID 锁、账户归属及全户预留。无新增钱包、凭据、划转、原生交易接口或自动授权。Deribit 与 Kraken 仍只读。未授权的实盘、服务器操作不在本次验证范围。
+
+按 [Gate 接入公告](https://www.gate.com/announcements/article/102327)、[CrossEx 委托规则](https://www.gate.com/docs/developers/crossex/en/) 和[执行盘口频道](https://www.gate.com/docs/developers/crossex/ws/en/) 使用统一 API。Aster 的[原生规格](https://asterdex.github.io/aster-api-website/futures-v3/market-data/#exchange-information)与 [Gate 合约规则](https://api.gateio.ws/api/v4/crossex/rule/symbols?symbols=ASTER_FUTURE_MAGMA_USDT)逐合约核验，示例参数不作默认值。
+
 ## 通用双腿挂单降频与自动恢复提速（2026-12-30，R3，回滚版本 v0.414.1）
 
 - **用户可见行为**　通用双腿普通 Maker + IOC（含 `1000PEPE / PEPE` 等分批开平仓）在已有持仓或平静盘口期间，不再被无变化的例行持仓推送、零余额无关币种资产推送或 6 秒固定预发快照到期频繁撤单并打入「自动恢复中」；具备有效自动续跑授权的通用任务出现未决原单或零成交暂停时，由自动恢复链路统一按原号快速核清并在同轮复用已核实账户直接切回运行，不再落入「已核清委托（成交 0）→ 干等 2–300 秒 → 重复查账与重建 WS」的慢循环。跨所路由的私有 WS 写回执超时从 750ms 放宽至 1500ms（仍小于 2000ms 单腿查询上限），减少跨所抖动引发的误断链。

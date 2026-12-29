@@ -9,7 +9,7 @@ export const ALL_VENUES = [
 ] as const;
 export const MARKET_SUPPORTED_VENUES = ALL_VENUES;
 // 新增行情源不能自动获得实盘权限。
-const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'LIGHTER'] as const;
+const TRADING_VENUES = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'LIGHTER', 'ASTER'] as const;
 export const LEGACY_VENUES = ['GATE', 'BINANCE', 'OKX'] as const;
 export type Venue = typeof ALL_VENUES[number];
 export type TradingVenue = typeof TRADING_VENUES[number];

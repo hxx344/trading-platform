@@ -228,13 +228,32 @@ test('按原合约与结算币映射，Bybit USDC、HL 主盘与只读行情分�
   assert.equal(isTradingPair(resolveEntry(legs, live([legs[0], { ...legs[1], tag: '' }]))), true);
   for (const other of [
     leg('kraken', 'PF_XBTUSD', { quoteCurrency: 'USD', settlementCurrency: 'USD', collateralCurrency: 'MULTI' }),
-    leg('aster', 'BTCUSDT'),
     leg('deribit', 'BTC_USDC-PERPETUAL', { quoteCurrency: 'USDC' }),
   ]) {
     const result = prepare({ short: other });
     assert.equal(result.marketOnly, true);
     const symbols = entrySymbols(parseRoute(result.href).contracts);
     assert.equal(isTradingPair(resolveEntry(symbols, live(symbols))), false);
+  }
+});
+
+test('MAGMA 多 Bybit 空 Aster 及反向从价差和资金费带入，按在售目录恢复 Maker 空草稿', () => {
+  const meta = { base: 'MAGMA', rawBase: 'MAGMA', settlementCurrency: 'USDT' };
+  const a = leg('aster', 'MAGMAUSDT', meta), b = leg('bybit', 'MAGMAUSDT', meta);
+  for (const [long, short] of [[b, a], [a, b]]) for (const opportunityKind of ['spread', 'funding']) {
+    const input = { base: 'MAGMA', long, short };
+    const selection = prepare(input, { opportunityKind });
+    assert.equal(selection.marketOnly, false);
+    const symbols = [long, short].map(l => l.exchange.toUpperCase() + '_FUTURE_MAGMA_USDT');
+    assert.equal(selection.href, '#/crossex/' + symbols.join('/'));
+    const legs = entrySymbols(parseRoute(selection.href).contracts);
+    assert.throws(() => resolveEntry(legs, live([legs[0]])), /在售目录/);
+    const pair = resolveEntry(legs, live([...legs].reverse()));
+    assert.equal(isTradingPair(pair), true);
+    assert.deepEqual([pair.legA.symbol, pair.legB.symbol], symbols);
+    const draft = entryDraft(pair);
+    assert.deepEqual([draft.mode, draft.amount, draft.qty], ['maker', '', '']);
+    assert.equal(prepare({ ...input, [long === a ? 'long' : 'short']: { ...a, settlementCurrency: 'USDC' } }).href, null);
   }
 });
 

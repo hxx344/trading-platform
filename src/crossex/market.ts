@@ -1,9 +1,10 @@
 // Gate CrossEx 规则支持 9 家永续所全仓合约；原生 Gate / OKX 深度按张数乘数换算。
-import { createHyperliquidRuleHistory, createSpecHistory, needsBookSpec } from './book-spec.ts';
+import { createTradingRuleHistory, createSpecHistory, needsBookSpec } from './book-spec.ts';
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import { isTradingVenue, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
+import { asterRule, type asterLimits } from './aster-rules.ts';
 import { aster, deribit } from './linear-books.ts';
 import { kraken } from './kraken.ts';
 import { hyperliquidRule } from './limit-orders.ts';
@@ -44,6 +45,7 @@ export interface BookFrame {
 }
 export interface BookSpec {
   lighter?: LighterLimits;
+  aster?: ReturnType<typeof asterLimits>;
   at: number; value: string; decimalSize?: boolean; native?: string; validAfter?: number; step?: string; tick?: string;
 }
 export interface Quote extends Book {
@@ -127,6 +129,7 @@ function ruleOfSymbol(targetSymbol: string, contracts: unknown, risks: unknown, 
     supportCross: info.support_cross === 'true' || info.support_cross === true,
     step: decimal(info.lot_size), tick: decimal(info.tick_size), min: decimal(info.min_size),
     ...(info.exchange_type === 'LIGHTER' ? lighterRule(info, spec)
+      : info.exchange_type === 'ASTER' ? asterRule(info, spec)
       : info.exchange_type === 'HYPERLIQUID' && info.tag === '' ? hyperliquidRule(info, spec, meta) : {
       supportRpi: info.support_rpi === 'true' || info.support_rpi === true,
       minNotional: info.min_notional === null ? null : decimal(info.min_notional, 'nonnegative'),
@@ -487,10 +490,10 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   let displayIntervals: Result | null = null;
   const depthOrCapacity = (url: string, ttl: number) => ttl ? load(url, ttl) : get(fetchImpl, url, undefined, true);
   const specs = createSpecHistory();
-  const mainRules = createHyperliquidRuleHistory();
+  const tradingRules = createTradingRuleHistory();
   // 规则先于盘口、容量和另一腿独立生效。三条读取路径共享同一撤销边界。
   function observedRule(symbol: string, venue: Venue | undefined, contracts: Promise<Result | null>, risks: Promise<Result | null>) {
-    const record = venue === 'HYPERLIQUID' ? mainRules.begin(symbol) : null;
+    const record = venue === 'HYPERLIQUID' || venue === 'ASTER' ? tradingRules.begin(symbol) : null;
     const contract = record ? record.watch('contract', contracts, data => {
       const info = liveContract(symbol, data);
       requireData(info.tag === '');
@@ -500,7 +503,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const limits = record ? record.watch('tiers', risks, data =>
       JSON.stringify(parseTiers(unique(data, item => item.symbol === symbol).tiers))) : risks;
     return async (native: Promise<Result | null> | null, spec: Promise<BookSpec | undefined> | BookSpec | undefined) => {
-      const asset = record ? record.watch('native', native, data => {
+      const asset = record && venue === 'HYPERLIQUID' ? record.watch('native', native, data => {
         const coin = parseSymbolInfo(symbol)?.base;
         const item = unique(row(data).universe, entry => entry.name === coin);
         return JSON.stringify(item, ['name', 'isDelisted', 'onlyIsolated', 'szDecimals', 'maxLeverage']);
@@ -511,7 +514,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     };
   }
   function checkedRule(symbol: string, result: ReturnType<typeof parseRule>) {
-    return mainRules.current({ symbol, rule: result.rule }) ? result : { rule: null, ruleAt: 0 };
+    return tradingRules.current({ symbol, rule: result.rule }) ? result : { rule: null, ruleAt: 0 };
   }
   async function observeSpec(symbol: string, meta: Promise<Result | null> | null, contracts: Promise<Result | null>, specLoad: Load = load) {
     const parsed = parseSymbolInfo(symbol);
@@ -568,7 +571,9 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const adapterLoad: Load = (url, age) => venue === 'LIGHTER' && url.endsWith('/orderBookDetails')
         ? details ??= load(url, ttl ? age : 0)
         : load(url, ttl ? age : 0);
-      q.bookSpec = await observeSpec(targetSymbol, null, contracts, adapterLoad);
+      const spec = observeSpec(targetSymbol, null, contracts, adapterLoad);
+      const checked = isTradingVenue(venue) ? observedRule(targetSymbol, venue, contracts, risks)(null, spec) : null;
+      q.bookSpec = await spec;
       if (!q.bookSpec) {
         q.withdrawnAt = Date.now() + 1000;
         errors.push('原生合约或数量规格不可用');
@@ -593,11 +598,11 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
           delete q.fundingAt;
         }
       }
-      if (isTradingVenue(venue)) {
-        const [catalog, tiers, cap] = await Promise.all([contracts, risks, capacity]);
-        const parsedRule = parseRule(targetSymbol, catalog, tiers, null, q.bookSpec);
-        Object.assign(q, parsedRule);
-        if (!q.bookSpec?.lighter) errors.push('Lighter 单笔限额不可用，仅供查看行情');
+      if (checked) {
+        const [parsedRule, cap] = await Promise.all([checked, capacity]);
+        Object.assign(q, checkedRule(targetSymbol, parsedRule));
+        if (venue === 'ASTER' && !q.bookSpec?.aster) errors.push('Aster 交易规格不可用，仅供查看行情');
+        else if (venue === 'LIGHTER' && !q.bookSpec?.lighter) errors.push('Lighter 单笔限额不可用，仅供查看行情');
         else if (!q.rule) errors.push('全仓合约规则或风险档位不可用');
         if (capacity !== null) readCapacity(q, targetSymbol, side, cap);
         q.error = errors.join('、') || null;
@@ -759,8 +764,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
   }
 
   return {
-    isBookCurrent: q => isTradingVenue(q.venue) && mainRules.current(q) && specs.current(q),
-    isMarkCurrent: q => isTradingVenue(q.venue) && mainRules.current(q) && specs.current(q, true),
+    isBookCurrent: q => isTradingVenue(q.venue) && (q.venue !== 'ASTER' || !!q.rule) && tradingRules.current(q) && specs.current(q),
+    isMarkCurrent: q => isTradingVenue(q.venue) && tradingRules.current(q) && specs.current(q, true),
     protection: (short, opening) => protection(legacyKoruPair(short), opening, symbols),
     protectionPair: protection,
     async read(short, fresh) {
@@ -849,7 +854,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const result = await observedRule(targetSymbol, venue, contracts,
         load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl))(
         venue === 'HYPERLIQUID' ? load(HL, ruleTtl, { type: 'meta' }) : null,
-        venue === 'LIGHTER' || venue === 'HYPERLIQUID'
+        venue === 'LIGHTER' || venue === 'ASTER' || venue === 'HYPERLIQUID'
           ? observeSpec(targetSymbol, null, contracts, fresh ? url => get(fetchImpl, url) : load) : undefined);
       const { rule, ruleAt } = checkedRule(targetSymbol, result);
       return { rule, ruleAt };

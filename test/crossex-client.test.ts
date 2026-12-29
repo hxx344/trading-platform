@@ -1050,6 +1050,43 @@ test('Hyperliquid 主盘新单只接受 USDC 限价 POC/IOC，原号、数量、
   assert.equal(calls.length, 0);
 });
 
+test('CrossEx Aster 只发本合约限价单，查撤按原号和专户，中文合约查询签名按实际请求编码', async () => {
+  const symbol = 'ASTER_FUTURE_MAGMA_USDT', rollback = 'cx-br-' + uuid + '-0123456789abcdef';
+  const target: Intent = { ...ordinary, venue: 'ASTER', symbol, text: 'cx-m-' + uuid, qty: '10', price: '1' };
+  for (const next of [target, { ...target, side: 'SELL' as const, tif: 'IOC' as const, text: 'cx-i-' + uuid + '-0123456789abcdef' },
+    { ...target, tif: 'IOC' as const, text: rollback, reduceOnly: true }]) {
+    const { client, calls } = fixture({ orders: { ...ack, text: next.text } }, () => {}, '19');
+    assert.equal(await client.place(next), ack.order_id);
+    assert.deepEqual(JSON.parse(calls[0].body), { symbol, text: next.text, side: next.side, qty: '10', price: '1',
+      type: 'LIMIT', time_in_force: next.tif, position_side: 'NONE', reduce_only: String(next.reduceOnly) });
+  }
+  const { client, calls } = fixture({ history_trades: [], 'positions/leverage': { symbol, leverage: '2' } }, () => {}, '19');
+  for (const patch of [{ symbol: 'ASTER_FUTURE_MAGMA_USDC' }, { symbol: 'BYBIT_FUTURE_MAGMA_USDT' },
+    { tif: 'FOK', text: 'cx-f-' + uuid }, { tif: undefined }, { tif: 'RPI', text: 'cx-r-' + uuid },
+    { orderType: 'MARKET', tif: 'IOC', price: '' }, { tif: 'IOC', text: rollback }] as const) {
+    await assert.rejects(client.place({ ...target, ...patch }), OrderRejected);
+  }
+  await assert.rejects(client.setLeverage('ASTER', '2', 'ASTER_FUTURE_MAGMA_USDC'), OrderRejected);
+  assert.equal(calls.length, 0);
+  await client.setLeverage('ASTER', '2', symbol);
+  assert.deepEqual(JSON.parse(calls[0].body), { symbol, leverage: '2' });
+  const han = 'ASTER_FUTURE_牛来_USDT';
+  await client.historyPage!('trades', 'ASTER', 1, han);
+  assert.ok(calls[1].query.startsWith('symbol=' + encodeURIComponent(han) + '&'));
+  const path = 'orders/' + ack.order_id;
+  const cancel = fixture({ [path]: { ...ack, text: target.text, user_id: '19' } }, () => {}, '19');
+  await cancel.client.cancel!(target, ack.order_id);
+  assert.equal(cancel.calls[0].method, 'DELETE');
+  const fill = { ...order, symbol, text: target.text, time_in_force: 'POC', qty: '10', price: '1',
+    executed_qty: '10', executed_avg_price: '1' };
+  for (const user_id of ['19', '21']) {
+    const read = fixture({ [path]: { ...fill, user_id } }, () => {}, '19');
+    const result = read.client.lookup(target, ack.order_id);
+    if (user_id === '19') assert.equal((await result)?.filled, '10');
+    else await assert.rejects(result, OrderEvidence);
+  }
+});
+
 test('CrossEx Lighter 只发同合约 POC 和限价 IOC，回退须只减，拒单不自动切模式', async () => {
   const symbol = 'LIGHTER_FUTURE_TRUMP_USDC';
   const target: Intent = { ...ordinary, venue: 'LIGHTER', symbol, text: 'cx-m-' + uuid, price: '0.751', qty: '100' };

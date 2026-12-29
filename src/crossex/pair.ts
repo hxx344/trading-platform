@@ -62,7 +62,7 @@ export function isTradingPair(pair: PairConfig): boolean {
   return [pair.legA, pair.legB].every(leg => isTradingSymbol(leg.venue, leg.symbol));
 }
 
-export const limitOnlyVenue = (venue: Venue) => venue === 'LIGHTER' || venue === 'HYPERLIQUID';
+export const limitOnlyVenue = (venue: Venue) => venue === 'LIGHTER' || venue === 'HYPERLIQUID' || venue === 'ASTER';
 export const hasLimitOnlyLeg = (pair: PairConfig) => limitOnlyVenue(pair.legA.venue) || limitOnlyVenue(pair.legB.venue);
 
 // 跨币等量多空的 Maker 报价依赖两侧实时估值，平仓也不能用 1 代替未知汇率。
@@ -78,7 +78,7 @@ export function pairModeIssue(pair: PairConfig, mode: Plan['mode'], makerLeg?: M
   // 除息专用 xyz 授权由服务端单独核对。普通组合和 URL 不能提供授权。
   const restricted = (leg: LegSpec) => limitOnlyVenue(leg.venue) &&
     !(leg === pair.legA && leg.venue === 'HYPERLIQUID' && mandate?.nativeA === 'xyz:' + baseCoinOf(leg.symbol));
-  const label = (leg: LegSpec) => leg.venue === 'LIGHTER' ? 'Lighter' : 'Hyperliquid';
+  const label = (leg: LegSpec) => VENUE_NAME[leg.venue];
   if (!isMakerMode(mode)) {
     const leg = [pair.legA, pair.legB].find(restricted);
     if (leg) return label(leg) + ' 不支持双 FOK，请使用 Maker + IOC';

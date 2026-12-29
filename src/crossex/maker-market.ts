@@ -150,6 +150,9 @@ export function executionPrices(
     if (!currentSpec({ ...q, at: depth.at, markAt: mark.markAt })) return;
     const { bids, asks } = q.bookSpec && q.bookSpec.value !== '1'
       ? bookDepth(depth.bids, depth.asks, q.bookSpec.value) : depth;
+    // Aster 的执行频道与原生盘口均以基础币报量。换规后不能用旧步长的快照。
+    if (q.venue === 'ASTER' && (!q.bookSpec?.aster || [...bids, ...asks].some(([px, qty]) =>
+      !new Decimal(px).mod(q.rule!.tick).isZero() || !new Decimal(qty).mod(q.rule!.step).isZero()))) return;
     const current = { ...q, at: depth.at, bids, asks, ...mark, bid: bids[0][0], ask: asks[0][0] };
     pushed.set(current, depth);
     return current;

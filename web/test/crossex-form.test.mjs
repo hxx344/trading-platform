@@ -186,8 +186,8 @@ test('Lighter 从价差或自定义进入默认普通挂单，双 FOK 和 Lighte
   }
 });
 
-test('三所只读合约可在任一腿查询，报价规则完整也不转换实盘草稿或杠杆请求', () => {
-  for (const symbol of ['DERIBIT_FUTURE_BTC_USDC', 'ASTER_FUTURE_牛来_USDT', 'KRAKEN_FUTURE_BTC_USD']) {
+test('两所只读合约可在任一腿查询，报价规则完整也不转换实盘草稿或杠杆请求', () => {
+  for (const symbol of ['DERIBIT_FUTURE_BTC_USDC', 'KRAKEN_FUTURE_BTC_USD']) {
     const venue = symbol.split('_')[0], other = PAIR_PRESETS[0].legA, selected = { symbol, venue, side: 'SHORT' };
     for (const [legA, legB] of [[other, selected], [selected, other]]) {
       const pair = { id: 'custom', legA, legB, ratio: '1', ratioMode: 'qty' };

@@ -4,6 +4,9 @@ import type { BookSpec, Quote, Rule } from './market.ts';
 export function sameSpec(a: BookSpec, b: BookSpec) {
   return a.value === b.value && a.native === b.native && a.decimalSize === b.decimalSize
     && a.step === b.step && a.tick === b.tick
+    && a.aster?.minQty === b.aster?.minQty && a.aster?.maxQty === b.aster?.maxQty
+    && a.aster?.minPrice === b.aster?.minPrice && a.aster?.maxPrice === b.aster?.maxPrice
+    && a.aster?.minQuote === b.aster?.minQuote && a.aster?.up === b.aster?.up && a.aster?.down === b.aster?.down
     && a.lighter?.maxQuote === b.lighter?.maxQuote && a.lighter?.minQuote === b.lighter?.minQuote
     && a.lighter?.maxBase === b.lighter?.maxBase && a.lighter?.maxPrice === b.lighter?.maxPrice
     && a.lighter?.reduceOnly === b.lighter?.reduceOnly;
@@ -64,9 +67,9 @@ export function createSpecHistory() {
   return { begin, current };
 }
 
-// 主盘的面值、下架状态和限额不都在 BookSpec 里。复核规则时同时撤销排队中的旧授权，
+// 合约的面值、下架状态和限额不都在 BookSpec 里。复核规则时同时撤销排队中的旧授权，
 // 但不影响独立的只读盘口。相同规则允许续期，失效后恢复也不会复活旧报价。
-export function createHyperliquidRuleHistory() {
+export function createTradingRuleHistory() {
   type Source = 'contract' | 'tiers' | 'native';
   type Proof = { order: number; high: number; key: string | null; since: number };
   type State = { revision: number; proofs: Partial<Record<Source, Proof>> };
@@ -79,7 +82,7 @@ export function createHyperliquidRuleHistory() {
     const state: State = states.get(symbol) ?? { revision: 0, proofs: {} };
     states.set(symbol, state);
     const received = new Map<Source, Proof>();
-    // 每路响应独立撤销，不能等另一条慢请求。只有三路版本仍一致才签发新规则。
+    // 每路响应独立撤销，不能等另一条慢请求。只有各路版本仍一致才签发新规则。
     async function watch(source: Source, read: Promise<Result | null> | null, signature: (data: unknown) => string) {
       const result = await read;
       const data = result?.data;
@@ -106,8 +109,10 @@ export function createHyperliquidRuleHistory() {
       return result;
     }
     function verify(parsed: { rule: Rule | null; ruleAt: number }) {
-      if (!parsed.rule?.hlMaxNotional) return parsed;
-      if (received.size !== 3 || [...received].some(([source, proof]) => proof !== state.proofs[source])) {
+      if (!parsed.rule || (!parsed.rule.hlMaxNotional && !symbol.startsWith('ASTER_'))) return parsed;
+      // Aster 的原生规格由 createSpecHistory 独立撤销，这里核对 Gate 目录和风险档。
+      if (received.size !== (parsed.rule.hlMaxNotional ? 3 : 2) ||
+          [...received].some(([source, proof]) => proof !== state.proofs[source])) {
         return { rule: null, ruleAt: 0 };
       }
       revisions.set(parsed.rule, state.revision);
@@ -116,7 +121,7 @@ export function createHyperliquidRuleHistory() {
     return { watch, verify };
   }
   function current(q: Pick<Quote, 'rule' | 'symbol'>) {
-    if (!q.rule?.hlMaxNotional) return true;
+    if (!q.rule || (!q.rule.hlMaxNotional && !q.symbol?.startsWith('ASTER_'))) return true;
     const state = q.symbol && states.get(q.symbol);
     return !!state && revisions.get(q.rule) === state.revision;
   }

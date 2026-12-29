@@ -602,7 +602,7 @@ function adlBatchSize(
     if (!limitPrice.gt(0) || !limitPrice.mod(tick).isZero() || (side === 'BUY' ? limitPrice.lt(worst) : limitPrice.gt(worst))) {
       throw new AdlRetryError('book', '保护限价计算无效，等待盘口刷新', 'waiting-book');
     }
-    const issue = limitOrderIssue(q, qty.toFixed(), limitPrice.toFixed(), true);
+    const issue = limitOrderIssue(q, qty.toFixed(), limitPrice.toFixed(), true, side);
     if (issue) throw new AdlStopError('unsupported', issue);
     return { side, qty, worst, best, limitPrice, tier: cfg.tier, depthShrunk, minOrder };
   }

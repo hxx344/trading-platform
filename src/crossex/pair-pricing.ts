@@ -554,7 +554,7 @@ export function computePairPricing(
 
   for (const [q, qty, limit] of [[qA, nextA, result.gateLimit], [qB, nextB, result.shortLimit]] as const) {
     if (limit && !(q === qA && plan.dividendMandate?.nativeA && q.bookSpec?.native === plan.dividendMandate.nativeA && plan.dividendMandate.nativeA.startsWith('xyz:'))) {
-      const issue = limitOrderIssue(q, qty.toFixed(), limit, !opening);
+      const issue = limitOrderIssue(q, qty.toFixed(), limit, !opening, q === qA ? sideA : sideB);
       if (issue) result.errors.push(issue);
     }
   }

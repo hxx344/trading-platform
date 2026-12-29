@@ -1,8 +1,9 @@
-// Gate CrossEx 的 Hyperliquid 主盘和 Lighter 只走受保护的限价单。
+// Gate CrossEx 的 Hyperliquid 主盘、Lighter 和 Aster 只走受保护的限价单。
 import Decimal from '../vendor/decimal.mjs';
 import type { BookSpec, Quote } from './market.ts';
 import { decimal, requireData, row, unique, type Row } from './public-adapter.ts';
 import { lighterOrderIssue } from './lighter-rules.ts';
+import { asterOrderIssue } from './aster-rules.ts';
 
 const D = Decimal.clone({ precision: 96 });
 // 主盘最低杠杆档的限价单上限为 10 × 500,000。各档统一取此保守上限，不按账户杠杆放大。
@@ -48,7 +49,8 @@ export function inwardPrice(q: Quote, px: Decimal, buy: boolean): Decimal {
   return px.e >= 4 ? (buy ? px.floor() : px.ceil()) : px.toSignificantDigits(5, buy ? D.ROUND_FLOOR : D.ROUND_CEIL);
 }
 
-export function limitOrderIssue(q: Quote, qty: string, price: string, reduceOnly: boolean) {
+export function limitOrderIssue(q: Quote, qty: string, price: string, reduceOnly: boolean, side?: 'BUY' | 'SELL') {
+  if (q.venue === 'ASTER') return asterOrderIssue(q, qty, price, reduceOnly, side);
   if (q.venue !== 'HYPERLIQUID') return lighterOrderIssue(q, qty, price, reduceOnly);
   if (!mainHyperliquidQuote(q) || !q.rule) return 'Hyperliquid 主盘交易规格不可用';
   const px = new D(price), size = new D(qty);

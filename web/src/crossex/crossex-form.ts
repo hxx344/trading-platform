@@ -41,6 +41,8 @@ const refusalHints = new Map([
     'Hyperliquid 不支持双 FOK，请使用 Maker + IOC', 'Hyperliquid 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
     'Hyperliquid 主盘交易规格不可用', 'Hyperliquid 限价或数量超出合约规格',
     'Hyperliquid 超过单笔限价委托金额上限', 'Hyperliquid 低于开仓最低名义额',
+    'Aster 不支持双 FOK，请使用 Maker + IOC', 'Aster 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
+    'Aster 交易规格不可用', 'Aster 限价或数量超出合约规格', 'Aster 低于开仓最低名义额', 'Aster 委托价超出标记价保护范围',
     'Lighter 下单请求额度不足，请等待额度恢复后重新核对',
     'Lighter 不支持双 FOK，请使用 Maker + IOC', 'Lighter 不支持 RPI 挂单，请使用普通 Maker 或切换至支持 RPI 的挂单腿',
     'Lighter 低于开仓最低名义额', 'Lighter 单笔限额不可用', 'Lighter 当前仅允许减仓', 'Lighter 限价或数量超出合约规格',

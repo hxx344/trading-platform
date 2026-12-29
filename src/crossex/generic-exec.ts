@@ -1,6 +1,7 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
+import { validAsterQuote } from './aster-rules.ts';
 import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
@@ -996,9 +997,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     let currentPricing = pricing;
     let liveCancelBy = opening && (korea ? plan.korea : (makerMode && !plan.dividendMandate ? runtime.link : undefined))
       ? pricing.expiresAt : Infinity;
-    // 任一腿主盘授权被撤销就沿原号撤查。盘口流可能已经撤盘，不能只依赖下一帧。
-    const mainRevoked = () => makerMode && [currentMarket.gate, currentMarket.short].some(q =>
-      q.venue === 'HYPERLIQUID' && q.rule?.hlMaxNotional && market.isBookCurrent?.(q) === false);
+    // 任一腿交易规则授权被撤销就沿原号撤查。盘口流可能已经撤盘，不能只依赖下一帧。
+    const ruleRevoked = () => makerMode && [currentMarket.gate, currentMarket.short].some(q =>
+      (q.venue === 'ASTER' || (q.venue === 'HYPERLIQUID' && q.rule?.hlMaxNotional)) && market.isBookCurrent?.(q) === false);
     const link = makerMode && !plan.dividendMandate ? runtime.link : undefined;
     preFlushed = true;
     if (link && (preOverflow || prePushes.length > 0)) {
@@ -1075,7 +1076,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (event === 'disconnect') { streamLost = true; wakePending(); return; }
         if ((event !== firstLeg.venue && (korea || event !== secondLeg.venue)) ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive) return;
-        if (mainRevoked()) { wakePending(); return; }
+        if (ruleRevoked()) { wakePending(); return; }
         const snap = link.prices.snapshot(job.plan);
         if (!snap) return;
         if (!korea) {
@@ -1097,7 +1098,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
     const refreshCancelBy = opening && !korea && link && market.protectionPair && !plan.dividendMandate
       ? async (): Promise<number | null> => {
-        if (!live() || reprice || notRunning() || mainRevoked() ||
+        if (!live() || reprice || notRunning() || ruleRevoked() ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
             book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0) {
           return null;
@@ -1116,7 +1117,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           }
           return null;
         }
-        if (!ok || !live() || reprice || notRunning() || mainRevoked() ||
+        if (!ok || !live() || reprice || notRunning() || ruleRevoked() ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
             book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0) {
           return null;
@@ -1240,7 +1241,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         },
         firstCheck: korea ? { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
           maxA: pricing.next, targetB: pricing.nextB! } : undefined,
-        shouldStop: () => notRunning() || reprice || streamLost || mainRevoked(),
+        shouldStop: () => notRunning() || reprice || streamLost || ruleRevoked(),
         sleep: sleepInterruptible,
       });
     } catch (error) {
@@ -1488,9 +1489,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (firstLeg.venue === 'HYPERLIQUID' && !plan.dividendMandate && !mainHyperliquidQuote(qFirstAfter)) {
       return failHedge('首腿已成交，Hyperliquid 主盘交易规格不可用，请核对持仓');
     }
+    if (firstLeg.venue === 'ASTER' && !validAsterQuote(qFirstAfter)) {
+      return failHedge('首腿已成交，Aster 交易规格不可用，请核对持仓');
+    }
     limitSecond = inwardPrice(qSecondAfter, limitSecond, secondSide === 'BUY');
     const minPxSecond = secondSide === 'BUY' ? D.min(limitSecond, new D(qSecondAfter.ask)) : limitSecond;
-    const limitIssue = limitOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing);
+    const limitIssue = limitOrderIssue(qSecondAfter, qtySecond.toFixed(), limitSecond.toFixed(), closing, secondSide);
     if (limitIssue) return failHedge(`${firstLabel} 已成交，${limitIssue}，请核对持仓`);
     const minSecond = opening && ruleSecond.minNotional !== null
       ? D.max(ruleSecond.min, new D(ruleSecond.minNotional).div(minPxSecond))
@@ -1755,6 +1759,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     // Verify the original ratio, but price only the missing increment.
     const leadQuote = aFirst ? quotes.gate : quotes.short;
     if ((lead.venue === 'HYPERLIQUID' && !mainHyperliquidQuote(leadQuote)) ||
+        (lead.venue === 'ASTER' && !validAsterQuote(leadQuote)) ||
         account.openBlocked || quotes.gate.symbol !== legA.symbol || quotes.short.symbol !== legB.symbol ||
         quotes.gate.venue !== legA.venue || quotes.short.venue !== legB.venue ||
         !leadQuote.rule || leadQuote.halted || quoteErrors(leadQuote, now(), false).length ||
@@ -1832,7 +1837,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (!limit.gt(0) || !depth || (buy ? depth.last.gt(limit) : depth.last.lt(limit))) {
     throw conflict('自动修复保护价内深度不足');
   }
-  const issue = limitOrderIssue(q, qty.toFixed(), limit.toFixed(), !add);
+  const issue = limitOrderIssue(q, qty.toFixed(), limit.toFixed(), !add, side);
   if (issue) throw conflict(issue);
   // IOC 可部分成交。补差沿用 cx-i 归入已对冲量，回退保留 cx-br 并单独累计已减量。
   const ioc = limitOnlyVenue(leg.venue);

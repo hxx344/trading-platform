@@ -1,7 +1,7 @@
 // CrossEx 公共合约目录缓存（12,896 条全量过滤为 9 所永续 live 合约，标注 supportCross 全仓/逐仓，10 分钟 TTL，singleflight）。
 // 严禁挂入 GET /api/crossex/state 主体轮询，仅通过 GET /api/crossex/catalog 按需搜索。
 import { readJsonResponse } from '../vendor/response.mjs';
-import { isHyperliquidTag, isMarketSupportedVenue, parseSymbolInfo, supportsQuote } from './pair.ts';
+import { limitOnlyVenue, isHyperliquidTag, isMarketSupportedVenue, parseSymbolInfo, supportsQuote } from './pair.ts';
 import { isTradingVenue, type CatalogItem, type CatalogResponse, type Venue } from './types.ts';
 
 const CATALOG_URL = 'https://api.gateio.ws/api/v4/crossex/rule/symbols';
@@ -42,7 +42,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
       // 仅显式 null 表示主盘没有独立数量上限，不能把缺项、空串或畸形值折叠成 null。
       if (row.tag === '' && row.max_limit_size !== null &&
           (!maxLimit || !/^\d{1,18}(?:\.\d{1,24})?$/.test(maxLimit) || !(Number(maxLimit) > 0))) continue;
-    } else if (parsed.venue !== 'LIGHTER' && isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket)) continue;
+    } else if (!limitOnlyVenue(parsed.venue) && isTradingVenue(parsed.venue) && (!maxLimit || !maxMarket)) continue;
     items.push({
       symbol: parsed.symbol,
       ...(parsed.venue === 'HYPERLIQUID' && isHyperliquidTag(row.tag) ? { tag: row.tag } : {}),
@@ -56,7 +56,7 @@ export function filterCatalogRows(raw: unknown): CatalogItem[] {
       maxLimit,
       maxMarket,
       defaultLeverage,
-      supportRpi: parsed.venue !== 'LIGHTER' && parsed.venue !== 'HYPERLIQUID' && isTrue(row.support_rpi),
+      supportRpi: !limitOnlyVenue(parsed.venue) && isTrue(row.support_rpi),
       supportCross: isTrue(row.support_cross),
     });
   }

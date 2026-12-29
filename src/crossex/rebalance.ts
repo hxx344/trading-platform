@@ -9,6 +9,7 @@ import { beforeRebalanceWindow, cleanMakerReport, isFatalOrderRejection, makerBa
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
+import { validAsterQuote } from './aster-rules.ts';
 import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
 import { requiredMarginForGenericLeg } from './pair-pricing.ts';
 import { riskHeld } from './pricing.ts';
@@ -193,7 +194,7 @@ export function computeRebalanceMetrics(input: ComputeRebalanceInput): Rebalance
   const metrics = rebalanceMetrics(input);
   if (metrics.ready && metrics.orderQty && metrics.limitPrice && input.market && metrics.targetLeg) {
     const quote = metrics.targetLeg === 'legA' ? input.market.gate : input.market.short;
-    const issue = limitOrderIssue(quote, metrics.orderQty, metrics.limitPrice, metrics.reduceOnly);
+    const issue = limitOrderIssue(quote, metrics.orderQty, metrics.limitPrice, metrics.reduceOnly, metrics.orderSide ?? undefined);
     if (issue) return { ...metrics, ready: false, blockedReason: issue };
   }
   return metrics;
@@ -243,6 +244,10 @@ function rebalanceMetrics(input: ComputeRebalanceInput): RebalanceMetrics {
     const q = i ? market.short : market.gate;
     return leg.venue === 'HYPERLIQUID' && (leg.symbol !== q.symbol || !mainHyperliquidQuote(q));
   })) return { ...base, blockedReason: 'Hyperliquid 主盘交易规格不可用' };
+  if (market && [pair.legA, pair.legB].some((leg, i) => {
+    const q = i ? market.short : market.gate;
+    return leg.venue === 'ASTER' && (leg.symbol !== q.symbol || !validAsterQuote(q));
+  })) return { ...base, blockedReason: 'Aster 交易规格不可用' };
   const unitIssue = pepeOpeningIssue(pair);
   if (unitIssue) return { ...base, blockedReason: unitIssue };
   const absA = new D(legAQty).abs();
@@ -1346,7 +1351,7 @@ export async function executeRebalance(
       limitPriceStr = tightenedLimit.toFixed();
     }
 
-    const issue = limitOrderIssue(targetQuote, orderQtyStr, limitPriceStr, metrics.reduceOnly);
+    const issue = limitOrderIssue(targetQuote, orderQtyStr, limitPriceStr, metrics.reduceOnly, metrics.orderSide);
     if (issue) throw conflict(issue);
     if (hasLimitOnlyLeg(pair) && !metrics.reduceOnly) {
       const risk = addRisk({ pair, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol,

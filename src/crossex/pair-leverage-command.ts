@@ -2,7 +2,7 @@ import { OrderRejected } from './client.ts';
 import { requireLeverageReady, requireTradingPair } from './guards.ts';
 import { conflict, type Book, type Ledger } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
-import { accountLevFor, isLegacyKoruPair, pairKey } from './pair.ts';
+import { accountLevFor, isLegacyKoruPair, limitOnlyVenue, pairKey } from './pair.ts';
 import { legLeverageLimit, otherLegResult, pairLeverageErrors as errors, type LegLeverageLimit, type PairLeverageProgress } from './pair-leverage.ts';
 import { canonical, type EngineHooks } from './portfolio.ts';
 import { unsettled } from './portfolio-risk.ts';
@@ -50,7 +50,7 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
     const plan = legs.map((leg, i) => {
       const q = i ? quotes.short : quotes.gate;
       if (market.isMarkCurrent?.(q) === false ||
-          ((leg.venue === 'HYPERLIQUID' || leg.venue === 'LIGHTER') && market.isBookCurrent?.(q) === false)) {
+          (limitOnlyVenue(leg.venue) && market.isBookCurrent?.(q) === false)) {
         throw conflict(errors.rules);
       }
       const { limit, error } = legLeverageLimit(pair, i ? 'B' : 'A', q, account, at);

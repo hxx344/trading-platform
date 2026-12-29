@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { magmaFeed } from '../../test/crossex-aster-fixture.ts';
+import { filterCatalogRows } from '../../src/crossex/catalog.ts';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
 
 test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费明细（同窗/错窗/负费率/未选中腿），1280 / 390', { timeout: 30000 }, async t => {
@@ -225,16 +227,19 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await layout(page, '390-multi-pair-custom');
 });
 
-test('CrossEx Lighter 多与 Bybit 空，限价预览、挂单方切换及逐腿确认，1280 / 390', { timeout: 35000 }, async t => {
-  const { site, service, flags, orders } = await tradingSite(t, { GATE: '5', BINANCE: '5', OKX: '5' });
+for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 Aster 空' : 'Lighter 多与 Bybit 空') +
+  '，限价预览、挂单方切换及逐腿确认，1280 / 390', { timeout: 35000 }, async t => {
+  const leverage = isAster ? '2' : '5';
+  const { site, service, flags, orders } = await tradingSite(t, { GATE: leverage, BINANCE: leverage, OKX: leverage });
   await service.command('setup', {
-    confirm: true, requestId: 'lighter-trump-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    confirm: true, requestId: isAster ? 'aster-magma-setup' : 'lighter-trump-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
   }, 'fixture');
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  const items = ['LIGHTER', 'BYBIT'].map(venue => ({
+  const { feed, contract, other } = magmaFeed();
+  const items = isAster ? [other, contract].flatMap(row => filterCatalogRows([row])) : ['LIGHTER', 'BYBIT'].map(venue => ({
     venue, symbol: venue + '_FUTURE_TRUMP_USDC', base: 'TRUMP', quote: 'USDC', defaultLeverage: '5',
     supportCross: true, supportRpi: venue === 'BYBIT', maxLimit: venue === 'BYBIT' ? '13000' : null,
     maxMarket: venue === 'BYBIT' ? '2600' : null,
@@ -246,6 +251,7 @@ test('CrossEx Lighter 多与 Bybit 空，限价预览、挂单方切换及逐腿
     await route.fulfill({ json: { updatedAt: Date.now(), stale: false, error: null, items: items.filter(it => it.venue === venue) } });
   });
   flags.readPair = pair => {
+    if (isAster && pair.legB.venue === 'ASTER') return feed.readPair(pair, true);
     const at = Date.now() - 100;
     const get = leg => {
       const q = { ...quote(leg.venue === 'LIGHTER' ? 'GATE' : leg.venue, at), symbol: leg.symbol, venue: leg.venue };
@@ -261,32 +267,36 @@ test('CrossEx Lighter 多与 Bybit 空，限价预览、挂单方切换及逐腿
   await btn('自定义').click();
   for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
     await page.getByLabel(title + ' 交易所').selectOption(items[i].venue);
-    await page.getByLabel(title + ' 搜索合约').fill('TRUMP');
+    await page.getByLabel(title + ' 搜索合约').fill(items[i].base);
     const select = page.getByLabel(title + ' 合约');
     await select.selectOption(items[i].symbol);
     assert.doesNotMatch(await select.locator('option:checked').innerText(), /仅供查看行情/);
   }
   await btn('应用组合').click();
   const ticket = page.locator('.cx-ticket');
-  await ticket.getByText(/Lighter 永续支持普通挂单/).waitFor();
+  await ticket.getByText(isAster ? /Aster 永续支持普通挂单/ : /Lighter 永续支持普通挂单/).waitFor();
+  assert.equal(await page.getByText(/当前组合仅供查看行情/).count(), 0);
+  const limitLeg = isAster ? 'Aster MAGMA 空' : 'Lighter TRUMP 多';
+  const bybitLeg = isAster ? 'Bybit MAGMA 多' : 'Bybit TRUMP 空';
   assert.equal(await btn('双 FOK').isDisabled(), true);
   assert.equal(await btn('普通 Maker 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
   await btn('RPI 挂单 + IOC 对冲').click();
-  assert.equal(await btn('Lighter TRUMP 多').isDisabled(), true);
-  assert.equal(await btn('Bybit TRUMP 空').getAttribute('aria-pressed'), 'true');
+  assert.equal(await btn(limitLeg).isDisabled(), true);
+  assert.equal(await btn(bybitLeg).getAttribute('aria-pressed'), 'true');
   await btn('普通 Maker 挂单 + IOC 对冲').click();
-  await btn('Lighter TRUMP 多').click();
+  await btn(limitLeg).click();
+  if (isAster) await btn(bybitLeg).click();
   await btn('按数量').click();
   await btn('单次').click();
   await ticket.getByLabel('主腿总数量').fill('100');
-  await layout(page, '1280-lighter-bybit');
+  await layout(page, isAster ? '1280-bybit-aster' : '1280-lighter-bybit');
   await btn('预览实盘开仓').click();
   await ticket.locator('.cx-preview').getByText(/IOC 试算限价/).waitFor();
   await page.setViewportSize(mobile);
-  await layout(page, '390-lighter-bybit');
+  await layout(page, isAster ? '390-bybit-aster' : '390-lighter-bybit');
   await btn('确认实盘计划').click();
   const confirm = await page.getByRole('dialog').innerText();
-  assert.match(confirm, /Lighter/);
+  assert.match(confirm, isAster ? /Aster/ : /Lighter/);
   assert.match(confirm, /Bybit/);
   assert.equal(orders.length, 0);
   await btn('确认发送实盘委托').click();
@@ -346,7 +356,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await page.getByLabel(title + ' 搜索合约').fill(item.base);
     const legs = page.getByLabel(title + ' 合约');
     await legs.selectOption(item.symbol);
-    if (item.venue === 'LIGHTER') assert.match(await legs.locator('option:checked').innerText(), /限价交易/);
+    if (item.venue === 'LIGHTER' || item.venue === 'ASTER') assert.match(await legs.locator('option:checked').innerText(), /限价交易/);
     else if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
   }
   const btn = name => page.getByRole('button', { name, exact: true });

@@ -1,4 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
+import { validAsterQuote } from './aster-rules.ts';
 import { mainHyperliquidQuote } from './limit-orders.ts';
 import type { Quote } from './market.ts';
 import {
@@ -34,6 +35,7 @@ export function legLeverageLimit(pair: PairConfig, side: 'A' | 'B', q: Quote, ac
       (q.bookSpec && (!fresh(q.bookSpec.at, now, 30_000) || q.markAt <= (q.bookSpec.validAfter ?? 0))) ||
       (q.quoteCoin !== undefined && q.quoteCoin !== info.quote) || !q.rule || !fresh(q.ruleAt, now, 30_000) ||
       (venue === 'HYPERLIQUID' && !mainHyperliquidQuote(q)) ||
+      (venue === 'ASTER' && !validAsterQuote(q)) ||
       (venue === 'LIGHTER' && !q.bookSpec?.lighter)) return fail(pairLeverageErrors.rules);
   if (account && (!fresh(account.at, now, 6000) || account.at > now)) return fail('账户现场已过期，请重新核对');
   try {

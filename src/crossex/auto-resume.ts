@@ -8,9 +8,9 @@ import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requir
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { canAutoResume, closeRestoreGrant, intentSymbol, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
+import { canAutoResume, closeRestoreGrant, intentSymbol, isLegacyExecution, legacyKoruSymbol, ownedQtyFor, pairKey, resolveMakerLeg, resolvePair, resolveRoleSpecs, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
-import { makerBatch, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type PairConfig, type ShortVenue } from './types.ts';
+import { makerBatch, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type Order, type PairConfig, type ShortVenue } from './types.ts';
 
 const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
 // 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
@@ -78,6 +78,41 @@ export function autoResumeAt(s: Ledger) {
   if (!job) return null;
   const auto = job.autoResume!;
   return auto.nextAt ?? job.updatedAt + delayMs(s, used(s));
+}
+
+// 通用平仓原号已经按零成交记入 executions，迟到的反证只撤权，不改写成交或覆盖下一单。
+export function checkLateMakerClosePush(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
+  const { binding, job, closeReview } = book.state;
+  if (!binding || !job || closeReview || row.user_id !== binding.uid) return false;
+  const pending = job.pending;
+  let prior: Order | undefined;
+  for (const text of [row.text, row.client_order_id]) {
+    if (typeof text !== 'string' || !text.startsWith('cx-m-') || text === pending?.text) continue;
+    prior = book.currentMakerExecution('text', text);
+    if (prior) break;
+  }
+  const id = row.order_id;
+  if (!prior && typeof id === 'string' && id && id !== book.evidence.pendingId) {
+    // 交易所编号只在同合约内比较。已有完整在途原号时交给当前委托的证据检查。
+    if (pending && (pending.text === row.text || pending.text === row.client_order_id)) return false;
+    const { makerSpec } = resolveRoleSpecs(resolvePair(job.plan), resolveMakerLeg(job.plan));
+    if ((row.symbol != null && row.symbol !== makerSpec.symbol) ||
+        (row.exchange_type != null && row.exchange_type !== makerSpec.venue)) return false;
+    prior = book.currentMakerExecution('id', id);
+    if (prior && ((row.symbol != null && row.symbol !== intentSymbol(prior)) ||
+        (row.exchange_type != null && row.exchange_type !== prior.venue))) return false;
+  }
+  if (!prior || prior.tif !== 'POC' || !prior.reduceOnly || !prior.terminal ||
+      prior.status !== 'CANCELLED' || prior.filled !== '0') return false;
+  const watch = { uid: binding.uid, intent: prior, orderId: prior.id, record() {} };
+  const result = classify(watch, [{ row, trade }]);
+  if (!result.conflict && !result.seen.some(o => o.positive)) return false;
+  book.update(s => {
+    s.closeReview = prior.text;
+    s.job!.updatedAt = now;
+    logCheck(s.job!, now, '平仓原号 ' + prior.text + ' 的迟到推送与核零记录冲突', '已停止自动恢复，请核对原单及持仓');
+  });
+  return true;
 }
 
 // 同步拒单后原号可能已离开 pending，此时迟到的正成交仍须阻止下一次调度。

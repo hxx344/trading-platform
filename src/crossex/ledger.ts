@@ -315,7 +315,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const draft = structuredClone(state);
     change(draft);
     if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
-    if (!draft.inBatch || draft.job?.id !== previous.job?.id) delete draft.closeReview;
+    if (!draft.inBatch && !draft.closeReview?.startsWith('cx-m-')) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;
     // 平仓回补仅为本笔买开占额。明确未发或原号核零后仍有只减残腿，不能随 inBatch 重挂预留。
     const clearedRestore = previous.job?.plan?.action === 'close' && previous.job.pending?.text.startsWith('koru-bh-') &&
@@ -373,6 +373,20 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       const before = key === id ? previous : old!.state;
       // Include portfolio-wide pauses and binding changes in the same revocation transaction.
       const job = row.state.job;
+      // A later batch may still be settling when a previous zero is disputed.
+      // Settling that newer order cannot clear the earlier conflict or restart the job.
+      if (job?.id !== before.job?.id) delete row.state.closeReview;
+      const prior = row.state.closeReview;
+      if (job && prior?.startsWith('cx-m-')) {
+        delete job.autoResume;
+        if (job.status === 'stopped' && !row.state.inBatch && !job.pending && !job.ioc) {
+          delete row.state.closeReview;
+        } else {
+          job.status = 'review';
+          job.nextAt = null;
+          job.message = '平仓原号 ' + prior + ' 的迟到推送与核零记录冲突，请人工核对原单及持仓后停止或交接';
+        }
+      }
       if (job?.singleCloseRepriceUntil !== undefined &&
           (job.status !== 'running' || job.stopRequested || row.state.bindingVersion !== before.bindingVersion)) {
         delete job.singleCloseRepriceUntil;
@@ -710,6 +724,17 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       return { orders, owned, pending, gap };
     },
     // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
+    currentMakerExecution(key: 'text' | 'id', value: string): Order | undefined {
+      assertOpen();
+      if (!db || !state.job) return;
+      const row = key === 'text'
+        ? db.prepare('SELECT payload FROM executions WHERE text=? AND jobId=?').get(value, state.job.id)
+        : db.prepare(`SELECT payload FROM executions WHERE jobId=? AND text GLOB 'cx-m-*'
+            AND json_extract(payload,'$.id')=? ORDER BY rowid DESC LIMIT 1`).get(state.job.id, value);
+      if (!row) return;
+      const { order, binding, scope } = readExecution(String(row.payload));
+      if (binding === state.bindingVersion && scope === id) return order;
+    },
     currentExecutions(limit: number): Order[] {
       assertOpen();
       if (!db || !state.job) return [];

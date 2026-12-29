@@ -16,6 +16,8 @@ import { readTokenAllows, readTokenCrossExStateView } from '../src/read-token.ts
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, CrossExClient, LegSpec, Order, PairConfig, Plan, Trade } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
+import type { ExecutionPrices } from '../src/crossex/maker-market.ts';
+import type { PrivatePush } from '../src/crossex/private-stream.ts';
 
 const pair = (asset: string, venue: 'BINANCE' | 'OKX' = 'BINANCE'): PairConfig => ({
   id: 'custom', ratioMode: 'qty', ratio: '1',
@@ -53,7 +55,8 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
-    openMaker: undefined as CrossExClient['openMaker'], loseQuota: false, renewals: 0, released: 0 };
+    openMaker: undefined as CrossExClient['openMaker'], resting: undefined as undefined | ((o: Order) => void),
+    loseQuota: false, renewals: 0, released: 0 };
   const opts: ServiceOptions = {
     dir, now: () => a.at, assertWriter() {}, holdLocks: async () => {
       assert.equal(flags.locked, false); flags.lockCount++; flags.locked = true;
@@ -93,11 +96,24 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
         flags.calls++;
         await flags.before?.(sym);
         const id = String(1 + orders.length);
+        if (flags.resting && intent.tif === 'POC') {
+          const o = { ...intent, id, at: a.at, terminal: false, status: 'OPEN', filled: '0', average: null };
+          orders.push(o);
+          flags.resting(o);
+          return id;
+        }
         orders.push({ ...intent, id, at: a.at, terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price || '10' });
         a.positionsBySymbol![sym] = String(Number(a.positionsBySymbol![sym] ?? 0) + (intent.side === 'BUY' ? 1 : -1) * Number(intent.qty));
         if (sym.includes('_KORU_')) a.positions[intent.venue as 'GATE' | 'BINANCE' | 'OKX'] = a.positionsBySymbol![sym]!;
         if (sym === flags.lost) throw new Error('lost');
         return id;
+      },
+      async cancel(intent, id) {
+        guard!();
+        const o = orders.at(-1)!;
+        assert.equal(o.text, intent.text);
+        assert.equal(o.id, id);
+        Object.assign(o, { terminal: true, status: 'CANCELLED', makerZero: 'cancel', at: a.at });
       },
       async lookup(intent) { return intentSymbol(intent) === flags.lost ? null : orders.find(o => o.text === intent.text) ?? null; },
       async proveMissing() { throw new Error('未获得完整查无证据'); },
@@ -198,6 +214,69 @@ test('只减平仓在启动或继续时确认持续追价，单批不授予自�
     assert.equal(saved.autoResume?.continuousRepriceUntil, single ? undefined : saved.validUntil);
     if (single) assert.equal(saved.autoResume, undefined);
     assert.equal(f.orders.length, 2);
+  }
+});
+
+test('只减核零后原号迟到成交或身份冲突阻止按滞后仓位重挂，保留新单撤查和人工交接', async t => {
+  for (const single of [true, false]) for (const timing of ['idle', 'active', 'disputed'] as const) {
+    const f = await fixture(t);
+    await f.launch(btc);
+    await f.svc.tick();
+    let push!: PrivatePush;
+    f.flags.openMaker = async notify => {
+      push = notify;
+      return { ws: { uid: f.a.uid, alive: true, close() {}, request: () => undefined },
+        prices: { track() {}, onUpdate: () => () => {}, close() {} } as unknown as ExecutionPrices };
+    };
+    f.flags.resting = o => push('position', { user_id: f.a.uid, symbol: o.symbol }, f.a.at);
+    const { previewId } = await f.svc.preview({ ...plan(btc, 'close'), mode: 'maker', slice: single ? '10' : '2' }, 'mock');
+    const portfolioKey = pairKey(btc);
+    const { jobId } = await f.command('start', { previewId, portfolioKey, mode: 'maker', continuousReprice: true });
+    const n = timing === 'disputed' ? 9 : 24;
+    for (let i = 1; i <= n; i++) {
+      await f.svc.tick();
+      const j = (await f.state(btc)).job!;
+      assert.equal(j.status, 'running', j.message);
+      assert.equal(f.orders.length, 2 + i, j.message);
+      assert.equal(j.chaseCount, 0);
+      f.a.at += 500;
+    }
+    const first = f.orders[2]!;
+    const row = { user_id: f.a.uid, symbol: first.symbol, order_id: first.id, side: first.side };
+    push('order', { ...row, text: first.text, state: 'CANCELLED', executed_qty: '0' }, f.a.at);
+    push('usertrades', { ...row, symbol: eth.legA.symbol, qty: '1' }, f.a.at);
+    assert.equal((await f.state(btc)).job!.status, 'running');
+    if (timing === 'idle') {
+      push('usertrades', { user_id: f.a.uid, symbol: first.symbol, client_order_id: first.text, qty: '1' }, f.a.at);
+    } else if (timing === 'disputed') {
+      push('order', { ...row, text: first.text, order_id: '9876', executed_qty: '0' }, f.a.at);
+    } else {
+      f.flags.resting = () => {
+        push('order', { ...row, executed_qty: '1' }, f.a.at);
+        f.flags.lost = btc.legA.symbol;
+      };
+      await f.svc.tick();
+      assert.equal((await f.state(btc)).job!.pending?.text, f.orders.at(-1)!.text);
+      f.flags.lost = '';
+    }
+    const count = 2 + n + Number(timing === 'active');
+    await f.svc.tick();
+    assert.equal(f.orders.length, count);
+    f.restart();
+    f.a.at += 31000;
+    await f.svc.tick();
+    const j = (await f.state(btc)).job!;
+    assert.equal(j.status, 'review', j.message);
+    assert.ok(j.message.includes(first.text), j.message);
+    assert.equal(j.nextAt, null);
+    assert.equal(j.pending, null);
+    assert.equal(j.done, '0');
+    assert.equal(j.autoResume, undefined);
+    assert.equal(j.singleCloseRepriceUntil, undefined);
+    assert.equal(f.orders.length, count);
+    assert.ok(f.orders.slice(2).every(o => o.status === 'CANCELLED' && o.filled === '0'));
+    await f.command('control', { action: 'stop', jobId, portfolioKey });
+    assert.equal((await f.state(btc)).job!.status, 'stopped');
   }
 });
 

@@ -8,7 +8,7 @@ import {
   createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
 } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
-import { autoResumeAt, autoResumeJob, checkLateClosePush, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
+import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
@@ -497,9 +497,16 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         return;
       }
       const restore = !!closeRestoreGrant(job!, bindingVersion);
+      const makerClose = job!.plan.action === 'close' && continuousRepriceScope(job!.plan);
       const auditUid = restore || (usesKoruOpenRecovery(job!.plan) && splitKoruOpen(job!.plan)) ? binding?.uid : undefined;
       const open = api.openMaker;
       const next = await connectMaker((notify, lost) => open((channel, row, at) => {
+        if (makerClose && (channel === 'order' || channel === 'usertrades') &&
+            book.state.bindingVersion === bindingVersion && book.state.job?.id === job!.id) {
+          try {
+            if (checkLateMakerClosePush(book, row, channel === 'usertrades', now())) runtime.stopMaker?.();
+          } catch { halted = true; runtime.stopMaker?.(); }
+        }
         if (restore && (channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion &&
             book.state.job?.id === job!.id) {
           const trade = channel === 'usertrades';

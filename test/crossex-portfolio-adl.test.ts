@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, pushedOrder } from '../src/crossex/client.ts';
 import { adlReduction, applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
-import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { autoResumeAt, checkLateMakerClosePush, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
@@ -626,11 +626,12 @@ async function repricingFixture(t: TestContext, zeroFills: number, pair = left, 
   const { runtime, book } = f.a;
   const ws = { uid, alive: true, close() {}, request: () => undefined };
   let update: ((venue: 'GATE') => void) | undefined;
-  const data = await runtime.market.readPair!(pair, true);
+  let data = await runtime.market.readPair!(pair, true);
   const prices = {
     track(_feed: Runtime['market'], _plan: Job['plan'], m: typeof data) {
       assert.equal(m.gate.symbol, pair.legA.symbol);
       assert.equal(m.short.symbol, pair.legB.symbol);
+      data = m;
     },
     snapshot: (plan: Job['plan']) => plan.action === 'close'
       ? { gate: { ...data.gate, ask: '100.05', asks: [['100.05', '200']] },
@@ -667,7 +668,8 @@ async function repricingFixture(t: TestContext, zeroFills: number, pair = left, 
     cancelled++;
     Object.assign(f.orders.at(-1)!, { status: 'CANCELLED', terminal: true, makerZero: 'cancel' });
   };
-  return { f, runtime, book, sent, get update() { return update; }, get cancelled() { return cancelled; } };
+  return { f, runtime, book, sent, get update() { return update; }, get cancelled() { return cancelled; },
+    get tracked() { return data; } };
 }
 
 test('通用 Maker 按当前组合订阅，盘口变化只撤已绑原单，核实零成后重挂并经同一连接发 IOC', async t => {
@@ -1244,6 +1246,8 @@ test('普通 Maker 单批与分批只减平仓均可连续核零 24 次，部成
     for (let i = 1; i <= 24; i++) {
       await executePairBatch(runtime);
       const j = book.state.job!;
+      assert.equal(setup.tracked.gate.at, runtime.now());
+      assert.equal(setup.tracked.short.at, runtime.now());
       assert.equal(j.status, 'running', j.message);
       assert.equal(j.chaseCount, 0, j.message);
       assert.equal(j.nextAt, runtime.now() + 500);
@@ -1276,6 +1280,48 @@ test('普通 Maker 单批与分批只减平仓均可连续核零 24 次，部成
     assert.equal(book.state.job!.status, single ? 'completed' : 'running');
     if (single) assert.deepEqual(f.positions, { [hit]: '10', [x]: '0', [y]: '-10' });
   }
+});
+
+test('共享仓第九张只减核零刚提交就收到同号成交，批尾和实仓复查均不能解除待核', async t => {
+  const { f, runtime, book } = await closingRepriceFixture(t, 9, false, 'B');
+  const settle = runtime.reads.settle;
+  runtime.reads.settle = (text, commit) => settle(text, () => {
+    const value = commit();
+    if (f.orders.length === 9) {
+      const o = f.orders.at(-1)!;
+      assert.equal(book.state.job!.pending, null);
+      assert.ok(checkLateMakerClosePush(book, { user_id: uid, text, order_id: o.id, symbol: o.symbol, qty: '1' }, true, runtime.now()));
+      runtime.stopMaker?.();
+    }
+    return value;
+  });
+  for (let i = 0; i < 9; i++) {
+    await executePairBatch(runtime);
+    await runtime.pause(500);
+  }
+  assert.equal(book.state.closeReview, f.orders[8]!.text);
+  assert.equal(book.state.job!.status, 'review');
+  await reconcileGenericPending(runtime);
+  assert.equal(book.state.job!.status, 'review');
+  assert.equal(book.state.job!.autoResume, undefined);
+  assert.equal(book.state.job!.done, '0');
+  assert.equal(book.state.job!.nextAt, null);
+  assert.equal(f.orders.length, 9);
+  assert.deepEqual(f.positions, { [hit]: '30', [x]: '-20', [y]: '-10' });
+});
+
+test('单批只减平仓的原号明确触价拒单不会按正常撤单重挂或自动恢复', async t => {
+  const { f, runtime, book } = await closingRepriceFixture(t, 1, true);
+  f.flags.onPlace = o => { Object.assign(o, { status: 'REJECT', makerZero: 'touch' }); };
+  await executePairBatch(runtime);
+  const j = book.state.job!;
+  assert.equal(j.lastOrders[0]!.makerZero, 'touch');
+  assert.equal(j.status, 'paused', j.message);
+  assert.match(j.message, /REJECT.*暂停/);
+  assert.equal(j.nextAt, null);
+  assert.equal(j.singleCloseRepriceUntil, undefined);
+  assert.equal(j.autoResume, undefined);
+  assert.equal(f.orders.length, 1);
 });
 
 test('只减平仓持续追价遇未决、撤单不明、失联、暂停、仓位变化或到期不得直接重挂', async t => {

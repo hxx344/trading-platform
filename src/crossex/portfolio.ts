@@ -479,7 +479,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       if (op === 'leverage') {
         const writer = [...inflight.values()].find(item => item.engine !== engine);
         const pair = writer && selected(writer.engine);
-        const refusal = pair ? leverageConflictMessage('', pair, 'writing') : error.busy;
+        const refusal = pair ? leverageConflictMessage('', pair, 'writing') : error.busyUndispatched;
         // The browser may only show a refusal once the original request has a durable decision.
         inflight.set(request, { op, subject, engine, hash });
         try { return await engine.command(op, raw, subject, refusal); }

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { createPortfolio, type EngineHooks } from './portfolio.ts';
 import { applyPortfolioStop } from './portfolio-ledger.ts';
+import { portfolioErrors } from './portfolio-policy.ts';
 import { conflictAccount } from './portfolio-handoff.ts';
 import {
   ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl,
@@ -1119,7 +1120,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     };
     assertActive();
     if (commanding || portfolioRefusal !== undefined) {
-      const refusal = portfolioRefusal ?? '其他操作正在处理中，本次未派发';
+      const refusal = portfolioRefusal ?? portfolioErrors.busyUndispatched;
       book.refuse(cmd, refusal, now());
       throw conflict(refusal);
     }

@@ -1062,7 +1062,7 @@ test('CrossEx 并发时同号保持未知并禁止封存，异号忙拒绝持久
     assert.throws(() => f.service.seal(active, subject), /仍在处理/);
     await assert.rejects(f.send('setup', params, 'active'), /仍在处理/);
     assert.equal(f.service.status('setup', 'active', subject).state, 'unknown');
-    await assert.rejects(f.send('leverage', config, 'busy'), /未派发/);
+    await assert.rejects(f.send('leverage', config, 'busy'), /其他操作正在处理中，本次未派发/);
     assert.equal(f.service.status('leverage', 'busy', subject).state, 'rejected');
     assert.equal(f.service.status('leverage', 'busy', 'other').state, 'unknown');
   } finally {
@@ -1075,7 +1075,7 @@ test('CrossEx 并发时同号保持未知并禁止封存，异号忙拒绝持久
   assert.equal(f.service.seal(active, subject).state, 'accepted');
   assert.deepEqual(await f.send('setup', params, 'active'), result);
   assert.equal(f.service.status('leverage', 'busy', subject).state, 'rejected');
-  await assert.rejects(f.send('leverage', config, 'busy'));
+  await assert.rejects(f.send('leverage', config, 'busy'), /其他操作正在处理中，本次未派发/);
   assert.equal(f.flags.setCalls, 0);
   await f.send('leverage', config);
   assert.equal(f.flags.setCalls, 1);
@@ -2408,7 +2408,7 @@ test('CrossEx setLeverage 在途拒单期间 status/seal/同号 command 保持�
       f.send('setup', { credentials: null, bindingVersion: version }, 'lev-inflight'),
       (e: unknown) => e instanceof ContractError && e.status === 409 && e.code === 'request_reused',
     );
-    await assert.rejects(f.send('leverage', config, 'lev-other'), /未派发/);
+    await assert.rejects(f.send('leverage', config, 'lev-other'), /其他操作正在处理中，本次未派发/);
     assert.equal(f.service.status('leverage', 'lev-other', subject).state, 'rejected');
   } finally {
     f.flags.onSetLeverage = undefined;

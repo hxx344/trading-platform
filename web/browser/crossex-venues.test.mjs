@@ -51,8 +51,9 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   await thermo.getByText('+0.4033 USDT').waitFor();
   await posPanel.locator('.cx-pos-table tbody tr').nth(0).getByText('-0.4032 USDT').waitFor();
   await posPanel.locator('.cx-pos-table tbody tr').nth(1).getByText('+0.8065 USDT').waitFor();
-  await posPanel.locator('.cx-pos-table tbody tr').nth(2).getByText('切至 OKX 查看').first().waitFor();
-  assert.equal(await posPanel.locator('.cx-pos-table tbody tr').nth(2).getByText('切至 OKX 查看').count(), 1);
+  const rows = posPanel.locator('.cx-pos-table tbody tr');
+  assert.deepEqual(await rows.locator('td:first-child b').allTextContents(), ['Gate KORU', 'Binance KORU']);
+  assert.equal(await rows.getByText('切至 OKX 查看').count(), 0);
   assert.equal(await posPanel.locator('.cx-scroll-hint').isVisible(), false);
   await layout(page, '1280-positions-thermo-normal');
 
@@ -99,6 +100,9 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   await thermo.getByText('已超过 100%').waitFor();
   await thermo.getByText(/禁开仓保护：维持保证金率不高于 100%，禁止开仓（此处指 Gate 原生倒数口径）/).waitFor();
   await thermo.getByText(/OKX 资费未加载，切至该空腿查看/).waitFor();
+  assert.deepEqual(await rows.locator('td:first-child b').allTextContents(), ['Gate KORU', 'OKX KORU']);
+  assert.equal(await rows.nth(1).getByText('切至 OKX 查看').count(), 1);
+  assert.doesNotMatch(await rows.nth(1).innerText(), /0\.02%|0\.8065 USDT/);
   await layout(page, '1280-positions-thermo-danger');
   await page.setViewportSize(mobile);
   await layout(page, '390-positions-thermo-danger');
@@ -153,6 +157,10 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   // 空仓静默态默认收敛为单行紧凑状态条，点击「展开详情」再懒加载自动调仓卡片
   await page.locator('.cx-positions-panel[data-positions-compact="true"]').waitFor();
   await page.getByRole('button', { name: '展开详情' }).click();
+  await page.locator('.cx-positions-panel').getByText('当前没有持仓').waitFor();
+  assert.equal(await page.locator('.cx-pos-table, .cx-scroll-hint, .cx-funding-strip').count(), 0);
+  assert.equal(await page.locator('.cx-risk-thermo').getByRole('meter').count(), 2);
+  assert.doesNotMatch(await page.locator('.cx-positions-metrics').innerText(), /KORU|三腿/);
   await page.locator('.cx-rebalance').waitFor();
   await page.getByRole('button', { name: '一键立即对齐' }).waitFor();
   await page.getByText('调仓规则设置（收盘窗口 / 偏离阈值 / 超档保护）').waitFor();
@@ -362,8 +370,9 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       await page.getByText(/未查询只读腿仓位/).waitFor();
       await page.locator('.cx-rebalance').getByText(/当前组合只读/).waitFor();
       assert.equal(await btn('一键立即对齐').count(), 0);
-      assert.equal(await page.locator('.cx-pos-table').getByText(/DERIBIT_FUTURE/).count(), 0);
-      await page.locator('.cx-pos-table tr').filter({ hasText: b.symbol }).getByText('0 / 0 BTC').waitFor();
+      await page.locator('.cx-positions-panel').getByText('已跟踪合约暂无持仓').waitFor();
+      assert.equal(await page.locator('.cx-pos-table, .cx-funding-strip').count(), 0);
+      assert.doesNotMatch(await page.locator('.cx-positions-panel').innerText(), /KORU|三腿/);
       await btn('收起详情').click();
       await btn('账户与杠杆').click();
       await page.locator('.cx-setup').waitFor();
@@ -388,8 +397,8 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await row('卖五', 1).getByText('5 ' + b.base).waitFor();
     if (j === 4) {
       await btn('展开详情').click();
-      await page.locator('.cx-pos-table').getByText('实仓 / 本模块（标的数量）').waitFor();
-      await page.locator('.cx-pos-table tr').filter({ hasText: b.symbol }).getByText('0 / 0 BTC').waitFor();
+      await page.locator('.cx-positions-panel').getByText('已跟踪合约暂无持仓').waitFor();
+      assert.equal(await page.locator('.cx-pos-table, .cx-scroll-hint').count(), 0);
       await btn('收起详情').click();
       await row('卖五', 2).getByText('5 BTC').waitFor();
       books.push('BINANCE', { ...snapshot, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: at } }, pair);
@@ -397,7 +406,8 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       await row('卖五', 1).getByText('5 BTC').waitFor();
       flags.accountOffline = true;
       await btn('刷新').click();
-      await page.locator('.cx-positions-panel').getByText('GATE_FUTURE_BTC_USDT 本模块 0 BTC').waitFor();
+      await page.locator('.cx-positions-panel').getByText('等待账户快照').waitFor();
+      assert.doesNotMatch(await page.locator('.cx-positions-panel').innerText(), /本模块 0|暂无持仓|空仓|KORU/);
       flags.accountOffline = false;
       await btn('刷新').click();
       await btn('展开详情').waitFor();

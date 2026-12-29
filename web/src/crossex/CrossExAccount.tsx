@@ -2,19 +2,18 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { isTradingVenue, type BalanceStrategy, type LegacyVenue, type State } from '../../../src/crossex/types.ts';
+import type { BalanceStrategy, LegacyVenue, State } from '../../../src/crossex/types.ts';
 import {
-  accountDetailFor, accountLevFor, accountPosFor, koreaPair, isLegacyKoruPair, isLegacyVenue,
-  legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo,
+  accountDetailFor, accountLevFor, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
   adlPhaseLabel, adlRankView, adlStopReasonLabel, availableToClose, availableToCloseForPair, balanceBarrier, calibratedLegView, canHandoffConflict, canSettleLeverage, closeSwitchPatch,
-  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, quoteView,
+  formatDecimal, koruQuote, legFundingInfo, leverageBarrier, num, positionMetrics, positionRiskThermometer, positionRows, quoteView,
   spreadTone, summarizeLegFunding, VENUE,
   type RebalanceDraftEnvelope, type ResidualSummary, type RiskLevel, type RiskThermometerView, type RiskTrack,
 } from './crossex-form.ts';
-import { Callout } from '../StateViews.tsx';
+import { Callout, TableEmpty } from '../StateViews.tsx';
 import { VenueMark } from './VenueMark.tsx';
 import { clock, stamp } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
@@ -129,7 +128,6 @@ export { HistoryMetric };
 
 const CrossExRebalanceCard = lazy(() => import('./CrossExRebalanceCard.tsx').then(m => ({ default: m.CrossExRebalanceCard })));
 
-const VENUES: LegacyVenue[] = ['GATE', 'BINANCE', 'OKX'];
 const side = { BUY: '买', SELL: '卖' };
 
 function BalanceBox({ vm, state, residual }: { vm: CrossExVM; state: State; residual: ResidualSummary }) {
@@ -274,15 +272,14 @@ function RiskThermometer({
   thermo,
   imrText,
   mmrText,
-  fundingSummary, showLegacy,
+  fundingSummary,
 }: {
-  showLegacy: boolean;
   thermo: RiskThermometerView;
   imrText: string;
   mmrText: string;
-  fundingSummary: ReturnType<typeof summarizeLegFunding>;
+  fundingSummary: ReturnType<typeof summarizeLegFunding> | null;
 }) {
-  const { summary: fs, note } = fundingSummary;
+  const fs = fundingSummary?.summary;
   return <div className="cx-risk-thermo">
     <div className="cx-thermo-bar-head">
       <div className="cx-thermo-bar-title">
@@ -308,11 +305,11 @@ function RiskThermometer({
     {thermo.openBlocked && <div className="cx-thermo-blocked" role="status">
       禁开仓保护：{thermo.openBlocked}{thermo.openBlocked.includes('保证金率') ? '（此处指 Gate 原生倒数口径）' : ''}
     </div>}
-    {showLegacy && <div className="cx-funding-strip">
-      {fs.kind === 'same-window' && fs.netFee !== null ? <span className="cx-funding-net">
-        KORU 三腿同窗单期净预估 <b className={fs.tone && 'cx-' + fs.tone}>{formatDecimal(fs.netFee, 4, { signed: true })} USDT</b>
-      </span> : <b>KORU 三腿资费</b>}
-      <small className="muted">{note}</small>
+    {fundingSummary && <div className="cx-funding-strip">
+      {fs?.kind === 'same-window' && fs.netFee !== null ? <span className="cx-funding-net">
+        KORU 同窗单期净预估 <b className={fs.tone && 'cx-' + fs.tone}>{formatDecimal(fs.netFee, 4, { signed: true })} USDT</b>
+      </span> : <b>KORU 持仓资费</b>}
+      <small className="muted">{fundingSummary.note}</small>
     </div>}
   </div>;
 }
@@ -332,31 +329,14 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   } = metrics;
   const pair = vm.activePair;
   const isLegacyPair = isLegacyKoruPair(pair);
-  const ownedMap = useMemo(() => ownedSymbolMap(state.owned, state.ownedBySymbol), [state.owned, state.ownedBySymbol]);
-  const extraSymbols = useMemo(() => {
-    const legacy = new Set(VENUES.map(legacyKoruSymbol));
-    const all = new Set<string>([
-      ...Object.entries(ownedMap).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
-      ...Object.entries(account?.positionsBySymbol ?? {}).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
-    ]);
-    // 只读合约不加入账户追踪。没有账户证据时不能把未读取的持仓显示成零。
-    if (!isLegacyPair) for (const leg of [pair.legA, pair.legB]) {
-      if (isTradingVenue(leg.venue) && (!vm.marketOnly || leg.symbol !== vm.mainSymbol)) all.add(leg.symbol);
-    }
-    return [...all].filter(s => !legacy.has(s)).sort();
-  }, [ownedMap, account?.positionsBySymbol, pair, isLegacyPair, vm.mainSymbol, vm.marketOnly]);
+  const { held, unconfirmed } = useMemo(() => positionRows(state), [state]);
   const showBalance = isLegacyPair && (residual.kind === 'residual' || accountResidual?.kind === 'residual');
 
   // UX-1：空仓且无在途任务/残腿/待核调仓/挂单/禁开仓时，默认收敛为单行紧凑状态条，把实时盘口与下单区拉入首屏。
-  const hasNonZeroLegacy = VENUES.some(v =>
-    !new Decimal(account?.positions[v] ?? '0').isZero() || !new Decimal(state.owned[v]).isZero(),
-  );
-  const hasNonZeroGeneric = Object.values(ownedMap).some(q => !new Decimal(q).isZero())
-    || Object.values(account?.positionsBySymbol ?? {}).some(q => !new Decimal(q).isZero());
   const isFlatQuiet = Boolean(
     account
-    && !hasNonZeroLegacy
-    && !hasNonZeroGeneric
+    && held.length === 0
+    && unconfirmed.length === 0
     && !hasMismatch
     && !showBalance
     && !state.job
@@ -374,15 +354,16 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   }, [isFlatQuiet, hasUnsavedRebalanceDraft]);
   const showFull = !isFlatQuiet || expanded;
 
-  const legFundings = account && showFull
-    ? VENUES.map(v => {
-      const detail = account.positionDetails?.[v];
-      const quote = koruQuote(state.market, v);
-      return legFundingInfo(v, account.positions[v], detail?.markPrice, quote, vm.now);
-    })
-    : [];
-  const fundingSummary = account && showFull
-    ? summarizeLegFunding(legFundings, account.positions, hasMismatch)
+  const legFundings = new Map<LegacyVenue, ReturnType<typeof legFundingInfo>>();
+  if (account) for (const { symbol, legacyVenue, posQty } of held) {
+    if (!legacyVenue) continue;
+    const mark = accountDetailFor(account, symbol)?.markPrice;
+    legFundings.set(legacyVenue, legFundingInfo(legacyVenue, posQty, mark, koruQuote(state.market, legacyVenue), vm.now));
+  }
+  const showKoruSummary = isLegacyPair && legFundings.size > 0;
+  const useShares = isLegacyPair && legFundings.size === held.length;
+  const fundingSummary = account && showKoruSummary
+    ? summarizeLegFunding([...legFundings.values()], account.positions, hasMismatch)
     : null;
   const pairedShort = !hasMismatch && residual.kind === 'matched' ? residual.shortVenue : null;
   const canFillClose = !vm.marketOnly && !state.job && !vm.busyJob && (
@@ -410,7 +391,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   const pairNote = hasMismatch
     ? mismatchNote
     : residual.kind === 'matched'
-      ? (residual.shortVenue ? '多 Gate / 空 ' + VENUE[residual.shortVenue] : '三腿均已空仓')
+      ? (residual.shortVenue ? '多 Gate / 空 ' + VENUE[residual.shortVenue] : '空仓')
       : residual.kind === 'residual'
         ? (residual.residualSide === 'long' ? 'Gate 多头多余' : VENUE[residual.shortVenue] + ' 空头多余') + ' · 已配对 ' + formatDecimal(residual.pairedQty, 6) + ' 股'
         : residual.reason;
@@ -426,8 +407,8 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
     return <section className="panel cx-positions-panel cx-positions-compact" tabIndex={-1} data-positions-compact="true">
       <div className="cx-compact-strip">
         <div className="cx-compact-title">
-          <h2>{vm.marketOnly ? 'KORU 持仓（不含只读腿）' : '当前持仓情况'}</h2>
-          <span className="cx-thermo-pill cx-thermo-pill-normal">{isLegacyPair ? pairTitle : '空仓'}</span>
+          <h2>当前持仓情况{vm.marketOnly && '（不含只读腿）'}</h2>
+          <span className="cx-thermo-pill cx-thermo-pill-normal">{vm.marketOnly ? '已跟踪合约暂无持仓' : '空仓'}</span>
         </div>
         <div className="cx-compact-kpis">
           <span>净值 <b>{num(account.equity, 2)} {unit}</b></span>
@@ -472,8 +453,14 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
     </LazyBoundary>
     <div className="panel-body">
       {state.portfolio && !vm.marketOnly && <small className="muted">本组实仓已扣除其他组合归属的数量，可用保证金已扣除其他组预留。净值和保证金率按全户计算。</small>}
-      {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}配对、残腿和盈亏摘要仅统计 KORU 三腿。</p>}
-      {account ? <>
+      {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}</p>}
+      {unconfirmed.length > 0 && <Callout tone="warning">
+        {account ? '实仓中未见以下持仓，请核对本模块记录。' : '实仓待核，以下仅为本模块持仓记录。'}
+        {unconfirmed.map(({ symbol, ownedQty }) => <div key={symbol}>
+          {symbol} 本模块 <b>{ownedQty}</b> {parseSymbolInfo(symbol)?.base ?? '标的单位'}
+        </div>)}
+      </Callout>}
+      {account && <>
         <div className="cx-metrics cx-positions-metrics">
           <HistoryMetric
             name="账户净值 / 可用保证金"
@@ -486,14 +473,14 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
             tone={account.openBlocked ? 'warn' : undefined}
             note={'IMR ' + imrText + ' · MMR ' + mmrText}
           />
-          {!koreaPair(pair) && <><HistoryMetric
-            name="KORU 三腿配对与残腿"
+          {showKoruSummary && <><HistoryMetric
+            name="KORU 配对与残腿"
             value={pairTitle}
             tone={pairTone}
             note={pairNote}
           />
           <HistoryMetric
-            name="KORU 三腿未实现盈亏"
+            name="KORU 未实现盈亏"
             value={totalUnrealizedPnl !== null ? formatDecimal(totalUnrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
             tone={spreadTone(totalUnrealizedPnl)}
             note={(calibratedRepairCount > 0
@@ -508,104 +495,68 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
               + (calibrationUnavailableReason ? ' · ' + calibrationUnavailableReason : '')}
           /></>}
         </div>
-        {thermo && fundingSummary && <RiskThermometer showLegacy={!koreaPair(pair)} thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
-        <div className="cx-scroll-hint muted">左右滑动查看完整持仓与资费列</div>
-        <div className="table-wrap"><table className="data cx-pos-table">
-          <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（{isLegacyPair ? '股' : '标的数量'}）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th><th>资金费率 / 下次结算</th><th>单期预估资费</th></tr></thead>
-          <tbody>{VENUES.map((v, idx) => {
-            const posQty = account.positions[v], ownedQty = state.owned[v];
-            const mismatch = !new Decimal(posQty).eq(ownedQty);
-            const detail = account.positionDetails?.[v];
-            const leg = calibratedLegView(detail, state.pnlCalibrations?.[legacyKoruSymbol(v)]);
-            const mark = detail?.markPrice ?? koruQuote(state.market, v)?.mark;
-            const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
-            const uTone = spreadTone(leg.unrealizedPnl);
-            const legCalTitle = leg.calibrated
-              ? '已剔除 ' + leg.repairCount + ' 笔单腿平衡均价偏移'
-                + (leg.pnlDelta !== undefined ? '（校准 ' + formatDecimal(leg.pnlDelta, 4, { signed: true }) + ' USDT）' : '')
-                + (leg.repairRealizedPnl !== undefined ? '，单腿实际已实现 ' + formatDecimal(leg.repairRealizedPnl, 4, { signed: true }) + ' USDT' : '')
-              : undefined;
-            const fund = legFundings[idx]!;
-            const settleText = fund.status === 'ok' && fund.nextFunding !== null && fund.countdown !== null
-              ? (fund.nextFunding - vm.now >= 86_400_000 ? stamp(fund.nextFunding) : clock(fund.nextFunding)) + ' · ' + fund.countdown
-              : fund.note;
-            return <tr key={v}>
-              <td><VenueMark venue={v} /><b>{VENUE[v]}{!isLegacyPair && ' KORU'}</b></td>
-              <td>{account.leverage[v]}×</td>
-              <td className={mismatch ? 'cx-warn' : undefined}>
-                {posQty} / {ownedQty}
-                {mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}
-              </td>
-              <td>
-                {leg.entryPrice ? formatDecimal(leg.entryPrice, 6) : '—'}
-                {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, 6)}</small> : null}
-              </td>
-              <td>{mark ? formatDecimal(mark, 6) : '—'}</td>
-              <td>{notional !== null ? num(notional, 2) + ' USDT' : '—'}</td>
-              <td className={uTone && 'cx-' + uTone} title={legCalTitle}>
-                {leg.unrealizedPnl !== undefined ? formatDecimal(leg.unrealizedPnl, 4, { signed: true }) + ' USDT' : '—'}
-                {leg.calibrated && leg.rawUnrealizedPnl !== undefined
-                  ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawUnrealizedPnl, 4, { signed: true })}</small>
-                  : leg.unavailableReason
-                    ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
-                    : null}
-              </td>
-              <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, 6) : '—'}</td>
-              <td>
-                {fund.rateText}
-                {settleText ? <small className="cx-cell-note">{settleText}</small> : null}
-              </td>
-              <td className={fund.tone && 'cx-' + fund.tone}>
-                {fund.estimatedFee !== null ? formatDecimal(fund.estimatedFee, 4, { signed: true }) + ' USDT' : '—'}
-                {fund.estimatedFee === null && fund.status === 'ok' && fund.note ? <small className="cx-cell-note">{fund.note}</small> : null}
-              </td>
-            </tr>;
-          })}{extraSymbols.map(sym => {
-            const parsed = parseSymbolInfo(sym);
-            const priceDigits = sym === BN_PEPE_CONTRACT || sym === OK_PEPE_CONTRACT ? 12 : 6;
-            const posQty = accountPosFor(account, sym);
-            const ownedQty = ownedMap[sym] ?? '0';
-            const mismatch = !new Decimal(posQty).eq(ownedQty);
-            const detail = accountDetailFor(account, sym);
-            const leg = calibratedLegView(detail, state.pnlCalibrations?.[sym]);
-            const lev = accountLevFor(account, sym) ?? '—';
-            const quote = vm.marketOnly && sym === vm.mainSymbol ? null : state.market.gate.symbol === sym ? state.market.gate : state.market.short.symbol === sym ? state.market.short : null;
-            const view = quote && quoteView(quote, vm.now);
-            const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
-            const notional = detail?.notional ?? (!new Decimal(posQty).isZero() && mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
-            const uTone = spreadTone(leg.unrealizedPnl);
-            const qCoin = parsed?.quote ?? 'USD';
-            const legCalTitle = leg.calibrated
-              ? '已剔除 ' + leg.repairCount + ' 笔单腿平衡均价偏移'
-                + (leg.pnlDelta !== undefined ? '（校准 ' + formatDecimal(leg.pnlDelta, 4, { signed: true }) + ' ' + qCoin + '）' : '')
-                + (leg.repairRealizedPnl !== undefined ? '，单腿实际已实现 ' + formatDecimal(leg.repairRealizedPnl, 4, { signed: true }) + ' ' + qCoin : '')
-              : undefined;
-            return <tr key={sym}>
-              <td>{parsed && <VenueMark venue={parsed.venue} />}<b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
-              <td>{lev}×</td>
-              <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{!isLegacyPair && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
-              <td>
-                {leg.entryPrice ? formatDecimal(leg.entryPrice, priceDigits) : '—'}
-                {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, priceDigits)}</small> : null}
-              </td>
-              <td>{mark ? formatDecimal(mark, 12) : '—'}</td>
-              <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
-              <td className={uTone && 'cx-' + uTone} title={legCalTitle}>
-                {leg.unrealizedPnl !== undefined ? `${formatDecimal(leg.unrealizedPnl, 4, { signed: true })} ${qCoin}` : '—'}
-                {leg.calibrated && leg.rawUnrealizedPnl !== undefined
-                  ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawUnrealizedPnl, 4, { signed: true })}</small>
-                  : leg.unavailableReason
-                    ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
-                    : null}
-              </td>
-              <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, priceDigits) : '—'}</td>
-              <td>{view?.rate ?? '—'}{view && <small className="cx-cell-note">
-                {view.period && view.period + ' · '}{view.continuous ? '连续结算' : view.next ? stamp(view.next) : '—'}
-              </small>}</td>
-              <td>—</td>
-            </tr>;
-          })}</tbody>
-        </table></div>
+        {thermo && <RiskThermometer thermo={thermo} imrText={imrText} mmrText={mmrText} fundingSummary={fundingSummary} />}
+        {held.length > 0 ? <>
+          <div className="cx-scroll-hint muted">左右滑动查看完整持仓与资费列</div>
+          <div className="table-wrap"><table className="data cx-pos-table">
+            <thead><tr><th>场所</th><th>杠杆</th><th>实仓 / 本模块（{useShares ? '股' : '标的数量'}）</th><th>开仓均价</th><th>标记价</th><th>名义价值</th><th>未实现盈亏</th><th>强平价</th><th>资金费率 / 下次结算</th>{legFundings.size > 0 && <th>单期预估资费</th>}</tr></thead>
+            <tbody>{held.map(({ symbol: sym, posQty, ownedQty, legacyVenue }) => {
+              const parsed = parseSymbolInfo(sym);
+              const priceDigits = sym === BN_PEPE_CONTRACT || sym === OK_PEPE_CONTRACT ? 12 : 6;
+              const mismatch = !new Decimal(posQty).eq(ownedQty);
+              const detail = accountDetailFor(account, sym);
+              const leg = calibratedLegView(detail, state.pnlCalibrations?.[sym]);
+              const lev = accountLevFor(account, sym) ?? '—';
+              const quote = vm.marketOnly && sym === vm.mainSymbol ? null
+                : legacyVenue ? koruQuote(state.market, legacyVenue)
+                : [state.market.gate, state.market.short].find(q => q.symbol === sym);
+              const view = quote && quoteView(quote, vm.now);
+              const mark = detail?.markPrice ?? (view && !view.expired ? quote?.mark : null);
+              const notional = detail?.notional ?? (mark ? new Decimal(posQty).abs().times(mark).toFixed() : null);
+              const uTone = spreadTone(leg.unrealizedPnl);
+              const qCoin = parsed?.quote ?? 'USD';
+              const legCalTitle = leg.calibrated
+                ? '已剔除 ' + leg.repairCount + ' 笔单腿平衡均价偏移'
+                  + (leg.pnlDelta !== undefined ? '（校准 ' + formatDecimal(leg.pnlDelta, 4, { signed: true }) + ' ' + qCoin + '）' : '')
+                  + (leg.repairRealizedPnl !== undefined ? '，单腿实际已实现 ' + formatDecimal(leg.repairRealizedPnl, 4, { signed: true }) + ' ' + qCoin : '')
+                : undefined;
+              const fund = legacyVenue && legFundings.get(legacyVenue);
+              const settleText = fund?.status === 'ok' && fund.nextFunding !== null && fund.countdown !== null
+                ? (fund.nextFunding - vm.now >= 86_400_000 ? stamp(fund.nextFunding) : clock(fund.nextFunding)) + ' · ' + fund.countdown
+                : fund?.note;
+              return <tr key={sym}>
+                <td>{parsed && <VenueMark venue={parsed.venue} />}<b>{parsed ? `${VENUE[parsed.venue]} ${parsed.base}` : sym}</b><small className="cx-cell-note">{sym}</small></td>
+                <td>{lev}×</td>
+                <td className={mismatch ? 'cx-warn' : undefined}>{posQty} / {ownedQty}{!useShares && parsed && ' ' + parsed.base}{mismatch ? <small className="cx-cell-note">与本模块不一致</small> : null}</td>
+                <td>
+                  {leg.entryPrice ? formatDecimal(leg.entryPrice, priceDigits) : '—'}
+                  {leg.calibrated && leg.rawEntryPrice ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawEntryPrice, priceDigits)}</small> : null}
+                </td>
+                <td>{mark ? formatDecimal(mark, 12) : '—'}</td>
+                <td>{notional !== null ? `${num(notional, 2)} ${qCoin}` : '—'}</td>
+                <td className={uTone && 'cx-' + uTone} title={legCalTitle}>
+                  {leg.unrealizedPnl !== undefined ? `${formatDecimal(leg.unrealizedPnl, 4, { signed: true })} ${qCoin}` : '—'}
+                  {leg.calibrated && leg.rawUnrealizedPnl !== undefined
+                    ? <small className="cx-cell-note">交易所 {formatDecimal(leg.rawUnrealizedPnl, 4, { signed: true })}</small>
+                    : leg.unavailableReason
+                      ? <small className="cx-cell-note cx-warn">{leg.unavailableReason}</small>
+                      : null}
+                </td>
+                <td>{detail?.liqPrice ? formatDecimal(detail.liqPrice, priceDigits) : '—'}</td>
+                {fund ? <td>
+                  {fund.rateText}
+                  {settleText && <small className="cx-cell-note">{settleText}</small>}
+                </td> : <td>{view?.rate ?? '—'}{view && <small className="cx-cell-note">
+                  {view.period && view.period + ' · '}{view.continuous ? '连续结算' : view.next ? stamp(view.next) : '—'}
+                </small>}</td>}
+                {legFundings.size > 0 && <td className={fund?.tone && 'cx-' + fund.tone}>
+                  {fund?.estimatedFee != null ? formatDecimal(fund.estimatedFee, 4, { signed: true }) + ' USDT' : '—'}
+                  {fund?.estimatedFee === null && fund.status === 'ok' && fund.note ? <small className="cx-cell-note">{fund.note}</small> : null}
+                </td>}
+              </tr>;
+            })}</tbody>
+          </table></div>
+        </> : unconfirmed.length === 0 && <TableEmpty>{vm.marketOnly ? '已跟踪合约暂无持仓' : '当前没有持仓'}</TableEmpty>}
         <LazyBoundary what="自动调仓卡片" className="panel-note err">
           <Suspense fallback={<small className="muted" role="status">正在载入调仓面板…</small>}>
             <CrossExRebalanceCard
@@ -623,10 +574,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
             />
           </Suspense>
         </LazyBoundary>
-      </> : <div className="cx-line">
-        {VENUES.map(v => <span key={v}>{VENUE[v]} 本模块 <b>{state.owned[v]}</b> 股</span>)}
-        {extraSymbols.map(sym => <span key={sym}>{sym} 本模块 <b>{ownedMap[sym] ?? '0'}</b> {parseSymbolInfo(sym)?.base ?? '标的单位'}</span>)}
-      </div>}
+      </>}
       {state.rebalance?.pending?.conflict && state.conflictHandoffAfter != null && <Callout tone="warning">
         <div className="cx-line">
           <span>调仓原号 <code>{state.rebalance.pending.clientOrderId}</code> 有冲突。{stamp(state.conflictHandoffAfter)} 起，可在撤清挂单、外部平掉本组份额后申请交接。共享合约须保留其他组份额。</span>

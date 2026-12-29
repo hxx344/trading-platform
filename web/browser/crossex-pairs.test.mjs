@@ -61,6 +61,68 @@ test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始
   assert.deepEqual(orders, []);
 });
 
+test('CrossEx 只列本组实仓，PEPE 双腿按原合约展示，归零和快照中断保留待核记录，1280 / 390', async t => {
+  const { site, service, flags, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'pepe-positions', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const bn = 'BINANCE_FUTURE_1000PEPE_USDT', ok = 'OKX_FUTURE_PEPE_USDT';
+  const owned = { [bn]: '30000', [ok]: '-30000000' };
+  flags.positionsBySymbol = { ...owned, GATE_FUTURE_BTC_USDT: '0' };
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items: [
+    { symbol: bn, venue: 'BINANCE', base: '1000PEPE', quote: 'USDT', supportCross: true },
+    { symbol: ok, venue: 'OKX', base: 'PEPE', quote: 'USDT', supportCross: true },
+  ] } }));
+  await page.route('**/api/crossex/state?*', async route => {
+    const body = await (await route.fetch()).json();
+    body.ownedBySymbol = owned;
+    if (body.account) {
+      body.account.positionDetailsBySymbol = {
+        [bn]: { qty: owned[bn], entryPrice: '0.003752966667', markPrice: '0.00375533', notional: '112.66', unrealizedPnl: '0.0709' },
+        [ok]: { qty: owned[ok], entryPrice: '0.000003753', markPrice: '0.0000037518', notional: '112.55', unrealizedPnl: '0.036' },
+      };
+      body.market.gate.funding = '-0.00026421';
+      body.market.short.funding = '-0.000154075';
+    }
+    await route.fulfill({ json: body });
+  });
+  await page.goto(site.origin + '/#/crossex/' + bn + '/' + ok);
+  await page.getByRole('button', { name: '持仓风险' }).click();
+  const panel = page.locator('.cx-positions-panel');
+  const rows = panel.locator('.cx-pos-table tbody tr');
+  await panel.getByText('实仓 / 本模块（标的数量）').waitFor();
+  await rows.nth(0).getByText('30000 / 30000 1000PEPE').waitFor();
+  await rows.nth(0).getByText('0.003752966667').waitFor();
+  await rows.nth(0).getByText('-0.026421%').waitFor();
+  await rows.nth(1).getByText('-30000000 / -30000000 PEPE').waitFor();
+  await rows.nth(1).getByText('-0.0154075%').waitFor();
+  assert.deepEqual(await rows.locator('td:first-child small').allTextContents(), [bn, ok]);
+  assert.equal(await panel.getByRole('meter').count(), 2);
+  assert.equal(await panel.locator('.cx-funding-strip').count(), 0);
+  assert.doesNotMatch(await panel.innerText(), /KORU|三腿|切至 .* 查看/);
+  await layout(page, '1280-pepe-positions');
+  await page.setViewportSize(mobile);
+  await layout(page, '390-pepe-positions');
+  const refresh = () => page.getByRole('button', { name: '刷新', exact: true }).click();
+  flags.positionsBySymbol = { [bn]: '0', [ok]: '0' };
+  await refresh();
+  await panel.getByText(/实仓中未见以下持仓/).waitFor();
+  assert.equal(await rows.count(), 0);
+  assert.equal(await panel.locator('.cx-scroll-hint, .table-empty').count(), 0);
+  assert.match(await panel.innerText(), /BINANCE_FUTURE_1000PEPE_USDT 本模块 30000 1000PEPE/);
+  flags.accountOffline = true;
+  await refresh();
+  await panel.getByText('等待账户快照').waitFor();
+  await panel.getByText(/实仓待核/).waitFor();
+  assert.match(await panel.innerText(), /OKX_FUTURE_PEPE_USDT 本模块 -30000000 PEPE/);
+  assert.doesNotMatch(await panel.innerText(), /空仓|当前没有持仓|KORU/);
+  assert.deepEqual(orders, []);
+});
+
 test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录失败后可重试', async t => {
   const { site, service, flags } = await tradingSite(t);
   await service.command('setup', {
@@ -110,9 +172,11 @@ test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录
   await page.goto(site.origin + '/#/crossex/BYBIT_FUTURE_ETH_USDT/BINANCE_FUTURE_ETH_USDT');
   await page.locator('.cx-instrument').getByText('多 Bybit').waitFor();
   await page.locator('.cx-pos-table').getByText(/2 \/ 0 ETH/).waitFor();
-  await page.getByText('KORU 三腿配对与残腿').waitFor();
-  await page.locator('.cx-funding-strip').getByText(/KORU 三腿当前空仓/).waitFor();
-  await page.locator('.cx-pos-table').getByText('Gate KORU').waitFor();
+  const positions = page.locator('.cx-positions-panel');
+  await positions.getByText('与本模块不一致').waitFor();
+  assert.equal(await positions.locator('.cx-pos-table tbody tr').count(), 1);
+  assert.doesNotMatch(await positions.innerText(), /KORU|三腿|Bybit ETH/);
+  assert.equal(await positions.locator('.cx-funding-strip').count(), 0);
   assert.equal(await amount.inputValue(), '');
   assert.deepEqual(writes, []);
 });
@@ -362,11 +426,17 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   }
   kind = 'single';
   await repair.click();
+  const rows = page.locator('.cx-pos-table tbody tr');
+  await rows.getByText('Binance KORU').waitFor();
+  assert.equal(await rows.count(), 1);
+  assert.equal(await page.locator('.cx-funding-strip').count(), 0);
   await page.locator('.cx-rebalance .cx-preview').getByText(/开仓/).waitFor();
   await page.getByRole('button', { name: '只减风险' }).click();
   await page.locator('.cx-rebalance .cx-preview').waitFor({ state: 'detached' });
   kind = 'both';
   await page.getByRole('button', { name: '平仓 25%' }).click();
+  await rows.getByText('Gate EWY').waitFor();
+  assert.equal(await rows.count(), 2);
   await page.locator('.cx-korea-conditions summary').click();
   const profit = page.getByLabel('组合净浮盈止盈 USD');
   await profit.fill('120');

@@ -1355,7 +1355,7 @@ export function summarizeLegFunding(
   if (activeLegs.length === 0) {
     return {
       summary: { kind: 'flat', netFee: null, tone: undefined, unselectedVenue: null },
-      note: 'KORU 三腿当前空仓，表内仅列已选场所实时资金费率 · ' + suffix,
+      note: '',
     };
   }
   const unselected = activeLegs.find(leg => leg.status === 'unselected') ?? null;
@@ -1436,6 +1436,27 @@ export function calibratedLegView(
     repairCount: cal?.repairCount ?? 0,
     unavailableReason: cal?.status === 'unavailable' ? (cal.reason ?? '单腿校准暂不可用，已按交易所原值展示') : undefined,
   };
+}
+
+const legacyPositionVenues = new Map(LEGACY_VENUES.map(v => [legacyKoruSymbol(v), v] as const));
+
+// 只从本组账户快照取实仓。行情选腿、杠杆配置和其他组份额都不是持仓证据。
+export function positionRows({ account, owned, ownedBySymbol }: Pick<State, 'account' | 'owned' | 'ownedBySymbol'>) {
+  const ownership = ownedSymbolMap(owned, ownedBySymbol);
+  const symbols = [...Object.keys(ownership), ...Object.keys(account?.positionsBySymbol ?? {})].sort();
+  const held: { symbol: string; posQty: string; ownedQty: string; legacyVenue: LegacyVenue | undefined }[] = [];
+  const unconfirmed: { symbol: string; ownedQty: string }[] = [];
+  // 原有 KORU 快照可能只有按场所的字段。按完整合约合并后保留 Gate 在前的展示顺序。
+  for (const symbol of new Set([...legacyPositionVenues.keys(), ...symbols])) {
+    const ownedQty = ownership[symbol] ?? '0';
+    const posQty = account && accountPosFor(account, symbol);
+    if (posQty != null && !new Decimal(posQty).isZero()) {
+      held.push({ symbol, posQty, ownedQty, legacyVenue: legacyPositionVenues.get(symbol) });
+    } else if (!new Decimal(ownedQty).isZero()) {
+      unconfirmed.push({ symbol, ownedQty });
+    }
+  }
+  return { held, unconfirmed };
 }
 
 export function positionMetrics(state: State, fallbackShort?: ShortVenue) {

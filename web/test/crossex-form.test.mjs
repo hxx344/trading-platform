@@ -10,7 +10,7 @@ import {
   costUnavailableText, credentialsInputError, DEFAULT_DRAFT, entryDraft, estimateAmountDisplay, estimateDraftBatchUsd, estimateOpeningMargin, formatDecimal, formatFee, formatFeeSummary, formatFundingCountdown,
   formatMarginRate, gateRiskPct, historyModeLabel, historyPagePath, inferGateAvgPrice, legFundingInfo, leverageDraft, marginLegLabels, matchedBase, modeLabel,
   ownershipError, pausedChanges, pausedDraft, editScope, parseRebalanceConfigDraft, calibratedLegView, positionMetrics, positionRiskThermometer, previewLimits, rebalanceConfigSignature, rebalanceDraftDirty,
-  quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
+  positionRows, quoteView, rebalanceDraftFromConfig, refusalHint, remainingMargin, residualSummary,
   resolveConflictTarget, resolveConflictTargets, resumeHedgeScope, resumeScope, spreadTone, STATE_PATH, summarizeLegFunding,
   summary, switchToQuantityPatch, toClose, toPlan, truncatedReasonText, tryConvertAmountToShares, unmatchedReasonText,
 } from '../src/crossex/crossex-form.ts';
@@ -976,6 +976,36 @@ test('冲突解困门禁、双未决顺序与冲突类 409 白名单提示', () 
   assert.equal(failClosedHint.includes('secret-token-xyz'), false);
 });
 
+test('持仓表按本组非零实仓去重，保留原合约单位，账户快照缺失和仅有归属单独待核', () => {
+  const flat = { GATE: '0', BINANCE: '0.000', OKX: '-0' };
+  const bn = 'BINANCE_FUTURE_1000PEPE_USDT', ok = 'OKX_FUTURE_PEPE_USDT';
+  const gate = 'GATE_FUTURE_KORU_USDT', eth = 'BYBIT_FUTURE_ETH_USDT';
+  const account = {
+    positions: flat, positionsBySymbol: { [bn]: '30000', [ok]: '-30000000', [eth]: '0.0' },
+    peerPositionsBySymbol: { [gate]: '8' },
+  };
+  const state = { account, owned: flat, ownedBySymbol: { [bn]: '30000', [ok]: '-30000000', [eth]: '0' } };
+  assert.deepEqual(positionRows(state).held.map(row => [row.symbol, row.posQty, row.ownedQty]), [
+    [bn, '30000', '30000'], [ok, '-30000000', '-30000000'],
+  ]);
+  assert.deepEqual(positionRows({ ...state, account: null }), {
+    held: [], unconfirmed: [{ symbol: bn, ownedQty: '30000' }, { symbol: ok, ownedQty: '-30000000' }],
+  });
+  const mixed = positionRows({
+    ...state, owned: { ...flat, GATE: '4', OKX: '-4' },
+    account: { positions: { ...flat, GATE: '4' }, positionsBySymbol: { [gate]: '4', [eth]: '-0.00000001', [bn]: '0' } },
+  });
+  assert.deepEqual(mixed.held.map(row => [row.symbol, row.posQty, row.ownedQty, row.legacyVenue]), [
+    [gate, '4', '4', 'GATE'], [eth, '-0.00000001', '0', undefined],
+  ]);
+  assert.deepEqual(mixed.unconfirmed, [
+    { symbol: 'OKX_FUTURE_KORU_USDT', ownedQty: '-4' }, { symbol: bn, ownedQty: '30000' }, { symbol: ok, ownedQty: '-30000000' },
+  ]);
+  assert.deepEqual(positionRows({ account: { positions: flat }, owned: flat }), { held: [], unconfirmed: [] });
+  const legacy = positionRows({ account: { positions: { ...flat, OKX: '-4' } }, owned: flat });
+  assert.deepEqual(legacy.held.map(row => row.symbol), ['OKX_FUTURE_KORU_USDT']);
+});
+
 test('统一账户风险温度计：截图口径、空仓占位、负权益、保守取大、超过 100%、脏值与 openBlocked', () => {
   // 截图真实数值验证：901.61 / 370.84 / 127.96 (IMR 2.431, MMR 7.046) -> 保守取大 MMR 14.19%, IMR 41.14%
   const shot = positionRiskThermometer({
@@ -1108,7 +1138,7 @@ test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/
   assert.equal(zeroRate.estimatedFee, '0');
   assert.equal(zeroRate.tone, undefined);
 
-  // 空仓腿仍显示市场费率与倒计时，预估资费为 null / 空仓
+  // 费率函数对零数量不做预估，持仓表在调用前已过滤空仓。
   const flatOkx = legFundingInfo('OKX', '0', undefined, gateQ, now);
   assert.equal(flatOkx.status, 'ok');
   assert.equal(flatOkx.rateText, '+0.01%');
@@ -1150,6 +1180,7 @@ test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/
 
   const flatSum = summarizeLegFunding([flatOkx], { GATE: '0', BINANCE: '0', OKX: '0' }, false);
   assert.equal(flatSum.summary.kind, 'flat');
+  assert.equal(flatSum.note, '');
 
   const unselSum = summarizeLegFunding([gateLong, unsel], { GATE: '10', BINANCE: '0', OKX: '-10' }, false);
   assert.equal(unselSum.summary.kind, 'unselected');

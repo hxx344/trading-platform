@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| CrossEx 当前持仓明细、归属差异与资费摘要 | [CrossEx](crossex.md#当前持仓只列非零实仓2026-12-29r2) |
 | PEPE 跨所导入、1000PEPE 份数与基础币、双向配比和手动仓（R3） | [监控](monitor.md#pepe-排行交易入口2026-12-29r3)、[原生套利](native-spread.md#pepe-交易单位2026-12-29r3)、[CrossEx](crossex.md#pepe-配比与价差2026-12-29r3) |
 | CrossEx Hyperliquid 主盘跨所交易、限价与名义上限、双向选腿、价差预设与资金利用率对比（R3） | [CrossEx](crossex.md#hyperliquid-主盘跨所交易2026-12-29r3) · [合约价差](monitor.md#crossex-交易入口) · [资金费多腿](funding-arb.md#多腿求解的-crossex-对比范围2026-12-29r3) |
 | 永续监控 6 项数据完备性补齐（Lighter/rh-Lighter/Aster 单边 OI、rh-Lighter/Entropy 整点倒计时、全所加密 `identityVerified`、Binance `USD1`/Bybit TradFi 费率、Lighter 后台 REST 盘口、防限流辅助 `ticker/<id>` 分片，R2，回滚 `v0.404.1`） | [docs/monitor.md](monitor.md#永续监控数据完备性与防限流补齐2026-12-29r2回滚版本-v04041)、[docs/funding-arb.md](funding-arb.md#跨所套利精选默认筛选高-fdv低波动与双腿强流动性2026-12-29r2回滚版本-v04020) |

@@ -201,7 +201,8 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await confirm('确认发送一键平衡委托');
   await refresh();
   assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
-  await posPanel.getByText('空仓（0 股）').waitFor();
+  await posPanel.getByText('当前没有持仓').waitFor();
+  assert.equal(await posPanel.locator('.cx-pos-table, .cx-funding-strip').count(), 0);
   assert.equal(await posPanel.locator('.cx-balance').count(), 0);
   await layout(page, '390-positions-balanced');
 });
@@ -427,6 +428,7 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   await confirm('确认已全平并交接');
   await page.locator('.cx-progress').getByText('已停止', { exact: true }).waitFor();
   await page.locator('.callout-body').getByText(/已人工确认冲突委托/).waitFor();
-  await page.locator('.cx-positions-panel').getByText('空仓（0 股）').waitFor();
+  await page.locator('.cx-positions-panel').getByText('当前没有持仓').waitFor();
+  assert.equal(await page.locator('.cx-pos-table, .cx-funding-strip').count(), 0);
   await layout(page, '390-conflict-stopped');
 });

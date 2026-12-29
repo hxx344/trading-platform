@@ -416,7 +416,16 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     assert.equal(revoked, true);
     flags.beforeAdlAccount = null;
     assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
+    contract.support_cross = 'false';
+    await btn('刷新').click();
+    await page.locator('.cx-adl').getByText(/开启 ADL 自动只减需要两腿均支持全仓/).waitFor({ timeout: 5000 });
+    assert.equal(await btn('开启 ADL 自动只减').isDisabled(), true);
+    assert.equal(await ticket.isVisible(), true);
+    await assert.rejects(arm('aster-no-cross-adl', true), /全仓/);
+    assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
+    contract.support_cross = 'true';
     await arm('aster-activate-adl', true);
+    assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, true);
     contract.max_limit_size = null;
     await arm('aster-disarm-adl', false);
     assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);

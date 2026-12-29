@@ -75,10 +75,25 @@ export function createTradingRuleHistory() {
   type State = { revision: number; proofs: Partial<Record<Source, Proof>> };
   const states = new Map<string, State>();
   const revisions = new WeakMap<Rule, number>();
-  const seen = new WeakMap<object, number>();
+  type Read = Promise<Result | null>;
+  const requests = new WeakMap<Read, { order: number; finished: number }>();
   let serial = 0;
+  // 在真实请求发起时编号。ADL 可能先为另一腿填入双腿缓存，不能等首次使用本腿才编号。
+  function request(start: () => Read) {
+    const stamp = { order: ++serial, finished: 0 };
+    const read = start();
+    requests.set(read, stamp);
+    const finish = () => { stamp.finished = ++serial; };
+    void read.then(finish, finish);
+    return read;
+  }
+  function project(read: Read, select: (result: Result | null) => Result | null) {
+    const derived = read.then(select);
+    const stamp = requests.get(read);
+    if (stamp) requests.set(derived, stamp);
+    return derived;
+  }
   function begin(symbol: string) {
-    const order = ++serial;
     const state: State = states.get(symbol) ?? { revision: 0, proofs: {} };
     states.set(symbol, state);
     const received = new Map<Source, Proof>();
@@ -88,18 +103,17 @@ export function createTradingRuleHistory() {
       const data = result?.data;
       const at = result?.at ?? 0;
       let key: string | null = null;
-      let origin = order;
-      if (data && typeof data === 'object') {
-        origin = Math.min(order, seen.get(data) ?? order);
-        seen.set(data, origin);
+      const stamp = read && requests.get(read);
+      const order = stamp?.order ?? 0;
+      if (order && data && typeof data === 'object') {
         try { key = signature(data); } catch { /* 无效响应撤销旧版。 */ }
       }
       let proof = state.proofs[source];
       if (!proof || key !== proof.key) {
-        // 不同入口可能复用同毫秒的旧响应。迟到的冲突只能撤销，不能复活旧证据。
-        if (proof && (order < proof.order || at < proof.high || origin < proof.since)) key = null;
-        // 迟到的冲突也覆盖等待期间首次填入的缓存。只有撤销后新发起的读取才能重新授权。
-        const since = key === null ? serial + 1 : order;
+        // 后一请求发出前就已结束的旧缓存只能拒签。真正乱序的冲突须撤销所有在途旧证据。
+        if (proof && stamp?.finished && stamp.finished < proof.order) return result;
+        if (proof && (order < proof.order || at < proof.high || order < proof.since)) key = null;
+        const since = key === null ? serial + 1 : proof ? order : 0;
         state.proofs[source] = proof = { order: Math.max(order, proof?.order ?? 0),
           high: Math.max(at, proof?.high ?? 0), key, since };
         state.revision++;
@@ -127,5 +141,5 @@ export function createTradingRuleHistory() {
     const state = q.symbol && states.get(q.symbol);
     return !!state && revisions.get(q.rule) === state.revision;
   }
-  return { begin, current };
+  return { request, project, begin, current };
 }

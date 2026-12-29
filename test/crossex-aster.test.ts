@@ -128,6 +128,33 @@ test('Aster 首次缓存后迟到的目录收紧限额，ADL 不可复用旧上�
   assert.equal((await feed.readPair!(magma, true)).short.rule?.maxLimit, '8');
 });
 
+for (const tighten of ['目录', '风险档'] as const) test('只查 Bybit 的 ADL 缓存不能重签 Aster 已收紧的' + tighten, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 });
+  const { feed, contract, tier, flags } = magmaFeed();
+  let count = 0;
+  flags.beforeCatalog = async () => { count++; };
+  const initial = (await feed.readPair!(magma, true)).short;
+  await Promise.all([feed.readAdlPair!(magma, 'legA', false), feed.readAdlPair!(magma, 'legA', false)]);
+  assert.equal(count, 2);
+  if (tighten === '目录') contract.max_limit_size = '8';
+  else tier.leverage_max = '1';
+  const current = (await feed.readPair!(magma, true)).short;
+  const limit = (q: typeof current) => tighten === '目录' ? q.rule?.maxLimit : q.rule?.tiers[0]?.leverage;
+  assert.equal(limit(current), tighten === '目录' ? '8' : '1');
+  assert.equal(feed.isBookCurrent!(initial), false);
+  for (const both of [false, true]) {
+    const old = (await feed.readAdlPair!(magma, 'legB', both)).short;
+    assert.equal(old.rule, null);
+    assert.equal(feed.isBookCurrent!(old), false);
+    assert.equal(feed.isBookCurrent!(current), true);
+  }
+  assert.equal(count, 3);
+  const fresh = (await feed.readPair!(magma, true)).short;
+  assert.equal(limit(fresh), limit(current));
+  assert.ok(feed.isBookCurrent!(fresh));
+  assert.equal(feed.isBookCurrent!(initial), false);
+});
+
 test('Aster 跨币等量平仓两侧挂单都必须有估值，恢复后按折算价挂单', async () => {
   const m = await magmaFeed().feed.readPair!(magma, true);
   const symbol = 'BYBIT_FUTURE_MAGMA_USDC';

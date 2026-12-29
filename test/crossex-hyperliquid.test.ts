@@ -138,6 +138,19 @@ test('先发慢回的有效规则不能复活后发请求已撤销的主盘，�
   assert.equal(feed.isBookCurrent!(first), false);
 });
 
+test('单腿 ADL 预热的双腿缓存首次用于 Hyperliquid 时不能覆盖更新的保护上限', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 });
+  const { feed, contract } = pumpFeed();
+  const pair = pumpPair(true);
+  const original = (await feed.readPair!(pair, true)).gate;
+  await feed.readAdlPair!(pair, 'legB', false);
+  contract.max_limit_size = '4500';
+  assert.equal((await feed.protectionPair!(pair, true)).gate.rule?.maxLimit, '4500');
+  for (const both of [true, false]) assert.equal((await feed.readAdlPair!(pair, 'legA', both)).gate.rule, null);
+  assert.equal((await feed.readPair!(pair, true)).gate.rule?.maxLimit, '4500');
+  assert.equal(feed.isBookCurrent!(original), false);
+});
+
 test('同毫秒缓存不能越过主盘撤销或恢复已收紧的数量上限', async t => {
   const now = Date.now();
   t.mock.method(Date, 'now', () => now);

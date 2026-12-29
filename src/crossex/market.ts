@@ -451,11 +451,12 @@ function parseRule(targetSymbol: string, catalog: Result | null, tiers: Result |
   }
 }
 
-export function marketLoader(fetchImpl: typeof fetch) {
+export function marketLoader(fetchImpl: typeof fetch, request: ReturnType<typeof createTradingRuleHistory>['request'] = start => start()) {
   const cache = new Map<string, { until: number; result: Promise<Result | null>; failed?: boolean }>();
 
   function load(url: string, ttl: number, body?: unknown, cacheFailure = true): Promise<Result | null> {
-    if (ttl <= 0) return get(fetchImpl, url, body);
+    const start = () => get(fetchImpl, url, body);
+    if (ttl <= 0) return request(start);
     const key = body ? url + JSON.stringify(body) : url;
     // 大型原生目录和整盘响应及时释放。并发请求保留在途合并。
     const now = Date.now();
@@ -463,7 +464,7 @@ export function marketLoader(fetchImpl: typeof fetch) {
     const hit = cache.get(key);
     if (hit && (cacheFailure || !hit.failed)) return hit.result;
     const entry: { until: number; result: Promise<Result | null>; failed?: boolean } = {
-      until: Infinity, result: get(fetchImpl, url, body),
+      until: Infinity, result: request(start),
     };
     cache.set(key, entry);
     void entry.result.then(res => {
@@ -484,13 +485,13 @@ export function marketLoader(fetchImpl: typeof fetch) {
 }
 
 export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
-  const load = marketLoader(fetchImpl);
+  const tradingRules = createTradingRuleHistory();
+  const load = marketLoader(fetchImpl, tradingRules.request);
   // 普通配对只为展示读取 Binance 的周期例外表。慢响应留给下次快照，不能拖慢盘口和实盘检查。
   const displayLoad = marketLoader(fetchImpl);
   let displayIntervals: Result | null = null;
   const depthOrCapacity = (url: string, ttl: number) => ttl ? load(url, ttl) : get(fetchImpl, url, undefined, true);
   const specs = createSpecHistory();
-  const tradingRules = createTradingRuleHistory();
   // 规则先于盘口、容量和另一腿独立生效。三条读取路径共享同一撤销边界。
   function observedRule(symbol: string, venue: Venue | undefined, contracts: Promise<Result | null>, risks: Promise<Result | null>) {
     const record = venue === 'HYPERLIQUID' || venue === 'ASTER' ? tradingRules.begin(symbol) : null;
@@ -677,7 +678,7 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const coin = q.bookSpec?.native;
       const dex = coin?.includes(':') ? coin.split(':')[0] : undefined;
       const marks = coin ? load(HL, ttl, { type: 'metaAndAssetCtxs', dex }) : Promise.resolve(null);
-      const native = marks.then(res => res && Array.isArray(res.data) ? { at: res.at, data: res.data[0] } : null);
+      const native = tradingRules.project(marks, res => res && Array.isArray(res.data) ? { at: res.at, data: res.data[0] } : null);
       [mainRule, cap, book, mark] = await Promise.all([
         observe(native, q.bookSpec), capacity,
         wantBook && coin ? load(HL, ttl, { type: 'l2Book', coin }) : null, marks,
@@ -736,12 +737,12 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       if (leg.venue === 'OKX') return get(fetchImpl, okxUrl(parsed.base, parsed.quote));
       return null;
     }
-    const contracts = get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`);
-    const risks = get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`);
+    const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, 0);
+    const risks = load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, 0);
     function legRule(leg: PairConfig['legA']) {
-      const native = leg.venue === 'ASTER' ? get(fetchImpl, ASTER_INFO) : null;
+      const native = leg.venue === 'ASTER' ? load(ASTER_INFO, 0) : null;
       return observedRule(leg.symbol, leg.venue, contracts, risks)(
-        leg.venue === 'HYPERLIQUID' ? get(fetchImpl, HL, { type: 'meta' }) : native,
+        leg.venue === 'HYPERLIQUID' ? load(HL, 0, { type: 'meta' }) : native,
         observeSpec(leg.symbol, native ?? instrument(leg), contracts, url => get(fetchImpl, url)));
     }
     const [first, second, cap] = await Promise.all([

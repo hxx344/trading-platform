@@ -1294,8 +1294,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         const quotes = aster ? await market.readPair?.(s.activePair, true) : undefined;
         const snapshot = await client().adlAccount!();
         const checkedAt = requireMonitoring();
-        if (aster) confirmAsterRules(s.activePair, body.revision, quotes);
-        else hooks.validate(operation, body, authorizesAutomation);
+        if (aster) {
+          confirmAsterRules(s.activePair, body.revision, quotes);
+          if (quotes?.gate.rule?.supportCross !== true || quotes.short.rule?.supportCross !== true) {
+            throw conflict('开启 ADL 自动只减需要两腿均支持全仓');
+          }
+        } else hooks.validate(operation, body, authorizesAutomation);
         if (!positionVersion || positionVersion !== snapshot.account.positionVersion || body.revision !== book.revision) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }

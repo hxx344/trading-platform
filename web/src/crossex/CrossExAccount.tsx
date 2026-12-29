@@ -1,4 +1,5 @@
 import { ChevronDown, ChevronUp } from 'lucide-react';
+import { hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
@@ -34,7 +35,9 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
     const ms = at - incident.at;
     return ms < 1000 ? ms + ' ms' : formatDecimal(ms / 1000, 2) + ' s';
   };
-  const canArm = current && a.canArm && state.account?.positionVersion && a.symbols.length === 2;
+  const missingCross = state.ownedPair && hasAsterLeg(state.ownedPair) &&
+    (state.market.gate.rule?.supportCross !== true || state.market.short.rule?.supportCross !== true);
+  const canArm = !missingCross && current && a.canArm && state.account?.positionVersion && a.symbols.length === 2;
   const inactiveOpen = state.job?.plan.action === 'open' && (state.job.status === 'paused' || state.job.status === 'stopped');
   return <div className="cx-adl" aria-label="ADL 监测">
     <div className="cx-adl-head">
@@ -45,7 +48,8 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
           {vm.stale ? '连接状态待更新' : a.stream === 'live' ? '订单 WS 在线' :
             a.stream === 'connecting' ? '订单 WS 连接中' : current ? '订单 WS 离线，REST 监测中' : '订单 WS 离线'}
         </span>}
-        {inactiveOpen && current && !a.enabled && !a.restoring && !canArm && !vm.marketOnly &&
+        {missingCross && !a.enabled && !a.restoring && !vm.marketOnly && ' · 开启 ADL 自动只减需要两腿均支持全仓'}
+        {!missingCross && inactiveOpen && current && !a.enabled && !a.restoring && !canArm && !vm.marketOnly &&
           (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}
       {(!vm.marketOnly || vm.canDisarmAdl) && state.ownedPair && (a.enabled || a.restoring || a.symbols.length > 0) &&

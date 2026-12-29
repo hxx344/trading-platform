@@ -1274,7 +1274,7 @@ test('已结部成收到时间晚于撤单的逐笔，即使总量更小也不�
         user_id: uid, side: o.side, symbol: o.symbol, exchange_type: o.venue, create_time: String(o.at + offset) }], true);
       read.finish();
     };
-    if (delta > 0) send(0);
+    // 首次见到该逐笔，只能由撤单时间上限识别，不能借助同号改时间的检查。
     f.restart();
     send(delta);
     assert.equal(f.a.book.state.job!.genericRepair!.hedged, '0.02');

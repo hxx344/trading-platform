@@ -114,13 +114,18 @@ test('资金费两类查询保留数字型长编号原文，仍检查账户，�
   const rows = new Response('[{"id":9007199254740993,"user_id":19,"business_id":9007199254740995,"create_time":1798560000123}]');
   const closed = new Response('[{"user_id":19,"position_id":9007199254740995,"create_time":1798550000000,"update_time":1798560200000},{"position_id":"77"}]');
   const f = fixture({ account_book: rows, history_positions: closed }, undefined, '19');
-  const read = (symbol?: string) => f.client.fundingPage!(1798500000000, 1798560400000, 1, symbol);
+  const read = (symbol?: string) => f.client.fundingPage!(1798500000000, 1798560400000, 1, symbol, 'display');
   assert.deepEqual((await read()).rows, [{ id: '9007199254740993', user_id: '19', business_id: '9007199254740995', create_time: '1798560000123' }]);
   assert.deepEqual((await read(gate)).rows, [{ user_id: '19', position_id: '9007199254740995',
     create_time: '1798550000000', update_time: '1798560200000' }, { position_id: '77' }]);
   const other = fixture({ history_positions: [{ user_id: '20' }] }, undefined, '19');
-  await assert.rejects(other.client.fundingPage!(1798500000000, 1798560400000, 1, gate));
-  await assert.rejects(fixture({ account_book: [{}] }, undefined, '19').client.fundingPage!(1798500000000, 1798560400000, 1));
+  await assert.rejects(other.client.fundingPage!(1798500000000, 1798560400000, 1, gate, 'display'));
+  await assert.rejects(fixture({ account_book: [{}] }, undefined, '19').client.fundingPage!(1798500000000, 1798560400000, 1, undefined, 'display'));
+  const strict = fixture({ account_book: [{ user_id: 19 }], history_positions: [{ position_id: '77' }] }, undefined, '19');
+  await assert.rejects(strict.client.fundingPage!(1798500000000, 1798560400000, 1));
+  await assert.rejects(strict.client.fundingPage!(1798500000000, 1798560400000, 1, gate));
+  const numeric = fixture({ account_book: [{ user_id: '19', id: 101 }] }, undefined, '19');
+  assert.equal((await numeric.client.fundingPage!(1798500000000, 1798560400000, 1)).rows[0]!.id, 101);
 });
 
 test('资金费账单只签固定 GET、毫秒范围及指定合约，跨 UID 或鉴权失效拒绝整页', async () => {

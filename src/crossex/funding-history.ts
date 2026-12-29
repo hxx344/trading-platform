@@ -106,8 +106,10 @@ function ownership(s: Holdings) {
   };
 }
 
-export async function readFundingHistory(s: Source): Promise<FundingHistory> {
+export async function readFundingHistory(s: Source, mode?: 'display'): Promise<FundingHistory> {
   const { api, pair, ledger, from, to, observedAt, account } = s;
+  // 条件退出不能使用仅供页面展示的格式兼容、补读或部分结果，即使误传 display。
+  const display = mode === 'display' && !s.currentSettlementsOnly;
   const result: FundingHistory = { key: pairKey(pair), bindingVersion: ledger.bindingVersion, from, to,
     complete: true, periods: [], total: {}, unassigned: 0, unmapped: 0 };
   const positions = new Map<string, Position>();
@@ -127,6 +129,11 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   // 主账单仅对未收到响应的连接故障补读一次，固定原页和区间。限频、鉴权或内容异常均不重试。
   let retried = false;
   const readPage = async (page: number, symbol: string | undefined, start: number) => {
+    if (!display) {
+      s.check();
+      if (!api.fundingPage || api.readBackoff?.()) throw new Error('读取受限');
+      return symbol ? api.fundingPage(start, observedAt, page, symbol) : api.fundingPage(from, to, page);
+    }
     if (!api.fundingPage) throw invalid('当前连接不支持资金费账单查询');
     for (;;) {
       s.check();
@@ -135,9 +142,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
         throw limited();
       }
       try {
-        return symbol
-          ? await api.fundingPage(start, observedAt, page, symbol)
-          : await api.fundingPage(from, to, page);
+        return await api.fundingPage(start, symbol ? observedAt : to, page, symbol, 'display');
       } catch (error) {
         if (!(error instanceof ReadFailure) || error.auth || !error.transient) throw error;
         if (symbol) return null;
@@ -155,6 +160,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
       const reply = await readPage(page, symbol, positionFrom);
       s.check();
       if (!reply) {
+        if (!display) throw new Error('读取受限');
         // 已核实同户流水，补查暂不可用时缺少持仓证据的记录只能列为未归属。
         result.complete = false;
         result.positionsIncomplete = true;
@@ -167,7 +173,7 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
       total = h.total;
       let added = 0;
       for (const r of rows) {
-        if (symbol && r.user_id == null) {
+        if (display && symbol && r.user_id == null) {
           result.complete = false;
           result.positionsIncomplete = true;
           continue;
@@ -184,17 +190,21 @@ export async function readFundingHistory(s: Source): Promise<FundingHistory> {
   };
   const bills = new Map<string, { pid: string; settled: number; created: number; coin: string;
     symbol: string | null; venue: string; value: string }>();
+  const isId = display ? billId : valid;
+  const coin = display ? /^[A-Z0-9][A-Z0-9_-]{0,31}$/ : /^[A-Z0-9]{1,16}$/;
+  const reference = display ? /^([1-9]\d{0,39})[_:](\d{10}|\d{13})$/ : /^([1-9]\d{0,39})_(\d{10}|\d{13})$/;
   await scan(row => {
     const created = ms(row.create_time);
-    if (!billId(row.id) || row.statement_type !== 'FUNDING_FEE' || !created || created < from || created > to) {
+    if (!isId(row.id) || row.statement_type !== 'FUNDING_FEE' || !created || created < from || created > to) {
       throw invalid('资金费流水编号、类型或入账时间异常，请核对交易所账单');
     }
-    const value = optionalDecimal(row.change);
-    if (typeof row.coin !== 'string' || !/^[A-Z0-9][A-Z0-9_-]{0,31}$/.test(row.coin) ||
-        value === undefined || typeof row.exchange_type !== 'string' || !row.exchange_type) {
+    const value = display ? optionalDecimal(row.change)
+      : typeof row.change === 'string' && /^-?\d+(\.\d+)?$/.test(row.change) ? row.change : undefined;
+    if (typeof row.coin !== 'string' || !coin.test(row.coin) || value === undefined ||
+        typeof row.exchange_type !== 'string' || (display && !row.exchange_type)) {
       throw invalid('资金费流水金额、币种或场所异常，请核对交易所账单');
     }
-    const ref = typeof row.business_id === 'string' && /^([1-9]\d{0,39})[_:](\d{10}|\d{13})$/.exec(row.business_id);
+    const ref = typeof row.business_id === 'string' && reference.exec(row.business_id);
     const settled = ref ? Number(ref[2]) * (ref[2].length === 10 ? 1000 : 1) : 0;
     if (settled > created) throw invalid('资金费结算时间晚于入账时间，请核对交易所账单');
     const bill = { pid: ref ? ref[1] : valid(row.business_id) ? row.business_id : '', settled, created, coin: row.coin,

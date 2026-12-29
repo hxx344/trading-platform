@@ -520,7 +520,8 @@ export type MarginSnapshot = Pick<Account, 'at' | 'equity' | 'initialMargin' | '
 
 export interface CrossExClient {
   marginSnapshot?(): Promise<MarginSnapshot>;
-  fundingPage?(from: number, to: number, page: number, closedSymbol?: string): Promise<{
+  /** 仅登录页面显式传 display。交易判断保留原始类型与严格同户校验。 */
+  fundingPage?(from: number, to: number, page: number, closedSymbol?: string, mode?: 'display'): Promise<{
     rows: Record<string, unknown>[]; headers: HistoryPageHeaders;
   }>;
   /** 接口返回 429 后仍须等待的毫秒数。 */

@@ -30,10 +30,10 @@ function example(bills: Record<string, unknown>[]) {
     calls.push([from, to, symbol]);
     return { rows: symbol ? closed.filter(c => c.symbol === symbol && Number(c.update_time) <= to) : bills, headers };
   } };
-  const read = (from = start + 200, to = start + 1000000) =>
-    readFundingHistory({ api, pair, ledger, scope: 'primary', account: null,
+  const read = (from = start + 200, to = start + 1000000, currentSettlementsOnly = false) =>
+    readFundingHistory({ api, pair, ledger, scope: 'primary', account: null, currentSettlementsOnly,
       executions, from, to, observedAt: start + 1000000,
-      check() { if (ledger.binding.uid !== uid) throw new Error('账户变化'); } } as unknown as Parameters<typeof readFundingHistory>[0]);
+      check() { if (ledger.binding.uid !== uid) throw new Error('账户变化'); } } as unknown as Parameters<typeof readFundingHistory>[0], 'display');
   return { records, closed, executions, ledger, headers, calls, read, api };
 }
 
@@ -49,6 +49,8 @@ test('混合账单兼容带场所前缀的原币、字符串流水号、微小�
   assert.deepEqual(history.total, { USDT: '0.0772', HYPERLIQUID_USDC: '0.0000001' });
   assert.equal(history.periods[0]!.at, period);
   assert.doesNotMatch(JSON.stringify(history), /cx_100|abc-99|KRAKEN_USD/);
+  // 即使上游误传 display，当前结算判断也不能接收仅页面兼容的记录。
+  await assert.rejects(f.read(undefined, undefined, true), /流水/);
   await assert.rejects(example([a, { ...a, change: '1' }]).read(), /流水编号冲突/);
   await assert.rejects(example([{ ...a, change: '1e999999' }]).read());
 });

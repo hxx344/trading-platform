@@ -1664,7 +1664,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         (orderId && 'orderId' in watch && watch.orderId && orderId !== watch.orderId)) throw new OrderEvidence(true);
   }
   async function request(method: 'GET' | 'POST' | 'DELETE', path: string, query = '', payload?: Row,
-    timeoutMs = 6000, allowUnparsed = false): Promise<HttpReply & { headers: Headers; source?: ReadSource }> {
+    timeoutMs = 6000, allowUnparsed = false, fundingMode?: 'display'): Promise<HttpReply & { headers: Headers; source?: ReadSource }> {
     const write = method !== 'GET';
     const source = write ? undefined : readSource(path);
     const body = payload ? JSON.stringify(payload) : undefined;
@@ -1686,7 +1686,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         url: HOST + PREFIX + path + (query ? '?' + query : ''), method, body,
         headers: { ...signed, Accept: 'application/json', 'Content-Type': 'application/json' },
         // 流水与平仓历史可能用 JSON 整数传长编号，解析时即保留原文，仅用于这两个只读接口。
-        ...(!write && (path === 'account_book' || path === 'history_positions') && {
+        ...(fundingMode === 'display' && !write && (path === 'account_book' || path === 'history_positions') && {
           idKeys: ['id', 'user_id', 'business_id', 'position_id', 'create_time', 'update_time'],
         }),
         ...(!write && allowUnparsed ? { allowUnparsed: true } : {}),
@@ -2304,17 +2304,17 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       return result;
     },
-    async fundingPage(from, to, page, closedSymbol) {
+    async fundingPage(from, to, page, closedSymbol, mode) {
       const info = closedSymbol && parseSymbolInfo(closedSymbol);
       check(Number.isSafeInteger(from) && Number.isSafeInteger(to) && from > 0 && from < to &&
         Number.isInteger(page) && page > 0 && page <= 8 && (closedSymbol === undefined || (info && isTradingSymbol(info.venue, closedSymbol))));
       const query = (closedSymbol ? 'symbol=' + encodeURIComponent(closedSymbol) : 'statement_type=FUNDING_FEE') +
         `&from=${from}&to=${to}&page=${page}&limit=1000`;
-      const reply = await request('GET', closedSymbol ? 'history_positions' : 'account_book', query, undefined, 4000);
+      const reply = await request('GET', closedSymbol ? 'history_positions' : 'account_book', query, undefined, 4000, false, mode);
       const list = rows(dataOf(reply), 1000);
       for (const row of list) {
         // 历史持仓的 user_id 为可选字段，缺失的行由归属校验明确排除。资金流水必须有同户凭证。
-        if (closedSymbol && row.user_id == null) continue;
+        if (mode === 'display' && closedSymbol && row.user_id == null) continue;
         check(id(row.user_id) === uid);
       }
       return { rows: list, headers: parsePageHeaders(reply.headers) };

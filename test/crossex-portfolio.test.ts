@@ -361,7 +361,7 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
   '条件退出仅用最近同周期双腿净额，单腿缺失、错期、重复流水、未结算和分页不全均不触发', async t => {
   const {f, start, job, position} = await exitFixture(t);
   const hour = 3600000;
-  // Keep all nine samples inside a single settlement period, even when tests start near the hour.
+  // Keep all samples inside a single settlement period, even when tests start near the hour.
   const last = Math.floor(f.a.at / hour) * hour + 4 * hour;
   f.a.at = last + 10 * 60_000;
   let mode = 'single', reads = 0;
@@ -370,8 +370,10 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
       intervalHours: mode === 'interval' && q === m.gate ? 8 : 1, fundingAt: f.a.at, nextFunding: last + hour,
     });
   };
-  f.flags.fundingPage = async () => {
+  f.flags.fundingPage = async (...args) => {
     reads++;
+    assert.equal(args.length, 3, '自动退出不得传页面兼容选项或查历史持仓');
+    if (mode === 'offline') throw new ReadFailure('offline', false, true, undefined, 'network');
     const rows = [last, last - hour].flatMap((at, i) =>
       [btc.legA, btc.legB].map(({venue, symbol}, n) => ({
         id: String(10 + i * 2 + n), statement_type: 'FUNDING_FEE', user_id: f.a.uid, exchange_type: venue, symbol,
@@ -379,6 +381,11 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
         create_time: String(at + 1000), coin: 'USDT', change: n ? '1' : mode === 'positive' && i ? '0' : '-2',
       })));
     if (mode === 'single') rows.pop();
+    if (mode === 'opaque') rows[0]!.id = 'ledger-101';
+    if (mode === 'exponent') rows[0]!.change = '-2E0';
+    if (mode === 'colon') rows[0]!.business_id = '701:' + last;
+    if (mode === 'other-coin') rows.push({ ...rows[0]!, id: '91', coin: 'KRAKEN_USD', exchange_type: 'KRAKEN',
+      symbol: 'KRAKEN_FUTURE_ETH_USD', business_id: '1234' });
     if (mode === 'duplicate') rows.push({...rows[0]!, id: '99'});
     if (mode === 'repeat') rows.push(rows[0]!);
     if (mode === 'both' && replaced === '同量换仓') position.id = '711';
@@ -391,7 +398,8 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
     return {rows, headers: { total: rows.length, offset: 0, limit: 100, headerInvalid: mode === 'page', hasContentRange: false }};
   };
   await start({ days: 1, negativePeriods: 2 });
-  for (const sample of ['single','gap','duplicate','repeat','booking','positive','page','interval']) {
+  for (const sample of ['single','gap','duplicate','repeat','booking','positive','page','interval',
+    'opaque','exponent','colon','other-coin','offline']) {
     mode = sample;
     await f.svc.tick();
     const j = await job();
@@ -400,7 +408,7 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
     assert.equal(f.orders.length, 2);
     f.a.at += 61000;
   }
-  assert.equal(reads, 7);
+  assert.equal(reads, 12, '条件退出每个可核对周期仅查一次，网络故障不补读');
   mode = 'both';
   await f.svc.tick();
   const j = await job();

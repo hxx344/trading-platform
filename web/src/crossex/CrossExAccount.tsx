@@ -153,11 +153,13 @@ const side = { BUY: '买', SELL: '卖' };
 function BalanceBox({ vm, state, pair, residual, genericResidual }: {
   vm: CrossExVM; state: State; pair: PairConfig; residual: ResidualSummary; genericResidual?: PairResidualState;
 }) {
-  const [strategy, setStrategy] = useState<BalanceStrategy>('reduce');
+  const [selected, setStrategy] = useState<BalanceStrategy>('reduce');
+  const onlyReduce = !!(state.job?.plan.exit || state.job?.conditionalExit);
+  const strategy = onlyReduce ? 'reduce' : selected;
   const [slippageBps, setSlippageBps] = useState('10');
   const isLegacy = isLegacyKoruPair(pair);
   const barrier = balanceBarrier(state, vm.now, strategy, vm.draft.short, isLegacy ? undefined : pair);
-  const bp = vm.balancePreview;
+  const bp = onlyReduce && !vm.balancePreview?.reduceOnly ? null : vm.balancePreview;
   const bpRemaining = bp ? Math.min(30, Math.ceil((bp.expiresAt - vm.now) / 1000)) : 0;
   const quoteCoin = bp?.quoteCoin ?? 'USDT';
   const marginCoin = isLegacy ? 'USDT' : 'USD';
@@ -178,8 +180,8 @@ function BalanceBox({ vm, state, pair, residual, genericResidual }: {
     <div className="cx-seg" role="group" aria-label="平衡方式">
       <button type="button" aria-pressed={strategy === 'reduce'} disabled={vm.busy}
         onClick={() => { setStrategy('reduce'); vm.clearBalancePreview(); }}>只减平掉多余腿（推荐）</button>
-      <button type="button" aria-pressed={strategy === 'hedge'} disabled={vm.busy}
-        onClick={() => { setStrategy('hedge'); vm.clearBalancePreview(); }}>补齐缺失腿（新开仓）</button>
+      {onlyReduce ? <span>条件退出残腿仅允许只减，请核对原仓</span> : <button type="button" aria-pressed={strategy === 'hedge'} disabled={vm.busy}
+        onClick={() => { setStrategy('hedge'); vm.clearBalancePreview(); }}>补齐缺失腿（新开仓）</button>}
     </div>
     <div className="cx-balance-form">
       <label>平衡滑点上限<span className="cx-control">

@@ -4,7 +4,7 @@ import { koreaPair } from './pair.ts';
 import { parseKoreaRules } from './korea.ts';
 import { exactKeys } from '../contracts.ts';
 import Decimal from '../vendor/decimal.mjs';
-import { conflict, venues, type Ledger } from './ledger.ts';
+import { conflict, makerCloseReview, venues, type Ledger } from './ledger.ts';
 import {
   accountLevFor,
   accountPosFor,
@@ -244,6 +244,11 @@ export function requireBalanceReady(
   return info;
 }
 
+export function requireBalanceDirection(state: Ledger, reduceOnly: boolean) {
+  if (makerCloseReview(state.closeReview)) throw conflict('平仓原号冲突，请先核对原单及持仓并停止或交接');
+  if (!reduceOnly && (state.job?.plan.exit || state.job?.conditionalExit)) throw conflict('条件退出残腿仅允许只减，请核对原仓');
+}
+
 export function requirePairBalanceReady(
   state: Ledger,
   account: Account,
@@ -251,6 +256,7 @@ export function requirePairBalanceReady(
   strategy: BalanceStrategy,
   pair: PairConfig,
 ) {
+  requireBalanceDirection(state, strategy === 'reduce');
   if (!state.job) throw conflict('未找到对应任务记录，请刷新核对');
   if (!isTradingPair(pair)) throw conflict('当前组合仅限查看，不支持一键平衡');
   if (pair.ratioMode !== 'qty') throw conflict('名义配比组合请使用调仓卡片对齐');

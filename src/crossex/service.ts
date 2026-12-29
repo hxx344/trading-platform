@@ -27,13 +27,13 @@ import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance
 import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
 import { mainHyperliquidQuote } from './limit-orders.ts';
-import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
+import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceDirection, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
 import { analyzeCrossExHistory, buildCrossExLocalHistory, historyRowKey, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot, type HistoryAnalysis } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { EXIT_DAY } from './exit-conditions.ts';
-import { requireExitOwnership } from './conditional-exit.ts';
+import { requireExitBalance, requireExitOwnership } from './conditional-exit.ts';
 import { readFundingHistory } from './funding-history.ts';
 import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, digest, emptyEvidence, makerCloseReview, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
@@ -891,6 +891,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       adl: adl.view(account, orderStream.status(), quotes, Boolean(idleGrant)),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
+      ...(makerCloseReview(s.closeReview) && { balanceCloseReview: true }),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };
   }
@@ -1021,6 +1022,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const requestedPair = body.pair !== undefined ? parsePairConfig(body.pair) : undefined;
     const revision = book.revision, s = book.state;
     if (!s.job) throw conflict('未找到对应任务记录，请刷新核对');
+    requireBalanceDirection(s, strategy === 'reduce');
     const jobPair = resolvePair(s.job.plan);
     if (requestedPair && pairKey(requestedPair) !== pairKey(jobPair)) {
       throw conflict('当前组合与任务组合不一致，请刷新核对');
@@ -1050,6 +1052,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
       if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
       const info = requirePairBalanceReady(book.state, account, now(), strategy, jobPair);
+      requireExitBalance(book.state, jobPair, account);
       const spec = strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
       if (spec.symbol !== orderSpec.symbol || spec.venue !== orderSpec.venue || spec.side !== orderSpec.side) {
         throw conflict('残腿方向已变化，请重新预览');
@@ -1735,6 +1738,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             throw conflict('持仓身份已变化，请重新预览一键平衡');
           }
           const info = requirePairBalanceReady(book.state, account, now(), view.strategy, view.pair);
+          requireExitBalance(book.state, view.pair, account);
           const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
           if (spec.symbol !== view.symbol || spec.venue !== view.venue || spec.side !== view.side
             || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
@@ -1819,6 +1823,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               if (!cur || cur.id !== jobId || cur.pending?.text !== intent.text || book.revision !== item.revision + 1) {
                 throw conflict('一键平衡状态已变化，拒绝重复发单');
               }
+              requireBalanceDirection(book.state, intent.reduceOnly === true);
+              requireExitBalance(book.state, view.pair!, account);
               requireOwned(book.state, account, now());
               const current = priceNow();
               if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
@@ -2053,6 +2059,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
         const { exitUntil } = item.view;
         const exit = item.view.plan.exit;
+        let legIdentities: ReturnType<typeof requireExitOwnership> | undefined;
         if (exitUntil !== body.exitUntil || (exit && (!exitUntil || exitUntil <= now() || !item.view.account.positionVersion ||
             body.restoreClose !== undefined || body.continuousReprice !== undefined))) {
           throw conflict('请重新确认条件退出期限及只减授权');
@@ -2082,7 +2089,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             if (current.positionVersion !== item.view.account.positionVersion) throw conflict('持仓状态已变化，请重新预览');
             hooks.validate(operation, body, false);
             requirePlan(book.state, current, item.view.plan, now());
-            if (exit) requireExitOwnership(book, hooks.id, pair, current);
+            if (exit) legIdentities = requireExitOwnership(book, hooks.id, pair, current);
           } finally {
             previews.delete(item.view.previewId);
           }
@@ -2150,9 +2157,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
           };
           if (exit && exitUntil) {
+            if (!legIdentities) throw conflict('条件退出需要当前组合独占、身份完整且已核实的双腿持仓');
             draft.job.validUntil = exitUntil;
             draft.job.conditionalExit = { binding: draft.bindingVersion, pair: pairKey(pair), until: exitUntil,
-              positionVersion: item.view.account.positionVersion!, baseA: baseOwned,
+              positionVersion: item.view.account.positionVersion!, legIdentities, baseA: baseOwned,
               baseB: new D(ownedQtyFor(draft, pair.legB.symbol)).abs().toFixed() };
             draft.job.message = '等待条件退出，未授权开仓或回补';
           } else allowAutoResume(draft, body);

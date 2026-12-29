@@ -193,6 +193,7 @@ for (const message of [
   '请重新确认执行模式', '请重新确认持续追价条件', '维持保证金率不高于 100%，禁止开仓', '初始保证金率低于 100%，禁止开仓',
   '账户现场已过期', '残腿股数不符合合约步长', '无法按当前滑点生成有效限价', '目标方向盘口深度不足以覆盖平衡股数',
   '单腿滑点上限内的深度不足，可适当调高滑点后重试', '实际可平仓位不足', '无法核实补齐所需保证金档位',
+  '平仓原号冲突，请先核对原单及持仓并停止或交接', '条件退出残腿仅允许只减，请核对原仓',
   '条件退出只适用于普通配对的只减平仓', '条件退出任务运行、暂停、停止或待核时，均不能开启 ADL 自动只减',
   EXIT_FUNDING_UNAVAILABLE,
   '条件退出不可修改或续期，请停止后重新预览', '请重新确认条件退出期限及只减授权',
@@ -1232,6 +1233,8 @@ export function balanceBarrier(state: State, now: number, strategy: BalanceStrat
   if (!account || state.accountError) return '等待有效的账户快照';
   if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return '账户现场已过期，请刷新';
   if (!job) return '未找到对应任务记录，请刷新核对';
+  if (state.balanceCloseReview) return '平仓原号冲突，请先核对原单及持仓并停止或交接';
+  if (strategy === 'hedge' && (job.plan.exit || job.conditionalExit)) return '条件退出残腿仅允许只减，请核对原仓';
   const targetPair = pair ?? resolvePair(job.plan);
   const isLegacy = isLegacyKoruPair(targetPair);
   if (account.openOrders.length > 0) return isLegacy ? 'KORU 仍有挂单，请先核对' : '当前仍有挂单，请先核对';

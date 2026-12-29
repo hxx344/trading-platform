@@ -338,8 +338,9 @@ test('CrossEx 工作台实走编号收藏、限额确认、刷新与空闲移除
   assert.deepEqual(orders, []);
 });
 
-test('CrossEx 条件退出只减预览、授权期限、取消和触发前停发，1280 / 390', { timeout: 40000 }, async t => {
-  const { page, panel, button, confirm, open, service, orders, flags } = await desk(t);
+async function exitDesk(t) {
+  const fixture = await desk(t);
+  const { service, orders, flags } = fixture;
   const pair = { id: 'custom', ratioMode: 'qty', ratio: '1',
     legA: { symbol: 'GATE_FUTURE_ETH_USDT', venue: 'GATE', side: 'LONG' },
     legB: { symbol: 'BINANCE_FUTURE_ETH_USDT', venue: 'BINANCE', side: 'SHORT' } };
@@ -363,6 +364,38 @@ test('CrossEx 条件退出只减预览、授权期限、取消和触发前停发
         available_margin: '10000', margin_balance: '10000' } : []);
   }, undefined, '31415', undefined, () => symbols);
   flags.readAccount = () => api.account();
+  return { ...fixture, pair };
+}
+
+test('CrossEx 条件退出残腿只能预览只减，不显示补开，1280 / 390', { timeout: 35000 }, async t => {
+  const { page, button, open, service, orders, flags, pair } = await exitDesk(t);
+  const portfolioKey = pairKey(pair);
+  const { previewId, exitUntil } = await service.preview({ mode: 'fok', action: 'close', short: 'BINANCE', pair,
+    qty: '20', slice: '5', intervalSec: 10, spreadBps: '-100', slippageBps: '10', capital: '100000',
+    gateLeverage: '25', shortLeverage: '20', feeBps: '3.5', dividend: '0',
+    exit: { days: 1, closeSpreadBps: '-100' } }, 'fixture');
+  await service.command('start', { confirm: true, requestId: 'exit-residual', mode: 'fok', previewId, exitUntil, portfolioKey }, 'fixture');
+  flags.rejectHedge = true;
+  await service.tick();
+  flags.rejectHedge = false;
+  assert.equal(orders.length, 3);
+  assert.equal(orders[2].reduceOnly, true);
+  await open();
+  await page.goto(new URL('#/crossex/' + pair.legA.symbol + '/' + pair.legB.symbol, page.url()).href);
+  const box = page.locator('.cx-balance');
+  await box.getByText(/条件退出残腿仅允许只减/).waitFor({timeout: 6000});
+  assert.equal(await box.getByRole('button', {name: /补齐缺失腿/}).count(), 0);
+  await layout(page, '1280-exit-balance');
+  await page.setViewportSize(mobile);
+  await button('预览一键平衡').click();
+  await box.locator('.cx-preview').getByText(/只减平掉多余腿.*5 ETH/).waitFor({timeout: 5000});
+  await layout(page, '390-exit-balance');
+  await box.getByRole('button', {name:'返回修改'}).click();
+  assert.equal(orders.length, 3);
+});
+
+test('CrossEx 条件退出只减预览、授权期限、取消和触发前停发，1280 / 390', { timeout: 40000 }, async t => {
+  const { page, panel, button, confirm, open, service, orders } = await exitDesk(t);
   const writes = [];
   page.on('request', req => { if (req.url().includes('/write/crossex/')) writes.push(req.postDataJSON()); });
   await open();

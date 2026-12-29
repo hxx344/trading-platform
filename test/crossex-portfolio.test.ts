@@ -164,13 +164,13 @@ async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, seco
   await f.launch(positionPair);
   await f.svc.tick();
   const {uid} = f.a;
-  const position = { id: '701', from: f.a.at - 1000, fundingA: '0', fundingB: '0' };
+  const position = { id: '701', idB: '702', from: f.a.at - 1000, fundingA: '0', fundingB: '0' };
   const portfolioKey = pairKey(positionPair);
   const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
     const rows = Object.entries(f.a.positionsBySymbol!).map(([symbol, qty], i) => ({
       symbol, position_qty: qty, user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
-      position_id: symbol === positionPair.legA.symbol ? position.id : symbol === positionPair.legB.symbol ? '702' : String(800 + i),
+      position_id: symbol === positionPair.legA.symbol ? position.id : symbol === positionPair.legB.symbol ? position.idB : String(800 + i),
       create_time: String(position.from), update_time: String(f.a.at), leverage: '5', max_leverage: '25',
       mark_price: symbol === positionPair.legA.symbol ? '20' : '5', funding_fee: symbol === positionPair.legA.symbol ? position.fundingA : position.fundingB,
     })).filter(p => p.position_qty !== '0');
@@ -361,8 +361,9 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
   '条件退出仅用最近同周期双腿净额，单腿缺失、错期、重复流水、未结算和分页不全均不触发', async t => {
   const {f, start, job, position} = await exitFixture(t);
   const hour = 3600000;
-  f.a.at += 3 * hour;
-  const last = Math.floor(f.a.at / hour) * hour;
+  // Keep all nine samples inside a single settlement period, even when tests start near the hour.
+  const last = Math.floor(f.a.at / hour) * hour + 4 * hour;
+  f.a.at = last + 10 * 60_000;
   let mode = 'single', reads = 0;
   f.flags.editQuotes = m => {
     for (const q of [m.gate, m.short]) Object.assign(q, {
@@ -524,6 +525,76 @@ test('条件退出 RPI 核零后原号或交易所编号出现迟到成交，批
     assert.equal((await job()).status, 'stopped');
   }
 });
+
+for (const scenario of ['原仓', '换仓', '首腿全平', '原号冲突'] as const) {
+  test('条件退出残腿一键平衡只允许核清原仓后另行确认只减 · ' + scenario, async t => {
+    const { f, start, job, portfolioKey, position } = await exitFixture(t);
+    const balance = (strategy: 'reduce' | 'hedge') =>
+      f.svc.balancePreview({ strategy, slippageBps: '50', pair: btc, portfolioKey }, 'mock');
+    if (scenario === '原号冲突') {
+      let push!: PrivatePush;
+      f.flags.editQuotes = ({gate}) => { gate.rule!.supportRpi = true; };
+      f.flags.openMaker = async notify => {
+        push = notify;
+        return { ws: { uid: f.a.uid, alive: true, close() {}, request: () => undefined },
+          prices: { track() {}, onUpdate: () => () => {}, close() {} } as unknown as ExecutionPrices };
+      };
+      f.flags.resting = o => push('position', { user_id: f.a.uid, symbol: o.symbol }, f.a.at);
+      await start({days: 1, closeSpreadBps: '-40'}, { mode: 'rpi' });
+      await f.svc.tick();
+      const prior = f.orders[2]!;
+      assert.equal(prior.filled, '0');
+      f.flags.resting = undefined;
+      f.a.at += 20000;
+      f.flags.editQuotes = ({gate, short}) => {
+        gate.rule!.supportRpi = true;
+        if (f.orders.length === 4) {
+          push('usertrades', {user_id: f.a.uid, text: prior.text, qty: '1'}, f.a.at);
+          short.halted = true;
+        }
+      };
+    } else {
+      await start({days: 1, closeSpreadBps: '-40'}, { slice: scenario === '首腿全平' ? '10' : '5' });
+      f.flags.before = async sym => { if (sym === btc.legB.symbol) throw new OrderRejected('模拟对冲拒单'); };
+    }
+    await f.svc.tick();
+    f.flags.before = undefined;
+    f.flags.editQuotes = undefined;
+    const j = await job();
+    assert.equal(j.status, 'review', j.message);
+    assert.equal(j.pending, null);
+    assert.equal(f.orders.at(-1)!.reduceOnly, true);
+    assert.equal(f.orders.at(-1)!.filled, scenario === '首腿全平' ? '10' : '5');
+    const calls = f.flags.calls;
+    f.restart();
+    if (scenario === '原号冲突') {
+      assert.match((await job()).message, /迟到推送/);
+      assert.equal((await f.state(btc)).balanceCloseReview, true);
+      for (const strategy of ['reduce', 'hedge'] as const) await assert.rejects(balance(strategy), /原号冲突/);
+      const s = await f.state(btc);
+      await f.command('control', {action: 'stop', jobId: j.id, portfolioKey, revision: s.revision});
+      assert.equal((await job()).status, 'stopped');
+      assert.equal((await f.state(btc)).balanceCloseReview, undefined);
+    }
+    if (scenario === '换仓') {
+      position.idB = '712';
+      await assert.rejects(balance('reduce'), /身份或归属/);
+      assert.equal(f.flags.calls, calls);
+      return;
+    }
+    await assert.rejects(balance('hedge'), /条件退出.*只减/);
+    const bp = await balance('reduce');
+    assert.equal(bp.reduceOnly, true);
+    assert.equal(f.flags.calls, calls);
+    await f.command('balance', {previewId: bp.previewId, portfolioKey});
+    assert.equal(f.flags.calls, calls + 1);
+    const order = f.orders.at(-1)!;
+    assert.equal(order.reduceOnly, true);
+    assert.match(order.text, /^cx-br-/);
+    assert.equal(order.symbol, btc.legB.symbol);
+    assert.equal(order.qty, scenario === '首腿全平' ? '10' : '5');
+  });
+}
 
 test('条件退出运行、暂停及停止后均不能据此开启 ADL 自动只减', async t => {
   const {f, start, job, portfolioKey} = await exitFixture(t, async () => {});

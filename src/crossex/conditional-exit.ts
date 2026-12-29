@@ -1,7 +1,7 @@
 import { makerBase } from './client.ts';
 import { EXIT_DAY, supportsExit } from './exit-conditions.ts';
 import { readFundingHistory, verifiedCurrentHoldings, type FundingHistory } from './funding-history.ts';
-import { conflict, type Book, type Ledger } from './ledger.ts';
+import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import type { Market } from './market.ts';
 import { accountPosFor, fxRateForCoin, ownedQtyFor, pairKey, quoteCoinOf, resolvePair } from './pair.ts';
 import { D, walkBook } from './pair-pricing.ts';
@@ -24,11 +24,34 @@ function requireExclusive(s: Ledger, pair: PairConfig, account: Account) {
   }
 }
 
+function legIdentity(account: Account, symbol: string) {
+  const row = makerBase(account)?.positionsBySymbol[symbol];
+  return row?.[0] && row[1] ? digest(JSON.stringify([symbol, row[0], row[1]])) : undefined;
+}
+
+// A manual reduction is a new confirmation. It can only address the remaining original positions.
+export function requireExitBalance(s: Ledger, pair: PairConfig, account: Account) {
+  const job = s.job, grant = job?.conditionalExit;
+  if (!job?.plan.exit && !grant) return;
+  requireExclusive(s, pair, account);
+  if (!job?.plan.exit || job.plan.action !== 'close' || !grant || grant.binding !== s.bindingVersion ||
+      grant.pair !== pairKey(pair) || [pair.legA, pair.legB].some(({ symbol }, index) => {
+        if (new D(accountPosFor(account, symbol)).isZero()) return false;
+        const saved = grant.legIdentities?.[index];
+        return !saved || saved !== legIdentity(account, symbol);
+      })) {
+    throw conflict('条件退出剩余腿身份或归属已变化，请人工核对');
+  }
+}
+
 export function requireExitOwnership(book: Book, scope: string, pair: PairConfig, account: Account) {
   requireExclusive(book.state, pair, account);
   if (!verifiedCurrentHoldings({ ledger: book.state, scope, pair, account, executions: book.recentExecutions(10_000).groups })) {
     throw conflict('无法核实本轮双腿持仓起点与原单归属，不能授权条件退出');
   }
+  const a = legIdentity(account, pair.legA.symbol), b = legIdentity(account, pair.legB.symbol);
+  if (!a || !b) throw conflict('条件退出需要当前组合独占、身份完整且已核实的双腿持仓');
+  return [a, b] as const;
 }
 
 // 等待授权和触发后的实际执行窗口分开。只有等待阶段可超过 24 小时。

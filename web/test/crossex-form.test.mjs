@@ -2322,6 +2322,12 @@ test('balanceBarrier 支持通用数量配比组合并拦阻名义配比/PEPE开
   };
   assert.equal(balanceBarrier(baseState, now, 'reduce', 'BINANCE', qtyPair), null);
   assert.equal(balanceBarrier(baseState, now, 'hedge', 'BINANCE', qtyPair), null);
+  const exitState = { ...baseState, job: { ...baseState.job, plan: { ...baseState.job.plan, exit: { days: 1 } } } };
+  assert.match(balanceBarrier(exitState, now, 'hedge', 'BINANCE', qtyPair), /条件退出.*只减/);
+  assert.equal(balanceBarrier(exitState, now, 'reduce', 'BINANCE', qtyPair), null);
+  for (const strategy of ['hedge', 'reduce']) {
+    assert.match(balanceBarrier({ ...baseState, balanceCloseReview: true }, now, strategy, 'BINANCE', qtyPair), /原号冲突/);
+  }
   assert.match(balanceBarrier({ ...baseState, account: { ...baseState.account, positionsBySymbol: { BYBIT_FUTURE_MAGMA_USDT: '121', BINANCE_FUTURE_MAGMA_USDT: '-110' } } }, now, 'reduce', 'BINANCE', qtyPair) ?? '', /实仓与本模块持仓不符/);
   const notionalPair = { ...qtyPair, ratioMode: 'notional' };
   assert.match(balanceBarrier(baseState, now, 'reduce', 'BINANCE', notionalPair) ?? '', /调仓卡片/);

@@ -654,6 +654,7 @@ export interface Job {
   /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */
   conditionalExit?: {
     binding: string; pair: string; positionVersion: string; baseA: string; baseB: string;
+    legIdentities?: readonly [string, string];
     until: number; fundingCheckAt?: number; trigger?: { at: number; reason: string };
   };
   /** 仅供仍有持仓的组合回填委托。平仓任务替换开仓任务时保留，不能作为授权或进度。 */
@@ -803,6 +804,7 @@ export interface State {
   ownedPair?: PairConfig;
   rebalance?: RebalanceStatusView;
   job: Job | null;
+  balanceCloseReview?: boolean;
   /** 服务端仍会自动核清并续跑该任务。 */
   autoRecovering?: boolean;
   notice: string | null;

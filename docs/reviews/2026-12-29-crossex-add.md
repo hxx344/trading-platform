@@ -26,6 +26,13 @@
 - `node --test --test-concurrency=2 web/browser/crossex-portfolio.test.mjs web/browser/crossex-balance.test.mjs web/browser/crossex-sizing.test.mjs web/browser/crossex-orders.test.mjs web/browser/crossex-maker.test.mjs` 24 项通过。查看 1280 和 390 宽度替身截图。桌面从 20 股试加 5 股并取消，手机在部分平仓后从 17 股加 4 股，核对两腿仅各新增 4 股。错误预览、同量换仓、原任务变化均未发送启动请求。
 - 从 `b1b556f9` 同步至 `8e16662a` 和 `0cef987b` 时，上游只补充了定价、WebSocket 和自动恢复替身、审查文档及版本，未改运行源码，以上测试未引用变更的替身。`git range-diff` 核对两笔补丁相同，重跑 `pnpm check` 通过，复用构建和定向回归。未使用 WSL，Linux 全量由正式发布提交的主线 CI 验证。未连接实盘或部署服务器。
 
+## 发布检查与浏览器清理
+
+- 保留 `d97ac793` 的 [v0.413.0 主线 CI](https://github.com/hxx344/trading-platform/actions/runs/52509993752) 和标签。首轮失败涉及 DEX 返佣缓存与多腿费率求解耗时，自动重跑后是求解器的 ETH 锚定组合断言。三项在 Windows 原生串行复跑通过，未改相关模块或阈值。
+- 在同一提交的[完整补验](https://github.com/hxx344/trading-platform/actions/runs/52510706635)中，交易断言完成后两个组合页面的轮询回调仍在读取响应。浏览器关闭与响应解析重叠，导致用例退出失败。按 R1 自审修复 `web/browser/crossex-portfolio.test.mjs` 的共用清理顺序，先等待路由回调结束再关闭页面。保留异常与交易断言，生产代码不变。
+
+- 修复后 `pnpm check` 通过。`node --test --test-concurrency=1 web/browser/crossex-portfolio.test.mjs` 9 项通过。另在隔离替身中将状态响应延迟至清理开始，断言解析完成后才关闭页面。复用相同生产代码的构建和其他回归结果，重新发布的提交由主线 CI 验证。
+
 ## 回滚
 
 停发新计划，核清在途、残腿与未决后保留配置和原账本。可回退到已核实 9 项锁定附件的 [v0.412.2](https://github.com/hxx344/trading-platform/releases/tag/v0.412.2)。旧版忽略额外的回填参数。回滚不能撤销已成交委托。

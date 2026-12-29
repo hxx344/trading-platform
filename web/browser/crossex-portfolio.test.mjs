@@ -115,6 +115,13 @@ test('CrossEx 满额时仍可切换、核查其他组杠杆、急停和按版本
 });
 
 async function desk(t, leverage) {
+  // 清理钩子按注册顺序运行。先等待在途的轮询路由读完响应，再关闭替身服务和浏览器。
+  let page;
+  t.after(async () => {
+    if (!page || page.isClosed()) return;
+    await page.unrouteAll({ behavior: 'wait' });
+    await page.close();
+  });
   const { site, service, orders, changes, flags } = await tradingSite(t, leverage);
   await service.command('setup', {
     confirm: true, requestId: 'portfolio-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
@@ -122,7 +129,7 @@ async function desk(t, leverage) {
   }, 'fixture');
   const browser = await launchBrowser();
   t.after(async () => browser.close());
-  const page = await openPage(t, browser, site, viewport);
+  page = await openPage(t, browser, site, viewport);
   const panel = page.getByRole('region', { name: '组合工作台' });
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();

@@ -1314,7 +1314,7 @@ test('CrossEx 原号摘要不依赖字段顺序，旧杠杆和旧恢复确认均
   assert.equal(f.orders.length, 0);
 });
 
-test('CrossEx 仅 GET /api/crossex/state 向只读令牌提供纯本地投影（0 外网），其余路由限页面会话，实盘须经版本化交易入口', async t => {
+test('CrossEx 仅 GET /api/crossex/state 与 /api/crossex/local-history 向只读令牌提供纯本地投影（0 外网），其余路由限页面会话，实盘须经版本化交易入口', async t => {
   const f = await fixture(t);
   for (const route of crossExModule(f.service).http!.routes) {
     if (route.method === 'GET' && route.path === '/api/crossex/state') {
@@ -1327,6 +1327,27 @@ test('CrossEx 仅 GET /api/crossex/state 向只读令牌提供纯本地投影（
       assert.equal(body.localOnly, true);
       assert.equal('sessionScope' in body, false);
       assert.equal('fingerprint' in body, false);
+      continue;
+    }
+    if (route.method === 'GET' && route.path === '/api/crossex/local-history') {
+      const reply = await route.handle({
+        access: 'read-token', method: 'GET', url: new URL('http://localhost/api/crossex/local-history?view=failures&limit=20&page=1'),
+        signal: new AbortController().signal, guardReply() {}, params: [], readJson: async () => ({}),
+      });
+      assert.ok('status' in reply && reply.status === 200);
+      const body = reply.body as Record<string, unknown>;
+      assert.equal(body.source, 'local_ledger');
+      assert.equal(body.complete, false);
+      assert.equal('sessionScope' in body, false);
+      assert.equal('fingerprint' in body, false);
+      await assert.rejects(async () => route.handle({
+        access: 'read-token', method: 'GET', url: new URL('http://localhost/api/crossex/local-history?limit=999'),
+        signal: new AbortController().signal, guardReply() {}, params: [], readJson: async () => ({}),
+      }), (err: unknown) => err instanceof ContractError && err.status === 400);
+      await assert.rejects(async () => route.handle({
+        access: 'read-token', method: 'GET', url: new URL('http://localhost/api/crossex/local-history?pair=BYBIT_FUTURE_NOPE_USDT:LONG|BINANCE_FUTURE_NOPE_USDT:SHORT|qty:1'),
+        signal: new AbortController().signal, guardReply() {}, params: [], readJson: async () => ({}),
+      }), (err: unknown) => err instanceof ContractError && err.status === 404);
       continue;
     }
     await assert.rejects(async () => route.handle({ access: 'read-token' } as ModuleRequest), /仅限/);

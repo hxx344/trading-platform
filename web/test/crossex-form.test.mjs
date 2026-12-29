@@ -2302,3 +2302,41 @@ test('adlStopReasonLabel 与禁止市价单拒绝文案映射覆盖全部熔断�
   assert.equal(adlPhaseLabel('merging'), '合并同侧 ADL 中');
   assert.match(refusalHint(409, 'precondition_failed', '当前合约或账户禁止市价委托，委托已拒绝') ?? '', /未回落限价单/);
 });
+
+test('balanceBarrier 支持通用数量配比组合并拦阻名义配比/PEPE开仓/持仓不一致', () => {
+  const now = 1_700_000_000_000;
+  const qtyPair = {
+    id: 'magma', legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SHORT' }, ratioMode: 'qty', ratio: '1',
+  };
+  const baseState = {
+    configured: true,
+    owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+    ownedBySymbol: { BYBIT_FUTURE_MAGMA_USDT: '120', BINANCE_FUTURE_MAGMA_USDT: '-110' },
+    account: {
+      at: now, openOrders: [],
+      positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+      positionsBySymbol: { BYBIT_FUTURE_MAGMA_USDT: '120', BINANCE_FUTURE_MAGMA_USDT: '-110' },
+    },
+    job: { id: 'j1', status: 'review', pending: null, ioc: null, plan: { pair: qtyPair, short: 'BINANCE' } },
+  };
+  assert.equal(balanceBarrier(baseState, now, 'reduce', 'BINANCE', qtyPair), null);
+  assert.equal(balanceBarrier(baseState, now, 'hedge', 'BINANCE', qtyPair), null);
+  assert.match(balanceBarrier({ ...baseState, account: { ...baseState.account, positionsBySymbol: { BYBIT_FUTURE_MAGMA_USDT: '121', BINANCE_FUTURE_MAGMA_USDT: '-110' } } }, now, 'reduce', 'BINANCE', qtyPair) ?? '', /实仓与本模块持仓不符/);
+  const notionalPair = { ...qtyPair, ratioMode: 'notional' };
+  assert.match(balanceBarrier(baseState, now, 'reduce', 'BINANCE', notionalPair) ?? '', /调仓卡片/);
+  const pepePair = {
+    id: 'pepe', legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' }, ratioMode: 'qty', ratio: '1000',
+  };
+  const pepeState = {
+    ...baseState,
+    ownedBySymbol: { BINANCE_FUTURE_1000PEPE_USDT: '2', OKX_FUTURE_PEPE_USDT: '-1000' },
+    account: { ...baseState.account, positionsBySymbol: { BINANCE_FUTURE_1000PEPE_USDT: '2', OKX_FUTURE_PEPE_USDT: '-1000' } },
+  };
+  assert.equal(balanceBarrier(pepeState, now, 'reduce', 'OKX', pepePair), null);
+  assert.equal(balanceBarrier(pepeState, now, 'hedge', 'OKX', pepePair), null);
+  const pepeBadPair = { ...pepePair, ratio: '1' };
+  const pepeBadState = { ...pepeState, ownedBySymbol: { BINANCE_FUTURE_1000PEPE_USDT: '2', OKX_FUTURE_PEPE_USDT: '-1' }, account: { ...pepeState.account, positionsBySymbol: { BINANCE_FUTURE_1000PEPE_USDT: '2', OKX_FUTURE_PEPE_USDT: '-1' } } };
+  assert.match(balanceBarrier(pepeBadState, now, 'hedge', 'OKX', pepeBadPair) ?? '', /仅支持只减平仓/);
+});

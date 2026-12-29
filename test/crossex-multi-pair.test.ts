@@ -8,9 +8,9 @@ import { nyseMarketCloseInfo } from '../src/market/nyse-calendar.ts';
 import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
 import { createBookStream } from '../src/crossex/books.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
-import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
+import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { computeLegATargetQty, computePairPricing } from '../src/crossex/pair-pricing.ts';
-import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
+import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { verifyResolveConflict } from '../src/crossex/execution.ts';
 import { usesMarketHedge } from '../src/crossex/types.ts';
@@ -2313,4 +2313,384 @@ test('同币种 USDC 额度舍入归零禁止开仓，首腿后丢汇率保留�
       assert.deepEqual([ownedQtyFor(book.state, a), ownedQtyFor(book.state, b), amounts.length], ['0', '0', 0]);
     }
   }
+});
+
+test('R3: MAGMA 1:1 残腿自动补齐不受开仓 spreadBps 钳制，非 limitOnlyVenue 改 IOC 部分成交并遵守分片上限与回退退避', async t => {
+  const bybit = 'BYBIT_FUTURE_MAGMA_USDT';
+  const binance = 'BINANCE_FUTURE_MAGMA_USDT';
+  const magmaPair: PairConfig = {
+    id: 'magma-1-1',
+    legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  };
+  const magmaRule = ruleOf({ step: '1', tick: '0.0001', min: '1', minNotional: '5', maxLimit: '10000' });
+  const dir = mkdtempSync(join(tmpdir(), 'cx-magma-repair-'));
+  let book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  let clock = Date.parse('2026-12-30T00:00:00Z');
+  const batchId = '11111111-2222-4333-8444-555555555555';
+  const plan: Plan = {
+    mode: 'maker', makerLeg: 'A', action: 'open', short: 'BINANCE', pair: magmaPair,
+    qty: '40', slice: '20', intervalSec: 10, spreadBps: '80', slippageBps: '200',
+    capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  };
+  const firstOrder: Order = {
+    venue: 'BYBIT', symbol: bybit, side: 'BUY', qty: '20', price: '1.0000', reduceOnly: false,
+    orderType: 'LIMIT', tif: 'POC', text: `cx-m-${batchId}`, id: 'ord-m-1',
+    at: clock - 1000, filled: '20', average: '1.0000', terminal: true, status: 'FILLED',
+  };
+  const positions: Record<string, string> = { [bybit]: '20', [binance]: '0' };
+  const orders = new Map<string, Order>([[firstOrder.text, firstOrder]]);
+  const placed: Intent[] = [];
+  let nextFill = '12';
+  let binanceBid = '0.9990';
+  let binanceBids: [string, string][] = [['0.9990', '12'], ['0.9700', '20']];
+  let bybitBids: [string, string][] = [['0.9995', '8'], ['0.9990', '20']];
+
+  book.update(s => {
+    s.binding = { uid: '2001', fingerprint: 'fp-magma' };
+    s.activePair = magmaPair;
+    setOwnedSymbol(s, bybit, '20');
+    setOwnedSymbol(s, binance, '0');
+    s.job = {
+      id: 'job-magma', plan, status: 'review', message: '', done: '20', startOwned: '0', batches: 0,
+      nextAt: null, createdAt: clock - 2000, validUntil: clock + 86_400_000, updatedAt: clock,
+      pending: null, lastOrders: [firstOrder],
+      autoResume: { attempts: 1, until: clock + 86_400_000, generic: true, tries: 0, reduces: 0 },
+      genericRepair: {
+        batch: batchId, binding: s.bindingVersion, until: clock + 86_400_000, pair: pairKey(magmaPair),
+        beforeA: '0', beforeB: '0', beforeDone: '0', maxA: '20', maxB: '20',
+        first: firstOrder, target: '20', hedged: '0', reduced: '0', reductions: 0, priorReductions: 0,
+      },
+    };
+  });
+
+  const makeRuntime = () => ({
+    book,
+    now: () => clock,
+    pause: async (ms: number) => { clock += ms; },
+    stopping: () => false,
+    reads: privateReads(book),
+    cancelMaker: async () => {},
+    checkL205BeforeOpen: () => () => {},
+    market: {
+      read: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1.0000', clock, magmaRule), bid: '0.9995', ask: '1.0005', bids: bybitBids, asks: [['1.0005', '40']] as [string, string][] },
+        short: { ...quoteOf('BINANCE', binance, binanceBid, clock, magmaRule), bid: binanceBid, ask: '1.0000', bids: binanceBids, asks: [['1.0000', '40']] as [string, string][] },
+      }),
+      readPair: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1.0000', clock, magmaRule), bid: '0.9995', ask: '1.0005', bids: bybitBids, asks: [['1.0005', '40']] as [string, string][] },
+        short: { ...quoteOf('BINANCE', binance, binanceBid, clock, magmaRule), bid: binanceBid, ask: '1.0000', bids: binanceBids, asks: [['1.0000', '40']] as [string, string][] },
+      }),
+    },
+    client: (): CrossExClient => ({
+      async account() {
+        return accountOf(clock, { uid: '2001', positionsBySymbol: { ...positions }, leverageBySymbol: { [bybit]: '5', [binance]: '5' } });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        placed.push(intent);
+        const id = `ord-rep-${placed.length}`;
+        const filled = D.min(intent.qty, nextFill).toFixed();
+        orders.set(intent.text, {
+          ...intent, id, at: clock, filled, average: intent.side === 'SELL' ? '0.9990' : '1.0000',
+          terminal: true, status: new D(filled).eq(intent.qty) ? 'FILLED' : 'CANCELLED',
+        });
+        positions[intent.symbol!] = new D(positions[intent.symbol!]!).plus(intent.side === 'BUY' ? filled : '-' + filled).toFixed();
+        return id;
+      },
+      async lookup(intent) { return orders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  });
+
+  // 1) 盘口低于开仓 spreadBps=80（0.9990 vs 1.0000 仅 -10bp），但在 slippageBps=200（限价 0.9791）内有 12 份深度：
+  //    应当发 LIMIT/IOC（cx-i-），部分成交 12，返回 partial_hedged，且 slices=1
+  const r1 = await repairGenericResidual(makeRuntime(), () => {}, false, 3);
+  assert.equal(r1, 'partial_hedged');
+  assert.equal(placed[0]!.tif, 'IOC');
+  assert.ok(placed[0]!.text.startsWith(`cx-i-${batchId}-`));
+  assert.ok(new D(placed[0]!.price).lt('0.9900'), '保护限价应基于 slippageBps 而非 spreadBps 硬钳制');
+  assert.equal(book.state.job!.genericRepair!.hedged, '12');
+  assert.equal(book.state.job!.genericRepair!.slices, 1);
+
+  // 2) 保护价内零深度时仍应拒绝并报深度不足
+  binanceBids = [['0.9500', '20']];
+  await assert.rejects(repairGenericResidual(makeRuntime(), () => {}, false, 3), /深度不足/);
+
+  // 3) 补齐剩余 8 份
+  binanceBids = [['0.9990', '20']];
+  nextFill = '8';
+  const r2 = await repairGenericResidual(makeRuntime(), () => {}, false, 3);
+  assert.equal(r2, 'hedged');
+  assert.equal(book.state.job!.genericRepair!.hedged, '20');
+  assert.equal(ownedQtyFor(book.state, bybit), '20');
+  assert.equal(ownedQtyFor(book.state, binance), '-20');
+
+  // 4) rollback IOC 部分成交返还 reductions 且递增 slices；到达 MAX_GENERIC_REPAIR_SLICES 立即拦截
+  const dir2 = mkdtempSync(join(tmpdir(), 'cx-magma-rb-'));
+  const book2 = openLedger(dir2, () => {});
+  t.after(() => { book2.close(); rmSync(dir2, { recursive: true, force: true }); });
+  positions[bybit] = '20';
+  positions[binance] = '0';
+  placed.length = 0;
+  book2.update(s => {
+    s.binding = { uid: '2001', fingerprint: 'fp-magma' };
+    s.activePair = magmaPair;
+    setOwnedSymbol(s, bybit, '20');
+    setOwnedSymbol(s, binance, '0');
+    s.job = {
+      id: 'job-magma-rb', plan, status: 'review', message: '', done: '20', startOwned: '0', batches: 0,
+      nextAt: null, createdAt: clock - 2000, validUntil: clock + 86_400_000, updatedAt: clock,
+      pending: null, lastOrders: [firstOrder],
+      autoResume: { attempts: 1, until: clock + 86_400_000, generic: true, tries: 3, reduces: 0 },
+      genericRepair: {
+        batch: batchId, binding: s.bindingVersion, until: clock + 86_400_000, pair: pairKey(magmaPair),
+        beforeA: '0', beforeB: '0', beforeDone: '0', maxA: '20', maxB: '20',
+        first: firstOrder, target: '20', hedged: '0', reduced: '0', reductions: 0, priorReductions: 0,
+      },
+    };
+  });
+  const rbRuntime = () => ({ ...makeRuntime(), book: book2, reads: privateReads(book2) });
+  nextFill = '8';
+  const rb1 = await repairGenericResidual(rbRuntime(), () => {}, true, 3);
+  assert.equal(rb1, 'partial_reduced');
+  assert.equal(placed[0]!.tif, 'IOC');
+  assert.ok(placed[0]!.text.startsWith(`cx-br-${batchId}-`));
+  assert.equal(book2.state.job!.genericRepair!.reduced, '8');
+  assert.equal(book2.state.job!.genericRepair!.reductions, 0);
+  assert.equal(book2.state.job!.genericRepair!.slices, 1);
+
+  book2.update(s => { s.job!.genericRepair!.slices = MAX_GENERIC_REPAIR_SLICES; });
+  await assert.rejects(repairGenericResidual(rbRuntime(), () => {}, true, 3), /分片次数已达上限/);
+});
+
+test('R3: 首轮对冲前无关合约推送不误伤平仓/开仓对冲，本组异动仍立即阻断', async t => {
+  const bybit = 'BYBIT_FUTURE_MAGMA_USDT';
+  const binance = 'BINANCE_FUTURE_MAGMA_USDT';
+  const pair: PairConfig = {
+    id: 'magma-push',
+    legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  };
+  for (const mode of ['open-foreign', 'close-foreign', 'open-self-block'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `cx-push-${mode}-`));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    let clock = Date.parse('2026-12-30T01:00:00Z');
+    const closing = mode === 'close-foreign';
+    const positions: Record<string, string> = { [bybit]: closing ? '10' : '0', [binance]: closing ? '-10' : '0' };
+    const orders = new Map<string, Order>();
+    const plan: Plan = {
+      mode: 'maker', makerLeg: 'A', action: closing ? 'close' : 'open', short: 'BINANCE', pair,
+      qty: '10', slice: '10', intervalSec: 60, spreadBps: '-200', slippageBps: '50',
+      capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+    };
+    book.update(s => {
+      s.binding = { uid: '3001', fingerprint: 'fp-push' };
+      s.activePair = pair;
+      if (closing) { setOwnedSymbol(s, bybit, '10'); setOwnedSymbol(s, binance, '-10'); }
+      s.job = {
+        id: `job-${mode}`, plan, status: 'running', message: '', done: '0', batches: 0,
+        nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [],
+      };
+    });
+    const link = {
+      ws: { alive: true, uid: '3001' },
+      job: `job-${mode}`,
+      binding: book.state.bindingVersion,
+      version: 1,
+      prices: { track() {}, onUpdate: () => () => {}, snapshot: () => null },
+      notify: undefined as undefined | ((channel: string, data: Record<string, unknown>) => void),
+      lost: undefined as undefined | (() => void),
+    };
+    let accCalls = 0;
+    let pushed = false;
+    const pushRule = ruleOf({ step: '1', tick: '0.0001', min: '1' });
+    await executePairBatch({
+      book,
+      link: link as never,
+      now: () => clock,
+      pause: async ms => { clock += ms; },
+      stopping: () => false,
+      reads: privateReads(book),
+      cancelMaker: async () => {},
+      checkL205BeforeOpen: () => () => {},
+      market: {
+        isBookCurrent: () => {
+          if (orders.size === 1 && mode === 'open-self-block' && !pushed) {
+            pushed = true;
+            link.notify?.('position', {
+              user_id: '3001',
+              symbol: bybit,
+              position_qty: '5',
+              attribute: 'COMMON',
+            });
+          }
+          return true;
+        },
+        read: async () => ({ gate: quoteOf('BYBIT', bybit, '1', clock, pushRule), short: quoteOf('BINANCE', binance, '1', clock, pushRule) }),
+        readPair: async () => {
+          if (orders.size === 1 && mode !== 'open-self-block' && !pushed) {
+            pushed = true;
+            queueMicrotask(() => {
+              link.notify?.('position', {
+                user_id: '3001',
+                symbol: 'BYBIT_FUTURE_ETH_USDT',
+                position_qty: '5',
+                attribute: 'COMMON',
+              });
+            });
+          }
+          return {
+            gate: { ...quoteOf('BYBIT', bybit, '1', clock, pushRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '5000']], asks: [['1.0010', '5000']] },
+            short: { ...quoteOf('BINANCE', binance, '1', clock, pushRule), bid: '1.0000', ask: '1.0020', bids: [['1.0000', '5000']], asks: [['1.0020', '5000']] },
+          };
+        },
+      },
+      client: (guard): CrossExClient => ({
+        async account() {
+          accCalls++;
+          return accountOf(clock, { uid: '3001', positionsBySymbol: { ...positions }, leverageBySymbol: { [bybit]: '5', [binance]: '5' }, positionVersion: 'pv-1' });
+        },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent) {
+          guard!();
+          const id = `ord-${orders.size + 1}`;
+          orders.set(intent.text, { ...intent, id, at: clock, filled: intent.qty, average: intent.price, terminal: true, status: 'FILLED' });
+          positions[intent.symbol!] = new D(positions[intent.symbol!]!).plus(intent.side === 'BUY' ? intent.qty : '-' + intent.qty).toFixed();
+          return id;
+        },
+        async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+    });
+    if (mode === 'open-self-block') {
+      assert.equal(orders.size, 1, '本组合异动推送仍须阻断首轮对冲: ' + book.state.job!.message);
+      assert.equal(book.state.job!.status, 'review');
+    } else {
+      assert.equal(orders.size, 2, `${mode}: 无关合约推送不得阻断首轮对冲: ${book.state.job!.message}`);
+      assert.equal(book.state.job!.status, 'completed', book.state.job!.message);
+      if (mode === 'open-foreign') assert.ok(accCalls >= 3, '开仓遇无关合约推送应触发快速复核读账');
+    }
+  }
+});
+
+test('R3: 通用数量配比双腿一键平衡（MAGMA 1:1 只减/补齐/防重放/HL IOC/持仓版本变）', async t => {
+  const bybit = 'BYBIT_FUTURE_MAGMA_USDT';
+  const binance = 'BINANCE_FUTURE_MAGMA_USDT';
+  const magmaPair: PairConfig = {
+    id: 'magma-bal',
+    legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  };
+  const magmaRule = ruleOf({ step: '1', tick: '0.0001', min: '1', minNotional: '5', maxLimit: '10000' });
+  const dir = mkdtempSync(join(tmpdir(), 'cx-generic-bal-'));
+  let clock = Date.parse('2026-12-30T02:00:00Z');
+  const positions: Record<string, string> = { [bybit]: '0', [binance]: '0' };
+  const orders = new Map<string, Order>();
+  const placed: Intent[] = [];
+  let posVer = 'pv-magma-1';
+  let firstCall = true;
+  const svc = openCrossEx({
+    dir,
+    assertWriter() {},
+    now: () => clock,
+    pause: async ms => { clock += ms; },
+    holdLocks: async () => ({ release() {} }),
+    market: {
+      read: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '500']], asks: [['1.0010', '500']] },
+        short: { ...quoteOf('BINANCE', binance, '1.003', clock, magmaRule), bid: '1.0020', ask: '1.0040', bids: [['1.0020', '500']], asks: [['1.0040', '500']] },
+      }),
+      readPair: async () => ({
+        gate: { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '500']], asks: [['1.0010', '500']] },
+        short: { ...quoteOf('BINANCE', binance, '1.003', clock, magmaRule), bid: '1.0020', ask: '1.0040', bids: [['1.0020', '500']], asks: [['1.0040', '500']] },
+      }),
+      readQuoteBySymbol: async (sym) => sym === bybit
+        ? { ...quoteOf('BYBIT', bybit, '1', clock, magmaRule), bid: '0.9990', ask: '1.0010', bids: [['0.9990', '500']], asks: [['1.0010', '500']] }
+        : { ...quoteOf('BINANCE', binance, '1.003', clock, magmaRule), bid: '1.0020', ask: '1.0040', bids: [['1.0020', '500']], asks: [['1.0040', '500']] },
+    },
+    clientFactory: (_c, _f, guard) => ({
+      async account() {
+        return accountOf(clock, { uid: '4001', positionsBySymbol: { ...positions }, leverageBySymbol: { [bybit]: '5', [binance]: '5' }, positionVersion: posVer });
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async place(intent) {
+        guard?.();
+        placed.push(intent);
+        const id = `ord-bal-${placed.length}`;
+        // 第一笔开仓对冲 leg 2 拒单，制造 120 / -110 残腿
+        if (firstCall && intent.symbol === binance && intent.qty === '10') {
+          firstCall = false;
+          throw new OrderRejected('模拟残腿拒单');
+        }
+        const filled = intent.qty;
+        orders.set(intent.text, { ...intent, id, at: clock, filled, average: intent.price, terminal: true, status: 'FILLED' });
+        positions[intent.symbol!] = new D(positions[intent.symbol!]!).plus(intent.side === 'BUY' ? filled : '-' + filled).toFixed();
+        return id;
+      },
+      async lookup(intent) { return orders.get(intent.text) ?? null; },
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+  await svc.command('setup', {
+    confirm: true, requestId: 'gb-setup', bindingVersion: (await svc.state('BINANCE', 'tester', { pair: magmaPair })).bindingVersion,
+    credentials: { key: 'k-0123456789', secret: 's-0123456789' },
+  }, 'tester');
+  const plan: Plan = {
+    mode: 'fok', action: 'open', short: 'BINANCE', pair: magmaPair,
+    qty: '120', slice: '120', intervalSec: 60, spreadBps: '0', slippageBps: '50',
+    capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  };
+  const p1 = await svc.preview(plan, 'tester');
+  await svc.command('start', { confirm: true, requestId: 'gb-start1', previewId: p1.previewId, mode: 'fok' }, 'tester');
+  await svc.tick(); // 120 / -120
+  const st1 = await svc.state('BINANCE', 'tester', { pair: magmaPair });
+  assert.equal(st1.job?.status, 'completed', st1.job?.message);
+  // 再开 10 并制造腿 B 拒单得 130 / -120 残腿 10
+  const p2 = await svc.preview({ ...plan, qty: '10', slice: '10' }, 'tester');
+  await svc.command('start', { confirm: true, requestId: 'gb-start2', previewId: p2.previewId, mode: 'fok' }, 'tester');
+  await svc.tick(); // 130 / -120 残腿 10
+  const stRes = await svc.state('BINANCE', 'tester', { pair: magmaPair });
+  assert.equal(stRes.job?.status, 'review');
+  assert.equal(stRes.ownedBySymbol?.[bybit], '130');
+  assert.equal(stRes.ownedBySymbol?.[binance], '-120');
+
+  // 持仓版本变化 -> 拒绝旧预览
+  const bpStale = await svc.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: magmaPair }, 'tester');
+  assert.equal(bpStale.venue, 'BYBIT');
+  assert.equal(bpStale.qty, '10');
+  assert.equal(bpStale.reduceOnly, true);
+  assert.equal(bpStale.tif, 'FOK');
+  assert.equal(bpStale.quoteCoin, 'USDT');
+  posVer = 'pv-magma-2';
+  await assert.rejects(
+    () => svc.command('balance', { confirm: true, requestId: 'gb-bal-stale', previewId: bpStale.previewId }, 'tester'),
+    /持仓身份已变化/,
+  );
+
+  // 正常执行只减平仓 -> 120 / -120，且 job.done 从 10 减到 0（不误增到 20！）
+  const bpReduce = await svc.balancePreview({ strategy: 'reduce', slippageBps: '50', pair: magmaPair }, 'tester');
+  const receipt = await svc.command('balance', { confirm: true, requestId: 'gb-bal-ok', previewId: bpReduce.previewId }, 'tester');
+  assert.match(receipt.message, /已一键平衡/);
+  const after = await svc.state('BINANCE', 'tester', { pair: magmaPair });
+  assert.equal(after.ownedBySymbol?.[bybit], '120');
+  assert.equal(after.ownedBySymbol?.[binance], '-120');
+  assert.equal(after.job?.done, '0');
+  assert.ok(placed.at(-1)!.text.startsWith('cx-br-'));
+  assert.equal(placed.at(-1)!.reduceOnly, true);
+
+  // 防重放
+  await assert.rejects(
+    () => svc.command('balance', { confirm: true, requestId: 'gb-bal-replay', previewId: bpReduce.previewId }, 'tester'),
+    /预览失效/,
+  );
 });

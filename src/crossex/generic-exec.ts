@@ -7,7 +7,7 @@ import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orde
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
+import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
 import { InvalidOpenProtection } from './market.ts';
 import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
@@ -58,7 +58,7 @@ import {
 } from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
 import { readAccountAfterSettled, type SettledOrder } from './rpi.ts';
-import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import { isMakerMode, isMakerTif, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
@@ -77,6 +77,7 @@ const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
 const GENERIC_REPOST_MS = 500;
 export const MAX_GENERIC_REPRICES = 8;
+export const MAX_GENERIC_REPAIR_SLICES = 6;
 const STRICT_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_NONNEG = /^\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_STAMP = /^\d{13}$/;
@@ -237,6 +238,53 @@ function isHarmlessSettledOrderEcho(
   }
 }
 
+function fillableWithinLimit(levels: readonly [string, string][], limit: Decimal, buy: boolean): Decimal {
+  let total = new D(0);
+  for (const [px, sz] of levels) {
+    if (buy ? new D(px).gt(limit) : new D(px).lt(limit)) break;
+    total = total.plus(sz);
+  }
+  return total;
+}
+
+function classifyPostFirstPush(
+  channel: string,
+  data: Record<string, unknown>,
+  account: Account,
+  pair: PairConfig,
+  uid: string | undefined,
+  closing: boolean,
+  requiredMargin: string | null | undefined,
+): 'critical' | 'foreign' | 'harmless' {
+  if (!uid || data.attribute === 'ADL' || !cleanMakerFields(data) || typeof data.user_id !== 'string' || data.user_id !== uid) {
+    return 'critical';
+  }
+  if (channel === 'position' || channel === 'order' || channel === 'usertrades') {
+    if (typeof data.symbol !== 'string' || !data.symbol) return 'critical';
+    if (data.symbol === pair.legA.symbol || data.symbol === pair.legB.symbol) return 'critical';
+    return 'foreign';
+  }
+  if (channel === 'asset') {
+    const harmless = closing
+      ? isHarmlessGenericCloseAssetPush(data, account, pair, uid)
+      : isHarmlessGenericAssetPush(data, account, pair, requiredMargin, uid);
+    return harmless ? 'harmless' : 'critical';
+  }
+  return 'critical';
+}
+
+function samePairPositionIdentity(next: Account, prev: Account, pair: PairConfig): boolean {
+  const nextMeta = makerBase(next);
+  const prevMeta = makerBase(prev);
+  if (!nextMeta || !prevMeta) return next.positionVersion === prev.positionVersion;
+  for (const leg of [pair.legA, pair.legB]) {
+    const a = prevMeta.positionsBySymbol[leg.symbol] ?? null;
+    const b = nextMeta.positionsBySymbol[leg.symbol] ?? null;
+    if ((a?.[0] ?? null) !== (b?.[0] ?? null) || (a?.[1] ?? null) !== (b?.[1] ?? null)) return false;
+  }
+  return true;
+}
+
 // Written with the first intent. The starting positions and confirmed fills
 // are independent of the display tail and survive lost replies and restarts.
 export interface GenericRepair {
@@ -255,6 +303,7 @@ export interface GenericRepair {
   reduced: string;
   reductions: number;
   priorReductions: number;
+  slices?: number;
 }
 
 function sameSymbolPositions(
@@ -364,14 +413,21 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
   }
   const repair = job.genericRepair;
   const rollback = !!repair && order.text.startsWith('cx-br-' + repair.batch + '-');
+  const repairHedge = !!repair && isGenericHedgeText(order.text) && order.text.slice(5).startsWith(repair.batch + '-');
+  const partialRepair = (rollback || repairHedge) && filled.gt(0) && filled.lt(order.qty);
   if (repair) {
     if (isGenericFirstText(order.text) && order.text.endsWith('-' + repair.batch)) {
       if (filled.gt(0)) repair.first = order;
       else delete job.genericRepair;
     } else if (rollback) {
       repair.reduced = new D(repair.reduced).plus(filled).toFixed();
-    } else if (isGenericHedgeText(order.text) && order.text.slice(5).startsWith(repair.batch + '-')) {
+      if (partialRepair) {
+        repair.slices = (repair.slices ?? 0) + 1;
+        repair.reductions = Math.max(0, repair.reductions - 1);
+      }
+    } else if (repairHedge) {
       repair.hedged = new D(repair.hedged).plus(filled).toFixed();
+      if (partialRepair) repair.slices = (repair.slices ?? 0) + 1;
     } else {
       // Another workflow settled this position. It cannot grant a new repair.
       delete job.genericRepair;
@@ -383,7 +439,12 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     setOwnedSymbol(s, sym, prev.plus(delta).toFixed());
     if (job.hedgeCheck && isGenericFirstText(order.text)) job.hedgeCheck.firstAt ??= Math.min(now, order.at);
     if (sym === pair.legA.symbol) {
-      job.done = new D(job.done).plus(rollback ? filled.neg() : filled).toFixed();
+      const manualBalanceReduce = /^cx-br-/.test(order.text) && !rollback;
+      const manualBalanceHedge = /^cx-bh-/.test(order.text);
+      const subFromDone = rollback
+        || (manualBalanceReduce && job.plan.action === 'open')
+        || (manualBalanceHedge && job.plan.action === 'close');
+      job.done = D.max(0, new D(job.done).plus(subFromDone ? filled.neg() : filled)).toFixed();
     }
     if (rollback && job.autoResume) {
       job.autoResume.done = job.done;
@@ -1029,13 +1090,16 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const live = () => !notRunning() && observing();
     const events: OrderEvents | undefined = link ? { live } : undefined;
     let accountChanges = 0;
+    let foreignAccountChanges = 0;
     if (link) {
       link.prices.track(market, job.plan, freshMarket);
       link.notify = (channel, data) => {
         if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
-        // Unclassified orders and trades invalidate the account just as
-        // positions and assets do, even before the first IOC is on the wire.
-        if (book.state.job.pending?.text !== intentFirst.text) accountChanges++;
+        if (book.state.job.pending?.text !== intentFirst.text) {
+          const kind = classifyPostFirstPush(channel, data, currentAccount, pair, book.state.binding?.uid, closing, currentPricing.requiredMargin);
+          if (kind === 'critical') accountChanges++;
+          else if (kind === 'foreign') foreignAccountChanges++;
+        }
         if (!book.state.job.pending) return;
         const pending = book.state.job.pending;
         if (channel === 'position' || channel === 'asset') {
@@ -1333,6 +1397,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const quotes = readPairMarket();
     if (!parallel) await quotes;
     const beforeReads = accountChanges;
+    const beforeForeign = foreignAccountChanges;
     const [prices, owner] = await Promise.allSettled([
       quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap),
     ]);
@@ -1348,8 +1413,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       const watching = observing();
       const next = await api.account(undefined, openReadCheck(runtime));
       const key = secondLeg.symbol;
-      if (version !== accountChanges || (watching && !observing()) || next.positionVersion !== hedgeAcc.positionVersion ||
-          (opening && (hedgeAcc.openBlocked || accountLevFor(next, key) !== accountLevFor(hedgeAcc, key) ||
+      if (version !== accountChanges || (watching && !observing()) || !samePairPositionIdentity(next, hedgeAcc, pair) ||
+          (opening && (hedgeAcc.openBlocked || next.openBlocked || accountLevFor(next, key) !== accountLevFor(hedgeAcc, key) ||
             accountMaxLevFor(next, key) !== accountMaxLevFor(hedgeAcc, key) ||
             next.peerPositionsBySymbol?.[key] !== hedgeAcc.peerPositionsBySymbol?.[key] ||
             JSON.stringify(accountRisksFor(next, key)) !== JSON.stringify(accountRisksFor(hedgeAcc, key))))) {
@@ -1361,14 +1426,19 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     // With no private stream the account must follow the *last* quote.
     // Coalesce a disconnect and an already due refresh into one account read.
     const verifiedChanges = accountChanges;
+    let verifiedForeign = foreignAccountChanges;
     const observed = observing();
     const refreshFirst = !observed && now() - marketReadAt > 2000;
-    if (!refreshFirst && (beforeReads !== verifiedChanges || (parallel && !observed))) {
+    if (!refreshFirst && (beforeReads !== verifiedChanges || (opening && beforeForeign !== verifiedForeign) || (parallel && !observed))) {
       await recheckAccount();
+      verifiedForeign = foreignAccountChanges;
     }
     if (refreshFirst || now() - marketReadAt > 2000) {
       hedgeMarket = await readPairMarket();
-      if (!observed) await recheckAccount();
+      if (!observed) {
+        await recheckAccount();
+        verifiedForeign = foreignAccountChanges;
+      }
     }
     const tCheck = now();
     const failHedge = (msg: string) => {
@@ -1507,41 +1577,42 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     }
 
     // P0-5: 开仓对冲腿补齐与 computePairPricing 同口径的 liveLev / tiers / positionMaxLeverage / capacity / available 校验
-    if (opening && fxSecond) {
+    const checkSecondLegRisk = (acc: Account): string | null => {
+      if (!opening || !fxSecond) return null;
       const expectedLevSecond = makerLeg === 'A'
         ? (job.plan.legBLeverage ?? job.plan.shortLeverage)
         : (job.plan.legALeverage ?? job.plan.gateLeverage);
-      const liveLevSecond = accountLevFor(hedgeAcc, secondLeg.symbol);
+      const liveLevSecond = accountLevFor(acc, secondLeg.symbol);
       if (!liveLevSecond || !new D(liveLevSecond).gt(0) || !new D(liveLevSecond).eq(expectedLevSecond)) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿实时杠杆（${liveLevSecond ?? '缺失'}×）与计划（${expectedLevSecond}×）不符，${recoveryHint}`);
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿实时杠杆（${liveLevSecond ?? '缺失'}×）与计划（${expectedLevSecond}×）不符，${recoveryHint}`;
       }
-      const tiersSecond = accountRisksFor(hedgeAcc, secondLeg.symbol) ?? ruleSecond.tiers;
+      const tiersSecond = accountRisksFor(acc, secondLeg.symbol) ?? ruleSecond.tiers;
       if (!tiersSecond?.length) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿风险档位缺失，${recoveryHint}`);
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿风险档位缺失，${recoveryHint}`;
       }
-      const existingSecond = riskHeld(hedgeAcc, secondLeg.symbol, new D(ownedQtyFor(book.state, secondLeg.symbol)).abs());
-      const posMaxSecond = existingSecond.gt(0) ? accountMaxLevFor(hedgeAcc, secondLeg.symbol) : undefined;
+      const existingSecond = riskHeld(acc, secondLeg.symbol, new D(ownedQtyFor(book.state, secondLeg.symbol)).abs());
+      const posMaxSecond = existingSecond.gt(0) ? accountMaxLevFor(acc, secondLeg.symbol) : undefined;
       if (posMaxSecond === null) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`);
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿持仓杠杆上限无效，${recoveryHint}`;
       }
       const markSecondDec = new D(markSecond);
       const fxSecondDec = new D(fxSecond);
-      const worstPxSecond = D.max(markSecondDec, limitSecond, secondSide === 'SELL' ? new D(qSecondAfter.bid) : new D(0));
+      const worstPxSecond = D.max(markSecondDec, limitSecond, secondSide === 'SELL' ? new D(qSecondAfter.bid!) : new D(0));
       const baseNotionalUsd = existingSecond.plus(qtySecond).times(markSecondDec).times(fxSecondDec);
       const worstNotionalUsd = existingSecond.times(markSecondDec).plus(qtySecond.times(worstPxSecond)).times(fxSecondDec);
       const tierBase = pickTierForNotional(tiersSecond, baseNotionalUsd);
       const tierWorst = pickTierForNotional(tiersSecond, worstNotionalUsd);
       if (!tierBase || !tierWorst) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿开仓后名义额超出风险档位上限，${recoveryHint}`);
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿开仓后名义额超出风险档位上限，${recoveryHint}`;
       }
       const maxLevSecond = posMaxSecond
         ? D.min(tierBase.maxLeverage, tierWorst.maxLeverage, posMaxSecond)
         : D.min(tierBase.maxLeverage, tierWorst.maxLeverage);
       if (new D(liveLevSecond).gt(maxLevSecond)) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿杠杆 ${liveLevSecond}× 超过目标档位上限 ${maxLevSecond.toFixed()}×，${recoveryHint}`);
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿杠杆 ${liveLevSecond}× 超过目标档位上限 ${maxLevSecond.toFixed()}×，${recoveryHint}`;
       }
       if (qSecondAfter.capacity !== null && qtySecond.times(worstPxSecond).times(fxSecondDec).gt(qSecondAfter.capacity)) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`);
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿剩余开仓容量不足（${qSecondAfter.capacity}），请人工核对`;
       }
       const needSecond = requiredMarginForGenericLeg({
         side: secondSide,
@@ -1553,10 +1624,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         tiers: tiersSecond,
         feeBps: job.plan.feeBps,
       });
-      if (!needSecond || new D(hedgeAcc.available).lt(needSecond)) {
-        return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿可用保证金不足（需约 ${needSecond ? needSecond.toFixed(2) : '—'}，当前 ${new D(hedgeAcc.available).toFixed(2)}），${recoveryHint}`);
+      if (!needSecond || new D(acc.available).lt(needSecond)) {
+        return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿可用保证金不足（需约 ${needSecond ? needSecond.toFixed(2) : '—'}，当前 ${new D(acc.available).toFixed(2)}），${recoveryHint}`;
       }
-    }
+      return null;
+    };
+    const riskIssue = checkSecondLegRisk(hedgeAcc);
+    if (riskIssue) return failHedge(riskIssue);
 
     const levelsSecond = secondSide === 'BUY' ? qSecondAfter.asks : qSecondAfter.bids;
     let remSecond = qtySecond, worstSecond: Decimal | null = null;
@@ -1581,14 +1655,30 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     };
 
     const beforeSecondOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-    // 首腿成交后只用本轮对冲所需的新证据。落盘和发送之间也可能刚好跨过期限。
-    const hedgeExpiresAt = Math.min(
+    // 首腿成交后只用本轮对冲所需的新证据。无关合约推送在开仓时有界复核账户，平仓直接忽略。
+    let hedgeExpiresAt = Math.min(
       hedgeAcc.at + 6000, qFirstAfter.markAt + 12_000, qSecondAfter.markAt + 12_000,
       qSecondAfter.at + 6000, qSecondAfter.ruleAt + 30_000, opening ? qSecondAfter.capacityAt + 6000 : Infinity,
     );
+    if (opening && accountChanges === verifiedChanges && foreignAccountChanges !== verifiedForeign) {
+      for (let retry = 0; retry < 2 && accountChanges === verifiedChanges && foreignAccountChanges !== verifiedForeign; retry++) {
+        if (now() >= hedgeExpiresAt || (observed && !observing())) break;
+        const seenForeign = foreignAccountChanges;
+        try {
+          await recheckAccount();
+        } catch (error) {
+          const detail = error instanceof ContractError ? error.message : '对冲前账户复核失败';
+          return failHedge(`${firstLabel} 已成交 ${orderFirst.filled} 股，但${detail}，${recoveryHint}`);
+        }
+        verifiedForeign = seenForeign;
+        hedgeExpiresAt = Math.min(hedgeExpiresAt, hedgeAcc.at + 6000);
+        const refreshedIssue = checkSecondLegRisk(hedgeAcc);
+        if (refreshedIssue) return failHedge(refreshedIssue);
+      }
+    }
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
-      if (accountChanges !== verifiedChanges || (observed && !observing()) ||
+      if (accountChanges !== verifiedChanges || (opening && foreignAccountChanges !== verifiedForeign) || (observed && !observing()) ||
           now() >= hedgeExpiresAt || market.isBookCurrent?.(qSecondAfter) === false
         || (orderFirst.average == null && pair.ratioMode === 'notional' && market.isMarkCurrent?.(qFirstAfter) === false)) {
         throw conflict(`对冲前行情或账户已过期，${recoveryHint}`);
@@ -1718,6 +1808,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const add = opening && !rollback;
   if (add && pepeOpeningIssue(pair)) return;
   if ((!add && batch.reductions >= maxReductions) || (opening && batch.priorReductions >= maxReductions)) return;
+  if ((batch.slices ?? 0) >= MAX_GENERIC_REPAIR_SLICES) throw conflict('自动修复分片次数已达上限，请复核持仓');
   if (!target?.gt(0) && !(rollback && hedged.isZero())) {
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
     return;
@@ -1795,12 +1886,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     if (!wholeA.mod(quotes.gate.rule!.step).isZero() || !expected.eq(wholeB)) {
       throw conflict('自动补齐时原批次配比已变化');
     }
-    if (!sizes && pair.ratioMode === 'qty' && lead.side !== other.side) {
-      const anchor = new D(first.average ?? first.price).times(leadFx).div(fx);
-      const ratio = new D(1).plus(new D(plan.spreadBps).div(10_000));
-      if (!anchor.gt(0) || !ratio.gt(0)) throw conflict('首腿成交价或价差无效');
-      limit = buy ? D.min(limit, down(anchor.div(ratio), rule.tick)) : D.max(limit, up(anchor.times(ratio), rule.tick));
-    }
+    // 非 PEPE 通用残腿补齐以用户滑点上限为保护边界，不被开仓最低价差门槛卡死。
     limit = inwardPrice(q, limit, buy);
     if (rule.minNotional !== null && qty.times(D.min(limit, buy ? q.ask! : q.bid!)).lt(rule.minNotional)) {
       throw conflict('自动补齐数量低于最小名义额');
@@ -1836,18 +1922,20 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       roundTripFee: null, roundTripPnl: null, dividendPnl: '0',
     }, quotes, account);
   }
-  const depth = walkBook(buy ? q.asks : q.bids, qty);
-  if (!limit.gt(0) || !depth || (buy ? depth.last.gt(limit) : depth.last.lt(limit))) {
+  const fillable = down(fillableWithinLimit(buy ? q.asks : q.bids, limit, buy), rule.step);
+  const minFill = add && rule.minNotional !== null
+    ? D.max(rule.min, new D(rule.minNotional).div(D.min(limit, buy ? q.ask! : q.bid!)))
+    : new D(rule.min);
+  if (!limit.gt(0) || !fillable.gt(0) || fillable.lt(D.min(qty, minFill))) {
     throw conflict('自动修复保护价内深度不足');
   }
   const issue = limitOrderIssue(q, qty.toFixed(), limit.toFixed(), !add, side);
   if (issue) throw conflict(issue);
-  // IOC 可部分成交。补差沿用 cx-i 归入已对冲量，回退保留 cx-br 并单独累计已减量。
-  const ioc = limitOnlyVenue(leg.venue);
+  // 全场所残腿修复统一发限价 IOC：允许保护价内部分成交并按原批次剩余量续补（有独立分片上限 MAX_GENERIC_REPAIR_SLICES）。
   const intent: Intent = {
     venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
-    orderType: 'LIMIT', tif: ioc ? 'IOC' : 'FOK',
-    text: (rollback ? 'cx-br-' : ioc ? 'cx-i-' : 'cx-h-') + batch.batch + '-' + randomBytes(8).toString('hex'),
+    orderType: 'LIMIT', tif: 'IOC',
+    text: (rollback ? 'cx-br-' : 'cx-i-') + batch.batch + '-' + randomBytes(8).toString('hex'),
   };
   const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true, singleMargin, 'hedge') : undefined;
   try {
@@ -1870,11 +1958,155 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     requireOwned(book.state, after, now());
     book.update(d => { d.inBatch = false; });
     if (!new D(order.filled).gt(0)) throw conflict('自动修复委托未成交，继续复核');
-    if (ioc && !new D(order.filled).eq(qty)) throw conflict('自动修复部分成交，按原批次剩余量重新核对');
+    if (!new D(order.filled).eq(qty)) {
+      return rollback ? 'partial_reduced' as const : 'partial_hedged' as const;
+    }
     return rollback ? 'reduced' as const : 'hedged' as const;
   } finally {
     if (release && !book.state.job?.pending && !book.state.job?.ioc) release();
   }
+}
+
+export async function executeAcceptedGenericBalance(
+  runtime: Runtime,
+  preview: BalancePreview,
+  intent: Intent,
+  beforeOwnedMap: Readonly<Record<string, string>>,
+  guardDispatch: () => void,
+  onRejected?: (message: string) => void,
+): Promise<
+  | { status: 'rejected'; message: string; ruleIssue?: string }
+  | { status: 'pending'; message: string }
+  | { status: 'done'; matched: boolean; message: string; ruleIssue?: string }
+> {
+  const { book, now } = runtime;
+  const watch = watchEvidence(book)!;
+  const api = runtime.client(guardDispatch);
+  const pair = preview.pair!;
+  let id: string | undefined;
+  try {
+    const link = runtime.link;
+    const ws = link && link.job === book.state.job?.id && link.binding === book.state.bindingVersion && link.ws.alive
+      && link.ws.uid === book.state.binding?.uid && !book.state.job?.plan.dividendMandate &&
+      intent.tif === 'IOC' ? link.ws : undefined;
+    id = await api.place(intent, watch, ws);
+  } catch (error) {
+    if (book.blocked || book.state.job?.pending?.text !== intent.text) {
+      return { status: 'pending', message: '一键平衡委托状态待核对，已保留原号' };
+    }
+    if (error instanceof OrderRejected) {
+      let rejected = false;
+      try {
+        await runtime.reads.settle(intent.text, () => {
+          if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
+              hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) ||
+              book.evidence.pendingIdentityConflict || book.evidence.pendingConflict) {
+            throw conflict('委托拒绝与已见证据不符，保留原号');
+          }
+          onRejected?.(error.message);
+          rejected = true;
+        });
+      } catch {
+        book.update(s => {
+          s.job!.status = 'review';
+          s.job!.message = '一键平衡拒绝与已见证据不符，保留原号，请核对订单与持仓';
+          s.job!.nextAt = null;
+          s.job!.updatedAt = now();
+        });
+        return { status: 'pending', message: '一键平衡拒绝与已见证据不符，保留原号' };
+      }
+      if (rejected) return { status: 'rejected', message: error.message, ruleIssue: confirmedRuleIssue(error) };
+    }
+    if (error instanceof OrderEvidence) {
+      if (!error.unrelated) watch.record([{}]);
+      book.update(s => {
+        s.job!.status = 'review';
+        s.job!.message = '一键平衡受理回执无法匹配，保留原号，请核对订单与持仓';
+        s.job!.nextAt = null;
+        s.job!.updatedAt = now();
+      });
+      return { status: 'pending', message: '一键平衡受理回执无法匹配，保留原号' };
+    }
+  }
+  if (book.blocked || book.state.job?.pending?.text !== intent.text) {
+    return { status: 'pending', message: '一键平衡受理号与已见委托不符，保留原号' };
+  }
+  if (id && watch.orderId && watch.orderId !== id) {
+    watch.record([{ conflict: true }]);
+    book.update(s => {
+      s.job!.status = 'review';
+      s.job!.message = '一键平衡受理号与已见委托不符，保留原号，请核对订单与持仓';
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return { status: 'pending', message: '一键平衡受理号与已见委托不符，保留原号' };
+  }
+  if (id) watch.record([{ orderId: id }]);
+  let order: Order;
+  try {
+    order = await resolvePendingOrder(runtime, runtime.client());
+  } catch (error) {
+    const reason = error instanceof ContractError ? error.message : '一键平衡结果未确认，请按原编号核对，未重发';
+    book.update(s => {
+      s.job!.status = 'review';
+      s.job!.message = reason + '。请核对实际持仓和未决委托';
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return { status: 'pending', message: reason };
+  }
+  if (new D(order.filled).isZero()) {
+    const msg = '一键平衡 ' + (intent.tif ?? 'FOK') + ' 未成交（' + (order.rejection ?? order.status) + '），仓位无变化，可刷新后重试或调高滑点';
+    book.update(s => {
+      s.inBatch = false;
+      s.job!.status = 'review';
+      s.job!.message = msg;
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return { status: 'done', matched: false, message: msg, ruleIssue: confirmedRuleIssue(order) };
+  }
+  try {
+    const post = await readAccountAfterGenericSettled(runtime, runtime.client(), [{ order, settledAt: now() }], beforeOwnedMap);
+    requireOwned(book.state, post, now());
+  } catch (error) {
+    const reason = error instanceof ContractError ? error.message : '一键平衡成交后持仓暂未能核实';
+    book.update(s => {
+      s.job!.status = 'review';
+      s.job!.message = reason + '。请核对订单与持仓';
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return { status: 'pending', message: reason };
+  }
+  const actionLabel = preview.strategy === 'reduce' ? '只减平仓 ' : '补齐缺失腿 ';
+  if (isPairCleanlyMatched(book.state, pair, order)) {
+    const bothFlatAfterClose = book.state.job?.plan.action === 'close'
+      && new D(ownedQtyFor(book.state, pair.legA.symbol)).isZero()
+      && new D(ownedQtyFor(book.state, pair.legB.symbol)).isZero();
+    const doneAfter = new D(book.state.job?.done ?? '0');
+    const finished = Boolean(book.state.job && (doneAfter.gte(book.state.job.plan.qty) || bothFlatAfterClose));
+    const msg = '双腿已一键平衡并核实持仓（' + actionLabel + order.filled + '）';
+    book.update(s => {
+      s.inBatch = false;
+      delete s.job!.genericRepair;
+      const keepStopped = Boolean(s.job!.stopRequested) || s.job!.status === 'stopped';
+      s.job!.status = finished ? 'completed' : keepStopped ? 'stopped' : 'paused';
+      s.job!.message = msg;
+      s.job!.nextAt = null;
+      s.job!.updatedAt = now();
+    });
+    return { status: 'done', matched: true, message: msg };
+  }
+  const msg = '已执行一键平衡（' + actionLabel + order.filled + '），仍有剩余残腿，可继续一键平衡';
+  book.update(s => {
+    s.inBatch = false;
+    s.job!.status = 'review';
+    s.job!.message = msg;
+    s.job!.nextAt = null;
+    s.job!.updatedAt = now();
+  });
+  return { status: 'done', matched: false, message: msg };
 }
 
 export async function reconcileGenericPending(runtime: Runtime): Promise<string> {

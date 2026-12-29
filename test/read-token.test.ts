@@ -9,7 +9,7 @@ import { closeServer, listenServer, loginCookie } from './helpers/http-server.ts
 import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
-import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeAlphaControlView, readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView, type ReadScope } from '../src/read-token.ts';
+import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCrossExLocalHistoryView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeAlphaControlView, readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView, type ReadScope } from '../src/read-token.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { tokenRegimeHttp } from '../src/token-regime/http.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
@@ -2609,4 +2609,74 @@ test('只读令牌 HTTP：GET /api/token-regime/alpha-control 允许 public 零�
   } finally {
     await s.close();
   }
+});
+
+test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-history 白名单及 L215 一致别名', () => {
+  const pairKey = 'BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1';
+  assert.equal(readTokenAllows(new URL(`/api/crossex/state?pair=${encodeURIComponent(pairKey)}`, 'http://x')), true);
+  assert.equal(readTokenAllows(new URL(`/api/crossex/local-history?pair=${encodeURIComponent(pairKey)}&view=failures&status=REJECT&limit=20&page=1`, 'http://x')), true);
+  assert.equal(readTokenAllows(new URL('/api/crossex/local-history?refresh=1', 'http://x')), false);
+  assert.equal(readTokenAllows(new URL('/api/crossex/history', 'http://x')), false);
+
+  const redact = createRedactor(Buffer.alloc(32, 0x5a));
+  const cxMaker = 'cx-m-12345678-1234-4123-8123-123456789abc';
+  const cxIoc = 'cx-i-12345678-1234-4123-8123-123456789abc-deadbeef01234567';
+  const cxBr = 'cx-br-87654321-4321-4321-8321-cba987654321';
+  const cxRebAdl = 'cx-reb-adl-abcdef01-2345-4678-9abc-def012345678';
+  const stateProj = readTokenCrossExStateView({
+    now: 1000, revision: 2, configured: true, bindingVersion: 'bv-1', accountUid: '99887766',
+    ledgerBlocked: false, working: false, commanding: false, inBatch: false, leverageBlocked: null,
+    pendingLeverage: null, absentAfter: null, pendingId: 'ext-1', pendingFill: '0', pendingPositive: false,
+    pendingConflict: false, pendingTrades: [], owned: { GATE: '0', BINANCE: '0', OKX: '0' },
+    ownedBySymbol: { BYBIT_FUTURE_MAGMA_USDT: '10', BINANCE_FUTURE_MAGMA_USDT: '0' },
+    activePair: {
+      id: 'magma', legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
+      legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SHORT' }, ratioMode: 'qty', ratio: '1',
+    },
+    residualOwned: true,
+    job: {
+      id: 'job-1', status: 'review', message: `补差 ${cxIoc} 与回退 ${cxBr}，文件 crossex-koru-credentials.json`,
+      done: '10', batches: 0, nextAt: null, createdAt: 1, validUntil: 99999, updatedAt: 1000,
+      plan: { action: 'open', short: 'BINANCE', mode: 'maker', qty: '10', slice: '10', intervalSec: 10, spreadBps: '0', slippageBps: '200', capital: '100', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
+      pending: null,
+      genericRepair: {
+        batch: '12345678-1234-4123-8123-123456789abc', binding: 'bv-1', until: 99999, pair: pairKey,
+        beforeA: '0', beforeB: '0', beforeDone: '0', maxA: '10', maxB: '10',
+        first: { id: 'first-raw-id', text: cxMaker, venue: 'BYBIT', side: 'BUY', qty: '10', price: '1', reduceOnly: false, status: 'FILLED', terminal: true, filled: '10', average: '1', at: 900 },
+        hedged: '0', reduced: '0', reductions: 0, priorReductions: 0, slices: 1,
+      },
+      autoResume: { attempts: 3, until: 99999, tries: 2, reduces: 0, generic: true },
+      lastOrders: [{
+        id: 'ext-ord-77', text: cxIoc, venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT',
+        side: 'SELL', qty: '10', price: '0.98', reduceOnly: false, status: 'CANCELLED', terminal: true,
+        filled: '0', average: null, at: 950, rejectionCode: 'INSUFFICIENT_DEPTH', rejectionReason: `拒单 ${cxRebAdl}`,
+      }],
+    },
+    notice: null,
+  });
+  const histProj = readTokenCrossExLocalHistoryView({
+    now: 1000, source: 'local_ledger', complete: false, note: 'local', pairKey, view: 'failures',
+    status: null, truncated: false, page: 1, limit: 30, total: 1,
+    summary: { totalOrders: 1, pairedCount: 0, unmatchedCount: 1, byStatus: { CANCELLED: 1 }, byRejectionCode: { INSUFFICIENT_DEPTH: 1 } },
+    orders: [{
+      id: 'ext-ord-77', text: cxIoc, venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT',
+      side: 'SELL', qty: '10', price: '0.98', reduceOnly: false, status: 'CANCELLED', terminal: true,
+      filled: '0', average: null, at: 950, rejectionCode: 'INSUFFICIENT_DEPTH', rejectionReason: `拒单 ${cxRebAdl}`,
+    }],
+  });
+  const sOut = redact(stateProj, '/api/crossex/state') as Record<string, any>;
+  const hOut = redact(histProj, '/api/crossex/local-history') as Record<string, any>;
+  const dump = JSON.stringify({ sOut, hOut });
+  for (const raw of [cxMaker, cxIoc, cxBr, cxRebAdl, 'ext-ord-77', 'first-raw-id', '99887766', '12345678-1234-4123-8123-123456789abc']) {
+    assert.equal(dump.includes(raw), false, `不得泄露原文: ${raw}`);
+  }
+  assert.ok(sOut.job.message.includes('crossex-koru-credentials.json'));
+  assert.equal(sOut.selectedPairKey, pairKey);
+  assert.equal(sOut.job.genericRepair.hasFirst, true);
+  assert.equal(sOut.job.genericRepair.batch, undefined);
+  assert.equal(sOut.job.autoResume.tries, 2);
+  assert.equal(sOut.job.lastOrders[0].orderId, hOut.orders[0].orderId, 'state 与 local-history 须共享订单别名');
+  assert.equal(sOut.job.lastOrders[0].clientOrderId, hOut.orders[0].clientOrderId, 'state 与 local-history 须共享客户端单号别名');
+  assert.match(sOut.job.lastOrders[0].rejectionReason, /^拒单 acct-[0-9a-f]{8}$/);
+  assert.match(hOut.orders[0].rejectionReason, /^拒单 acct-[0-9a-f]{8}$/);
 });

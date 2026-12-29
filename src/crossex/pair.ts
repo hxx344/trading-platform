@@ -190,6 +190,71 @@ export function splitOpenPlan(plan: Plan) {
   return plan.action === 'open' && quantityPlan(plan) && new D(plan.qty).gt(plan.slice);
 }
 
+export type PairResidualState =
+  | { kind: 'matched'; pairedQtyA: string; pairedQtyB: string }
+  | { kind: 'abnormal'; reason: string }
+  | {
+    kind: 'residual';
+    pairedQtyA: string;
+    pairedQtyB: string;
+    residualQty: string;
+    hedgeQty: string;
+    residualSide: 'long' | 'short';
+    excessLeg: LegSpec;
+    missingLeg: LegSpec;
+    reduceOrder: { venue: Venue; symbol: string; side: 'BUY' | 'SELL'; reduceOnly: true; qty: string };
+    hedgeOrder: { venue: Venue; symbol: string; side: 'BUY' | 'SELL'; reduceOnly: false; qty: string };
+  };
+
+/** 仅限数量配比（ratioMode === 'qty'）双腿组合的残腿计算；浏览器与执行端共用。 */
+export function residualInfoForPair(ownedMap: Readonly<Record<string, string>>, pair: PairConfig): PairResidualState {
+  if (pair.ratioMode !== 'qty') {
+    return { kind: 'abnormal', reason: '名义配比组合请使用调仓卡片对齐' };
+  }
+  let ratio: Decimal;
+  let signedA: Decimal;
+  let signedB: Decimal;
+  try {
+    ratio = new D(pair.ratio);
+    signedA = new D(ownedMap[pair.legA.symbol] ?? '0');
+    signedB = new D(ownedMap[pair.legB.symbol] ?? '0');
+  } catch {
+    return { kind: 'abnormal', reason: '持仓数量或配比格式无效，请人工核查' };
+  }
+  if (!ratio.isFinite() || !ratio.gt(0) || !signedA.isFinite() || !signedB.isFinite()) {
+    return { kind: 'abnormal', reason: '持仓数量或配比无效，请人工核查' };
+  }
+  if ((!signedA.isZero() && !signedA.times(signedFactor(pair.legA.side)).gt(0))
+    || (!signedB.isZero() && !signedB.times(signedFactor(pair.legB.side)).gt(0))) {
+    return { kind: 'abnormal', reason: '持仓方向与组合配置不符，请到 CrossEx 人工核查' };
+  }
+  const absA = signedA.abs();
+  const absB = signedB.abs();
+  const expectedB = absA.times(ratio);
+  if (expectedB.eq(absB)) {
+    return { kind: 'matched', pairedQtyA: absA.toFixed(), pairedQtyB: absB.toFixed() };
+  }
+  const excessIsA = expectedB.gt(absB);
+  const excessLeg = excessIsA ? pair.legA : pair.legB;
+  const missingLeg = excessIsA ? pair.legB : pair.legA;
+  const pairedQtyA = excessIsA ? (absB.isZero() ? new D(0) : absB.div(ratio)) : absA;
+  const pairedQtyB = excessIsA ? absB : expectedB;
+  const reduceQty = excessIsA ? absA.minus(pairedQtyA) : absB.minus(expectedB);
+  const hedgeQty = excessIsA ? expectedB.minus(absB) : (absA.isZero() ? absB.div(ratio) : reduceQty.div(ratio));
+  return {
+    kind: 'residual',
+    pairedQtyA: pairedQtyA.toFixed(),
+    pairedQtyB: pairedQtyB.toFixed(),
+    residualQty: reduceQty.toFixed(),
+    hedgeQty: hedgeQty.toFixed(),
+    residualSide: excessLeg.side === 'LONG' ? 'long' : 'short',
+    excessLeg,
+    missingLeg,
+    reduceOrder: { venue: excessLeg.venue, symbol: excessLeg.symbol, side: closeOrderSide(excessLeg.side), reduceOnly: true, qty: reduceQty.toFixed() },
+    hedgeOrder: { venue: missingLeg.venue, symbol: missingLeg.symbol, side: openOrderSide(missingLeg.side), reduceOnly: false, qty: hedgeQty.toFixed() },
+  };
+}
+
 export function isLegacyKoruPair(pair: PairConfig): boolean {
   try {
     return pair.legA.venue === 'GATE'

@@ -1,13 +1,15 @@
 // 浏览器与执行器共用的通用双腿定价与风险档位纯计算（零 node:* 依赖）。
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
+import { validAsterQuote } from './aster-rules.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
-import { inwardPrice, limitOrderIssue } from './limit-orders.ts';
-import { hasLimitOnlyLeg, makerSpreadNeedsFx, requiresSpreadValuation, MISSING_SPREAD_FX, pairModeIssue, koreaPair } from './pair.ts';
+import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
+import { hasLimitOnlyLeg, limitOnlyVenue, makerSpreadNeedsFx, requiresSpreadValuation, MISSING_SPREAD_FX, pairModeIssue, koreaPair } from './pair.ts';
 import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
   accountMaxLevFor,
+  accountPosFor,
   accountRisksFor,
   baseCoinOf,
   closeOrderSide,
@@ -19,8 +21,8 @@ import {
   resolveMakerLeg,
   resolvePair,
 } from './pair.ts';
-import { fokLimits, marketIssue, quoteErrors, riskHeld, type Margin, type Pricing } from './pricing.ts';
-import { isMakerMode, type Account, type PairConfig, type Plan } from './types.ts';
+import { fokLimits, marketIssue, quoteErrors, riskHeld, type BalancePricing, type Margin, type Pricing } from './pricing.ts';
+import { isMakerMode, type Account, type BalanceStrategy, type LegSpec, type PairConfig, type Plan } from './types.ts';
 
 export const D = Decimal.clone({ precision: 64 });
 const RESERVE_RATE = new D('0.00075');
@@ -892,4 +894,161 @@ export function pairWaitRisk(
     return `可用保证金不足（含剩余计划、手续费与最坏浮亏）：需约 ${reqMargin.toFixed(2)}，当前 ${new D(rawBudget ?? '0').toFixed(2)}`;
   }
   return undefined;
+}
+
+export function pricePairBalance(
+  q: Quote,
+  opts: {
+    leg: LegSpec;
+    strategy: BalanceStrategy;
+    side: 'BUY' | 'SELL';
+    reduceOnly: boolean;
+    qty: string;
+    slippageBps: string;
+    feeBps: string;
+    tif?: 'FOK' | 'IOC';
+  },
+  now: number,
+  account: Account,
+): BalancePricing {
+  const opening = !opts.reduceOnly;
+  const tif = opts.tif ?? (limitOnlyVenue(opts.leg.venue) ? 'IOC' : 'FOK');
+  const errors = quoteErrors(q, now, opening);
+  if (q.symbol !== opts.leg.symbol || q.venue !== opts.leg.venue) errors.push('目标合约盘口不匹配');
+  if (opts.leg.venue === 'HYPERLIQUID' && !mainHyperliquidQuote(q)) errors.push('Hyperliquid 主盘交易规格不可用');
+  if (opts.leg.venue === 'ASTER' && !validAsterQuote(q)) errors.push('Aster 交易规格不可用');
+  if (!Number.isSafeInteger(account.at) || account.at > now || now >= account.at + 6000) errors.push('账户现场已过期');
+  if (account.openOrders.length) errors.push('当前仍有挂单，请先核对');
+  const empty = (): BalancePricing => ({
+    errors, qty: null, limitPrice: null, worstPrice: null, estimatedNotional: null, requiredMargin: opening ? null : '0',
+  });
+  if (!q.rule || !q.mark || !q.bid || !q.ask || errors.length) return empty();
+  let rawQty: Decimal;
+  try { rawQty = new D(opts.qty); }
+  catch { errors.push('残腿数量格式无效'); return empty(); }
+  if (!rawQty.isFinite() || !rawQty.gt(0) || !rawQty.mod(q.rule.step).isZero()) {
+    errors.push(opening ? '补齐数量不符合合约步长，请改用只减平仓模式' : '残腿数量不符合合约步长');
+    return empty();
+  }
+  const buying = opts.side === 'BUY';
+  const slip = new D(opts.slippageBps).div(10_000);
+  let slipLimit = buying
+    ? down(new D(q.ask).times(slip.plus(1)), q.rule.tick)
+    : up(new D(q.bid).times(new D(1).minus(slip)), q.rule.tick);
+  slipLimit = inwardPrice(q, slipLimit, buying);
+  if (!slipLimit.gt(0)) {
+    errors.push('无法按当前滑点生成有效限价');
+    return empty();
+  }
+  const minPrice = buying ? D.min(slipLimit, new D(q.ask)) : slipLimit;
+  const minRaw = opening && q.rule.minNotional !== null
+    ? D.max(q.rule.min, new D(q.rule.minNotional).div(minPrice))
+    : new D(q.rule.min);
+  const minOrder = up(minRaw, q.rule.step);
+  let qty = rawQty;
+  if (rawQty.gt(q.rule.maxLimit)) {
+    qty = down(new D(q.rule.maxLimit), q.rule.step);
+    const rem = rawQty.minus(qty);
+    if (rem.gt(0) && rem.lt(minOrder)) qty = down(rawQty.minus(minOrder), q.rule.step);
+  }
+  if (qty.lt(minOrder)) {
+    errors.push(opening
+      ? '补齐数量低于最小委托量 ' + minOrder.toFixed() + '（含最低名义额），请改用只减平仓模式'
+      : '残腿数量低于合约最小委托量 ' + minOrder.toFixed());
+    return empty();
+  }
+  const levels = buying ? q.asks : q.bids;
+  let worst: Decimal | null = null;
+  if (tif === 'IOC') {
+    let fillable = new D(0);
+    let last: Decimal | null = null;
+    for (const [px, sz] of levels) {
+      const priceDec = new D(px);
+      if (buying ? priceDec.gt(slipLimit) : priceDec.lt(slipLimit)) break;
+      fillable = fillable.plus(sz);
+      last = priceDec;
+    }
+    const usableFill = down(fillable, q.rule.step);
+    if (!last || !usableFill.gt(0) || usableFill.lt(D.min(qty, minOrder))) {
+      errors.push('单腿滑点上限内的深度不足，可适当调高滑点后重试');
+      return empty();
+    }
+    worst = buying ? up(last, q.rule.tick) : down(last, q.rule.tick);
+  } else {
+    const depth = walkBook(levels, qty);
+    if (!depth) {
+      errors.push('目标方向盘口深度不足以覆盖平衡数量');
+      return empty();
+    }
+    worst = buying ? up(depth.last, q.rule.tick) : down(depth.last, q.rule.tick);
+    if (buying ? worst.gt(slipLimit) : worst.lt(slipLimit)) {
+      errors.push('单腿滑点上限内的深度不足，可适当调高滑点后重试');
+      return empty();
+    }
+  }
+  const limitIssue = limitOrderIssue(q, qty.toFixed(), slipLimit.toFixed(), opts.reduceOnly, opts.side);
+  if (limitIssue) {
+    errors.push(limitIssue);
+    return empty();
+  }
+  let requiredMargin: string | null = '0';
+  if (opts.reduceOnly) {
+    const held = new D(accountPosFor(account, opts.leg.symbol)).abs();
+    if (held.lt(qty)) errors.push('实际可平仓位不足');
+  } else {
+    const coin = quoteCoinOf(opts.leg.symbol);
+    const fx = fxRateForCoin(coin, account.assetPrices);
+    const missingCoin = coin && coin !== 'USDT' && account.assetCoins?.length && !account.assetCoins.includes(coin);
+    if (!fx || (q.rule.supportCross === false && missingCoin)) {
+      errors.push('缺少计价币折 USD 汇率或保证金币种，请改用只减平仓模式');
+      return empty();
+    }
+    if (account.openBlocked) errors.push(account.openBlocked);
+    const liveLev = accountLevFor(account, opts.leg.symbol);
+    if (!liveLev || !new D(liveLev).gt(0)) {
+      errors.push('未能读取目标腿实时杠杆');
+      return empty();
+    }
+    const multiple = new D(liveLev);
+    const fxDec = new D(fx);
+    const markUsd = new D(q.mark).times(fxDec);
+    const limitUsd = slipLimit.times(fxDec);
+    const held = riskHeld(account, opts.leg.symbol, new D(accountPosFor(account, opts.leg.symbol)).abs());
+    const tiers = accountRisksFor(account, opts.leg.symbol) ?? q.rule.tiers;
+    const posMax = held.gt(0) ? accountMaxLevFor(account, opts.leg.symbol) : undefined;
+    const worstNotionalUsd = qty.times(D.max(q.mark, buying ? q.ask : q.bid, slipLimit)).times(fxDec);
+    if (q.capacity !== null && worstNotionalUsd.gt(q.capacity)) errors.push(opts.leg.venue + ' 剩余开仓容量不足');
+    const tierBase = pickTierForNotional(tiers, held.plus(qty).times(markUsd));
+    const tierWorst = pickTierForNotional(tiers, held.times(markUsd).plus(worstNotionalUsd));
+    if (held.lt(0) || !tierBase || !tierWorst || posMax === null
+      || (posMax && multiple.gt(posMax))
+      || multiple.gt(D.min(tierBase.maxLeverage, tierWorst.maxLeverage))) {
+      errors.push(opts.leg.venue + ' 杠杆或委托名义额超出风险档位上限');
+    }
+    const required = requiredMarginForGenericLeg({
+      side: opts.side,
+      markUsd,
+      limitUsd,
+      shares: qty,
+      held,
+      leverage: multiple,
+      tiers,
+      feeBps: opts.feeBps,
+    });
+    if (!required) {
+      errors.push('无法核实补齐所需保证金档位');
+      requiredMargin = null;
+    } else {
+      requiredMargin = required.toFixed();
+      if (new D(account.available).lt(required)) errors.push('可用保证金不足以补齐缺失腿，请改用只减平仓模式');
+    }
+  }
+  return {
+    errors,
+    qty: qty.toFixed(),
+    limitPrice: slipLimit.toFixed(),
+    worstPrice: worst.toFixed(),
+    estimatedNotional: qty.times(slipLimit).toFixed(),
+    requiredMargin,
+  };
 }

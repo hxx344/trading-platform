@@ -23,6 +23,7 @@ import {
   isTradingPair,
   READ_ONLY_MARKET,
   quoteCoinOf,
+  residualInfoForPair,
   resolvePair,
   signedFactor,
 } from './pair.ts';
@@ -237,6 +238,29 @@ export function requireBalanceReady(
   if (strategy === 'hedge' && state.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');
   requireOwned(state, account, now);
   const info = residualInfo(state.owned, state.job.plan.short ?? fallbackShort);
+  if (info.kind === 'abnormal') throw conflict(info.reason);
+  if (info.kind === 'matched') throw conflict('两腿持仓已平衡，无需操作');
+  return info;
+}
+
+export function requirePairBalanceReady(
+  state: Ledger,
+  account: Account,
+  now: number,
+  strategy: BalanceStrategy,
+  pair: PairConfig,
+) {
+  if (!state.job) throw conflict('未找到对应任务记录，请刷新核对');
+  if (!isTradingPair(pair)) throw conflict('当前组合仅限查看，不支持一键平衡');
+  if (pair.ratioMode !== 'qty') throw conflict('名义配比组合请使用调仓卡片对齐');
+  if (state.dividendPosition) throw conflict('除息持仓请走除息流程处理');
+  if (state.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
+  if (state.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
+  if (state.job.pending || state.job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
+  if (strategy === 'hedge' && state.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');
+  if (strategy === 'hedge' && pepeOpeningIssue(pair)) throw conflict('PEPE 组合当前仅支持只减平仓，暂不能开仓补齐');
+  requireOwned(state, account, now);
+  const info = residualInfoForPair(ownedSymbolMap(state.owned, state.ownedBySymbol), pair);
   if (info.kind === 'abnormal') throw conflict(info.reason);
   if (info.kind === 'matched') throw conflict('两腿持仓已平衡，无需操作');
   return info;

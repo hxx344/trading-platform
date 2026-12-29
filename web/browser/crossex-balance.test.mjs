@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
+import { OrderRejected } from '../../src/crossex/client.ts';
+import { D } from '../../src/crossex/guards.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -431,4 +433,143 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   await page.locator('.cx-positions-panel').getByText('当前没有持仓').waitFor();
   assert.equal(await page.locator('.cx-pos-table, .cx-funding-strip').count(), 0);
   await layout(page, '390-conflict-stopped');
+});
+
+test('CrossEx 通用双腿 MAGMA 1:1 残腿一键平衡（默认只减预览/确认/单位动态显示），1280 / 390', { timeout: 30000 }, async t => {
+  const bybit = 'BYBIT_FUTURE_MAGMA_USDT';
+  const binance = 'BINANCE_FUTURE_MAGMA_USDT';
+  const magmaPair = {
+    id: 'magma-ui-bal',
+    legA: { venue: 'BYBIT', symbol: bybit, side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: binance, side: 'SHORT' },
+    ratioMode: 'qty',
+    ratio: '1',
+  };
+  const magmaRule = {
+    min: '1', step: '1', minNotional: '5', tick: '0.0001', maxLimit: '10000', maxMarket: '5000',
+    defaultLeverage: '5', supportCross: true, supportRpi: false,
+    tiers: [{ min: '0', max: '1000000', maintenance: '0.02', deduction: '0', leverage: '10' }],
+  };
+  const makeQuote = (venue, symbol, bid, ask, mark) => ({
+    venue, symbol, quoteCoin: 'USDT', at: Date.now(), mark, markAt: Date.now(),
+    bid, ask, bids: [[bid, '500']], asks: [[ask, '500']],
+    funding: '0.0001', nextFunding: Date.now() + 600000,
+    rule: magmaRule, ruleAt: Date.now(), capacity: null, capacityAt: Date.now(),
+    error: null, capacityError: null,
+  });
+  const positions = { [bybit]: '0', [binance]: '0' };
+  const orders = new Map();
+  let failSecond = false;
+  let service;
+  const books = mockBooks();
+  const site = await serve(t, h => {
+    service = openCrossEx({
+      dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+      market: {
+        read: async () => ({
+          gate: makeQuote('BYBIT', bybit, '0.9990', '1.0010', '1.0000'),
+          short: makeQuote('BINANCE', binance, '1.0020', '1.0040', '1.0030'),
+        }),
+        readPair: async () => ({
+          gate: makeQuote('BYBIT', bybit, '0.9990', '1.0010', '1.0000'),
+          short: makeQuote('BINANCE', binance, '1.0020', '1.0040', '1.0030'),
+        }),
+        readQuoteBySymbol: async sym => sym === bybit
+          ? makeQuote('BYBIT', bybit, '0.9990', '1.0010', '1.0000')
+          : makeQuote('BINANCE', binance, '1.0020', '1.0040', '1.0030'),
+      },
+      clientFactory: (_creds, _fetch, guard) => ({
+        async account() {
+          const at = Date.now();
+          return {
+            uid: '5150', at, equity: '50000', initialMargin: '100', maintenanceMargin: '20',
+            available: '49000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
+            positions: { GATE: '0', BINANCE: '0', OKX: '0' },
+            positionsBySymbol: { ...positions },
+            leverageBySymbol: { [bybit]: '5', [binance]: '5' },
+            assetPrices: { USDT: '1' }, assetCoins: ['USDT'],
+            openOrders: [], risks: {}, openBlocked: null, positionVersion: 'pv-ui-1',
+          };
+        },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent) {
+          guard?.();
+          if (failSecond && intent.symbol === binance) {
+            failSecond = false;
+            throw new OrderRejected('模拟对冲拒单');
+          }
+          const id = 'ord-' + (orders.size + 1);
+          const rec = { ...intent, id, at: Date.now(), filled: intent.qty, average: intent.price, terminal: true, status: 'FILLED' };
+          orders.set(intent.text, rec);
+          positions[intent.symbol] = new D(positions[intent.symbol]).plus(intent.side === 'BUY' ? intent.qty : '-' + intent.qty).toFixed();
+          return id;
+        },
+        async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+    });
+    const mod = crossExModule(service, books);
+    const catalogItems = [
+      { symbol: bybit, venue: 'BYBIT', base: 'MAGMA', quote: 'USDT', step: '1', tick: '0.0001', min: '1', minNotional: '5', maxLimit: '10000', maxMarket: '5000', defaultLeverage: '5', supportCross: true, supportRpi: false },
+      { symbol: binance, venue: 'BINANCE', base: 'MAGMA', quote: 'USDT', step: '1', tick: '0.0001', min: '1', minNotional: '5', maxLimit: '10000', maxMarket: '5000', defaultLeverage: '5', supportCross: true, supportRpi: false },
+    ];
+    const http = {
+      ...mod.http,
+      routes: mod.http.routes.map(r => r.path === '/api/crossex/catalog'
+        ? { ...r, handle: async () => ({ status: 200, body: { at: Date.now(), items: catalogItems, total: catalogItems.length, truncated: false, stale: false, error: null } }) }
+        : r),
+    };
+    t.after(() => { books.stop(); service.close(); });
+    return {
+      shell: () => ({ modules: { crossExKoru: true }, monitor: null }),
+      moduleHttp: registerModuleHttp([http]),
+      tradeRequests: { crossex: crossExTradeRequests(service) },
+    };
+  });
+  const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'magma-ui');
+  await send('setup', {
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+    bindingVersion: (await service.state('BINANCE', 'magma-ui', { pair: magmaPair })).bindingVersion,
+  }, 'magma-ui-setup');
+  const p1 = await service.preview({
+    mode: 'fok', action: 'open', short: 'BINANCE', pair: magmaPair,
+    qty: '110', slice: '110', intervalSec: 60, spreadBps: '0', slippageBps: '50',
+    capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  }, 'magma-ui');
+  await send('start', { previewId: p1.previewId, mode: 'fok' }, 'magma-ui-start1');
+  await service.tick();
+  failSecond = true;
+  const p2 = await service.preview({
+    mode: 'fok', action: 'open', short: 'BINANCE', pair: magmaPair,
+    qty: '10', slice: '10', intervalSec: 60, spreadBps: '0', slippageBps: '50',
+    capital: '10000', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0',
+  }, 'magma-ui');
+  await send('start', { previewId: p2.previewId, mode: 'fok' }, 'magma-ui-start2');
+  await service.tick();
+  assert.deepEqual(positions, { [bybit]: '120', [binance]: '-110' });
+
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/crossex/' + bybit + '/' + binance);
+  const posPanel = page.locator('.cx-positions-panel');
+  const button = name => page.getByRole('button', { name, exact: true });
+  await posPanel.locator('.cx-balance').getByText(/Bybit 多头多余 10 MAGMA/).waitFor();
+  await button('预览一键平衡').click();
+  await posPanel.locator('.cx-preview').getByText(/只减平掉多余腿：Bybit 卖 10 MAGMA（只减 · 限价 FOK）/).waitFor();
+  await layout(page, '1280-magma-balance');
+
+  await page.setViewportSize(mobile);
+  await layout(page, '390-magma-balance');
+
+  await button('确认一键平衡').click();
+  await page.getByRole('dialog').getByRole('heading', { name: '确认双腿一键平衡' }).waitFor();
+  await page.getByRole('dialog').getByText(/Bybit 卖出 10 MAGMA（只减） · 限价 FOK/).waitFor();
+  await page.getByRole('dialog').getByRole('button', { name: '确认发送一键平衡委托', exact: true }).click();
+  const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await next;
+  assert.deepEqual(positions, { [bybit]: '110', [binance]: '-110' });
+  await posPanel.locator('.cx-balance').waitFor({ state: 'hidden' });
+  await layout(page, '390-magma-balanced');
 });

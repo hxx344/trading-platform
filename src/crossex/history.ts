@@ -675,7 +675,7 @@ function linkedPair(group: InternalLeg[], lookup: (leg: InternalLeg) => Order | 
     const hedgeTif = hedgeOrder?.tif ?? 'FOK';
     if (hedgeTif === 'IOC') {
       sawLimitIoc = true;
-      return !maker || iocBatch(h.text ?? '') !== id;
+      return iocBatch(h.text ?? '') !== id;
     }
     return hedgeTif !== 'FOK' || !(fokHedgeRe.test(h.text ?? '') ||
       h.text?.startsWith(closing ? 'koru-br-' : 'koru-bh-'));
@@ -698,10 +698,10 @@ function linkedPair(group: InternalLeg[], lookup: (leg: InternalLeg) => Order | 
   const short = makerIsLongLeg ? hedgeCombined : makerLeg;
   const hedgeOrderType: OrderType | undefined = maker
     ? (sawMarket ? 'MARKET' : sawLimitIoc ? 'LIMIT' : undefined)
-    : undefined;
+    : (sawLimitIoc ? 'LIMIT' : undefined);
   const pair = matchSameQty(closing ? 'close' : 'open', [gate], [short], mode, hedgeOrderType).pairs[0];
-  if (pair && maker) {
-    const repairs = hedges.filter(h => /^(?:koru|cx)-(?:h|bh|br)-/.test(h.text ?? '')).length;
+  if (pair && (maker || sawLimitIoc)) {
+    const repairs = hedges.filter(h => /^(?:koru|cx)-(?:h|bh|br)-/.test(h.text ?? '') || (!maker && iocBatch(h.text ?? '') === id)).length;
     if (repairs) pair.fokRepair = repairs === hedges.length ? 'full' : 'partial';
   }
   return pair;
@@ -1367,5 +1367,113 @@ export function analyzeCrossExHistory(
       ordersTruncated,
       tradesTruncated,
     },
+  };
+}
+
+export type CrossExLocalHistoryViewMode = 'failures' | 'orders' | 'pairs' | 'all';
+export const CROSSEX_LOCAL_HISTORY_VIEWS: readonly CrossExLocalHistoryViewMode[] = ['failures', 'orders', 'pairs', 'all'];
+export const CROSSEX_LOCAL_HISTORY_STATUSES = ['FILLED', 'CANCELLED', 'REJECT', 'FAIL', 'PARTIALLY_FILLED'] as const;
+export type CrossExLocalHistoryStatus = typeof CROSSEX_LOCAL_HISTORY_STATUSES[number];
+
+export interface CrossExLocalHistoryQuery {
+  pair?: string;
+  view: CrossExLocalHistoryViewMode;
+  status?: CrossExLocalHistoryStatus;
+  limit: number;
+  page: number;
+}
+
+export interface CrossExLocalHistorySnapshot {
+  readonly now: number;
+  readonly source: 'local_ledger';
+  readonly complete: false;
+  readonly note: string;
+  readonly pairKey: string | null;
+  readonly view: CrossExLocalHistoryViewMode;
+  readonly status: CrossExLocalHistoryStatus | null;
+  readonly truncated: boolean;
+  readonly page: number;
+  readonly limit: number;
+  readonly total: number;
+  readonly summary: {
+    readonly totalOrders: number;
+    readonly pairedCount: number;
+    readonly unmatchedCount: number;
+    readonly byStatus: Record<string, number>;
+    readonly byRejectionCode: Record<string, number>;
+  };
+  readonly orders?: readonly Order[];
+  readonly pairs?: readonly PairedExecution[];
+}
+
+export function buildCrossExLocalHistory(
+  sources: readonly { rows: readonly { order: Order }[]; lastOrders?: readonly Order[]; truncated: boolean }[],
+  query: CrossExLocalHistoryQuery,
+  now: number,
+  pairKeyFilter: string | null,
+): CrossExLocalHistorySnapshot {
+  const byKey = new Map<string, Order>();
+  let truncated = false;
+  for (const src of sources) {
+    if (src.truncated) truncated = true;
+    for (const rec of src.rows) {
+      byKey.set(historyRowKey(rec.order), rec.order);
+    }
+    for (const o of src.lastOrders ?? []) {
+      const k = historyRowKey(o);
+      const prev = byKey.get(k);
+      if (!prev || o.at > prev.at || (o.rejectionReason && !prev.rejectionReason)) {
+        byKey.set(k, o);
+      }
+    }
+  }
+  const allOrders = [...byKey.values()].sort((a, b) => b.at - a.at || (a.text < b.text ? 1 : -1));
+  const analysis = analyzeCrossExHistory(allOrders, [], { ordersTruncated: truncated, tradesTruncated: true });
+  const byStatus: Record<string, number> = {};
+  const byRejectionCode: Record<string, number> = {};
+  for (const o of allOrders) {
+    byStatus[o.status] = (byStatus[o.status] ?? 0) + 1;
+    if (o.rejectionCode) byRejectionCode[o.rejectionCode] = (byRejectionCode[o.rejectionCode] ?? 0) + 1;
+  }
+  const isFailure = (o: Order) => {
+    if (o.status === 'CANCELLED' || o.status === 'REJECT' || o.status === 'FAIL') return true;
+    if (o.rejection || o.rejectionCode || o.rejectionReason) return true;
+    try { return o.terminal && new D(o.filled).lt(o.qty); } catch { return false; }
+  };
+  const filteredOrders = allOrders.filter(o => {
+    if (query.status && o.status !== query.status) return false;
+    if (query.view === 'failures') return isFailure(o);
+    return true;
+  });
+  const limit = Math.max(1, Math.min(100, Math.floor(query.limit)));
+  const page = Math.max(1, Math.min(1000, Math.floor(query.page)));
+  const offset = (page - 1) * limit;
+  const sortedPairs = [...analysis.pairs].sort((a, b) => b.at - a.at);
+  const total = query.view === 'pairs' ? sortedPairs.length : filteredOrders.length;
+  return {
+    now,
+    source: 'local_ledger',
+    complete: false,
+    note: '仅基于本机执行账本（executions + job.lastOrders），零外网请求；不含交易所手工委托或逐笔成交流水。',
+    pairKey: pairKeyFilter,
+    view: query.view,
+    status: query.status ?? null,
+    truncated,
+    page,
+    limit,
+    total,
+    summary: {
+      totalOrders: allOrders.length,
+      pairedCount: analysis.summary.pairedCount,
+      unmatchedCount: analysis.summary.unmatchedCount,
+      byStatus,
+      byRejectionCode,
+    },
+    ...(query.view === 'orders' || query.view === 'failures' || query.view === 'all'
+      ? { orders: filteredOrders.slice(offset, offset + limit) }
+      : {}),
+    ...(query.view === 'pairs' || query.view === 'all'
+      ? { pairs: sortedPairs.slice(offset, offset + limit) }
+      : {}),
   };
 }

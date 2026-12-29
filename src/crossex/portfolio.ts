@@ -17,6 +17,7 @@ import { holdingIncome, recentFeeSamples } from './portfolio-income.ts';
 import { portfolioErrors as error } from './portfolio-policy.ts';
 import { currentPair, legs, occupied, portfolioRisk, unsettled } from './portfolio-risk.ts';
 import type { Pricing } from './pricing.ts';
+import { buildCrossExLocalHistory, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot } from './history.ts';
 import type { CrossExL205Snapshot, CrossExLocalSnapshot, Engine, Operation, ServiceOptions } from './service.ts';
 import type { Account, CrossExClient, PairConfig, PortfolioLimits, Receipt, ShortVenue } from './types.ts';
 
@@ -568,6 +569,19 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       pendingConflict: rows.some(s => s.pendingConflict), iocConflict: rows.some(s => s.iocConflict),
       ledgerBlocked: rows.some(s => s.ledgerBlocked), pendingLeverage: rows.find(s => s.pendingLeverage)?.pendingLeverage ?? null };
   }
+  function readonlyStateForPair(pairKeyFilter: string): CrossExLocalSnapshot | null {
+    const target = engineForKey(pairKeyFilter);
+    if (!target) return null;
+    return { ...target.readonlyState(), portfolio: risk.view() };
+  }
+  function readonlyLocalHistory(query: CrossExLocalHistoryQuery): CrossExLocalHistorySnapshot | null {
+    if (query.pair !== undefined) {
+      const target = engineForKey(query.pair);
+      if (!target) return null;
+      return buildCrossExLocalHistory([target.localHistoryInput()], query, now(), query.pair);
+    }
+    return buildCrossExLocalHistory(all().map(e => e.localHistoryInput()), query, now(), null);
+  }
   function l205Claims(): CrossExL205Snapshot {
     const rows = all().map(e => e.l205Claims());
     const base = rows.find(s => s.blocked || s.lockMissing) ?? rows.find(s => s.busy) ?? rows[0]!;
@@ -651,7 +665,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       const original = primary.performanceOrders(), s = readonlyState();
       return { ...original, owned: s.ownedBySymbol!, pending: original.pending || s.inBatch || s.ledgerBlocked, account: latestAccount()?.account };
     },
-    readonlyState, l205Claims, preemptInFlight, pendingQuotas: risk.pendingQuotas,
+    readonlyState, readonlyStateForPair, readonlyLocalHistory, l205Claims, preemptInFlight, pendingQuotas: risk.pendingQuotas,
     haltPortfolio(requestId: string, subject: string) {
       if (!root().binding) { preemptInFlight(); return 0; }
       const count = all().filter(e => ['running','paused'].includes(e.book.state.job?.status ?? '')).length;

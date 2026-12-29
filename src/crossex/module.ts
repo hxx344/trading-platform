@@ -1,14 +1,16 @@
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { ExecutorModule } from '../executor-module.ts';
 import type { ModuleHttp, ModuleRequest } from '../module-routes.ts';
-import { readTokenCrossExStateView } from '../read-token.ts';
+import { readTokenCrossExLocalHistoryView, readTokenCrossExStateView } from '../read-token.ts';
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
 import { createBookStream } from './books.ts';
 import type { AdlPools } from './adl-pools.ts';
 import { isValidCrossExSymbol, isVenue, PAIR_PRESETS, parsePairConfig } from './pair.ts';
-import type { CrossExService, Operation } from './service.ts';
+import { CROSSEX_LOCAL_HISTORY_STATUSES, CROSSEX_LOCAL_HISTORY_VIEWS, type CrossExLocalHistoryStatus, type CrossExLocalHistoryViewMode, type CrossExService, type Operation } from './service.ts';
 import type { HistoryVenueFilter, HistoryView, PairConfig } from './types.ts';
+
+const PAIR_KEY_PARAM_RE = /^[A-Za-z0-9_:|.-]{1,180}$/;
 
 const operations: Operation[] = ['setup', 'leverage', 'settle-leverage', 'start', 'control', 'balance', 'rebalance', 'rebalance-config', 'portfolio'];
 const path = (operation: Operation) => `/api/crossex/${operation}` as const;
@@ -111,7 +113,13 @@ export function crossExModule(service?: CrossExService, books = createBookStream
         async handle(request) {
           if (request.access === 'read-token') {
             if (!service) throw new ContractError(404, 'not_configured', 'CrossEx 已关闭');
-            return { status: 200, body: readTokenCrossExStateView(service.readonlyState()) };
+            const rawPair = request.url.searchParams.get('pair');
+            if (rawPair !== null && !PAIR_KEY_PARAM_RE.test(rawPair)) {
+              throw new ContractError(400, 'invalid_param', 'pair 参数格式无效');
+            }
+            const snap = rawPair !== null ? service.readonlyStateForPair(rawPair) : service.readonlyState();
+            if (!snap) throw new ContractError(404, 'pair_not_found', '未找到指定 CrossEx 组合');
+            return { status: 200, body: readTokenCrossExStateView(snap) };
           }
           const { service: active, subject } = session(request);
           const short = parseShort(request.url.searchParams.get('short') ?? 'BINANCE');
@@ -121,6 +129,45 @@ export function crossExModule(service?: CrossExService, books = createBookStream
             throw new ContractError(400, 'invalid_param', 'history 仅支持 0 或 1');
           }
           return { status: 200, body: await active.state(short, subject, { history: rawHistory !== '0', ...(pair ? { pair } : {}) }) };
+        },
+      },
+      {
+        method: 'GET', path: '/api/crossex/local-history', timeoutMs: 15_000,
+        async handle(request) {
+          if (request.access !== 'read-token' && request.access !== 'session') {
+            throw new ContractError(403, 'read_only', '未授权访问');
+          }
+          if (!service) throw new ContractError(404, 'not_configured', 'CrossEx 已关闭');
+          const params = request.url.searchParams;
+          const rawPair = params.get('pair');
+          if (rawPair !== null && !PAIR_KEY_PARAM_RE.test(rawPair)) {
+            throw new ContractError(400, 'invalid_param', 'pair 参数格式无效');
+          }
+          const rawView = params.get('view') ?? 'failures';
+          if (!CROSSEX_LOCAL_HISTORY_VIEWS.includes(rawView as CrossExLocalHistoryViewMode)) {
+            throw new ContractError(400, 'invalid_param', 'view 仅支持 failures、orders、pairs 或 all');
+          }
+          const rawStatus = params.get('status');
+          if (rawStatus !== null && !(CROSSEX_LOCAL_HISTORY_STATUSES as readonly string[]).includes(rawStatus)) {
+            throw new ContractError(400, 'invalid_param', 'status 参数无效');
+          }
+          const rawLimit = params.get('limit') ?? '30';
+          if (!/^[1-9]\d{0,2}$/.test(rawLimit) || Number(rawLimit) > 100) {
+            throw new ContractError(400, 'invalid_param', 'limit 须为 1 至 100 的整数');
+          }
+          const rawPage = params.get('page') ?? '1';
+          if (!/^[1-9]\d{0,3}$/.test(rawPage) || Number(rawPage) > 1000) {
+            throw new ContractError(400, 'invalid_param', 'page 须为 1 至 1000 的整数');
+          }
+          const snap = service.readonlyLocalHistory({
+            ...(rawPair !== null ? { pair: rawPair } : {}),
+            view: rawView as CrossExLocalHistoryViewMode,
+            ...(rawStatus !== null ? { status: rawStatus as CrossExLocalHistoryStatus } : {}),
+            limit: Number(rawLimit),
+            page: Number(rawPage),
+          });
+          if (!snap) throw new ContractError(404, 'pair_not_found', '未找到指定 CrossEx 组合');
+          return { status: 200, body: readTokenCrossExLocalHistoryView(snap) };
         },
       },
       {

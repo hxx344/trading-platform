@@ -1290,6 +1290,9 @@ export const TOOLS: readonly Tool[] = [
       ivWindow: { type: 'string', enum: ['7d', '30d', '90d', '365d'] },
       roundId: { type: 'integer', minimum: 1, maximum: 1_000_000_000 },
       id: { type: 'string' },
+      pair: { type: 'string' },
+      historyView: { type: 'string', enum: ['failures', 'orders', 'pairs', 'all'] },
+      status: { type: 'string', enum: ['FILLED', 'CANCELLED', 'REJECT', 'FAIL', 'PARTIALLY_FILLED'] },
       symbol: { type: 'string' },
       range: { type: 'string' },
       interval: { type: 'string', enum: ['5m', '15m', '1h', '4h'] },
@@ -1376,8 +1379,39 @@ export const TOOLS: readonly Tool[] = [
         return projectMevState(await optional(get, '/api/mev/state'));
       }
       if (module === 'crossex') {
-        if (view !== 'state') throw new ToolInputError('crossex 只支持 view=state');
-        return optional(get, '/api/crossex/state');
+        if (view !== 'state' && view !== 'history') throw new ToolInputError('crossex 只支持 view=state 或 history');
+        const qs = new URLSearchParams();
+        if (args.pair !== undefined) {
+          if (typeof args.pair !== 'string' || !/^[A-Za-z0-9_:|.-]{1,180}$/.test(args.pair)) {
+            throw new ToolInputError('pair 参数格式无效（须为组合 pairKey，如 BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1）');
+          }
+          qs.set('pair', args.pair);
+        }
+        if (view === 'state') {
+          const query = qs.toString();
+          return optional(get, `/api/crossex/state${query ? `?${query}` : ''}`);
+        }
+        const hv = pick(args, 'historyView', ['failures', 'orders', 'pairs', 'all'] as const, 'failures');
+        qs.set('view', hv);
+        if (args.status !== undefined) {
+          qs.set('status', pick(args, 'status', ['FILLED', 'CANCELLED', 'REJECT', 'FAIL', 'PARTIALLY_FILLED'] as const, 'CANCELLED'));
+        }
+        qs.set('limit', String(int(args, 'limit', 10, 100, 30)));
+        if (args.page !== undefined) qs.set('page', String(int(args, 'page', 1, 1000, 1)));
+        const raw = await optional(get, `/api/crossex/local-history?${qs.toString()}`);
+        if (isPlainObject(raw)) {
+          let fitted: Record<string, unknown> = raw;
+          if (Array.isArray(fitted.orders)) {
+            const { orders, ...rest } = fitted;
+            fitted = fitArrayBudget(rest, 'orders', orders, BUDGET_BYTES) as Record<string, unknown>;
+          }
+          if (Array.isArray(fitted.pairs)) {
+            const { pairs, ...rest } = fitted;
+            fitted = fitArrayBudget(rest, 'pairs', pairs, BUDGET_BYTES) as Record<string, unknown>;
+          }
+          return fitted;
+        }
+        return raw;
       }
       if (module === 'exdiv_arb') {
         if (view !== 'state') throw new ToolInputError('exdiv_arb 只支持 view=state');

@@ -45,8 +45,8 @@ const ORDER_REF_FIELDS = new Set([
 ]);
 // Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
 const CLIENT_NUMBER_TEXT = /(自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
-// CrossEx recovery/conflict messages embed client order IDs (koru-*) and leverage request UUIDs (L215).
-const CROSSEX_ORDER_TEXT = /(?<![a-z0-9-])koru-(?:(?:[a-z]{1,2}-)?[0-9a-f]{8}(?:-[0-9a-f]{4,}){0,5}|(?:f|m|r|i|h|br|bh)-[a-z0-9-]{4,})(?![a-z0-9-])/gi;
+// CrossEx recovery/conflict messages embed client order IDs (koru-* / cx-*) and leverage request UUIDs (L215).
+const CROSSEX_ORDER_TEXT = /(?<![a-z0-9-])(?:koru-(?:(?:[a-z]{1,2}-)?[0-9a-f]{8}(?:-[0-9a-f]{4,}){0,5}|(?:f|m|r|i|h|br|bh)-[a-z0-9-]{4,})|cx-(?:(?:f|m|r|br|bh|reb|reb-adl)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:-[0-9a-f]{16})?|(?:i|h)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}))(?![a-z0-9-])/gi;
 const CROSSEX_LEVERAGE_REQ_TEXT = /(杠杆请求\s+)([0-9a-f-]{8,})(?![0-9a-f-])/gi;
 const MASKED_ID = /\*{3}[0-9A-Za-z]{1,8}\b/g;
 const NAMED_NUMBER = /(UID|uid|Uid|用户|账户|子账户|account|Account)(\s*[:：#=]?\s*)(\d{5,})(?!\d|[.,]\d)(?!\s*(?:(?:USDT|USDC|USD|BTC|ETH|U|ms)(?![A-Za-z0-9\u4e00-\u9fff-])|美元|元|%))/g;
@@ -90,13 +90,13 @@ export interface Redactor {
 }
 
 const cleanDiagnostic = (textValue: string): string => redactClientAddresses(redactDiagnostic(textValue));
-const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|rejection|detail|stack|[a-z0-9]*problem|[a-z0-9]*note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
+const DIAGNOSTIC_FIELD = /^(?:text|line|[a-z0-9]*message|[a-z0-9]*error|[a-z0-9]*reason|rejection|rejectionreason|detail|stack|[a-z0-9]*problem|[a-z0-9]*note|[a-z0-9]*halt|[a-z0-9]*fault|blocker|[a-z0-9]*blocked|entryblock|[a-z0-9]*notice|externalconflict|status)$/i;
 const DIAGNOSTIC_LIST_FIELD = /^(?:[a-z0-9]*reasons|[a-z0-9]*errors|[a-z0-9]*problems|messages|notes|[a-z0-9]*blockers)$/i;
 // Fixed slot/filter literals on `account` in `/api/varlighter/entropy-cost` are static role enums, not user identifiers.
 const SCALP_ACCOUNT_ENUMS: ReadonlySet<string> = new Set(['all', 'entropy', 'entropy_scalp']);
 
 const BASIC_TEXT_CANDIDATE = /0x|\*{3}|\d{5}/i;
-const ORDER_TEXT_CANDIDATE = /0x|\*{3}|\d|koru-|原账户指纹|杠杆请求/i;
+const ORDER_TEXT_CANDIDATE = /0x|\*{3}|\d|koru-|cx-|原账户指纹|杠杆请求/i;
 const PLAIN_PROP_NAME = /^[A-Za-z_$][A-Za-z0-9_$-]{0,38}$/;
 
 interface FieldMeta {

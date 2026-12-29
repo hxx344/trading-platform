@@ -1327,7 +1327,8 @@ function validIntent(intent: Intent): void {
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
   else if (isMakerTif(intent.tif)) check(makerBatch(intent.text, intent.tif));
   else check(intent.tif === 'IOC' && (iocBatch(intent.text) ||
-    (limitOnlyVenue(intent.venue) && intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}$/.test(intent.text))));
+    (intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:-[0-9a-f]{16})?$/.test(intent.text)) ||
+    (limitOnlyVenue(intent.venue) && !intent.reduceOnly && /^cx-bh-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(intent.text))));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }

@@ -1,4 +1,5 @@
 import { currentAsterQuote } from '../../../src/crossex/aster-rules.ts';
+import { pepeOpeningIssue } from '../../../src/crossex/pepe.ts';
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
 import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-leverage.ts';
@@ -12,7 +13,7 @@ import {
   accountDetailFor, accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLimitOnlyLeg, isTradingSymbol, pairKey, pairModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
-  REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
+  REBALANCE_LIMITS, residualInfoForPair, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 export { estimatePairBatchUsd };
@@ -106,6 +107,14 @@ const refusalHints = new Map([
   ['标记价缺失或过期，暂不能带仓调整杠杆', '标记价缺失或过期，暂不能带仓调整杠杆。'],
   ['缺少计价币折 USD 汇率，暂不能带仓调整杠杆', '缺少计价币折 USD 汇率，暂不能带仓调整杠杆。'],
   ['非 legacy 合约委托不能写入 legacy 归属', '非 legacy 合约委托不能写入 legacy 归属。'],
+  ['当前组合仅限查看，不支持一键平衡', '当前组合仅限查看，不支持一键平衡。'],
+  ['名义配比组合请使用调仓卡片对齐', '名义配比组合请使用调仓卡片对齐。'],
+  ['除息持仓请走除息流程处理', '除息持仓请走除息流程处理。'],
+  ['PEPE 组合当前仅支持只减平仓，暂不能开仓补齐', 'PEPE 组合当前仅支持只减平仓，暂不能开仓补齐。'],
+  ['当前组合与任务组合不一致，请刷新核对', '当前组合与任务组合不一致，请刷新核对。'],
+  ['一键平衡预览与当前组合不匹配，请重新预览', '一键平衡预览与当前组合不匹配，请重新预览。'],
+  ['持仓身份已变化，请重新预览一键平衡', '持仓身份已变化，请重新预览一键平衡。'],
+  ['缺少计价币折 USD 汇率，请重新预览', '缺少计价币折 USD 汇率，请重新预览。'],
   ['非 legacy 合约冲突请使用通用对账核清', '非 legacy 合约冲突请使用通用对账核清。'],
   ['CrossEx 合约参数无效', 'CrossEx 合约参数无效。'],
   ['CrossEx 持仓保证金模式无效', 'CrossEx 持仓保证金模式无效。'],
@@ -1210,15 +1219,37 @@ export function resumeHedgeScope(state: State, now: number) {
   return { uid: account.uid, residualQty: res.residualQty, revision: state.revision, gateAvgPrice, mode: job.plan.mode ?? 'fok' };
 }
 
-export function balanceBarrier(state: State, now: number, strategy: BalanceStrategy, fallbackShort?: ShortVenue): string | null {
+export function balanceBarrier(state: State, now: number, strategy: BalanceStrategy, fallbackShort?: ShortVenue, pair?: PairConfig): string | null {
   if (!state.configured) return '请先连接专用 CrossEx 账户';
   const { account, job } = state;
   if (!account || state.accountError) return '等待有效的账户快照';
   if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return '账户现场已过期，请刷新';
-  if (account.openOrders.length > 0) return 'KORU 仍有挂单，请先核对';
   if (!job) return '未找到对应任务记录，请刷新核对';
+  const targetPair = pair ?? resolvePair(job.plan);
+  const isLegacy = isLegacyKoruPair(targetPair);
+  if (account.openOrders.length > 0) return isLegacy ? 'KORU 仍有挂单，请先核对' : '当前仍有挂单，请先核对';
   if (job.status === 'running') return '请先暂停或停止当前任务后再一键平衡';
   if (job.pending || job.ioc) return '存在未决委托，请先核对订单与持仓';
+  if (state.rebalance?.pending) return '存在待核调仓委托，请先核对调仓';
+  if (!isLegacy) {
+    if (!isTradingPair(targetPair)) return '当前组合仅限查看，不支持一键平衡';
+    if (targetPair.ratioMode !== 'qty') return '名义配比组合请使用调仓卡片对齐';
+    const hasDividend = Boolean(job.plan.dividendMandate || state.portfolio?.pairs.some(row => samePair(row.pair, targetPair) && row.dividendOwned));
+    if (hasDividend) return '除息持仓请走除息流程处理';
+    if (strategy === 'hedge' && pepeOpeningIssue(targetPair)) return 'PEPE 组合当前仅支持只减平仓，暂不能补齐缺失腿';
+    const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+    for (const leg of [targetPair.legA, targetPair.legB]) {
+      if (!new Decimal(accountPosFor(account, leg.symbol)).eq(ownedMap[leg.symbol] ?? '0')) {
+        return '实仓与本模块持仓不符，请先核对';
+      }
+    }
+    if (strategy === 'hedge' && state.pendingLeverage) return '杠杆变更结果待核对，暂不能补齐缺失腿';
+    if (strategy === 'hedge' && account.openBlocked) return account.openBlocked;
+    const res = residualInfoForPair(ownedMap, targetPair);
+    if (res.kind === 'abnormal') return res.reason;
+    if (res.kind === 'matched') return '两腿持仓已平衡，无需操作';
+    return null;
+  }
   for (const v of LEGACY_VENUES) {
     if (!new Decimal(account.positions[v]).eq(state.owned[v])) return '实仓与本模块持仓不符，请先核对';
   }

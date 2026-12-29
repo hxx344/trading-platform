@@ -4,9 +4,9 @@ import { hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import { lazy, memo, Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
-import type { BalanceStrategy, LegacyVenue, State } from '../../../src/crossex/types.ts';
+import type { BalanceStrategy, LegacyVenue, PairConfig, State } from '../../../src/crossex/types.ts';
 import {
-  accountDetailFor, accountLevFor, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, parseSymbolInfo,
+  accountDetailFor, accountLevFor, baseCoinOf, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, residualInfoForPair, samePair, type PairResidualState,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import {
@@ -148,20 +148,30 @@ const CrossExRebalanceCard = lazy(() => import('./CrossExRebalanceCard.tsx').the
 
 const side = { BUY: '买', SELL: '卖' };
 
-function BalanceBox({ vm, state, residual }: { vm: CrossExVM; state: State; residual: ResidualSummary }) {
+function BalanceBox({ vm, state, pair, residual, genericResidual }: {
+  vm: CrossExVM; state: State; pair: PairConfig; residual: ResidualSummary; genericResidual?: PairResidualState;
+}) {
   const [strategy, setStrategy] = useState<BalanceStrategy>('reduce');
   const [slippageBps, setSlippageBps] = useState('10');
-  const barrier = balanceBarrier(state, vm.now, strategy, vm.draft.short);
+  const isLegacy = isLegacyKoruPair(pair);
+  const barrier = balanceBarrier(state, vm.now, strategy, vm.draft.short, isLegacy ? undefined : pair);
   const bp = vm.balancePreview;
   const bpRemaining = bp ? Math.min(30, Math.ceil((bp.expiresAt - vm.now) / 1000)) : 0;
+  const quoteCoin = bp?.quoteCoin ?? 'USDT';
+  const marginCoin = isLegacy ? 'USDT' : 'USD';
+  const bpUnit = bp ? (isLegacy ? '股' : (baseCoinOf(bp.symbol ?? pair.legA.symbol) ?? '份')) : '份';
+  const summaryText = isLegacy
+    ? (residual.kind === 'residual'
+      ? (residual.residualSide === 'long' ? 'Gate 多头多余 ' : VENUE[residual.shortVenue] + ' 空头多余 ') + residual.residualQty + ' 股 · 支持立即单腿 FOK 拉平'
+      : '检测到实仓存在残腿，请先核对订单与持仓')
+    : (genericResidual?.kind === 'residual'
+      ? VENUE[genericResidual.excessLeg.venue] + (genericResidual.residualSide === 'long' ? ' 多头多余 ' : ' 空头多余 ')
+        + genericResidual.residualQty + ' ' + (baseCoinOf(genericResidual.excessLeg.symbol) ?? '份') + ' · 支持立即单腿拉平'
+      : '检测到实仓存在残腿，请先核对订单与持仓');
   return <div className="cx-balance">
     <div className="cx-line">
       <b>双腿一键平衡</b>
-      <span>
-        {residual.kind === 'residual'
-          ? (residual.residualSide === 'long' ? 'Gate 多头多余 ' : VENUE[residual.shortVenue] + ' 空头多余 ') + residual.residualQty + ' 股 · 支持立即单腿 FOK 拉平'
-          : '检测到实仓存在残腿，请先核对订单与持仓'}
-      </span>
+      <span>{summaryText}</span>
     </div>
     <div className="cx-seg" role="group" aria-label="平衡方式">
       <button type="button" aria-pressed={strategy === 'reduce'} disabled={vm.busy}
@@ -181,9 +191,9 @@ function BalanceBox({ vm, state, residual }: { vm: CrossExVM; state: State; resi
     {barrier && <small className="cx-warn" role="status">{barrier}</small>}
     {bp && <div className="cx-preview">
       <b>一键平衡预览 · {bpRemaining > 0 ? '剩余 ' + bpRemaining + ' 秒' : '已失效，请重新预览'}</b>
-      <p>{bp.strategy === 'reduce' ? '只减平掉多余腿' : '补齐缺失腿'}：{VENUE[bp.venue]} {side[bp.side]} {bp.qty} 股（{bp.reduceOnly ? '只减' : '开仓'} · 限价 FOK）</p>
-      <p>保护限价 {bp.limitPrice} USDT · 盘口最差价 {bp.worstPrice} USDT · 预估名义 {num(bp.estimatedNotional, 2)} USDT（滑点上限 {bp.slippageBps} bp）</p>
-      {bp.requiredMargin && bp.requiredMargin !== '0' && <p>预计所需保证金 {num(bp.requiredMargin, 2)} USDT（可用 {num(bp.account.available, 2)} USDT）</p>}
+      <p>{bp.strategy === 'reduce' ? '只减平掉多余腿' : '补齐缺失腿'}：{VENUE[bp.venue]} {side[bp.side]} {bp.qty} {bpUnit}（{bp.reduceOnly ? '只减' : '开仓'} · 限价 {bp.tif}）</p>
+      <p>保护限价 {bp.limitPrice} {quoteCoin} · 盘口最差价 {bp.worstPrice} {quoteCoin} · 预估名义 {num(bp.estimatedNotional, 2)} {quoteCoin}（滑点上限 {bp.slippageBps} bp）</p>
+      {bp.requiredMargin && bp.requiredMargin !== '0' && <p>预计所需保证金 {num(bp.requiredMargin, 2)} {marginCoin}（可用 {num(bp.account.available, 2)} {marginCoin}）</p>}
       <div className="toolbar">
         <button type="button" className="button secondary" disabled={vm.busy} onClick={vm.clearBalancePreview}>返回修改</button>
         <button type="button" className="button danger" disabled={vm.busy || vm.unavailable || !!barrier || bpRemaining <= 0}
@@ -348,7 +358,17 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   const pair = vm.activePair;
   const isLegacyPair = isLegacyKoruPair(pair);
   const { held, unconfirmed } = useMemo(() => positionRows(state), [state]);
-  const showBalance = isLegacyPair && (residual.kind === 'residual' || accountResidual?.kind === 'residual');
+  const isDividendPair = Boolean(state.job?.plan.dividendMandate
+    || state.portfolio?.pairs.some(row => samePair(row.pair, pair) && row.dividendOwned));
+  const genericResidual = useMemo(() => (!isLegacyPair && pair.ratioMode === 'qty' && !isDividendPair
+    ? residualInfoForPair(ownedSymbolMap(state.owned, state.ownedBySymbol), pair)
+    : undefined), [isLegacyPair, pair, isDividendPair, state.owned, state.ownedBySymbol]);
+  const genericAccountResidual = useMemo(() => (!isLegacyPair && pair.ratioMode === 'qty' && !isDividendPair && account?.positionsBySymbol
+    ? residualInfoForPair(account.positionsBySymbol, pair)
+    : undefined), [isLegacyPair, pair, isDividendPair, account]);
+  const showBalance = (isLegacyPair && (residual.kind === 'residual' || accountResidual?.kind === 'residual'))
+    || (!isLegacyPair && pair.ratioMode === 'qty' && !isDividendPair
+      && (genericResidual?.kind === 'residual' || genericAccountResidual?.kind === 'residual'));
 
   // UX-1：空仓且无在途任务/残腿/待核调仓/挂单/禁开仓时，默认收敛为单行紧凑状态条，把实时盘口与下单区拉入首屏。
   const isFlatQuiet = Boolean(
@@ -606,7 +626,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
             onClick={() => void vm.handoffConflict(true)}>调仓冲突已在外部全平交接</button>
         </div>
       </Callout>}
-      {showBalance && <BalanceBox key={state.job?.id ?? 'none'} vm={vm} state={state} residual={residual} />}
+      {showBalance && <BalanceBox key={(state.job?.id ?? 'none') + ':' + vm.activeKey} vm={vm} state={state} pair={pair} residual={residual} genericResidual={genericResidual} />}
     </div>
   </section>;
 }, (prev, next) =>
@@ -621,6 +641,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   && prev.vm.draft.short === next.vm.draft.short
   && prev.vm.busyJob === next.vm.busyJob
   && prev.vm.mainSymbol === next.vm.mainSymbol
+  && prev.vm.balancePreview === next.vm.balancePreview
 );
 
 export function PendingLeverage({ vm, state }: { vm: CrossExVM; state: State }) {

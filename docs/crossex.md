@@ -1,11 +1,25 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+<<<<<<< HEAD
 ## 组合开仓实际价差与两腿均价展示（R2，回滚版本 v0.418.0）
 
 - **用户可见行为**　在 CrossEx「组合工作台」中，已配平且经实仓与成本账本交叉核实的有仓组合直接展示当前持仓周期的加权开仓均价与实际开仓价差：组合列表不增列，在「本组 A / B」列补充紧凑 `均价 A / B` 行（PEPE 或 `< 0.001` 低价币保留最多 12 位小数，`< 0.1` 保留 8 位，常规合约 6 位，跨计价币标注各自币种），在「开仓一档」列补充紧凑 `实成 +xx.xx bp`（带涨跌色）；「当前组合收益」卡片顶部新增 `.cx-entry-basis` 摘要带，并列展示「实际开仓价差」「A 腿开仓均价」「B 腿开仓均价」，不可用时显示 `—` 与精准短因，同时在「逐腿收支与口径」折叠区补充口径说明。空仓组合不渲染多余行。
 - **影响面与待改文件**　修改 `src/crossex/{types,ledger,portfolio-risk}.ts`、新建 `src/crossex/portfolio-entry.ts`，前端更新 `web/src/crossex/{desk-insights.ts,CrossExPortfolio.tsx,CrossExInsights.tsx,crossex-portfolio.css}` 及对应单元与浏览器测试。后端 `ledger.ts` 仅在内存补读 `_performanceBinding`、计算尾部连续无缺口下界 `contiguousFrom`（覆盖 `pruneExecs` 留存活跃旧行形成的中间断层）并提供只读 `readRecent()`（未开库时返回 `null` 不建文件）；`portfolio-entry.ts` 以双证据交叉核对与 fail-closed 口径回溯当前持仓周期（与 `history.ts` 一致的 `executedAmount` 0.1% 容差优先口径，部分减仓与对称 `cx-adl-`/`cx-reb-adl-` 保持移动加权均价，与 `s.costs.legs[sym].value` 偏差超 0.1% 拒算），等量同标的同计价币组合（含 `1000PEPE / PEPE` 按单位折算）计算 `spreadBps`，跨计价币标 `cross-quote`，名义配比、除息 NAV/Index 或非价差配比标 `non-spread-pair` 并仅展示两腿均价。
 - **失败路径与回滚版本**　未决单、进行中 Maker 暂存、`review`/冲突状态、残腿、账户快照缺失/过期/换绑/早于最后入账时间（L054）、或存在外部未追踪仓位（L205，合法跨组共享仓按全户合计放行）均降级为 `unverified`；成本基数缺失、开仓缺均价、非终态、方向矛盾或账本偏差超 0.1% 降级为 `missing-basis`；回溯未归零、跨越 `contiguousFrom` 断层或 `readRecent()` 不可用降级为 `history-truncated`（L093）；数量配比组合的开仓回滚 `koru-br-`/`cx-br-`、平仓回补 `koru-bh-`/`cx-bh-`、非 ADL 单腿 `cx-reb-` 或未抵消净额，以及名义/除息组合的 `koru-br-`/`cx-br-` 或减仓后 `koru-bh-`/`cx-bh-` 降级为 `repair-adjusted`。无 SQLite 表结构或账本持久化字段变更，不参与交易授权，可直接回滚至 [v0.418.0](https://github.com/hxx344/trading-platform/releases/tag/v0.418.0)。详见[审查与验收记录](reviews/2026-12-30-perpetual-nav-and-crossex-entry-basis.md)。
 - **范围外事项**　不改下单、平仓、调仓、ADL、凭据鉴权、账本写入结构、`CrossExPage.tsx`、`web/src/styles.css` 与历史分析页；不连接真实账户或部署服务器。
+=======
+## 通用双腿残腿修复、首轮对冲抗扰动与一键平衡（2026-12-30，R3，回滚版本 v0.418.0）
+
+- **用户可见行为**：
+  1. 通用双腿残腿自动补齐不再将开仓最低价差门槛（`plan.spreadBps`）硬卡回保护限价，改为以用户滑点上限（`plan.slippageBps`）为保护边界（保留 `inwardPrice`、`minNotional`、实时杠杆/档位/容量/保证金与 L205 校验）。
+  2. 残腿自动修复（补差 `cx-i-` 与只减回退 `cx-br-`）在全部场所改发限价 `IOC`，保护价内存在满足最小量/最小名义额的深度即可分片吃单，按原批次剩余量续补；正成交部分成交不消耗零成交失败次数，另设独立总分片上限 `MAX_GENERIC_REPAIR_SLICES = 6`（严格有界）。
+  3. 首腿成交后首次发对冲单前，区分本组/异常推送与严格验明同 UID、非 ADL、干净字段的无关合约推送：平仓（`reduceOnly`）不再因无关合约推送误阻断首轮对冲；开仓对无关合约推送先做有界快速 `recheckAccount()`（最多 2 次，保留更严 `available` 并重验本组持仓身份、杠杆、风险档位、`openBlocked`、`peerPositionsBySymbol` 与 `requireOwned`）。
+  4. 为 `ratioMode === 'qty'` 且非除息的通用双腿组合补齐「双腿一键平衡」预览与执行（默认推荐只减平掉多余腿，可选补齐缺失腿，复用既有 `/api/crossex/balance-preview` 与 `/api/crossex/balance`、防重放预览、step-up 校验与同 UID 写锁；非 `limitOnlyVenue` 默认 `FOK`，`limitOnlyVenue` 使用 `IOC` 并在预览与确认框明确提示可部分成交）。
+  5. 配套 R2 只读 MCP 扩展见 [docs/mcp.md](mcp.md)：`GET /api/crossex/state` 支持可选 `pair` 筛选并补充脱敏 `genericRepair`/`autoResume`/`symbol`/`rejectionReason`；新增纯本地零外网 `GET /api/crossex/local-history`（保留 `/api/crossex/history` 对只读令牌 403），`src/read-redact.ts` 补齐 `cx-*` UUID 委托号脱敏。
+- **影响面与待改文件**：`src/crossex/{generic-exec,client,auto-resume,history,types,guards,pricing,execution,service,portfolio,module}.ts`、`src/{read-redact,read-token,read-projections}.ts`、`tools/mcp/{modules,readonly}.ts`、`web/src/crossex/{crossex-form.ts,use-crossex.ts,CrossExAccount.tsx}`、相关单测/浏览器测试与 `docs/{crossex,mcp}.md`。
+- **失败路径与回滚版本**：补差超滑点、盘口零深度、步长/最小名义额不符、保证金/档位/容量不足、L205 拒单、断链、账户异常、本组持仓身份变化、回执不明或身份冲突均 fail-closed 转 `review` 并保留原号核对，禁盲重发；达到 `MAX_GENERIC_REPAIR_SLICES` 或 `MAX_REDUCES` 停止自动修复。无 SQLite 表结构变更；回滚前暂停任务、按原号核清在途委托与残腿，保留账本即可直接回退至 `v0.418.0`（`a836d5e5`）。
+- **范围外事项**：不改 `CrossExRebalanceCard` 比率调仓、名义配比组合一键平衡、`open-retry.ts`、legacy Gate 主挂 `execution.ts`/`rpi.ts` 正常开平仓链路、除息专用路径、PEPE `pepeSecondLimit`、ADL 策略、SSE `/api/crossex/books`、外部 `/api/crossex/history` 只读权限及服务器部署。
+>>>>>>> 23105d40 (feat(crossex,mcp): 提升残腿自动修复成功率、补齐通用双腿一键平衡并扩展只读诊断)
 
 ## 第二批 · 费用、净收益与组合快捷操作（R3，回退 v0.417.2）
 

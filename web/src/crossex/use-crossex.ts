@@ -292,6 +292,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     (preview.plan.mode ?? 'fok') === draft.mode &&
     resolveMakerLeg(preview.plan) === (isMakerMode(draft.mode) ? draft.makerLeg : 'A') ? preview : null;
   const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
+    && (!balancePreview?.pair || samePair(balancePreview.pair, activePair))
     ? balancePreview : null;
   const liveRebalancePreview = !marketOnly && rebalancePreview && rebalancePreview.revision === state?.revision &&
     samePair(rebalancePreview.metrics.pair, activePair) ? rebalancePreview : null;
@@ -507,7 +508,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
 
   const getBalancePreview = (strategy: BalanceStrategy, slippageBps: string) => perform(async () => {
     if (!state || !account || unavailable) return;
-    const barrier = balanceBarrier(state, serverNow(), strategy, draft.short);
+    const isLegacy = isLegacyKoruPair(activePair);
+    const barrier = balanceBarrier(state, serverNow(), strategy, draft.short, isLegacy ? undefined : activePair);
     if (barrier) throw new Error(barrier);
     const trimmed = slippageBps.trim();
     if (!/^\d{1,4}(?:\.\d{1,8})?$/.test(trimmed) || new Decimal(trimmed).lt(0) || new Decimal(trimmed).gt(500)) {
@@ -515,8 +517,11 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
     const normalizedSlippage = new Decimal(trimmed).toFixed();
     const token = revision.current;
+    const body = isLegacy
+      ? { strategy, slippageBps: normalizedSlippage, short: state.job?.plan.short ?? draft.short, ...pairScope }
+      : { strategy, slippageBps: normalizedSlippage, pair: activePair, ...pairScope };
     const response = await api<BalancePreview>('/api/crossex/balance-preview', {
-      body: { strategy, slippageBps: normalizedSlippage, short: state.job?.plan.short ?? draft.short, ...pairScope },
+      body,
       timeoutMs: 25000,
     });
     if (token !== revision.current || latest.current.unavailable) return;
@@ -525,6 +530,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
         response.account.uid !== currentState?.account?.uid ||
         response.revision !== currentState?.revision || !Number.isFinite(response.expiresAt) ||
         response.strategy !== strategy || response.reduceOnly !== (strategy === 'reduce') ||
+        (!isLegacy && (!response.pair || !samePair(response.pair, activePair) || !response.symbol)) ||
         !new Decimal(response.slippageBps).eq(normalizedSlippage)) {
       throw new Error('一键平衡预览与当前账户、任务版本或策略不一致，请重新预览');
     }
@@ -534,23 +540,36 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const executeBalance = () => perform(async () => {
     const bp = liveBalancePreview;
     if (!bp || !state || !account || unavailable) return;
-    const barrier = balanceBarrier(state, serverNow(), bp.strategy, bp.shortVenue);
+    const targetPair = bp.pair ?? activePair;
+    const isLegacy = !bp.pair || isLegacyKoruPair(bp.pair);
+    const barrier = balanceBarrier(state, serverNow(), bp.strategy, bp.shortVenue, isLegacy ? undefined : targetPair);
     if (barrier) {
       setBalancePreview(null);
       throw new Error(barrier);
     }
+    const quoteCoin = bp.quoteCoin ?? 'USDT';
+    const marginCoin = isLegacy ? 'USDT' : 'USD';
+    const unit = isLegacy ? '股' : (baseCoinOf(bp.symbol ?? targetPair.legA.symbol) ?? '份');
+    const excessUnit = isLegacy ? '股' : (baseCoinOf(bp.residualSymbol ?? targetPair.legA.symbol) ?? '份');
     const modeText = bp.strategy === 'reduce'
       ? '只减平掉多余腿（推荐，不占开仓保证金）'
       : '补齐缺失腿（新开仓，受保证金与风险档位约束）';
+    const pairLabel = isLegacy ? 'KORU/USDT' : formatPairLabel(targetPair);
+    const residualText = isLegacy
+      ? (bp.residualSide === 'long' ? 'Gate 多头多余 ' : VENUE[bp.shortVenue] + ' 空头多余 ') + bp.residualQty + ' ' + excessUnit
+      : VENUE[bp.residualVenue] + (bp.residualSide === 'long' ? ' 多头多余 ' : ' 空头多余 ') + bp.residualQty + ' ' + excessUnit;
+    const tifNote = bp.tif === 'IOC'
+      ? 'IOC 允许在保护限价内部分成交，未成交余量自动撤单；若仍有残腿可继续一键平衡。'
+      : 'FOK 未全额成交会自动撤单，不留部分成交零头。';
     const message = [
-      'CrossEx 账户 ' + bp.account.uid + ' · KORU/USDT 双腿一键平衡',
+      'CrossEx 账户 ' + bp.account.uid + ' · ' + pairLabel + ' 双腿一键平衡',
       '平衡方式：' + modeText,
-      '残腿：' + (bp.residualSide === 'long' ? 'Gate 多头多余 ' : VENUE[bp.shortVenue] + ' 空头多余 ') + bp.residualQty + ' 股',
-      '本次委托：' + VENUE[bp.venue] + ' ' + (bp.side === 'BUY' ? '买入' : '卖出') + ' ' + bp.qty + ' 股' + (bp.reduceOnly ? '（只减）' : '（开仓）') + ' · 限价 FOK',
-      '保护限价 ' + bp.limitPrice + ' USDT（盘口最差价 ' + bp.worstPrice + ' USDT，滑点上限 ' + bp.slippageBps + ' bp）',
+      '残腿：' + residualText,
+      '本次委托：' + VENUE[bp.venue] + ' ' + (bp.side === 'BUY' ? '买入' : '卖出') + ' ' + bp.qty + ' ' + unit + (bp.reduceOnly ? '（只减）' : '（开仓）') + ' · 限价 ' + bp.tif,
+      '保护限价 ' + bp.limitPrice + ' ' + quoteCoin + '（盘口最差价 ' + bp.worstPrice + ' ' + quoteCoin + '，滑点上限 ' + bp.slippageBps + ' bp）',
       ...(bp.requiredMargin && bp.requiredMargin !== '0'
-        ? ['预计所需保证金 ' + num(bp.requiredMargin, 2) + ' USDT（可用 ' + num(bp.account.available, 2) + ' USDT）'] : []),
-      'FOK 未全额成交会自动撤单，不留部分成交零头。请核实后确认发送实盘平衡委托。',
+        ? ['预计所需保证金 ' + num(bp.requiredMargin, 2) + ' ' + marginCoin + '（可用 ' + num(bp.account.available, 2) + ' ' + marginCoin + '）'] : []),
+      tifNote + '请核实后确认发送实盘平衡委托。',
     ].join('\n');
     if (!await dialog.confirm(message, { title: '确认双腿一键平衡', confirmLabel: '确认发送一键平衡委托', tone: 'danger' })) return;
     const current = latest.current;
@@ -560,7 +579,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
       setBalancePreview(null);
       throw new Error('一键平衡预览已失效或状态已变化，请重新预览');
     }
-    const freshBarrier = balanceBarrier(current.state, current.serverNow(), bp.strategy, bp.shortVenue);
+    const freshBarrier = balanceBarrier(current.state, current.serverNow(), bp.strategy, bp.shortVenue, isLegacy ? undefined : targetPair);
     if (freshBarrier) {
       setBalancePreview(null);
       throw new Error(freshBarrier);

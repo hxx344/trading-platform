@@ -16,6 +16,7 @@ export {
   readTokenApyxFlashLoopView,
   readTokenCapYtHistoryView,
   readTokenCapYtView,
+  readTokenCrossExLocalHistoryView,
   readTokenCrossExStateView,
   readTokenCrowdSecView,
   readTokenExDivStateView,
@@ -514,8 +515,9 @@ export const READ_TOKEN_ROUTES: readonly { path: string | RegExp; scope: ReadSco
   // Apyx 执行端只读摘要（portfolio 范围，0 外网请求，经显式白名单投影隐藏私钥/RPC/原始委托号）。
   { path: '/api/apyx/exec/state', scope: 'portfolio', query: [] },
   { path: '/api/apyx/flash-loop/state', scope: 'portfolio', query: [] },
-  // CrossEx KORU 本地状态只读摘要（portfolio 范围，仅读本地账本，0 外网请求；SSE 与全部 POST 仍 403）。
-  { path: '/api/crossex/state', scope: 'portfolio', query: [] },
+  // CrossEx 本地状态与历史只读摘要（portfolio 范围，仅读本地账本，0 外网请求；SSE、外部 /history 与全部 POST 仍 403）。
+  { path: '/api/crossex/state', scope: 'portfolio', query: ['pair'] },
+  { path: '/api/crossex/local-history', scope: 'portfolio', query: ['pair', 'view', 'status', 'limit', 'page'] },
   // 除息套利本地只读状态（portfolio 范围，跳过写恢复，0 外网请求、0 库写入；全部 POST 仍 403）。
   { path: '/api/exdiv-arb/state', scope: 'portfolio', query: [] },
   // Cap Pendle YT-stcUSD 个人仓位与本地历史缓存（portfolio 范围，touch: false / noFetch: true，0 外网请求）。

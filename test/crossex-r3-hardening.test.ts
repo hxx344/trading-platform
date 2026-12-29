@@ -259,7 +259,7 @@ test('P0-3: balancePreview/balance/requireBalanceReady 硬拒非 legacy 组合�
   const callsBefore = placeCalls;
   await assert.rejects(
     () => svc.balancePreview({ strategy: 'reduce', slippageBps: '20' }, 'tester'),
-    /非 legacy 合约委托不能写入 legacy 归属/,
+    /名义配比组合请使用调仓卡片对齐/,
   );
   assert.equal(placeCalls, callsBefore);
 });

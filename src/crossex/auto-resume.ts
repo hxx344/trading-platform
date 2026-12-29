@@ -697,8 +697,16 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           if (!alive()) return;
           book.update(s => {
             const a = s.job!.autoResume!;
-            a.nextAt = now() + (result === 'reduced' ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
-            s.job!.message = result === 'reduced' ? '已只减本批多出的一腿，等待自动复核' : '已补齐本批差额，等待自动复核';
+            const isPartial = result === 'partial_hedged' || result === 'partial_reduced';
+            const isReduced = result === 'reduced' || result === 'partial_reduced';
+            a.nextAt = now() + (isPartial ? 250 : isReduced ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
+            s.job!.message = result === 'partial_reduced'
+              ? '已部分只减本批多出的一腿，继续减仓对齐'
+              : result === 'partial_hedged'
+                ? '已部分补齐本批差额，继续补齐剩余量'
+                : result === 'reduced'
+                  ? '已只减本批多出的一腿，等待自动复核'
+                  : '已补齐本批差额，等待自动复核';
           });
           return;
         } catch (error) {

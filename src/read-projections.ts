@@ -5,7 +5,8 @@
 import type { ApyxExecStateView } from './apyx/exec-engine.ts';
 import type { FlashLoopStateView } from './apyx/flash-loop-engine.ts';
 import type { CapYtHistoryView, CapYtSnapshotView } from './cap-yt/model.ts';
-import type { CrossExLocalSnapshot } from './crossex/service.ts';
+import type { CrossExLocalHistorySnapshot, CrossExLocalSnapshot } from './crossex/service.ts';
+import { pairKey } from './crossex/pair.ts';
 import type { ExDivStateView } from './exdiv-arb/types.ts';
 import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from './funding-arb/types.ts';
 import type { CrowdSecView } from './service/crowdsec.ts';
@@ -154,13 +155,15 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
       OKX: snap.owned.OKX,
     },
     ...(snap.ownedBySymbol !== undefined ? { ownedBySymbol: { ...snap.ownedBySymbol } } : {}),
-    ...(snap.activePair !== undefined ? { activePair: snap.activePair } : {}),
+    ...(snap.activePair !== undefined ? { activePair: snap.activePair, selectedPairKey: pairKey(snap.activePair) } : {}),
+    ...(snap.residualOwned !== undefined ? { residualOwned: snap.residualOwned } : {}),
     ...(snap.portfolio && { portfolio: {
       reservedUsd: snap.portfolio.reservedUsd, exposureUsd: snap.portfolio.exposureUsd,
       pairs: snap.portfolio.pairs.map(row => ({
+        pairKey: row.key,
         sideA: row.pair.legA.side, sideB: row.pair.legB.side, ratio: row.pair.ratio, ratioMode: row.pair.ratioMode,
         legA: row.pair.legA.symbol, legB: row.pair.legB.symbol, ownedA: row.ownedA, ownedB: row.ownedB,
-        status: row.job?.status ?? null, done: row.job?.done ?? null, pending: row.pending, residual: row.residual,
+        status: row.job?.status ?? null, message: row.job?.message ?? null, done: row.job?.done ?? null, pending: row.pending, residual: row.residual,
         adl: row.adl, rebalance: row.rebalance, exposureUsd: row.exposureUsd, pnlUsd: row.pnlUsd,
       })),
     } }),
@@ -253,9 +256,32 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
           clientOrderId: job.ioc.text,
         },
       }),
+      ...(job.genericRepair ? {
+        genericRepair: {
+          hasFirst: Boolean(job.genericRepair.first),
+          firstFilled: job.genericRepair.first?.filled ?? null,
+          hedged: job.genericRepair.hedged,
+          reduced: job.genericRepair.reduced,
+          reductions: job.genericRepair.reductions,
+          priorReductions: job.genericRepair.priorReductions,
+          ...(job.genericRepair.slices !== undefined ? { slices: job.genericRepair.slices } : {}),
+          ...(job.genericRepair.target !== undefined ? { target: job.genericRepair.target } : {}),
+        },
+      } : {}),
+      ...(job.autoResume ? {
+        autoResume: {
+          attempts: job.autoResume.attempts,
+          tries: job.autoResume.tries ?? 0,
+          reduces: job.autoResume.reduces ?? 0,
+          nextAt: job.autoResume.nextAt ?? null,
+          ...(job.autoResume.checkingConflict ? { checkingConflict: true } : {}),
+          ...(job.autoResume.generic ? { generic: true } : {}),
+        },
+      } : {}),
       lastOrders: job.lastOrders.map(o => ({
         orderId: o.id,
         clientOrderId: o.text,
+        ...(o.symbol !== undefined ? { symbol: o.symbol } : {}),
         ...(o.orderType !== undefined ? { orderType: o.orderType } : {}),
         ...(o.tif !== undefined ? { tif: o.tif } : {}),
         venue: o.venue,
@@ -273,9 +299,78 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         ...(o.feeCoin !== undefined ? { feeCoin: o.feeCoin } : {}),
         ...(o.rejection !== undefined ? { rejection: o.rejection } : {}),
         ...(o.rejectionCode !== undefined ? { rejectionCode: o.rejectionCode } : {}),
+        ...(o.rejectionReason !== undefined ? { rejectionReason: o.rejectionReason } : {}),
       })),
     },
     notice: snap.notice,
+  };
+}
+
+/**
+ * Read-only local projection for GET /api/crossex/local-history (portfolio scope, 0 external HTTP calls).
+ * Maps order/client refs to `orderId`/`clientOrderId` for L215 HMAC redaction and omits batch/pair raw ids.
+ */
+export function readTokenCrossExLocalHistoryView(snap: CrossExLocalHistorySnapshot): unknown {
+  return {
+    now: snap.now,
+    source: snap.source,
+    complete: snap.complete,
+    note: snap.note,
+    pairKey: snap.pairKey,
+    view: snap.view,
+    status: snap.status,
+    truncated: snap.truncated,
+    page: snap.page,
+    limit: snap.limit,
+    total: snap.total,
+    summary: {
+      totalOrders: snap.summary.totalOrders,
+      pairedCount: snap.summary.pairedCount,
+      unmatchedCount: snap.summary.unmatchedCount,
+      byStatus: { ...snap.summary.byStatus },
+      byRejectionCode: { ...snap.summary.byRejectionCode },
+    },
+    ...(snap.orders !== undefined ? {
+      orders: snap.orders.map(o => ({
+        orderId: o.id,
+        clientOrderId: o.text,
+        ...(o.symbol !== undefined ? { symbol: o.symbol } : {}),
+        ...(o.orderType !== undefined ? { orderType: o.orderType } : {}),
+        ...(o.tif !== undefined ? { tif: o.tif } : {}),
+        venue: o.venue,
+        side: o.side,
+        qty: o.qty,
+        price: o.price,
+        reduceOnly: o.reduceOnly,
+        status: o.status,
+        terminal: o.terminal,
+        filled: o.filled,
+        average: o.average,
+        at: o.at,
+        ...(o.executedAmount !== undefined ? { executedAmount: o.executedAmount } : {}),
+        ...(o.fee !== undefined ? { fee: o.fee } : {}),
+        ...(o.feeCoin !== undefined ? { feeCoin: o.feeCoin } : {}),
+        ...(o.rejection !== undefined ? { rejection: o.rejection } : {}),
+        ...(o.rejectionCode !== undefined ? { rejectionCode: o.rejectionCode } : {}),
+        ...(o.rejectionReason !== undefined ? { rejectionReason: o.rejectionReason } : {}),
+      })),
+    } : {}),
+    ...(snap.pairs !== undefined ? {
+      pairs: snap.pairs.map(p => ({
+        action: p.action,
+        shortVenue: p.shortVenue,
+        ...(p.baseCoin !== undefined ? { baseCoin: p.baseCoin } : {}),
+        ...(p.quoteCoin !== undefined ? { quoteCoin: p.quoteCoin } : {}),
+        at: p.at,
+        gapMs: p.gapMs,
+        qty: p.qty,
+        gatePrice: p.gatePrice,
+        shortPrice: p.shortPrice,
+        ...(p.mode !== undefined ? { mode: p.mode } : {}),
+        ...(p.fokRepair !== undefined ? { fokRepair: p.fokRepair } : {}),
+        ...(p.hedgeOrderType !== undefined ? { hedgeOrderType: p.hedgeOrderType } : {}),
+      })),
+    } : {}),
   };
 }
 

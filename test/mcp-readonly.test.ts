@@ -2318,3 +2318,43 @@ test('MCP snapshot 与 readonly：P1-3 极端负费率 topAbsApr、P1-4 token_re
   await assert.rejects(() => bigGet('/api/big-header'), err => err instanceof PlatformError && err.status === 413);
   await assert.rejects(() => bigGet('/api/big-stream'), err => err instanceof PlatformError && err.status === 413);
 });
+
+test('MCP module_state(crossex)：按组合查 state、local-history 参数校验与 90 KiB 预算裁剪', async () => {
+  const seen: string[] = [];
+  const fakeGet = (async (path: string) => {
+    seen.push(path);
+    if (path.startsWith('/api/crossex/local-history')) {
+      return {
+        source: 'local_ledger', complete: false, truncated: false, total: 200, page: 1, limit: 100,
+        orders: Array.from({ length: 200 }, (_, i) => ({
+          orderId: `acct-${String(i).padStart(8, '0')}`, venue: 'BINANCE', status: 'CANCELLED',
+          rejectionReason: 'x'.repeat(600),
+        })),
+      };
+    }
+    return { selectedPairKey: 'BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1' };
+  }) as Get;
+
+  const pair = 'BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1';
+  // public-only denied
+  assert.match((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
+  // valid state with pair
+  const stRes = await call(fakeGet, 'module_state', { module: 'crossex', view: 'state', pair }, async () => ['portfolio']);
+  assert.equal(stRes.result?.isError, undefined);
+  assert.ok(seen.some(p => p === `/api/crossex/state?pair=${encodeURIComponent(pair)}`));
+  // invalid pair rejected
+  assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'state', pair: 'bad pair;drop' }, async () => ['portfolio'])).result?.isError, true);
+  // valid history + 90 KiB trim
+  const histRes = await call(fakeGet, 'module_state', {
+    module: 'crossex', view: 'history', pair, historyView: 'failures', status: 'CANCELLED', limit: 100, page: 2,
+  }, async () => ['portfolio']);
+  assert.equal(histRes.result?.isError, undefined);
+  assert.ok(seen.some(p => p === `/api/crossex/local-history?pair=${encodeURIComponent(pair)}&view=failures&status=CANCELLED&limit=100&page=2`));
+  const parsed = JSON.parse(histRes.result!.content[0]!.text) as { orders: unknown[]; trimmed?: boolean };
+  assert.ok(parsed.orders.length < 200);
+  assert.ok(Buffer.byteLength(histRes.result!.content[0]!.text, 'utf8') <= 100 * 1024);
+  // invalid history params rejected
+  assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history', limit: 150 }, async () => ['portfolio'])).result?.isError, true);
+  assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history', historyView: 'bad' }, async () => ['portfolio'])).result?.isError, true);
+  assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history', status: 'BAD' }, async () => ['portfolio'])).result?.isError, true);
+});

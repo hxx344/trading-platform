@@ -24,7 +24,9 @@ export const modules: Record<string, Record<string, Spec>> = {
   options: { state, performance: state, rfq: state, market: spec('portfolio', 'expiry'), iv: spec('public', 'currency', 'ivWindow') },
   native_spread: { state, symbols: state },
   fundingbook: { state, round: spec('portfolio', 'roundId') },
-  mev: { state }, crossex: { state }, exdiv_arb: { state },
+  mev: { state },
+  crossex: { state: spec('portfolio', 'pair'), history: spec('portfolio', 'pair', 'historyView', 'status', 'limit', 'page') },
+  exdiv_arb: { state },
   cap_yt: { state, history: spec('portfolio', ...history) },
   funding_arb: {
     state: spec('public', ...ranking), funding_opportunities: spec('public', ...ranking),

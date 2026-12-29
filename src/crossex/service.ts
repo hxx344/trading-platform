@@ -23,11 +23,12 @@ import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { capturePush, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
-import { computePairPricing, estimatePairBatchUsd, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
+import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
+import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
 import { mainHyperliquidQuote } from './limit-orders.ts';
-import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
-import { analyzeCrossExHistory, historyRowKey, type HistoryAnalysis } from './history.ts';
+import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
+import { analyzeCrossExHistory, buildCrossExLocalHistory, historyRowKey, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot, type HistoryAnalysis } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
@@ -60,6 +61,7 @@ import {
   isVenue,
   legacyKoruPair,
   legacyKoruSymbol,
+  limitOnlyVenue,
   openOrderSide,
   ownedQtyFor,
   ownedSymbolMap,
@@ -70,6 +72,7 @@ import {
   READ_ONLY_MARKET,
   parseSymbolInfo,
   quoteCoinOf,
+  residualInfoForPair,
   resolveMakerLeg,
   resolvePair,
   splitKoruOpen,
@@ -266,6 +269,16 @@ export interface CrossExLocalSnapshot {
   readonly job: State['job'];
   readonly notice: string | null;
 }
+
+export {
+  buildCrossExLocalHistory,
+  CROSSEX_LOCAL_HISTORY_STATUSES,
+  CROSSEX_LOCAL_HISTORY_VIEWS,
+  type CrossExLocalHistoryQuery,
+  type CrossExLocalHistorySnapshot,
+  type CrossExLocalHistoryStatus,
+  type CrossExLocalHistoryViewMode,
+} from './history.ts';
 
 export function openCrossEx(options: ServiceOptions) {
   return createPortfolio(options, openEngine);
@@ -987,14 +1000,90 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const fence = killFence;
     await ready;
     if (blocked() || commanding || working) throw conflict('请先等待当前操作或恢复账本');
-    const body = exactSecretKeys(raw, ['strategy', 'slippageBps'], ['short']);
+    const body = exactSecretKeys(raw, ['strategy', 'slippageBps'], ['short', 'pair']);
     const strategy = parseBalanceStrategy(body.strategy);
     const slippageBps = parseSlippageBps(body.slippageBps);
     const fallbackShort = body.short !== undefined ? parseShort(body.short) : undefined;
+    const requestedPair = body.pair !== undefined ? parsePairConfig(body.pair) : undefined;
     const revision = book.revision, s = book.state;
     if (!s.job) throw conflict('未找到对应任务记录，请刷新核对');
-    if (!isLegacyKoruPair(resolvePair(s.job.plan)) || hasNonLegacyOwned(s)) {
-      throw conflict('非 legacy 合约委托不能写入 legacy 归属；当前持仓与目标组合不匹配，请先平仓或切换回原组合');
+    const jobPair = resolvePair(s.job.plan);
+    if (requestedPair && pairKey(requestedPair) !== pairKey(jobPair)) {
+      throw conflict('当前组合与任务组合不一致，请刷新核对');
+    }
+    const isLegacy = isLegacyKoruPair(jobPair) && !hasNonLegacyOwned(s);
+    if (!isLegacy) {
+      if (!isTradingPair(jobPair)) throw conflict('当前组合仅限查看，不支持一键平衡');
+      if (jobPair.ratioMode !== 'qty') throw conflict('名义配比组合请使用调仓卡片对齐');
+      if (dividendPosition(s)) throw conflict('除息持仓请走除息流程处理');
+      if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
+      if (s.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
+      if (s.job.pending || s.job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
+      if (strategy === 'hedge' && s.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');
+      const localInfo = residualInfoForPair(ownedSymbolMap(s.owned, s.ownedBySymbol), jobPair);
+      if (localInfo.kind === 'abnormal') throw conflict(localInfo.reason);
+      if (localInfo.kind === 'matched') throw conflict('两腿持仓已平衡，无需操作');
+      const orderSpec = strategy === 'reduce' ? localInfo.reduceOrder : localInfo.hedgeOrder;
+      const targetLeg = strategy === 'reduce' ? localInfo.excessLeg : localInfo.missingLeg;
+      const tif: 'FOK' | 'IOC' = limitOnlyVenue(targetLeg.venue) ? 'IOC' : 'FOK';
+      const readTarget = async () => {
+        if (market.readQuoteBySymbol) {
+          return await market.readQuoteBySymbol(targetLeg.symbol, targetLeg.side, { fresh: true, capacity: !orderSpec.reduceOnly, funding: false });
+        }
+        const snap = market.readPair ? await market.readPair(jobPair, true) : await market.read(jobPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
+        return targetLeg.symbol === jobPair.legA.symbol ? snap.gate : snap.short;
+      };
+      const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
+      if (book.revision !== revision || commanding || working) throw conflict('账户或任务有变更，请重新预览');
+      const info = requirePairBalanceReady(book.state, account, now(), strategy, jobPair);
+      const spec = strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
+      if (spec.symbol !== orderSpec.symbol || spec.venue !== orderSpec.venue || spec.side !== orderSpec.side) {
+        throw conflict('残腿方向已变化，请重新预览');
+      }
+      const bp = pricePairBalance(targetQuote, {
+        leg: strategy === 'reduce' ? info.excessLeg : info.missingLeg,
+        strategy, side: spec.side, reduceOnly: spec.reduceOnly, qty: spec.qty,
+        slippageBps, feeBps: book.state.job!.plan.feeBps, tif,
+      }, now(), account);
+      if (bp.errors.length || !bp.qty || !bp.limitPrice || !bp.worstPrice || !bp.estimatedNotional) {
+        throw conflict(bp.errors.join('；') || '无法生成一键平衡报价');
+      }
+      const quoteCoin = quoteCoinOf(spec.symbol) ?? 'USDT';
+      const fx = fxRateForCoin(quoteCoin, account.assetPrices) ?? '1';
+      if (strategy === 'hedge') {
+        const est = Number(new D(bp.estimatedNotional).times(fx).toFixed(2));
+        guardL205Open(jobPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', Number.isFinite(est) && est > 0 ? est : null, false, jobPair, undefined, 'hedge');
+      }
+      const view: BalancePreview = {
+        previewId: randomUUID(),
+        expiresAt: now() + 30_000,
+        revision,
+        strategy,
+        venue: spec.venue,
+        symbol: spec.symbol,
+        side: spec.side,
+        qty: bp.qty,
+        reduceOnly: spec.reduceOnly,
+        tif,
+        limitPrice: bp.limitPrice,
+        worstPrice: bp.worstPrice,
+        slippageBps,
+        estimatedNotional: bp.estimatedNotional,
+        quoteCoin,
+        requiredMargin: bp.requiredMargin,
+        residualSide: info.residualSide,
+        residualVenue: info.excessLeg.venue,
+        residualSymbol: info.excessLeg.symbol,
+        shortVenue: jobPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
+        pair: jobPair,
+        residualQty: info.residualQty,
+        account,
+      };
+      for (const [id, item] of balancePreviews) if (item.subject === subject || item.view.expiresAt <= now()) balancePreviews.delete(id);
+      if (balancePreviews.size >= 32) throw conflict('预览较多，请稍后重试');
+      if (fence !== killFence) throw conflict('账户或任务有变更，请重新预览');
+      balancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view) });
+      return view;
     }
     if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
     if (s.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
@@ -1602,8 +1691,122 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         const view = item.view;
         if (!s.job) throw conflict('未找到对应任务记录，请刷新核对');
-        if (!isLegacyKoruPair(resolvePair(s.job.plan)) || hasNonLegacyOwned(s)) {
-          throw conflict('非 legacy 合约委托不能写入 legacy 归属；当前持仓与目标组合不匹配，请先平仓或切换回原组合');
+        const jobPair = resolvePair(s.job.plan);
+        const isGeneric = Boolean(view.pair) || !isLegacyKoruPair(jobPair) || hasNonLegacyOwned(s);
+        if (isGeneric) {
+          if (!view.pair || pairKey(view.pair) !== pairKey(jobPair) || !view.symbol) {
+            throw conflict('一键平衡预览与当前组合不匹配，请重新预览');
+          }
+          if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
+          connected();
+          const targetLeg = view.symbol === view.pair.legA.symbol ? view.pair.legA : view.pair.legB;
+          const readTarget = async () => {
+            if (market.readQuoteBySymbol) {
+              return await market.readQuoteBySymbol(view.symbol!, targetLeg.side, { fresh: true, capacity: !view.reduceOnly, funding: false });
+            }
+            const snap = market.readPair ? await market.readPair(view.pair!, true) : await market.read(view.shortVenue, true);
+            return view.symbol === view.pair!.legA.symbol ? snap.gate : snap.short;
+          };
+          const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
+          assertNotPreempted();
+          if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
+          if (view.account.positionVersion && account.positionVersion !== view.account.positionVersion) {
+            throw conflict('持仓身份已变化，请重新预览一键平衡');
+          }
+          const info = requirePairBalanceReady(book.state, account, now(), view.strategy, view.pair);
+          const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
+          if (spec.symbol !== view.symbol || spec.venue !== view.venue || spec.side !== view.side
+            || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
+            throw conflict('残腿持仓已变化，请重新预览一键平衡');
+          }
+          if (!view.reduceOnly && !new D(accountLevFor(account, view.symbol) ?? '0').eq(accountLevFor(view.account, view.symbol) ?? '-1')) {
+            throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
+          }
+          const feeBps = book.state.job!.plan.feeBps;
+          const priceNow = () => pricePairBalance(targetQuote, {
+            leg: targetLeg, strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly,
+            qty: spec.qty, slippageBps: view.slippageBps, feeBps, tif: view.tif,
+          }, now(), account);
+          const freshPricing = priceNow();
+          if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
+            throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
+          }
+          const actualLimit = view.side === 'BUY'
+            ? D.min(view.limitPrice, freshPricing.limitPrice).toFixed()
+            : D.max(view.limitPrice, freshPricing.limitPrice).toFixed();
+          const priceExceeded = view.side === 'BUY'
+            ? new D(freshPricing.worstPrice).gt(actualLimit)
+            : new D(freshPricing.worstPrice).lt(actualLimit);
+          if (view.tif === 'FOK' && priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+          let releaseL205Quota: (() => void) | undefined;
+          if (!view.reduceOnly) {
+            const fx = fxRateForCoin(quoteCoinOf(view.symbol) ?? 'USDT', account.assetPrices);
+            if (!fx) throw conflict('缺少计价币折 USD 汇率，请重新预览');
+            const est = Number(new D(view.qty).times(D.max(actualLimit, targetQuote.mark ?? 0, targetQuote.bid ?? 0)).times(fx).toFixed(2, D.ROUND_UP));
+            const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true,
+              view.pair, freshPricing.requiredMargin ?? String(est), 'hedge');
+            if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+          }
+          const jobId = book.state.job!.id;
+          const at = now();
+          const intent: Intent = {
+            orderType: 'LIMIT',
+            tif: view.tif,
+            venue: view.venue,
+            symbol: view.symbol,
+            side: view.side,
+            qty: view.qty,
+            price: actualLimit,
+            reduceOnly: view.reduceOnly,
+            text: (view.strategy === 'reduce' ? 'cx-br-' : 'cx-bh-') + randomUUID(),
+          };
+          const beforeOwnedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+          balancePreviews.delete(view.previewId);
+          const pendingReceipt: Receipt = { message: '一键平衡委托已受理，结果待核对', jobId };
+          let acceptedBalance = false;
+          try {
+            accept(pendingReceipt, draft => {
+              draft.inBatch = true;
+              draft.job!.pending = intent;
+              draft.pendingAt = at;
+              Object.assign(draft, emptyEvidence());
+              draft.job!.message = '核对一键平衡 ' + intent.venue + ' 委托';
+              draft.job!.updatedAt = at;
+            });
+            acceptedBalance = true;
+            const guardDispatch = () => {
+              assertNotPreempted();
+              const cur = book.state.job;
+              if (!cur || cur.id !== jobId || cur.pending?.text !== intent.text || book.revision !== item.revision + 1) {
+                throw conflict('一键平衡状态已变化，拒绝重复发单');
+              }
+              requireOwned(book.state, account, now());
+              const current = priceNow();
+              if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
+                || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice) {
+                throw conflict('盘口条件已变化，请重新预览一键平衡');
+              }
+            };
+            const outcome = await executeAcceptedGenericBalance(runtime, view, intent, beforeOwnedMap, guardDispatch, msg => {
+              book.rejectAccepted(cmd.requestId, msg, draft => {
+                draft.inBatch = false;
+                draft.job!.pending = null;
+                draft.pendingAt = null;
+                Object.assign(draft, emptyEvidence());
+                draft.job!.message = msg;
+                draft.job!.updatedAt = now();
+              });
+              accepted = undefined;
+              alreadyRecorded = true;
+            });
+            if (outcome.status === 'rejected') throw conflict(outcome.message);
+            if (outcome.status === 'done' && outcome.matched) automaticCheck = false;
+            return { message: outcome.message, jobId };
+          } finally {
+            if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || alreadyRecorded)) {
+              try { releaseL205Quota(); } catch { /* best effort */ }
+            }
+          }
         }
         if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
         connected();
@@ -2498,6 +2701,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       notice: isBlocked ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };
   }
+  function localHistoryInput() {
+    if (blocked()) return { rows: [] as ExecutionRecord[], lastOrders: book.state.job?.lastOrders ?? [], truncated: true };
+    const { rows, truncated } = book.recentExecutions(5000);
+    return { rows, lastOrders: book.state.job?.lastOrders ?? [], truncated };
+  }
+  function readonlyLocalHistory(query: CrossExLocalHistoryQuery): CrossExLocalHistorySnapshot {
+    const pair = currentActivePair();
+    return buildCrossExLocalHistory([localHistoryInput()], query, now(), pair ? pairKey(pair) : null);
+  }
   /** 纯本地同步只读 L205 占用声明（供平台级 L205 仲裁器查询，0 外网请求）。 */
   function l205Claims(): CrossExL205Snapshot {
     const s = book.state;
@@ -3234,7 +3446,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     lockReady: (uid: string) => held?.uid === uid,
     previewFor: (id: string) => previews.get(id)?.view ?? balancePreviews.get(id)?.view ?? rebalancePreviews.get(id)?.view,
     currentCommand: () => commanding,
-    state, history, openingHistory, fundingHistory, readonlyState, latestAccount, readCredentialsForReuse, l205Claims,
+    state, history, openingHistory, fundingHistory, readonlyState, readonlyLocalHistory, localHistoryInput, latestAccount, readCredentialsForReuse, l205Claims,
     performanceOrders() {
       const account = latestAccount()?.account;
       return { ...book.performanceOrders(), account: account?.uid === book.state.binding?.uid ? account : undefined };

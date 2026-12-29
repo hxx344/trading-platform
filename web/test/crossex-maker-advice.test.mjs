@@ -202,6 +202,19 @@ test('空金额初判，优势冲突不强推，填入后使用实际分批数�
   assert.equal(hedgeBatch(quantity, { ...state, market: clips }, { ...priced, nextB: undefined }, time), undefined);
 });
 
+test('当前市价对冲合法但切腿后只可用 IOC，挂单建议仍能按替代腿核量且不改草稿', () => {
+  const mixed = { ...pair, legA: { ...pair.legA, venue: 'ASTER', symbol: 'ASTER_FUTURE_FIGHT_USDT' } };
+  const market = { gate: quote(mixed.legA, a), short: quote(mixed.legB, b) };
+  const state = { market, account: null, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const input = { ...draft, pair: mixed, makerLeg: 'A', hedgeOrderType: 'market', unit: 'quantity', qty: '30', slice: '10' };
+  const plan = toPlan(input, market, null);
+  assert.equal(plan.hedgeOrderType, 'market');
+  const pricing = computePairPricing(market, plan, null, {}, time);
+  assert.deepEqual(hedgeBatch(input, state, pricing, time), batch);
+  assert.equal(input.makerLeg, 'A');
+  assert.equal(input.hedgeOrderType, 'market');
+});
+
 test('KORU 切挂单腿时金额按两条定价路径分别折算，各自只用对冲腿的量', () => {
   const koru = legacyKoruPair('BINANCE');
   const market = { gate: quote(koru.legA, a), short: { ...quote(koru.legB, b), mark: '110' } };

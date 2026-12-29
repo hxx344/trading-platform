@@ -1,5 +1,5 @@
 import type { Book, Quote } from '../../../src/crossex/market.ts';
-import { baseCoinOf, closeOrderSide, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
+import { baseCoinOf, canUseGenericMarketHedge, closeOrderSide, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf } from '../../../src/crossex/pair.ts';
 import { computePairPricing, D, walkBook } from '../../../src/crossex/pair-pricing.ts';
 import { computePricing, type Pricing } from '../../../src/crossex/pricing.ts';
 import type { MakerLeg, PairConfig, State } from '../../../src/crossex/types.ts';
@@ -11,12 +11,16 @@ export function hedgeBatch(draft: Draft, state: State, pricing: Pricing | null, 
   if (!pricing) return undefined;
   const { market, account, owned, ownedBySymbol } = state;
   try {
-    const plan = toPlan({ ...draft, makerLeg: draft.makerLeg === 'A' ? 'B' : 'A' }, market, account, !!state.portfolio);
+    const pair = activePairOfDraft(draft);
+    const makerLeg = draft.makerLeg === 'A' ? 'B' : 'A';
+    const hedgeOrderType = draft.hedgeOrderType === 'market' && canUseGenericMarketHedge(pair, draft.mode, makerLeg)
+      ? 'market' as const : undefined;
+    const plan = toPlan({ ...draft, makerLeg, hedgeOrderType }, market, account, !!state.portfolio);
     const other = isLegacyExecution(plan)
       ? computePricing(market, plan, account, '0', account ? matchedBase(owned, plan.short) ?? '0' : '0').pricing
       : computePairPricing(market, plan, account, ownedSymbolMap(owned, ownedBySymbol), now);
     const [makerA, makerB] = draft.makerLeg === 'A' ? [pricing, other] : [other, pricing];
-    const a = makerB.next, b = isLegacyKoruPair(activePairOfDraft(draft)) ? makerA.next : makerA.nextB;
+    const a = makerB.next, b = isLegacyKoruPair(pair) ? makerA.next : makerA.nextB;
     if (!b || !makerB.nextB || ![a, b, makerA.next, makerB.nextB].every(value => new D(value).gt(0))) return undefined;
     return { a, b, expiresAt: Math.min(pricing.expiresAt, other.expiresAt) };
   } catch {

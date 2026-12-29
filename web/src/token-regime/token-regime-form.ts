@@ -39,7 +39,7 @@ import {
   type AlphaPenetrationStatus,
   type AlphaSecurityVerdict,
   type AlphaWindowStage,
-} from '../../../src/token-regime/alpha-control-rules.ts';
+} from '../../../src/token-regime/alpha-control-types.ts';
 import {
   ADDRESS_TAG_LABELS,
   isSupportedChainId,

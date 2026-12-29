@@ -197,6 +197,7 @@ export const EXEMPT_WRITE_ROUTES: readonly ExemptWriteRoute[] = [
   exempt('cap_yt:alerts_test', 'POST', '/api/cap-yt/alerts/test', 'alert_preference', 'Cap YT 监控测试告警推送'),
   exempt('token_regime:sampling', 'POST', '/api/token-regime/sampling', 'monitor_control', '币种阶段研判只读后台采样开关'),
   exempt('token_regime:refresh', 'POST', '/api/token-regime/refresh', 'readonly_refresh', '刷新币种阶段研判只读数据'),
+  exempt('token_regime:alpha_control_refresh', 'POST', '/api/token-regime/alpha-control/refresh', 'readonly_refresh', '刷新币种阶段研判 Alpha 45–90 天高控盘追踪只读快照'),
   exempt('token_regime:watchlist_save', 'POST', '/api/token-regime/watchlist/save', 'monitor_control', '保存币种阶段研判观察列表'),
   exempt('token_regime:watchlist_delete', 'POST', '/api/token-regime/watchlist/delete', 'monitor_control', '删除币种阶段研判观察项'),
   exempt('token_regime:tags_save', 'POST', '/api/token-regime/tags/save', 'monitor_control', '保存链上公开地址研究标签'),

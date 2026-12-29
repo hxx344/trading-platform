@@ -1,5 +1,5 @@
 import './crossex.css';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { DeskJump } from './desk-navigation.ts';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { EXIT_FUNDING_UNAVAILABLE, supportsExit, supportsExitFunding, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
@@ -15,6 +15,7 @@ import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExWorkbench } from './CrossExWorkbench.tsx';
 import { CrossExPortfolio } from './CrossExPortfolio.tsx';
+import { CrossExCarry } from './CrossExCarry.tsx';
 import { portfolioLists, settledTask } from './portfolio-form.ts';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
@@ -484,6 +485,7 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
   const startPane = detail || initialPair ? 'all' : 'board';
   const [selected, setSelected] = useState<Pane>(startPane);
   const [chartHost, setChartHost] = useState<HTMLDivElement | null>(null);
+  const [carryHost, setCarryHost] = useState<HTMLDivElement | null>(null);
   const [taskHost, setTaskHost] = useState<HTMLDivElement | null>(null);
   useLayoutEffect(() => { setSelected(startPane); }, [startPane]);
   const showHistory = historyOpen && (selected === 'all' || selected === 'history');
@@ -519,6 +521,7 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
   const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} settings={settings} />;
   const pane = !state.configured || (!state.portfolio && (selected === 'earnings' || selected === 'board')) ? 'all' : selected;
   const board = pane === 'board';
+  const showCarry = (pane === 'all' || pane === 'earnings') && !vm.switchingShort && !vm.mainBlocked && !retired;
   const account = vm.unavailable ? null : currentTaskAccount(state, now);
   const risk = account && positionRiskThermometer(account);
   const row = state.portfolio?.pairs.find(item => item.key === vm.activeKey);
@@ -596,7 +599,10 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
       onEarnings={() => show('earnings', '.cx-portfolio')} onRisk={() => show('risk', '.cx-positions-panel')}
       onTrade={() => show('trade', '.cx-books-area')} onDetails={() => show('all', '.cx-header')} />}
     <div className="cx-detail-panels" hidden={board}>
-    {state.portfolio && state.configured && <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} currentPairs={current} onExpired={onExpired} />}
+    {state.portfolio && state.configured
+      ? <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} currentPairs={current} onExpired={onExpired}
+        carryRef={showCarry ? setCarryHost : undefined} />
+      : showCarry && <div className="panel cx-carry-host" ref={setCarryHost} />}
     {settings && (
       <LazyBoundary what="CrossEx 账户与杠杆设置" className="panel-note err" onDismiss={() => setSettings(false)} dismissLabel="关闭">
         <Suspense fallback={<StatePanel kind="loading" title="正在加载账户与杠杆设置…" />}>
@@ -615,7 +621,11 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
     <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
       {vm.switchingPair ? <><div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>{ticket}</>
         : <Quotes chartHost={board && !vm.switchingShort ? chartHost : null} mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict} marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()} key={state.sessionScope} market={state.market} pricing={pricing} now={now} preview={vm.preview}
-          short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>{ticket}</Quotes>}
+          short={vm.draft.short} feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>
+          {ticket}
+          {/* 与委托区共享已校验的普通盘，在组合收益区展示，不另开盘口连接。 */}
+          {showCarry && carryHost && createPortal(<CrossExCarry vm={vm} state={state} onExpired={onExpired} />, carryHost)}
+        </Quotes>}
       {!vm.marketOnly && <>
         {!vm.switchingPair && <Risk market={state.market} pricing={pricing} now={now} live={!!state.account} busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />}
         {!vm.switchingPair && vm.isLegacyExec && <Dividend pricing={pricing} />}

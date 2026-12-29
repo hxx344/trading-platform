@@ -10,7 +10,7 @@ import {
   activeOwnedSymbols,
   fxRateForCoin,
   hasNonLegacyOwned,
-  hyperliquidSpreadNeedsFx,
+  makerSpreadNeedsFx,
   MISSING_SPREAD_FX,
   isLegacyKoruPair,
   isLegacyVenue,
@@ -149,7 +149,7 @@ export function requirePlan(state: Ledger, account: Account, plan: Plan, now: nu
       const coin = quoteCoinOf(leg.symbol) ?? '计价币';
       if (!fxRateForCoin(coin, account.assetPrices)) throw conflict(`缺少 ${coin} 折 USD 实时估值，暂不支持开仓`);
     }
-  } else if (isMakerMode(plan.mode) && hyperliquidSpreadNeedsFx(pair) && [pair.legA, pair.legB].some(leg =>
+  } else if (isMakerMode(plan.mode) && makerSpreadNeedsFx(pair) && [pair.legA, pair.legB].some(leg =>
     !fxRateForCoin(quoteCoinOf(leg.symbol), account.assetPrices))) {
     throw conflict(MISSING_SPREAD_FX);
   } else if (new D(plan.qty).minus(done).gt(legAOwned)) {

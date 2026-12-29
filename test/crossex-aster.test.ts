@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { filterCatalogRows } from '../src/crossex/catalog.ts';
-import { parsePlan } from '../src/crossex/guards.ts';
+import { emptyEvidence, type Ledger } from '../src/crossex/ledger.ts';
+import { parsePlan, requirePlan } from '../src/crossex/guards.ts';
 import { limitOrderIssue } from '../src/crossex/limit-orders.ts';
 import { executionPrices } from '../src/crossex/maker-market.ts';
 import { legLeverageLimit } from '../src/crossex/pair-leverage.ts';
@@ -71,6 +72,55 @@ test('Aster 目录、原生规格、交易模式或风险档失效，报价和�
     assert.equal(feed.isBookCurrent!(original), false, JSON.stringify(change));
     assert.equal((await feed.readPair!(magma, true)).short.rule, null);
     await assert.rejects(feed.protectionPair!(magma, true));
+  }
+});
+
+test('Aster 原生停牌迟于缓存展示返回也撤销旧授权，恢复后旧报价仍失效', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1800000000000 });
+  const { feed, flags, native } = magmaFeed();
+  await feed.readPair!(magma, false);
+  const original = (await feed.readPair!(magma, true)).short;
+  assert.ok(feed.isBookCurrent!(original));
+  const started = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  flags.beforeNative = async () => { started.resolve(); await release.promise; };
+  const pending = feed.readRuleBySymbol!(aster, true);
+  await started.promise;
+  const cached = await feed.readPair!(magma, false);
+  assert.ok(cached.short.rule);
+  native.status = 'HALT';
+  release.resolve();
+  assert.equal((await pending).rule, null);
+  assert.equal(feed.isBookCurrent!(original), false);
+  assert.equal((await feed.readPair!(magma, false)).short.rule, null);
+  t.mock.timers.tick(1100);
+  native.status = 'TRADING';
+  const restored = (await feed.readPair!(magma, true)).short;
+  assert.ok(restored.rule && feed.isBookCurrent!(restored));
+  assert.equal(feed.isBookCurrent!(original), false);
+});
+
+test('Aster 跨币等量平仓两侧挂单都必须有估值，恢复后按折算价挂单', async () => {
+  const m = await magmaFeed().feed.readPair!(magma, true);
+  const symbol = 'BYBIT_FUTURE_MAGMA_USDC';
+  const pair = { ...magma, legA: { ...magma.legA, symbol } };
+  const market = { ...m, gate: { ...m.gate, symbol, quoteCoin: 'USDC' } };
+  const positionsBySymbol = { [symbol]: '100', [aster]: '-100' };
+  const acct = { ...account(), assetPrices: {}, positionsBySymbol, leverageBySymbol: { [symbol]: '2', [aster]: '2' } };
+  const state: Ledger = { ...emptyEvidence(), owned: acct.positions, ownedBySymbol: positionsBySymbol, activePair: pair,
+    binding: { uid: acct.uid, fingerprint: 'fixture' }, bindingVersion: 'test', leverage: null, notice: null, job: null,
+    inBatch: false, pendingAt: null };
+  for (const makerLeg of ['A', 'B'] as const) {
+    const close: Plan = { ...plan, makerLeg, pair, action: 'close', spreadBps: '0' };
+    assert.throws(() => requirePlan(state, acct, close, Date.now()), /跨币挂单缺少/);
+    const blocked = computePairPricing(market, close, acct, positionsBySymbol, Date.now());
+    assert.match(blocked.errors.join(), /跨币挂单缺少/);
+    assert.deepEqual([blocked.gateLimit, blocked.shortLimit, blocked.close], [null, null, null]);
+    const valued = { ...acct, assetPrices: { USDC: '0.99' } };
+    requirePlan(state, valued, close, Date.now());
+    const price = computePairPricing(market, close, valued, positionsBySymbol, Date.now());
+    assert.deepEqual(price.errors, []);
+    if (makerLeg === 'A') assert.ok(Number(price.gateLimit) >= 1.01);
+    else assert.ok(Number(price.shortLimit) > 0 && Number(price.shortLimit) < 1);
   }
 });
 

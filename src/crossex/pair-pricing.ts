@@ -3,7 +3,7 @@ import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import Decimal from '../vendor/decimal.mjs';
 import type { Market, Quote, Rule, Tier } from './market.ts';
 import { inwardPrice, limitOrderIssue } from './limit-orders.ts';
-import { hasLimitOnlyLeg, hyperliquidSpreadNeedsFx, MISSING_SPREAD_FX, pairModeIssue, koreaPair } from './pair.ts';
+import { hasLimitOnlyLeg, makerSpreadNeedsFx, requiresSpreadValuation, MISSING_SPREAD_FX, pairModeIssue, koreaPair } from './pair.ts';
 import { driftLimitPct, fundingDeadline, koreaCondition } from './korea.ts';
 import {
   accountLevFor,
@@ -280,7 +280,7 @@ export function computePairPricing(
   const quoteCoinB = quoteCoinOf(legB.symbol);
   const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
   const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);
-  if (makerMode && (!fxAStr || !fxBStr) && hyperliquidSpreadNeedsFx(pair)) {
+  if (makerMode && (!fxAStr || !fxBStr) && makerSpreadNeedsFx(pair)) {
     result.errors.push(MISSING_SPREAD_FX);
     return result;
   }
@@ -572,7 +572,7 @@ export function computePairPricing(
     }
   }
 
-  if (pair.ratioMode === 'qty' && fillA && fillB && ((fxA && fxB) || (legA.venue !== 'HYPERLIQUID' && legB.venue !== 'HYPERLIQUID'))) {
+  if (pair.ratioMode === 'qty' && fillA && fillB && ((fxA && fxB) || !requiresSpreadValuation(pair))) {
     const pxA = makerMode && makerLeg === 'A' && finalMakerPxA.gt(0) ? finalMakerPxA : fillA.value.div(nextA);
     const pxB = makerMode && makerLeg === 'B' && finalMakerPxB.gt(0) ? finalMakerPxB : fillB.value.div(nextB);
     const unitAUsd = pxA.times(effFxA).div(sizes?.a ?? 1);

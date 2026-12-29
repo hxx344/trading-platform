@@ -5,7 +5,7 @@ import { readJsonResponse } from '../vendor/response.mjs';
 import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
 import { isTradingVenue, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
 import { asterRule, type asterLimits } from './aster-rules.ts';
-import { aster, deribit } from './linear-books.ts';
+import { aster, ASTER_INFO, asterInstrument, deribit } from './linear-books.ts';
 import { kraken } from './kraken.ts';
 import { hyperliquidRule } from './limit-orders.ts';
 import { lighterRule, type LighterLimits } from './lighter-rules.ts';
@@ -503,8 +503,14 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const limits = record ? record.watch('tiers', risks, data =>
       JSON.stringify(parseTiers(unique(data, item => item.symbol === symbol).tiers))) : risks;
     return async (native: Promise<Result | null> | null, spec: Promise<BookSpec | undefined> | BookSpec | undefined) => {
-      const asset = record && venue === 'HYPERLIQUID' ? record.watch('native', native, data => {
+      const asset = record ? record.watch('native', native, data => {
         const coin = parseSymbolInfo(symbol)?.base;
+        if (venue === 'ASTER') {
+          requireData(coin);
+          const instrument = asterInstrument(coin, data);
+          requireData(instrument.limits);
+          return JSON.stringify(instrument);
+        }
         const item = unique(row(data).universe, entry => entry.name === coin);
         return JSON.stringify(item, ['name', 'isDelisted', 'onlyIsolated', 'szDecimals', 'maxLeverage']);
       }) : native;
@@ -521,7 +527,8 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     if (!parsed || !needsBookSpec(parsed.venue)) return;
     const record = specs.begin(symbol);
     if (publicAdapter(parsed.venue)) {
-      try { return record(await publicSpec(parsed, await contracts, specLoad)); }
+      const publicLoad: Load = (url, age) => meta && url === ASTER_INFO ? meta : specLoad(url, age);
+      try { return record(await publicSpec(parsed, await contracts, publicLoad)); }
       catch { return record(); }
     }
     const needsCatalog = parsed.venue === 'HYPERLIQUID' || (parsed.venue === 'OKX' && parsed.quote === 'USDC');
@@ -571,8 +578,9 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const adapterLoad: Load = (url, age) => venue === 'LIGHTER' && url.endsWith('/orderBookDetails')
         ? details ??= load(url, ttl ? age : 0)
         : load(url, ttl ? age : 0);
-      const spec = observeSpec(targetSymbol, null, contracts, adapterLoad);
-      const checked = isTradingVenue(venue) ? observedRule(targetSymbol, venue, contracts, risks)(null, spec) : null;
+      const native = venue === 'ASTER' ? adapterLoad(ASTER_INFO, ruleTtl) : null;
+      const spec = observeSpec(targetSymbol, native, contracts, adapterLoad);
+      const checked = isTradingVenue(venue) ? observedRule(targetSymbol, venue, contracts, risks)(native, spec) : null;
       q.bookSpec = await spec;
       if (!q.bookSpec) {
         q.withdrawnAt = Date.now() + 1000;
@@ -731,9 +739,10 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     const contracts = get(fetchImpl, `${GATE}/crossex/rule/symbols?symbols=${syms}`);
     const risks = get(fetchImpl, `${GATE}/crossex/rule/risk_limits?symbols=${syms}`);
     function legRule(leg: PairConfig['legA']) {
+      const native = leg.venue === 'ASTER' ? get(fetchImpl, ASTER_INFO) : null;
       return observedRule(leg.symbol, leg.venue, contracts, risks)(
-        leg.venue === 'HYPERLIQUID' ? get(fetchImpl, HL, { type: 'meta' }) : null,
-        observeSpec(leg.symbol, instrument(leg), contracts, url => get(fetchImpl, url)));
+        leg.venue === 'HYPERLIQUID' ? get(fetchImpl, HL, { type: 'meta' }) : native,
+        observeSpec(leg.symbol, native ?? instrument(leg), contracts, url => get(fetchImpl, url)));
     }
     const [first, second, cap] = await Promise.all([
       legRule(pair.legA), legRule(pair.legB),
@@ -851,11 +860,12 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       const ruleTtl = fresh ? 0 : 15_000;
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${targetSymbol}`, ruleTtl);
       const venue = parseSymbolInfo(targetSymbol)?.venue;
+      const native = venue === 'ASTER' ? load(ASTER_INFO, ruleTtl) : null;
       const result = await observedRule(targetSymbol, venue, contracts,
         load(`${GATE}/crossex/rule/risk_limits?symbols=${targetSymbol}`, ruleTtl))(
-        venue === 'HYPERLIQUID' ? load(HL, ruleTtl, { type: 'meta' }) : null,
+        venue === 'HYPERLIQUID' ? load(HL, ruleTtl, { type: 'meta' }) : native,
         venue === 'LIGHTER' || venue === 'ASTER' || venue === 'HYPERLIQUID'
-          ? observeSpec(targetSymbol, null, contracts, fresh ? url => get(fetchImpl, url) : load) : undefined);
+          ? observeSpec(targetSymbol, native, contracts, fresh ? url => get(fetchImpl, url) : load) : undefined);
       const { rule, ruleAt } = checkedRule(targetSymbol, result);
       return { rule, ruleAt };
     },

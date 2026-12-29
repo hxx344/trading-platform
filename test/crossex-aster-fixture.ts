@@ -22,14 +22,14 @@ export function magmaFeed() {
   const native: Row = { symbol: 'MAGMAUSDT', pair: 'MAGMAUSDT', baseAsset: 'MAGMA', marginAsset: 'USDT', quoteAsset: 'USDT',
     status: 'TRADING', contractType: 'PERPETUAL', orderTypes: ['LIMIT', 'MARKET'], timeInForce: ['GTC', 'IOC', 'GTX'], filters };
   const caps: Row[] = [];
-  const flags = { stale: false };
+  const flags = { stale: false, beforeNative: async () => {} };
   const feed = createMarket(async input => {
     const url = new URL(String(input)), now = Date.now();
     switch (url.pathname.split('/').at(-1)) {
       case 'symbols': return Response.json([contract, other]);
       case 'risk_limits': return Response.json([aster, bybit].map(symbol => ({ symbol, tiers: [tier] })));
       case 'open_capacity': return Response.json(caps);
-      case 'exchangeInfo': return Response.json({ symbols: [native] });
+      case 'exchangeInfo': await flags.beforeNative(); return Response.json({ symbols: [native] });
       case 'depth': return Response.json({ T: now - (flags.stale ? 6000 : 0), lastUpdateId: 30, s: url.searchParams.get('symbol'),
         bids: [['1.0001', '5000']], asks: [['1.0002', '5000']] });
       case 'premiumIndex': return Response.json({ symbol: url.searchParams.get('symbol'), time: now, markPrice: '1',

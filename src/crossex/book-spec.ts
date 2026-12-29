@@ -110,8 +110,7 @@ export function createTradingRuleHistory() {
     }
     function verify(parsed: { rule: Rule | null; ruleAt: number }) {
       if (!parsed.rule || (!parsed.rule.hlMaxNotional && !symbol.startsWith('ASTER_'))) return parsed;
-      // Aster 的原生规格由 createSpecHistory 独立撤销，这里核对 Gate 目录和风险档。
-      if (received.size !== (parsed.rule.hlMaxNotional ? 3 : 2) ||
+      if (received.size !== 3 ||
           [...received].some(([source, proof]) => proof !== state.proofs[source])) {
         return { rule: null, ruleAt: 0 };
       }

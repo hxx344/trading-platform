@@ -6,6 +6,7 @@ import { bookDepth, decimal, requireData, row, timestamp, unique, type PublicAda
 
 const DERIBIT = 'https://www.deribit.com/api/v2/public';
 const ASTER = 'https://fapi.asterdex.com/fapi/v3';
+export const ASTER_INFO = ASTER + '/exchangeInfo';
 const channel = (native: string) => `book.${native}.none.20.100ms`;
 const stream = (native: string) => `${native.toLowerCase()}@depth20@100ms`;
 
@@ -105,17 +106,23 @@ export const deribit: PublicAdapter = {
   },
 };
 
+// 原生目录单独撤销交易授权，不能等 Gate 目录或以另一请求复用的旧缓存覆盖停牌证据。
+export function asterInstrument(base: string, data: unknown) {
+  const native = base + 'USDT';
+  const d = unique(row(data).symbols, s => s.symbol === native);
+  requireData(d.status === 'TRADING' && d.contractType === 'PERPETUAL' && d.pair === native
+    && d.baseAsset === base && d.marginAsset === 'USDT' && d.quoteAsset === 'USDT');
+  const lot = unique(d.filters, f => f.filterType === 'LOT_SIZE');
+  const price = unique(d.filters, f => f.filterType === 'PRICE_FILTER');
+  return { native, step: lot.stepSize, tick: price.tickSize, min: lot.minQty, limits: asterLimits(d, lot, price) };
+}
+
 export const aster: PublicAdapter = {
   async spec(info, rule, load) {
-    const native = info.base + 'USDT';
-    const meta = await load(`${ASTER}/exchangeInfo`, 15_000);
-    requireData(meta);
-    const d = unique(row(meta.data).symbols, s => s.symbol === native);
-    requireData(d.status === 'TRADING' && d.contractType === 'PERPETUAL' && d.pair === native
-      && d.baseAsset === info.base && info.quote === 'USDT' && d.marginAsset === info.quote && d.quoteAsset === info.quote);
-    const lot = unique(d.filters, f => f.filterType === 'LOT_SIZE');
-    const price = unique(d.filters, f => f.filterType === 'PRICE_FILTER');
-    return { ...specOf(rule, native, meta.at, lot.stepSize, price.tickSize, lot.minQty), aster: asterLimits(d, lot, price) };
+    const meta = await load(ASTER_INFO, 15_000);
+    requireData(meta && info.quote === 'USDT');
+    const { native, step, tick, min, limits } = asterInstrument(info.base, meta.data);
+    return { ...specOf(rule, native, meta.at, step, tick, min), aster: limits };
   },
   async quote(q, spec, load) {
     const query = '?symbol=' + encodeURIComponent(spec.native!);

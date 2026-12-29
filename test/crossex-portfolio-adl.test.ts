@@ -318,9 +318,9 @@ for (const pair of [lighterPair, magma]) test((pair === magma ? 'Aster MAGMA' : 
   }
 });
 
-test('Aster 在排队时收紧限额则不发 Bybit 首腿，保持另一组仓位', async t => {
+for (const halt of [false, true]) test('Aster 在排队时' + (halt ? '停牌' : '收紧限额') + '则不发 Bybit 首腿，保持另一组仓位', async t => {
   const f = fixture(t, magma);
-  const { feed, contract } = magmaFeed();
+  const { feed, contract, native } = magmaFeed();
   t.mock.method(Date, 'now', () => f.a.runtime.now());
   f.a.runtime.market = feed;
   f.generic('A');
@@ -334,8 +334,10 @@ test('Aster 在排队时收紧限额则不发 Bybit 首腿，保持另一组仓�
   };
   let tightened = false;
   f.flags.beforeSend = async () => {
-    contract.max_limit_size = '8';
-    tightened = (await feed.readRuleBySymbol!(magma.legB.symbol, true)).rule?.maxLimit === '8';
+    if (halt) native.status = 'HALT';
+    else contract.max_limit_size = '8';
+    const { rule } = await feed.readRuleBySymbol!(magma.legB.symbol, true);
+    tightened = halt ? !rule : rule?.maxLimit === '8';
   };
   await executePairBatch(f.a.runtime);
   assert.ok(tightened, f.a.book.state.job?.message);

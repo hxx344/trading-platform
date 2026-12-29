@@ -2033,8 +2033,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       // 普通 Maker/RPI 数量配比的 LIMIT/IOC 受交易所限价保护且支持部分成交，对手一档未越界且按步长取整后的可见深度覆盖最小量时允许先吃可见深度降敞口。
       const allowPartialIoc = makerMode && pair.ratioMode === 'qty' && !sizes && !plan.dividendMandate && !korea;
       if (!fullWithinLimit && (!allowPartialIoc || !topWithinLimit || down(visibleWithinLimit, ruleSecond.step).lt(up(minSecond, ruleSecond.step)))) {
+        const topBreachPx = !topBookPx ? '空盘'
+          : (secondSide === 'BUY' ? topBookPx.gt(limitSecond) : topBookPx.lt(limitSecond))
+            ? topBookPx.toFixed() : bestPxSecond.toFixed();
         const detail = !topWithinLimit
-          ? `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（对手一档 ${bestPxSecond.toFixed()} 已越界）`
+          ? `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（对手一档 ${topBreachPx} 已越界）`
           : !worstSecond
             ? `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（可见 ${visibleWithinLimit.toFixed()} / 需 ${qtySecond.toFixed()}）`
             : `对冲腿滑点保护 ${limitSecond.toFixed()} 内深度不足（末档 ${worstSecond.toFixed()} 越界）`;

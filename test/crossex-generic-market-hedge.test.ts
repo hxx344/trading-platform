@@ -1423,3 +1423,98 @@ test('R3 审查补测：P2-2 BUY 市价对冲容量含滑点上界、P2-3 非整
     assert.equal(book.state.job!.status, 'completed', book.state.job!.message);
   }
 });
+
+test('R3 复审补强：onBeforeSettle 跨期接管首腿 pendingTrades（同号合法/改量、跨期超量与残缺 fail-closed）', async t => {
+  for (const mode of ['cross-ok', 'cross-rewrite', 'cross-overflow', 'cross-incomplete'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `cx-pretr-${mode}-`));
+    const book = openLedger(dir, () => {});
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    let clock = 1798000950000;
+    const plan = parsePlan({
+      mode: 'maker', action: 'open', short: 'BINANCE', pair: MAGMA_PAIR,
+      qty: '100', slice: '100', intervalSec: 60, spreadBps: '0', slippageBps: '100',
+      capital: '5000', gateLeverage: '10', shortLeverage: '10', legALeverage: '10', legBLeverage: '10',
+      feeBps: '5', dividend: '0',
+    });
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fp' };
+      s.activePair = MAGMA_PAIR;
+      s.job = {
+        id: 'job-pretr-' + mode, plan, status: 'running', message: '', done: '0', batches: 0,
+        nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock,
+        pending: null, lastOrders: [],
+      };
+    });
+    const mkt: Market = {
+      gate: makeQuote('BYBIT', MAGMA_PAIR.legA.symbol, '0.5', clock),
+      short: makeQuote('BINANCE', MAGMA_PAIR.legB.symbol, '0.501', clock),
+    };
+    const link = makeMockLink('job-pretr-' + mode, book.state.bindingVersion, async () => mkt);
+    const placed: Intent[] = [];
+    const orders = new Map<string, Order>();
+    let posA = '0', posB = '0';
+    let firstOrderRef: Order | null = null;
+    await executePairBatch({
+      book, link,
+      market: { read: async () => mkt, readPair: async () => mkt },
+      checkL205BeforeOpen: () => () => {},
+      client: guard => ({
+        async account() {
+          return makeAccount(clock, { positionsBySymbol: { [MAGMA_PAIR.legA.symbol]: posA, [MAGMA_PAIR.legB.symbol]: posB } });
+        },
+        async history() { return { orders: [], trades: [] }; },
+        async place(intent, watch) {
+          if (placed.length === 1 && firstOrderRef) {
+            const base = {
+              user_id: '1001', order_id: firstOrderRef.id, text: firstOrderRef.text,
+              symbol: MAGMA_PAIR.legA.symbol, exchange_type: 'BYBIT', business_type: 'FUTURE',
+              position_side: 'NONE', position_mode: 'SINGLE', side: 'BUY', reduce_only: 'false',
+              price: firstOrderRef.price, create_time: String(firstOrderRef.at),
+            };
+            if (mode === 'cross-ok') {
+              link.notify?.('usertrades', { ...base, transaction_id: 'tr-pre-1', qty: '60' }, clock);
+              link.notify?.('usertrades', { ...base, transaction_id: 'tr-post-2', qty: '40' }, clock);
+            } else if (mode === 'cross-rewrite') {
+              link.notify?.('usertrades', { ...base, transaction_id: 'tr-pre-1', qty: '65' }, clock);
+            } else if (mode === 'cross-overflow') {
+              link.notify?.('usertrades', { ...base, transaction_id: 'tr-post-2', qty: '50' }, clock);
+            } else {
+              link.notify?.('usertrades', { ...base, transaction_id: 'tr-post-2', qty: '10' }, clock);
+            }
+          }
+          try { guard!(); } catch { throw new OrderRejected('CrossEx 发送前检查未通过，请求未发出'); }
+          placed.push(intent);
+          const id = String(placed.length);
+          const order: Order = { ...intent, id, at: clock, filled: intent.qty, average: intent.price, terminal: true, status: 'FILLED' };
+          if (placed.length === 1) {
+            firstOrderRef = order;
+            posA = '100';
+            // 模拟首腿 pending 期间写入 book.evidence.pendingTrades，结算时由 onBeforeSettle 接管
+            watch?.record([mode === 'cross-incomplete'
+              ? { tradeId: 'tr-pre-bad', orderId: id, filled: '60', at: clock, positive: true }
+              : { tradeId: 'tr-pre-1', orderId: id, filled: '60', tradePrice: intent.price, at: clock, positive: true }]);
+          } else {
+            posB = '-100';
+          }
+          orders.set(intent.text, order);
+          return id;
+        },
+        async lookup(intent) { return orders.get(intent.text) ?? null; },
+        async proveMissing() {},
+        async setLeverage() {},
+      }),
+      now: () => clock,
+      pause: async ms => { clock += ms; },
+      stopping: () => false,
+      reads: privateReads(book),
+      async cancelMaker() {},
+    });
+    if (mode === 'cross-ok') {
+      assert.equal(placed.length, 2, book.state.job!.message);
+      assert.equal(book.state.job!.status, 'completed');
+    } else {
+      assert.equal(placed.length, 1, `mode=${mode} 跨期异常/超量/残缺必须阻断第二腿`);
+      assert.equal(book.state.job!.status, 'review');
+    }
+  }
+});

@@ -8,7 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| CrossEx 通用双腿首轮对冲误杀修复与可选市价对冲（R3，回滚 `v0.421.0`） | [CrossEx](crossex.md#通用双腿首轮对冲误杀修复与可选市价对冲2026-12-30r3回滚版本-v04210) |
+| CrossEx 通用双腿首轮对冲误杀修复与可选市价对冲（R3，回滚 `v0.422.0`） | [CrossEx](crossex.md#通用双腿首轮对冲误杀修复与可选市价对冲2026-12-30r3回滚版本-v04220) · [审查与验收](reviews/2026-12-30-crossex-generic-market-hedge.md) |
 | 原生规则暂停改参、批量暂停开仓、分时挂单、未配平单腿，CrossEx 通用条件退出 | [原生跨所](native-spread.md)、[CrossEx](crossex.md)、[回退预览](update.md) · [审查与验证](reviews/2026-12-30-dual-desk-controls.md) |
 | CrossEx 三栏工作台、手机组合卡、双腿价格与开仓价差走势 | [CrossEx](crossex.md#三栏工作台与手机组合卡2026-12-30) · [审查与验收](reviews/2026-12-30-crossex-workbench.md) |
 | CrossEx 当前组合筛选、已结束任务与历史组合切换 | [CrossEx](crossex.md#当前组合与历史组合2026-12-30r2) |

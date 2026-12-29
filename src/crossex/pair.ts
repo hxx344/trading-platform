@@ -242,6 +242,17 @@ export const supportsMinSpread = (p: PairConfig) => p.ratioMode === 'qty' && p.l
 export const orderPrefixFor = (pair: PairConfig, makerLeg: MakerLeg = 'A'): 'koru' | 'cx' =>
   isLegacyKoruPair(pair) && makerLeg === 'A' ? 'koru' : 'cx';
 
+export const VENUE_NAME: Record<Venue, string> = {
+  GATE: 'Gate',
+  BINANCE: 'Binance',
+  OKX: 'OKX',
+  BYBIT: 'Bybit',
+  HYPERLIQUID: 'Hyperliquid',
+  DERIBIT: 'Deribit',
+  LIGHTER: 'Lighter',
+  ASTER: 'Aster',
+  KRAKEN: 'Kraken',
+};
 export const VENUE_SHORT_NAME: Record<Venue, string> = {
   GATE: 'Gate',
   BINANCE: 'BN',

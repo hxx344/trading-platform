@@ -1,6 +1,7 @@
 import { pepeHedge } from './pepe.ts';
 import { active, D, isFlat } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore } from './ledger.ts';
+import { leverageConflictMessage, leverageSymbol } from './leverage-conflicts.ts';
 import { accountDetailFor, accountPosFor, fxRateForCoin, intentSymbol, isLegacyKoruPair, ownedQtyFor, ownedSymbolMap,
   pairKey, quoteCoinOf, resolvePair, signedFactor, supportsMinSpread } from './pair.ts';
 import { defaultLimits, portfolioErrors as error } from './portfolio-policy.ts';
@@ -33,6 +34,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   // cannot consume that peer's just-released margin before a post-fill read.
   const settled = new Map<string, { at: number; amount: Amount }>();
   const holds = new Map<string, { release: Release; renewedAt: number; lost: boolean }>();
+  let reservationEpoch = 0;
   let last: Account | undefined;
   const primary = () => store.rows.get('primary')!.state;
   const config = () => primary().portfolio ?? { version: 0, limits: defaultLimits, saved: [] };
@@ -44,10 +46,12 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     [...store.rows].map(([id, row]) => [id, row.revision]).sort()])).slice(0, 12), 16);
   const peers = (id: string) => [...store.rows].filter(([key, row]) => key !== id && occupied(row.state));
   const reservation = (id: string) => store.reservations.get(id) ?? store.rows.get(id)?.state.reservation;
+  const reservedMargin = (id: string) => new D(reservation(id)?.margin ?? 0)
+    .plus(store.rows.get(id)?.state.leverage?.additionalMargin ?? 0);
   const total = (except: string, field: 'margin' | 'usd') => {
     let value = new D(0);
     for (const key of new Set([...store.rows.keys(), ...store.reservations.keys()])) {
-      if (key !== except) value = value.plus(reservation(key)?.[field] ?? '0');
+      if (key !== except) value = value.plus(field === 'margin' ? reservedMargin(key) : reservation(key)?.usd ?? '0');
     }
     return value;
   };
@@ -154,13 +158,15 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       check();
     });
   }
+  function settledMargin(id: string, amount: string) {
+    if (!new D(amount).gt(0) || !peers(id).length) return;
+    const prior = settled.get(id);
+    settled.set(id, { at: now(), amount: new D(amount).plus(prior && fresh(prior.at, now()) ? prior.amount : 0) });
+  }
   function release(id: string) {
     const hold = holds.get(id);
     const taken = store.reservations.get(id);
-    if (taken && peers(id).length) {
-      const prior = settled.get(id);
-      settled.set(id, { at: now(), amount: new D(taken.margin).plus(prior && fresh(prior.at, now()) ? prior.amount : 0) });
-    }
+    if (taken) settledMargin(id, taken.margin);
     holds.delete(id);
     store.reservations.delete(id);
     hold?.release();
@@ -218,6 +224,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     if (holds.has(id)) throw conflict(error.busy);
     const releaseQuota = acquire();
     if (releaseQuota) holds.set(id, { release: releaseQuota, renewedAt: now(), lost: false });
+    reservationEpoch++;
     store.reservations.set(id, { usd: gross.toFixed(), margin: margin.toFixed(), notionalUsd: amount,
       ...(releaseQuota?.reservationId ? { reservationId: releaseQuota.reservationId } : {}) });
     return () => {
@@ -236,9 +243,31 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     for (const [, {state}] of peers(id)) {
       const other = currentPair(state);
       if (other && overlaps(other, p) && (state.job?.pending || state.job?.ioc || state.rebalance?.pending)) throw conflict(error.shared);
-      if (!intent.reduceOnly && state.leverage) throw conflict(error.unknown);
+      if (!intent.reduceOnly && state.leverage) {
+        // An unrelated adjustment must not strand the first fill of an already reserved batch.
+        const target = leverageSymbol(state.leverage);
+        const authorizedHedge = target && !legs(p).some(l => l.symbol === target) && isHedge(intent) &&
+          s.inBatch && [s.job?.pending, s.job?.ioc].some(order => order?.text === intent.text && intentSymbol(order) === sym) &&
+          new D(reservation(id)?.margin ?? 0).gt(0);
+        if (!authorizedHedge) throw conflict(error.unknown);
+      }
     }
     if (lostQuota(id, intent)) throw conflict(error.unknown);
+  }
+  function guardLeverageMargin(id: string, symbol: string) {
+    // A batch already running before the account write lock can still reserve during the read.
+    const epoch = reservationEpoch;
+    return () => {
+      if (epoch !== reservationEpoch) throw conflict(error.changed);
+      for (const [key, { state }] of peers(id)) {
+        const pending = state.leverage;
+        const legacy = pending && pending.additionalMargin === undefined &&
+          !new D(ownedQtyFor(state, leverageSymbol(pending) ?? '')).isZero();
+        const unreserved = !reservation(key) && [state.job?.pending, state.job?.ioc, state.rebalance?.pending?.intent]
+          .some(intent => intent && !intent.reduceOnly);
+        if (legacy || unreserved) throw conflict(leverageConflictMessage(symbol, currentPair(state), 'margin'));
+      }
+    };
   }
   function view(): PortfolioView {
     const { limits, saved } = config();
@@ -279,7 +308,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       pairs.push({ key, pair, saved: saved.some(p => pairKey(p) === key), revision: row?.[1].revision ?? 0,
         ownedA, ownedB, job: s?.job ?? null, residual: !!s && !isPairCleanlyMatched(s, pair), pending: !!s && unsettled(s),
         pendingLeverage: !!s?.leverage,
-        adl: !!s?.adl?.arm, rebalance: !!s?.rebalance?.config.enabled, reservedUsd: row && reservation(row[0])?.margin || '0',
+        adl: !!s?.adl?.arm, rebalance: !!s?.rebalance?.config.enabled, reservedUsd: row ? reservedMargin(row[0]).toFixed() : '0',
         exposureUsd: s ? exposure(s)?.toFixed(2) ?? null : '0', pnlUsd: pnl?.toFixed(2) ?? null, spreadBps, at,
         ...(s?.costs && { realizedByCoin: s.costs.incompleteRealized ? null : s.costs.realizedByCoin,
           feesByCoin: s.costs.incompleteFees || s.costs.maker ? null : s.costs.feesByCoin }),
@@ -290,7 +319,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       exposureUsd: aggregate()?.toFixed(2) ?? null, reservedUsd: total('', 'margin').toFixed(2) };
   }
   return { observe, config, version, record, priceRisk, reserve, guardOrder, enter, leave, renew, canShare, view, peers,
-    dispatch, wakeQueue, release, handoffVersion,
+    dispatch, wakeQueue, release, handoffVersion, guardLeverageMargin, settledMargin,
     pendingQuotas: () => [...store.rows.values()].flatMap(({state}) => {
       const q = state.reservation;
       if (!q || !state.binding || !unsettled(state)) return [];

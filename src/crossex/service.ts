@@ -105,6 +105,12 @@ const HISTORY_VIEWS = new Set<HistoryView>(['trades', 'pairs', 'unmatched']);
 const HISTORY_VENUE_FILTERS = new Set<HistoryVenueFilter>(['ALL', ...ALL_VENUES]);
 const HISTORY_PAGE_SIZES = new Set<number>([20, 50, 100]);
 
+function pendingLeverageView(pending: Ledger['leverage']): State['pendingLeverage'] {
+  if (!pending) return null;
+  const { venue, symbol, target, requestedAt, requestId } = pending;
+  return { venue, ...(symbol && { symbol }), target, requestedAt, requestId };
+}
+
 interface HistoryStreamCache<T extends Order | Trade> {
   venue: Venue;
   symbol: string;
@@ -814,7 +820,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     }) : null;
     return {
       sessionScope: sessionScope(subject), revision: book.revision,
-      bindingVersion, leverageBlocked, pendingLeverage: s.leverage, absentAfter: blocked() ? null : absentAfter(s),
+      bindingVersion, leverageBlocked, pendingLeverage: pendingLeverageView(s.leverage), absentAfter: blocked() ? null : absentAfter(s),
       conflictHandoffAfter: blocked() ? null : conflictHandoffAfter(s),
       pendingId: evidence.pendingId, pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive, pendingConflict: evidence.pendingConflict,
@@ -1031,6 +1037,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         s.leverage = null;
         s.notice = levLabel + ' 杠杆已核实为 ' + pending.target + ' 倍，其他合约未调整';
       });
+      hooks.settledMargin(pending.additionalMargin ?? '0');
     }
   }
 
@@ -1826,11 +1833,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         : market.readQuote
           ? await market.readQuote(venue, { fresh: true, capacity: false, funding: false })
           : await market.read(venue === 'OKX' ? 'OKX' : 'BINANCE', true);
+      const guardMargin = hooks.guardLeverageMargin(requestedSymbol);
       const account = await client(undefined, [requestedSymbol]).account();
       const liveLev = accountLevFor(account, requestedSymbol) ?? '';
       const livePos = accountPosFor(account, requestedSymbol);
       const checkLeverage = (dispatch: boolean) => {
         assertNotPreempted();
+        hooks.validate('leverage', body, false);
         const at = now();
         requireLeverageReady(book.state, account, at);
         if ((!legacyFlat && (body.revision !== revision || body.expectedPosition !== livePos)) ||
@@ -1840,9 +1849,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         if (!liveLev || !/^[1-9]\d{0,2}$/.test(liveLev)) throw conflict('当前杠杆无效，请重新核对');
         if (body.expectedLeverage !== liveLev) throw conflict('当前杠杆已变化，请重新核对');
+        let additionalMargin = '0';
         if (isLegacyLev) {
-          const { error } = leverageCheck(targetQuote, account, venue, target, at);
+          const { error, additionalIM } = leverageCheck(targetQuote, account, venue, target, at);
           if (error) throw conflict(error);
+          additionalMargin = additionalIM ?? '0';
         } else {
           const q = 'short' in targetQuote ? (venue === 'GATE' ? targetQuote.gate : targetQuote.short) : targetQuote;
           if (account.at > at || at >= account.at + 6000) throw conflict('账户现场已过期，请重新核对');
@@ -1869,13 +1880,16 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           if (new D(target).gt(maxLev)) throw conflict(`目标杠杆 ${target}× 超过当前档位上限 ${maxLev.toFixed()}×`);
           if (!shares.isZero() && liveLev && new D(target).lt(liveLev)) {
             const addIM = notionalUsd.times(new D(1).div(target).minus(new D(1).div(liveLev)));
+            additionalMargin = addIM.toFixed();
             if (new D(account.available).lt(addIM)) {
               throw conflict(`可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}`);
             }
           }
         }
+        if (new D(additionalMargin).gt(0)) guardMargin();
+        return additionalMargin;
       };
-      checkLeverage(false);
+      const additionalMargin = checkLeverage(false);
       if (liveLev && new D(liveLev).eq(target)) {
         return accept({ message: '已核实当前杠杆，无需调整' }, draft => { draft.leverage = null; draft.notice = null; });
       }
@@ -1883,7 +1897,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       const notice = levLabel + ' 调整至 ' + target + ' 倍已受理，结果待核对。未调整其他合约';
       const receipt = accept({ message: notice }, draft => {
         if (!draft.activePair && !draft.job && body.portfolioKey !== undefined) draft.activePair = hooks.selection();
-        draft.leverage = { venue, ...(isLegacyLev ? {} : { symbol: requestedSymbol }), target, requestedAt: now(), requestId: cmd.requestId };
+        draft.leverage = { venue, ...(isLegacyLev ? {} : { symbol: requestedSymbol }), target, additionalMargin,
+          requestedAt: now(), requestId: cmd.requestId };
         draft.notice = notice;
       });
       try { await client(() => checkLeverage(true)).setLeverage(venue, target, requestedSymbol); }
@@ -2310,7 +2325,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       commanding: Boolean(commanding),
       inBatch: s.inBatch,
       leverageBlocked,
-      pendingLeverage: s.leverage,
+      pendingLeverage: pendingLeverageView(s.leverage),
       absentAfter: isBlocked ? null : absentAfter(s),
       conflictHandoffAfter: isBlocked ? null : conflictHandoffAfter(s),
       pendingId: evidence.pendingId,

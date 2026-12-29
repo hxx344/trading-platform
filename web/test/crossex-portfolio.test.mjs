@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { portfolioErrors } from '../../src/crossex/portfolio-policy.ts';
-import { canHandoffConflict, DEFAULT_DRAFT, jobRecovery, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
+import { leverageConflicts, pendingPeerLeverage } from '../../src/crossex/leverage-conflicts.ts';
+import { canHandoffConflict, canSettleLeverage, DEFAULT_DRAFT, jobRecovery, leverageDraft, ownershipError, refusalHint, STATE_PATH, summary, toPlan } from '../src/crossex/crossex-form.ts';
 import { handoffReady, handoffVersion, matchesPortfolio, parsePortfolioLimits, portfolioOccupied, portfolioQuote,
   sameHandoff, showAccountHandoff } from '../src/crossex/portfolio-form.ts';
 
@@ -191,4 +192,47 @@ test('CrossEx 多组合拒绝只匹配 409 预设文案，不回显附加内容'
     assert.equal(refusalHint(409, 'precondition_failed', text + ' unrelated'), undefined);
     assert.equal(refusalHint(403, 'precondition_failed', text), undefined);
   }
+});
+
+test('杠杆提示逐组合匹配完整合约，未决与任务只显示可信组合字段和原因', () => {
+  const usdt = 'BYBIT_FUTURE_TRX_USDT', usdc = 'BYBIT_FUTURE_TRX_USDC';
+  const pair = { ...PAIR_PRESETS[0], label: 'private label', ratio: '2.5', ratioMode: 'notional',
+    legA: { venue: 'BYBIT', symbol: usdt, side: 'LONG' }, legB: { venue: 'OKX', symbol: 'OKX_FUTURE_TRX_USDT', side: 'SHORT' } };
+  const owned = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const idle = { owned, activePair: pair };
+  const plan = { pair, action: 'close' };
+  const intent = { venue: 'BYBIT', symbol: usdt };
+  for (const [patch, expected] of [
+    [{ job: { plan, status: 'review', message: 'private reason' } }, '任务待核对'],
+    [{ job: { plan, status: 'running' } }, '平仓任务执行中'],
+    [{ job: { plan, pendingHedge: {} } }, '对冲尚未完成'],
+    [{ job: { plan, ioc: intent } }, '委托未结清'],
+    [{ inBatch: true }, '批次执行中'],
+    [{ rebalance: { pending: { pair, intent } } }, '调仓委托未结清'],
+    [{ adl: { incident: { status: 'checking', symbol: usdt } } }, 'ADL 减仓待核实'],
+    [{ leverage: { ...intent, requestId: 'private number' } }, '杠杆变更待核实'],
+    [{ ownedBySymbol: { [usdt]: '0.0001' } }, '持有该合约仓位'],
+  ]) {
+    const conflicts = leverageConflicts([{ ...idle, ...patch }]);
+    assert.equal(conflicts[usdc], undefined);
+    const [text] = conflicts[usdt];
+    assert.equal(text, 'Bybit TRX/USDT 暂不能调杠杆，组合「Bybit TRX/USDT 多 + OKX TRX/USDT 空 · 名义 1:2.5」' + expected);
+    assert.equal(refusalHint(409, 'precondition_failed', text), text + '。');
+    for (const bad of [text + ' private', text.replace('Bybit', 'secret'), text.replace('TRX', 'TRX<script>')]) {
+      assert.equal(refusalHint(409, 'precondition_failed', bad), undefined);
+    }
+    assert.equal(refusalHint(409, 'busy', text), undefined);
+    assert.equal(refusalHint(403, 'precondition_failed', text), undefined);
+  }
+  assert.deepEqual(leverageConflicts([idle, { ...idle, job: { plan, status: 'stopped' } }]), {});
+  const conflicts = leverageConflicts([{ ...idle, leverage: { venue: 'GATE' } }, { ...idle, ownedBySymbol: { [usdt]: '1' } },
+    { ...idle, activePair: { ...pair, ratio: '3' }, job: { plan, status: 'paused' } }]);
+  const now = 123456;
+  const state = { revision: 2, leverageBlocked: null, leverageConflicts: conflicts, market: { gate: {}, short: {} },
+    account: { uid: '1', at: now, positions: owned, leverage: { GATE: '5' }, openBlocked: pendingPeerLeverage,
+      leverageBySymbol: { [usdc]: '5', [usdt]: '5' } } };
+  assert.match(leverageDraft(state, 'GATE', '6', now).error, /Gate KORU.*杠杆变更待核实/);
+  assert.match(leverageDraft(state, 'BYBIT', '6', now, usdt).error, /1:2.5.*持有该合约仓位；.*1:3.*任务已暂停/);
+  assert.equal(leverageDraft(state, 'BYBIT', '6', now, usdc).request.symbol, usdc);
+  assert.equal(canSettleLeverage({ ...state, pendingLeverage: { venue: 'GATE', requestedAt: 1 } }, now), true);
 });

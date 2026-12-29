@@ -6,7 +6,7 @@ import { createL205Arbiter, normalizeL205AccountKey, type L205ExecutorQuota } fr
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { legacyKoruPair, DEFAULT_REBALANCE_CONFIG, intentSymbol, pairKey } from '../src/crossex/pair.ts';
+import { legacyKoruPair, DEFAULT_REBALANCE_CONFIG, intentSymbol, pairKey, parseSymbolInfo } from '../src/crossex/pair.ts';
 import { flat, openLedger, ledgerStore, digest } from '../src/crossex/ledger.ts';
 import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
 import { ReadFailure } from '../src/crossex/client.ts';
@@ -23,6 +23,8 @@ const pair = (asset: string, venue: 'BINANCE' | 'OKX' = 'BINANCE'): PairConfig =
   legB: { venue, side: 'SHORT', symbol: venue + '_FUTURE_' + asset + '_USDT' },
 });
 const btc = pair('BTC'), eth = pair('ETH'), koru = legacyKoruPair('BINANCE'), okx = legacyKoruPair('OKX');
+const trxGate = pair('TRX', 'OKX');
+const trx: PairConfig = { ...trxGate, legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRX_USDT', side: 'LONG' } };
 const plan = (p: PairConfig, action: 'open' | 'close' = 'open'): Plan => ({
   pair: p, action, mode: 'fok', short: p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
   qty: '10', slice: '10', intervalSec: 10, slippageBps: '5', spreadBps: '-50', capital: '10000',
@@ -33,7 +35,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   const a: Account = { uid: '12345', at: Date.now(), available: '10000', equity: '10000', initialMargin: '0',
     positions: flat(), positionsBySymbol: {}, openOrders: [], risks: {}, openBlocked: null,
     leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
-    leverageBySymbol: Object.fromEntries([btc, eth, koru, okx].flatMap(p => [[p.legA.symbol,'5'],[p.legB.symbol,'5']])),
+    leverageBySymbol: Object.fromEntries([btc, eth, koru, okx, trxGate, trx].flatMap(p => [[p.legA.symbol,'5'],[p.legB.symbol,'5']])),
     assetPrices: { USDT: '1' }, assetCoins: ['USDT'] };
   const quote = ({ venue, symbol }: LegSpec): Quote => {
     const [bid, ask] = venue === 'GATE' ? ['9.99','10'] as const : ['10.01','10.02'] as const;
@@ -48,7 +50,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
-    onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[],
+    onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     onHistory: undefined as undefined | (() => Promise<void>), trades: [] as Trade[],
     loseQuota: false, renewals: 0, released: 0 };
@@ -57,7 +59,8 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
       assert.equal(flags.locked, false); flags.lockCount++; flags.locked = true;
       return { release() { flags.locked = false; } };
     },
-    pause: async ms => { a.at += ms; }, market: { read: async short => quotes(legacyKoruPair(short)), readPair: quotes },
+    pause: async ms => { a.at += ms; }, market: { read: async short => quotes(legacyKoruPair(short)), readPair: quotes,
+      readQuoteBySymbol: async (symbol, side) => quote({ symbol, side, venue: parseSymbolInfo(symbol)!.venue }) },
     checkL205(input) {
       if (!input.reserve) return;
       return Object.assign(() => { flags.released++; }, {renew() { flags.renewals++; return !flags.loseQuota; }});
@@ -97,7 +100,9 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
       },
       async lookup(intent) { return intentSymbol(intent) === flags.lost ? null : orders.find(o => o.text === intent.text) ?? null; },
       async proveMissing() { throw new Error('未获得完整查无证据'); },
-      async setLeverage() { guard!(); flags.changes++; throw new Error('lost leverage reply'); },
+      async setLeverage(_venue, _target, symbol) {
+        guard!(); flags.changes++; flags.targets.push(symbol!); throw new Error('lost leverage reply');
+      },
     }),
   };
   let svc = openCrossEx(opts);
@@ -274,6 +279,122 @@ test('旧版已混合的额外持仓不能由 KORU 开仓或平仓命令认领',
   await assert.rejects(f.launch(koru,'close'), /两腿持仓不匹配/);
 });
 
+test('TRX 只阻止另一组合占用的 OKX 腿，Bybit 腿可调，启动和暂停均给出组合及原因', async t => {
+  const f = await fixture(t);
+  const { jobId } = await f.launch(trxGate);
+  const adjust = (leg: LegSpec, requestId: string) => f.command('leverage', {
+    portfolioKey: pairKey(trx), uid: f.a.uid, venue: leg.venue, symbol: leg.symbol,
+    expectedLeverage: '5', leverage: '6',
+  }, requestId);
+  const running = await f.state(trx);
+  assert.equal(running.leverageBlocked, null);
+  assert.equal(running.leverageConflicts?.[trx.legA.symbol], undefined);
+  const shared = running.leverageConflicts![trx.legB.symbol][0];
+  assert.match(shared, /OKX TRX\/USDT.*Gate TRX\/USDT 多.*OKX TRX\/USDT 空.*数量 1:1.*开仓任务执行中/);
+  await assert.rejects(adjust(trx.legB, 'overlap-running'), {message: shared});
+  await f.command('control', { portfolioKey: pairKey(trxGate), jobId, action: 'pause' });
+  await assert.rejects(adjust(trx.legB, 'overlap-paused'), /OKX TRX.*任务已暂停/);
+  await assert.rejects(adjust(trx.legB, 'overlap-running'), {message: shared});
+  assert.equal(f.flags.changes, 0);
+  await adjust(trx.legA, 'bybit-only');
+  await adjust(trx.legA, 'bybit-only');
+  assert.deepEqual(f.flags.targets, [trx.legA.symbol]);
+  assert.equal((await f.state(trxGate)).job?.status, 'paused');
+  assert.equal(f.orders.length, 0);
+});
+
+test('同时提交仍只允许一个账户写者，指出占用的组合，完成后仅按合约检查', async t => {
+  const f = await fixture(t);
+  await f.state(koru);
+  let release!: () => void, onRead!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const reading = new Promise<void>(resolve => { onRead = resolve; });
+  f.flags.onRead = async () => { onRead(); await blocked; };
+  const first = f.command('leverage', { portfolioKey: pairKey(koru), uid: f.a.uid,
+    venue: 'GATE', expectedLeverage: '5', leverage: '7' });
+  await reading;
+  const second = { portfolioKey: pairKey(eth), uid: f.a.uid, venue: 'GATE',
+    symbol: eth.legA.symbol, expectedLeverage: '5', leverage: '6' };
+  try {
+    f.flags.onRead = undefined;
+    await f.state(eth);
+    await assert.rejects(f.command('leverage', second), /Gate KORU.*Binance KORU.*正在提交账户操作/);
+  } finally { release(); await first; }
+  await f.command('leverage', second);
+  assert.deepEqual(f.flags.targets, [koru.legA.symbol, eth.legA.symbol]);
+});
+
+test('共享同向持仓逐组提示，旧 KORU 省略合约也不能调其他组持有的腿', async t => {
+  const f = await fixture(t);
+  for (const p of [koru, okx]) { await f.launch(p); await f.svc.tick(); }
+  const state = await f.state(eth);
+  const conflicts = state.leverageConflicts![koru.legA.symbol];
+  assert.equal(conflicts.length, 2);
+  assert.ok(conflicts.some(m => /Binance KORU.*持有该合约仓位/.test(m)));
+  assert.ok(conflicts.some(m => /OKX KORU.*持有该合约仓位/.test(m)));
+  await assert.rejects(f.command('leverage', { portfolioKey: pairKey(eth), uid: f.a.uid,
+    venue: 'GATE', leverage: '6', expectedLeverage: '5' }), /Gate KORU.*持有该合约仓位/);
+  assert.equal(f.flags.changes, 0);
+  assert.equal((await f.state(koru)).leverageConflicts![koru.legA.symbol].length, 1);
+});
+
+test('无关合约调整未决不打断已预留批次的第二腿，仍禁止新开仓', async t => {
+  const f = await fixture(t);
+  await f.launch(btc);
+  await f.state(eth);
+  f.flags.before = async symbol => {
+    if (symbol !== btc.legA.symbol) return;
+    const other = await f.state(eth);
+    assert.match(other.leverageConflicts![btc.legA.symbol][0], /委托未结清/);
+    assert.ok(Number(other.portfolio!.reservedUsd) > 0);
+    await f.command('leverage', { portfolioKey: pairKey(eth), uid: f.a.uid, venue: 'GATE',
+      symbol: eth.legA.symbol, expectedLeverage: '5', leverage: '6' });
+  };
+  await f.svc.tick();
+  assert.deepEqual(f.flags.targets, [eth.legA.symbol]);
+  assert.deepEqual(f.orders.map(intentSymbol), [btc.legA.symbol, btc.legB.symbol]);
+  const done = await f.state(btc);
+  assert.equal(done.job?.status, 'completed');
+  assert.match(done.account!.openBlocked!, /其他组合杠杆/);
+  assert.equal(done.leverageBlocked, null);
+  await assert.rejects(f.launch(koru), /全户风险/);
+});
+
+test('不同合约的未决降杠杆跨重启扣减新增保证金，逐个原号结清互不覆盖', async t => {
+  const f = await fixture(t);
+  for (const p of [btc, koru]) { await f.launch(p); await f.svc.tick(); }
+  f.a.available = '50';
+  async function lower(p: PairConfig, requestId: string) {
+    const state = await f.state(p);
+    return f.command('leverage', { portfolioKey: pairKey(p), uid: f.a.uid, venue: 'GATE',
+      symbol: p.legA.symbol, expectedLeverage: '5', expectedPosition: '10', revision: state.revision,
+      leverage: '2' }, requestId);
+  }
+  await lower(btc, 'btc-lower');
+  f.restart();
+  const s = await f.state(koru);
+  assert.equal(s.leverageBlocked, null);
+  assert.equal(s.account?.available, '20');
+  assert.equal(s.portfolio!.reservedUsd, '30.00');
+  assert.match(s.leverageConflicts![btc.legA.symbol][0], /BTC.*杠杆变更待核实/);
+  await assert.rejects(lower(koru, 'insufficient'), /可用保证金不足/);
+  assert.equal(f.flags.changes, 1);
+  f.a.available = '61';
+  await lower(koru, 'koru-lower');
+  assert.deepEqual(f.flags.targets, [btc.legA.symbol, koru.legA.symbol]);
+  f.restart();
+  assert.equal((await f.state(btc)).pendingLeverage?.requestId, 'btc-lower');
+  assert.equal('additionalMargin' in (await f.state(btc)).pendingLeverage!, false);
+  assert.equal((await f.state(koru)).pendingLeverage?.requestId, 'koru-lower');
+  f.a.at += 121000;
+  const current = await f.state(koru);
+  await f.command('settle-leverage', { pendingRequestId: 'koru-lower', portfolioKey: pairKey(koru),
+    uid: f.a.uid, revision: current.revision, observed: '5' });
+  assert.equal((await f.state(koru)).pendingLeverage, null);
+  assert.equal((await f.state(btc)).pendingLeverage?.requestId, 'btc-lower');
+  assert.equal(f.flags.changes, 2);
+});
+
 test('其他组同 UID 的杠杆调整超时，跨重启只允许核清原号后再调整', async t => {
   const f = await fixture(t);
   const change = async (p: PairConfig, n: string, current: string) => {
@@ -285,10 +406,10 @@ test('其他组同 UID 的杠杆调整超时，跨重启只允许核清原号后
   assert.equal(f.flags.changes,1);
   const pending = f.svc.readonlyState().pendingLeverage;
   assert.ok(pending?.requestId);
-  await assert.rejects(change(okx,'7','5'));
+  await assert.rejects(change(okx,'7','5'), /Gate KORU.*Binance KORU.*杠杆变更待核实/);
   f.restart();
   assert.equal((await f.state(koru)).pendingLeverage?.requestId,pending.requestId);
-  await assert.rejects(change(okx,'7','5'));
+  await assert.rejects(change(okx,'7','5'), /Gate KORU.*Binance KORU.*杠杆变更待核实/);
   assert.equal(f.flags.changes,1);
   f.a.leverage.GATE = f.a.leverageBySymbol![koru.legA.symbol] = '6';
   f.a.at += 3000;
@@ -808,7 +929,10 @@ test('补齐只占新增单腿额度，续租丢失后阻断新增委托并保�
     const reserve = () => risk.reserve('primary',koru,100,true,acquire,'20');
     assert.throws(reserve,/限额/);
     b.update(s => {s.portfolio!.limits.maxPairUsd='200';});
+    const guard = risk.guardLeverageMargin('second', btc.legA.symbol);
+    guard();
     reserve();
+    assert.throws(guard, /已变化/);
     assert.equal(risk.view().reservedUsd,'20.00');
     f.a.at += 16_000;
     let lost = '';

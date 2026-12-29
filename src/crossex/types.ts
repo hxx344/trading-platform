@@ -724,6 +724,8 @@ export interface State {
   configured: boolean;
   bindingVersion: string;
   leverageBlocked: string | null;
+  /** Only the selected contract's peer conflicts apply. Settlement uses the original request. */
+  leverageConflicts?: Record<string, string[]>;
   pendingLeverage: { venue: Venue; symbol?: string; target: string; requestedAt: number; requestId: string } | null;
   absentAfter: number | null;
   conflictHandoffAfter?: number | null;

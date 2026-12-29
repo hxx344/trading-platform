@@ -63,7 +63,8 @@ export interface Ledger extends PendingEvidence {
   binding: { uid: string; fingerprint: string } | null;
   bindingVersion: string;
   bindingExecFloor?: number;
-  leverage: State['pendingLeverage'];
+  /** 本次降杠杆可能新增的初始保证金，原号核清前不能再分给其他组合。 */
+  leverage: (NonNullable<State['pendingLeverage']> & { additionalMargin?: string }) | null;
   notice: string | null;
   owned: Record<LegacyVenue, string>;
   ownedBySymbol?: Record<string, string>;

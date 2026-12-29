@@ -1,5 +1,6 @@
 import { koreaFields, parseKoreaRules } from '../../../src/crossex/korea.ts';
 import { portfolioErrors } from '../../../src/crossex/portfolio-policy.ts';
+import { isLeverageConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
 import type { Account, AdlRank, BalanceStrategy, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
 import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
@@ -9,24 +10,14 @@ import {
   accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor,
   baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, closeRestoreGrant, formatLegShort, formatPairLabel, fxRateForCoin, hasContinuousReprice, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
   hasLighter, isTradingSymbol, lighterModeIssue, koreaPair, isTradingPair, legacyKoruPair, legacyKoruSymbol, ownedSymbolMap, PAIR_PRESETS, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET,
-  REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_SHORT_NAME,
+  REBALANCE_LIMITS, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair, signedFactor, supportsMinSpread, VENUE_NAME as VENUE, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { computePricing, evaluatePricing, leverageCheck, positionIM, qtyForAmount, type Pricing, type PricingBase } from '../../../src/crossex/pricing.ts';
 export { estimatePairBatchUsd };
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { formatGroupedDecimalFast } from '../shared/fast-format.ts';
 
-export const VENUE: Record<Venue, string> = {
-  GATE: 'Gate',
-  BINANCE: 'Binance',
-  OKX: 'OKX',
-  BYBIT: 'Bybit',
-  HYPERLIQUID: 'Hyperliquid',
-  DERIBIT: 'Deribit',
-  LIGHTER: 'Lighter',
-  ASTER: 'Aster',
-  KRAKEN: 'Kraken',
-};
+export { VENUE };
 export const LEGACY_VENUE_LIST: readonly LegacyVenue[] = LEGACY_VENUES;
 export const STATE_PATH = (short: ShortVenue, history = true, pair?: PairConfig, explicitPair = false) => {
   const qs = new URLSearchParams({ short });
@@ -340,6 +331,7 @@ const PAIR_MAKER_PRICE_FAIL_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 无法计算�
 function singlePartRefusalHint(part: string): string | undefined {
   const exact = refusalHints.get(part);
   if (exact) return exact;
+  if (isLeverageConflict(part)) return part + '。';
   let m = DYNAMIC_LEVERAGE_REJECT_RE.exec(part);
   if (m) return `${m[1]} 杠杆未调整，${m[2]}。`;
   m = BALANCE_MIN_OPEN_RE.exec(part);
@@ -789,9 +781,10 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
     return { error: '该合约不支持调整杠杆', detail: '', request: null };
   }
   const { account, market, revision } = state;
-  const blocked = state.pendingLeverage ? '请先核实上次杠杆调整' : leverageBarrier(state, now);
-  if (!account || blocked) return { error: blocked, detail: '', request: null };
   const effectiveSymbol = symbol && parseSymbolInfo(symbol) ? symbol : (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : '');
+  const conflicts = state.leverageConflicts?.['*'] ?? state.leverageConflicts?.[effectiveSymbol];
+  const blocked = state.pendingLeverage ? '请先核实上次杠杆调整' : conflicts?.join('；') || leverageBarrier(state, now);
+  if (!account || blocked) return { error: blocked, detail: '', request: null };
   const isLegacy = isLegacyVenue(venue) && effectiveSymbol === legacyKoruSymbol(venue);
   if (!isLegacy) {
     if (!effectiveSymbol) return { error: '请选择有效合约', detail: '', request: null };
@@ -840,7 +833,8 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
   const offscreen = venue !== 'GATE' && venue !== market.short.venue && new Decimal(expectedPosition).isZero();
   const check = offscreen
     ? { error: /^[1-9]\d{0,2}$/.test(target) ? null : '目标杠杆须为 1 至 999 的整数', maxLeverage: null, additionalIM: null }
-    : leverageCheck(market, account, venue, target, now);
+    : leverageCheck(market, account.openBlocked === pendingPeerLeverage ? { ...account, openBlocked: null } : account,
+      venue, target, now);
   const error = check.error ?? (expectedLeverage === target ? '目标倍数与当前杠杆相同' : null);
   const detail = [
     offscreen ? '空仓，提交时核对首档上限' : check.maxLeverage && '当前档位上限 ' + check.maxLeverage + '×',

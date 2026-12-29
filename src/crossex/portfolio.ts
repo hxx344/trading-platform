@@ -7,6 +7,7 @@ import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
 import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
+import { leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
 import { createMarket, type Market } from './market.ts';
 import { activeOwnedSymbols, isLegacyVenue, isTradingPair,
   legacyKoruSymbol, ownedSymbolMap, pairKey, parsePairConfig, resolvePair } from './pair.ts';
@@ -31,6 +32,8 @@ export interface EngineHooks {
   priceRisk(pricing: Pricing, market: Market, account: Account): void;
   reserve(pair: PairConfig, amount: number | null, reserve: boolean, acquire: () => (() => void) | void, singleMargin?: string): (() => void) | void;
   validate(op: Operation, body: Record<string, unknown>, authorizesAutomation: boolean): void;
+  guardLeverageMargin(symbol: string): () => void;
+  settledMargin(amount: string): void;
   enter(state: Ledger): boolean;
   waiting(): boolean;
   leave(): void;
@@ -38,6 +41,8 @@ export interface EngineHooks {
 type Factory = (opts: ServiceOptions, hooks: EngineHooks) => Engine;
 const PRIMARY = 'primary';
 const MAX_PAIRS = 32;
+const leverageTarget = (body: Record<string, unknown>) => typeof body.symbol === 'string' ? body.symbol :
+  isLegacyVenue(body.venue) ? legacyKoruSymbol(body.venue) : '';
 function parseLimits(raw: unknown): PortfolioLimits {
   const p = exactSecretKeys(raw, ['concurrency', 'maxPairUsd', 'maxTotalUsd']);
   if (typeof p.concurrency !== 'number' || !Number.isInteger(p.concurrency) || p.concurrency < 1 || p.concurrency > 8) throw conflict(error.limit);
@@ -175,6 +180,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       },
       waiting: () => waiting,
       leave: () => risk.leave(id),
+      guardLeverageMargin: symbol => risk.guardLeverageMargin(id, symbol),
+      settledMargin: amount => risk.settledMargin(id, amount),
       validate(op, body, authorizesAutomation) {
         if (!store.rows.has(id) && store.rows.size >= MAX_PAIRS) throw conflict(error.full);
         if (authorizesAutomation && (body.authorizationEpoch ?? 0) !== (root().portfolioStopEpoch ?? 0)) {
@@ -201,10 +208,13 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
           if ((owner && owner !== engine) || (id !== PRIMARY && owner !== engine)) throw conflict(error.changed);
         }
         if (op === 'leverage') {
-          const symbol = typeof body.symbol === 'string' ? body.symbol :
-            isLegacyVenue(body.venue) ? legacyKoruSymbol(body.venue) : '';
-          if (risk.peers(id).some(([,r]) => r.state.leverage || unsettled(r.state) ||
-              activeOwnedSymbols(r.state).includes(symbol) || active(r.state))) throw conflict(error.shared);
+          const symbol = leverageTarget(body);
+          const conflicts = leverageConflicts(risk.peers(id).map(([,r]) => r.state));
+          const reason = conflicts['*'] ?? (Object.hasOwn(conflicts, symbol) ? conflicts[symbol] : undefined);
+          if (reason) {
+            const details = reason.join('；');
+            throw conflict(reason.length <= 12 && details.length <= 512 ? details : reason[0]);
+          }
         }
         if (op === 'setup') {
           for (const e of all()) {
@@ -290,9 +300,11 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       result.job = null;
       delete result.ownedPair;
     }
-    if (risk.peers(idOf(engine)).some(([,r]) => r.state.leverage)) {
-      result.leverageBlocked = '其他组合杠杆调整待核实，请到对应组合处理';
-      if (result.account) result.account = { ...result.account, openBlocked: result.leverageBlocked };
+    const peers = risk.peers(idOf(engine)).map(([,r]) => r.state);
+    result.leverageConflicts = leverageConflicts(peers);
+    if (result.account && !result.account.openBlocked && peers.some(s => s.leverage)) {
+      // Opening still needs all prior adjustments settled. An unrelated leg can be adjusted independently.
+      result.account = { ...result.account, openBlocked: pendingPeerLeverage };
     }
     if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict ||
         engine.book.state.rebalance?.pending?.conflict)) result.conflictUid = root().binding!.uid;
@@ -467,6 +479,12 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     const dispatch = op === 'rebalance' || op === 'balance';
     const id = idOf(engine);
     if (accountWrite || (exclusive && inflight.size > 0)) {
+      if (op === 'leverage' && !engine.currentCommand()) {
+        const writer = [...inflight.values()].find(item => item.engine !== engine);
+        if (writer && selected(writer.engine)) {
+          throw conflict(leverageConflictMessage('', selected(writer.engine), 'writing'));
+        }
+      }
       if (portfolioHandoff || !engine.currentCommand()) throw conflict(error.busy);
       return engine.command(op, raw, subject);
     }

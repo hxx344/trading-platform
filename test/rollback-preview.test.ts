@@ -261,19 +261,22 @@ test('回退规则表：README 行与规则双向对应，id 唯一、版本已�
   assert.deepEqual(ROLLBACK_RULES.filter(rule => newer(rule.before, ROLLBACK_RULES_REVIEWED_THROUGH)).map(rule => rule.id), ['native-rule-maintenance', 'crossex-conditional-exit', 'exdiv-bitget-koru', 'funding-history-blocks', 'crossex-aster', 'crossex-lighter', 'crossex-portfolio', 'exdiv-okx-koru', 'crossex-korea-orders', 'crossex-maker-leg-b', 'crossex-multi-pair-rebalance', 'crossex-maker-jobs', 'disabled-default-modules', 'security-totp-2fa', 'security-audit-db', 'l205-arbiter-quotas', 'risk-control-kill-switch', 'crossex-rpi-jobs', 'dex-external-config', 'native-amount-ladder', 'native-okx-account', 'native-gate', 'native-lighter', 'native-rh-lighter', 'native-hl-xyz', 'crossex-koru-config', 'crossex-koru-page', 'cex-wick-config', 'cex-wick-page', 'exdiv-arb-page', 'retired-pairs-accounts', 'retired-pairs-empty-config']);
 });
 
-test('回退到第三批之前按模块提醒核清原单，未发布的 v0.417.0 不可选', () => {
-  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.419.0');
+test('回退到第三批之前按模块提醒核清原单，未发布的标签不可选', () => {
+  assert.equal(ROLLBACK_KNOWN_RELEASES_THROUGH, 'v0.421.0');
   const state = facts({ nativeConfigured: true, dataFiles: { ...emptyFiles(), 'crossex-koru.sqlite': true } });
-  for (const target of ['v0.418.0', 'v0.417.2', 'v0.417.1', 'v0.416.1']) {
-    const answer = report('v0.419.0', target, state);
+  for (const target of ['v0.420.1', 'v0.419.0', 'v0.418.0', 'v0.417.2', 'v0.417.1', 'v0.416.1']) {
+    const answer = report('v0.421.0', target, state);
     for (const id of ['native-rule-maintenance', 'crossex-conditional-exit']) {
       const warning = item(answer, id);
       assert.equal(warning.verdict, 'unknown');
       assert.match(warning.steps.join(' '), /原号.*对冲/);
-      assert.equal(item(report('v0.419.0', target), id).verdict, 'compatible');
+      assert.equal(item(report('v0.421.0', target), id).verdict, 'compatible');
     }
   }
-  assert.equal(evaluateRollback({ current: 'v0.419.0', target: 'v0.417.0', facts: state, now: 123 }).supported, false);
+  for (const target of ['v0.417.0', 'v0.420.0']) {
+    assert.equal(evaluateRollback({ current: 'v0.421.0', target, facts: state, now: 123 }).supported, false);
+  }
+  assert.equal(report('v0.420.1', 'v0.419.0', state).items.some(row => ['native-rule-maintenance', 'crossex-conditional-exit'].includes(row.id)), false);
   assert.equal(report('v0.418.0', 'v0.417.2', state).items.some(row => row.id === 'native-rule-maintenance'), false);
 });
 

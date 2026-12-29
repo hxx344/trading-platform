@@ -29,3 +29,9 @@
 - 主线对齐后复跑表单、收益、组合、写入和拒绝契约 79 项。浏览器替身实走编号写路由，`web/browser/crossex-{portfolio,insights,venues,pairs,balance,orders,recovery}.test.mjs`，1280 和 390 两种宽度，30 项通过。确认、取消、刷新过期、两腿不同目标、累计净收付和净年化均有可见断言。各轮数目有重叠。
 - 未启用 WSL、真实服务、交易账户、实盘写入和服务器更新。全量回归和 Linux 验收由正式发布 CI 执行。
 - 回滚前停止发起操作，核清在途与杠杆待核状态，保留账本和配置。可退至已核实 9 个锁定附件的正式版 [v0.411.2](https://github.com/hxx344/trading-platform/releases/tag/v0.411.2)。回滚不会改变交易所已生效的杠杆。
+
+## 首次发布门禁与测试补充
+
+- `b1b556f9` 的 [v0.412.0 主线检查](https://github.com/hxx344/trading-platform/actions/runs/52506632296) 未通过。保留原标签，不作为回退版本。前三个失败分片的日志显示，WebSocket 替身把新增的公开周期查询记为未知请求，定价替身缺响应导致失败缓存提前重试。
+- R1 自审仅补 `test/crossex-ws-fixture.ts`、`test/crossex-pricing.test.ts` 的 Binance 周期表响应与断言。保留未知请求、调用次数、发送时限和状态断言，另验证普通刷新只读一次周期表，强制刷新未复用展示数据。业务代码和前端产物不变。
+- Windows 原生 `pnpm check` 通过。`node --test --test-concurrency=2` 运行定价、自动冲突、WS 撤单和 WS 对冲 4 个文件，263 项中 258 项首次通过。5 项时序敏感的对冲场景串行复跑通过 3 项，剩余 2 项改用独立临时目录串行复跑通过。全量以新发布提交的 Linux CI 为准。

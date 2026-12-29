@@ -40,6 +40,7 @@ function source(extra?: { headers?: (key: string) => Record<string, string> | un
     order_book: { current: now / 1000, update: now / 1000, bids: [{ p: '9.99', s: 10000 }], asks: [{ p: '10', s: 10000 }] },
     depth: { T: now, E: now, bids: [['10', '1000']], asks: [['10.01', '1000']] },
     premiumIndex: { symbol: 'KORUUSDT', time: now, markPrice: '10', lastFundingRate: '-0.0002', nextFundingTime: next },
+    fundingInfo: [{ symbol: 'KORUUSDT', fundingIntervalHours: 4 }],
     instruments: ok({ instId: 'KORU-USDT-SWAP', ctType: 'linear', ctValCcy: 'KORU', ctVal: '0.01', state: 'live' }),
     books: ok({ ts: now, bids: [['10', '10', '0', '1']], asks: [['10.01', '50', '0', '1']] }),
     'mark-price': ok({ instId: 'KORU-USDT-SWAP', markPx: '10', ts: now }),
@@ -799,6 +800,7 @@ test('HTTP Date 整秒截断不误判过期且 1 秒去重缓存生效，Age 头
     const countAfterFirst = calls.length;
     const cached = await feed.read('BINANCE', false);
     assert.equal(calls.length, countAfterFirst);
+    assert.equal(cached.short.intervalHours, 4);
     assert.equal(cached.gate.capacityAt, 1_700_000_000_950);
 
     capacityAge = '2';
@@ -829,6 +831,8 @@ test('HTTP Date 整秒截断不误判过期且 1 秒去重缓存生效，Age 头
     headerDate = null;
     const noDate = await feed.read('BINANCE', true);
     assert.equal(noDate.gate.capacityAt, 1_700_000_004_000);
+    assert.equal(calls.filter(key => key === 'fundingInfo').length, 1);
+    assert.equal(noDate.short.intervalHours, undefined);
   } finally {
     Date.now = realNow;
   }

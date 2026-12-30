@@ -45,8 +45,9 @@ export function prepareRebalanceConfig(
   if (nextPair || nextConfig.enabled) requireTradingPair(chosen);
   const versioned = hasAsterLeg(chosen) || hooks.id !== 'primary' || body.portfolioKey !== undefined || !!s.portfolioStopEpoch ||
     body.revision !== undefined || body.bindingVersion !== undefined;
-  if (nextConfig.enabled && (versioned || s.adl || koreaPair(nextPair ?? currentActivePair())) &&
-      (!s.binding || !nextPair || s.rebalance?.pending || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
+  if (nextConfig.enabled && (!s.binding?.uid || !s.bindingVersion)) throw conflict('请先绑定调仓账户');
+  if (nextConfig.enabled && (versioned || s.adl || koreaPair(chosen)) &&
+      (!nextPair || s.rebalance?.pending || body.bindingVersion !== s.bindingVersion || body.revision !== book.revision)) {
     throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
   }
   function apply(accept: Accept) {

@@ -76,6 +76,13 @@ export function createBatchSchedule(options: ScheduleOptions) {
     nextHedgeAt = outcome.retryAfterMs ? now() + outcome.retryAfterMs : 0;
   }
 
+  // 调度与执行共用准入，旧账本可能保留未绑定的启用项，此时也不能把两个缺失的 UID 当作持锁。
+  function canAutoRebalance() {
+    const s = book.state;
+    return !!s.rebalance?.config.enabled && !!s.binding?.uid && !!s.bindingVersion &&
+      options.held?.uid === s.binding.uid && !s.leverage && !active(s);
+  }
+
   function nextDelay(automaticCheck: boolean, nextCheck: number) {
     if (hooks.waiting()) return 150;
     if (blocked()) return 3000;
@@ -96,11 +103,11 @@ export function createBatchSchedule(options: ScheduleOptions) {
     if (resumeAt !== null) delay = Math.min(delay, Math.max(0, resumeAt - now()));
     if (recovery.needsRebalanceRecovery()) delay = Math.min(delay, Math.max(0, recovery.recoveryDueAt(nextCheck) - now()));
     if ((leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking') || recovery.needsLegacyRecovery() || recovery.needsGenericPendingRecovery() ||
-        (book.state.rebalance?.config.enabled && options.held?.uid === book.state.binding?.uid && !active(book.state))) {
+        canAutoRebalance()) {
       delay = Math.min(delay, Math.max(0, nextCheck - now()));
     }
     return delay;
   }
 
-  return { recovery, resetHedge, hedgeDue, afterHedge, afterBatch, nextDelay };
+  return { recovery, resetHedge, hedgeDue, afterHedge, afterBatch, canAutoRebalance, nextDelay };
 }

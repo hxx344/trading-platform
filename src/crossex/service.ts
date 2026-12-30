@@ -1104,7 +1104,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       } else if (leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking' && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
-      } else if (!active(book.state) && book.state.rebalance?.config.enabled && book.state.binding && held?.uid === book.state.binding.uid && !book.state.leverage && now() >= nextCheck) {
+      } else if (schedule.canAutoRebalance() && now() >= nextCheck) {
         const auto = prepareAutoRebalance(currentActivePair(), { runtime, client, dividendDesk, latestAccount, warn, guardL205Open });
         try {
           const plan = auto.plan();

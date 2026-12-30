@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { readCredentials } from '../src/crossex/credentials.ts';
-import { flat } from '../src/crossex/ledger.ts';
+import { flat, openLedger } from '../src/crossex/ledger.ts';
+import { emptyRebalanceState } from '../src/crossex/rebalance.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Credentials, Venue } from '../src/crossex/types.ts';
@@ -16,10 +17,20 @@ const next = { key: 'replacement-key', secret: 'replacement-secret' };
 const request = (requestId: string, bindingVersion: string, credentials: Credentials | null) =>
   ({ requestId, bindingVersion, credentials, confirm: true });
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, legacyEnabled = false) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-setup-'));
+  if (legacyEnabled) {
+    const book = openLedger(dir, () => {});
+    try {
+      book.update(s => {
+        s.rebalance = emptyRebalanceState();
+        s.rebalance.config.enabled = true;
+        s.rebalance.config.mode = 'interval';
+      });
+    } finally { book.close(); }
+  }
   const flags = {
-    uid: '42', locked: false,
+    uid: '42', locked: false, now: Date.now(), freshQuotes: 0,
     onAccount: undefined as (() => void) | undefined,
     onWriter: undefined as (() => void) | undefined,
     onRelease: undefined as (() => void) | undefined,
@@ -30,18 +41,21 @@ function fixture(t: TestContext) {
   });
   const unexpected = async () => assert.fail('专户连接测试不应发送交易请求');
   const options: ServiceOptions = {
-    dir, assertWriter() { flags.onWriter?.(); },
+    dir, now: () => flags.now, assertWriter() { flags.onWriter?.(); },
     holdLocks: async () => {
       assert.equal(flags.locked, false);
       flags.locked = true;
       return { release() { flags.locked = false; flags.onRelease?.(); } };
     },
-    market: { async read(short) { return { gate: offline('GATE'), short: offline(short) }; } },
+    market: { async read(short, fresh) {
+      if (fresh) flags.freshQuotes++;
+      return { gate: offline('GATE'), short: offline(short) };
+    } },
     clientFactory: () => ({
       async account() {
         flags.onAccount?.();
         return {
-          uid: flags.uid, at: Date.now(), available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
+          uid: flags.uid, at: flags.now, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
           leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, openBlocked: null,
         };
       },
@@ -60,6 +74,67 @@ function fixture(t: TestContext) {
     restart() { service.close(); assert.equal(flags.locked, false); service = openCrossEx(options); },
   };
 }
+
+test('CX-SCHEDULER 未绑定账户拒绝启用自动调仓，重启残留配置有界等待且允许关闭', async t => {
+  await t.test('旧接口未绑定不得开启', async t => {
+    const f = fixture(t);
+    const revision = f.service.readonlyState().revision;
+    await assert.rejects(f.service.command('rebalance-config', {
+      requestId: 'unbound', confirm: true, config: { enabled: true, mode: 'interval' },
+    }, subject), /调仓账户|绑定/);
+    assert.equal(f.service.status('rebalance-config', 'unbound', subject).state, 'rejected');
+    assert.equal(f.service.readonlyState().revision, revision);
+  });
+  await t.test('无绑定的旧配置不能通过局部编辑续权，停用可落盘', async t => {
+    const f = fixture(t, true);
+    await assert.rejects(f.service.command('rebalance-config', {
+      requestId: 'implicit', confirm: true, config: { intervalMin: 10 },
+    }, subject), /调仓账户|绑定/);
+    await f.service.command('rebalance-config', { requestId: 'disable', confirm: true, config: { enabled: false } }, subject);
+    f.restart();
+    assert.equal(f.service.readonlyState().rebalance!.config.enabled, false);
+  });
+  await t.test('旧配置重启后进入等待，不反复零延时调度', async t => {
+    const f = fixture(t, true);
+    f.restart();
+    const start = f.service.readonlyState();
+    assert.equal(start.configured, false);
+    assert.equal(start.rebalance!.config.enabled, true);
+    let reads = 0;
+    f.flags.onAccount = () => { reads++; };
+    const waits = await runSchedule(f);
+    assert.deepEqual(waits, [60_000, 60_000]);
+    assert.equal(reads, 0);
+    assert.equal(f.flags.freshQuotes, 0);
+    assert.equal(f.service.readonlyState().revision, start.revision);
+  });
+});
+
+async function runSchedule(f: ReturnType<typeof fixture>) {
+  const waits: number[] = [];
+  let checks = 0;
+  await f.service.run({
+    // 零延时会跳过 pause，单独限制轮数以保证回归时能报告错误。
+    stopped: () => waits.length >= 2 || ++checks > 80, notReady: () => null,
+    pause: async ms => { waits.push(ms); f.flags.now += ms; },
+  });
+  return waits;
+}
+
+test('已绑定旧接口的自动调仓到期立即检查，随后按时唤醒', async t => {
+  const f = fixture(t);
+  await f.setup(request('bind', f.service.readonlyState().bindingVersion, original));
+  await f.service.command('rebalance-config', {
+    requestId: 'enable', confirm: true, config: { enabled: true, mode: 'interval', intervalMin: 10 },
+  }, subject);
+  f.restart();
+  const start = f.flags.now;
+  const reads: number[] = [];
+  f.flags.onAccount = () => { reads.push(f.flags.now - start); };
+  assert.deepEqual(await runSchedule(f), [30_000, 30_000]);
+  assert.deepEqual(reads, [0, 30_000]);
+  assert.equal(f.flags.freshQuotes, 2);
+});
 
 for (const phase of ['BEGIN IMMEDIATE', 'COMMIT']) {
   for (const rotate of [false, true]) {

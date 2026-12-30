@@ -70,15 +70,25 @@ node --test --test-reporter=spec --test-concurrency=2 --test-timeout=90000 --tes
 | 第二批对冲满成，回执丢失 | 核清原单，无重发，累计进度为 8。 |
 | RPI 对冲部分成交，回执丢失 | 按已成交量仅补剩余 2。 |
 
+## 首轮候选与浏览器替身修正
+
+首轮候选 `2cdc5ac5` 的[运行 52767073633](https://github.com/hxx344/trading-platform/actions/runs/52767073633)失败，未合入主线。浏览器分片 1、3 分别在该版 `web/browser/crossex-books.test.mjs:400`、`web/browser/crossex-pairs.test.mjs:72` 等待「挂单在途」时超时。自动重试仍在同两处失败，Windows 原生替身也复现了两个超时。
+
+**CX-MAKER-FIXTURES**　正常开仓场景缺少 `reduceOnly: false` 或对应组合行，页面按证据不全保留警示。`2cdc5ac5..b9d32c05` 只修改上述两个测试，按首腿意图和组合投影同步任务、持仓、开仓标志及零成交进度。保留[Gate 缺开仓标志](../../web/browser/crossex-books.test.mjs#L403)及[PEPE 缺组合行、实仓矛盾和过期](../../web/browser/crossex-pairs.test.mjs#L110)的反例。缺证时仍显示原号和警示，证据齐全时恢复在途展示。生产代码和已复核结论不变。
+
+修复分支 `8ef6323f` 在 1280、390 两种宽度定向执行两次，每次 2/2 通过。集成版 `b9d32c05` 的 `pnpm lint:ts` 通过，`node --test --test-reporter=spec --test-concurrency=2 web/browser/crossex-books.test.mjs web/browser/crossex-pairs.test.mjs` 通过 16/16。`2cdc5ac5..b9d32c05` 独立增量复核通过，缺证、账实差异、过期和零发单断言保留，未发现新增 P0、P1 或 P2。
+
+独立对照使用 `2cdc5ac5` 的服务与页面代码，与 `b9d32c05` 一致。隔离 SQLite 和交易所替身下，将 `service.state()` 的返回值经 JSON 序列化后再解析。PEPE 首批和完成四批后的第五次挂单、KORU 首批和批内追价均由 `routineMaker` 判为正常在途。缺少 `reduceOnly`、缺上批证据、版本错位等 6 组反例均判为需要核对。PEPE 服务回放覆盖「等待下一批」，「等待重挂」另由浏览器替身覆盖。
+
 ## 发布门禁与回退
 
-`33b48d99..7367a1df` 的 24 笔提交逐一核对通过，`git diff --check` 通过。候选 CI、正式主线 CI 和签名发布结果待按[发布流程](../release.md)分别核验。未使用 WSL，未连接实盘账户、运行交易所探针或部署服务器。
+`33b48d99..b9d32c05` 的 26 笔提交逐一核对通过，`git diff --check` 通过。后续候选 CI、正式主线 CI 和签名发布结果待按[发布流程](../release.md)分别核验。未使用 WSL，未连接实盘账户、运行交易所探针或部署服务器。
 
 回退前停止新增，按原号逐组核清委托、杠杆、调仓、ADL 和残腿，核实实仓归属并完成必要交接。停机备份账本及配置后回退至 `v0.430.1`。未核清不得恢复发单，不得用旧快照覆盖进度或恢复已撤销授权。
 
 ~~~quality
 {
-  "reviewed": "7367a1dfae447dca17e4102f8f7960361dbfbf8a",
+  "reviewed": "b9d32c0544af3fb61d5d606b25393efba4e3e62c",
   "findings": [
     {
       "id": "CX-NEXT-MAKER",

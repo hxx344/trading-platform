@@ -46,17 +46,22 @@ export function reviewMetrics(reviews: { findings: Finding[] }[]) {
 
 // Exact, non-trivial consecutive lines. Report only paths/line numbers. Never include source text.
 export function duplicates(files: Iterable<[string, string]>, width = 12) {
-  const seen = new Map<string, { file: string; line: number }>();
+  const seen = new Map<string, { file: string; line: number }[]>();
   const pairs = new Map<string, { first: { file: string; line: number }; second: { file: string; line: number } }>();
   for (const [file, source] of files) {
     const lines = source.split(/\r?\n/).map((line, i) => ({ text: line.trim(), line: i + 1 }))
       .filter(l => l.text.length >= 10 && !/^(?:\/\/|\/\*|\*|import\b|export\s+type\b)/.test(l.text));
     for (let i = 0; i <= lines.length - width; i++) {
       const key = hash('sha256', lines.slice(i, i + width).map(l => l.text).join('\n'));
-      const first = seen.get(key);
+      const sources = seen.get(key) ?? [];
+      if (sources.some(s => s.file === file)) continue;
       const second = { file, line: lines[i].line };
-      if (!first) seen.set(key, second);
-      else if (first.file !== file && !pairs.has(first.file + '\n' + file)) pairs.set(first.file + '\n' + file, { first, second });
+      for (const first of sources) {
+        const pair = first.file + '\n' + file;
+        if (!pairs.has(pair)) pairs.set(pair, { first, second });
+      }
+      sources.push(second);
+      seen.set(key, sources);
     }
   }
   return { filePairs: pairs.size, examples: [...pairs.values()].slice(0, 20) };

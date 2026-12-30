@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { posix } from 'node:path';
 import { parseArgs } from 'node:util';
 import ts from 'typescript';
+import { approvedEntries } from '../../test/module-boundaries.ts';
 import { testArgs, UNIT_PATTERNS } from '../test.ts';
 
 export function git(...args: string[]): string {
@@ -15,8 +16,18 @@ const unit = (file: string) => UNIT_PATTERNS.some(pattern => posix.matchesGlob(f
 const browser = (file: string) => posix.matchesGlob(file, 'web/browser/*.test.mjs');
 const production = /^(?:web\/)?src\//;
 const shared = /^(?:src\/(?:core|dual-leg|legs|live|vendor|service)\/|web\/src\/(?:shared|dual-leg)\/)/;
-const risky = /(?:^|[./_-])(?:accounts?|adl|auth|balance|cancel|close|confirm|credential[s]?|exec\w*|handoff|hedge|intent|leverage|login|maker|margin|migrat\w*|orders?|password|place|rebalance|recover\w*|rpi|secret|session|sign\w*|store|trade|transfer|vault|withdraw|writer)(?:[./_-]|$)/i;
-const installer = /^(?:deploy\/|install\.sh$|scripts\/(?:ci-systemd|build-lighter-signer)|src\/(?:component-build|core\/lighter-signer\/|service\/(?:main|update|import-|.*handoff))|\.github\/(?:actions\/setup\/|workflows\/ci\.yml))/;
+const risky = /(?:^|[./_-])(?:accounts?|adl|auth|balance|cancel|close|confirm|credential[s]?|exec\w*|handoff|hedge|intent|keys?|leverage|login|maker|margin|migrat\w*|orders?|password|place|rebalance|recover\w*|rpi|secret|session|sign\w*|store|trade|transfer|vault|withdraw|writer)(?:[./_-]|$)/i;
+// Keep the process boundary in sync with ci.yml. Development-only docs never activate services.
+const platform = [
+  /^src\/(?:control|market|funding-ranking|dex|core\/lighter-signer)\//,
+  /^src\/(?:http[^/]*|runtime|component-build|web-assets|data-dir|login-password|live\/setup|monitor\/(?:perpetual-feed|market-readers))\.ts$/,
+  /^src\/vendor\/perpetual-(?:exchanges|stream|.*-reader)\.mjs$/,
+  /^src\/service\/(?:remote-.*|main|.*config.*|update.*|crowdsec.*|.*handoff.*|import-.*|workbench-source)\.ts$/,
+  /^(?:deploy\/|install\.sh$|scripts\/(?:ci-systemd|build-lighter-signer)|\.github\/(?:actions\/setup\/|workflows\/ci\.yml))/,
+];
+const crossEntries = new Set(approvedEntries.map(edge => 'src/' + edge.split(' -> ')[1]));
+const sensitive = (file: string) => !file.endsWith('.css') && (file.startsWith('src/security/')
+  || risky.test(file.replace(/([a-z0-9])([A-Z])/g, '$1-$2')));
 
 function owner(file: string) {
   const name = file.replace(production, '').split('/')[0].toLowerCase();
@@ -29,18 +40,19 @@ export function classify(files: string[], risk = '') {
   if (risk === 'R3') reasons.add('R3');
   for (const file of files) {
     if (/\.md$/i.test(file)) continue;
-    if (installer.test(file)) reasons.add('完整安装与 systemd');
+    if (platform.some(pattern => pattern.test(file))) reasons.add('完整安装与 systemd');
+    if (crossEntries.has(file)) reasons.add('跨模块共享入口');
     if (production.test(file)) {
       const area = owner(file);
       if (shared.test(file) || !area) reasons.add('共享能力或未登记模块');
       if (area) areas.add(area);
-      if (risky.test(file)) reasons.add('交易或权限敏感路径');
+      if (sensitive(file)) reasons.add('交易或权限敏感路径');
     } else if (!/^(?:web\/)?(?:test|browser)\//.test(file)) {
       reasons.add('工程配置、Linux 或未分类路径');
     }
   }
   if (areas.size > 1) reasons.add('跨模块');
-  return { areas: [...areas].sort(), fullInstall: files.some(file => installer.test(file)), reasons };
+  return { areas: [...areas].sort(), fullInstall: reasons.has('完整安装与 systemd'), reasons };
 }
 
 // Reverse edges include test fixtures, type imports, lazy chunks, re-exports and Worker URLs.
@@ -114,7 +126,11 @@ export function select(changed: string[], files: string[], reverse: Map<string, 
       }
     }
     for (const [match, targets, why] of associations) {
-      if (match.test(path)) for (const file of tests) if (targets.test(file)) mark(file, why, 3 - relevance(file));
+      if (!match.test(path)) continue;
+      for (const file of tests) if (targets.test(file)) {
+        const essential = /^test\/(?:trading-faults|l205-arbiter|crossex-portfolio-adl|crossex-execution|mcp-readonly|read-token)\.test\.ts$/.test(file);
+        mark(file, why, essential ? -60 : 3 - relevance(file));
+      }
     }
     if (!covered) reasons.add('包含无直接或模块测试覆盖的路径');
     if (!files.includes(path)) reasons.add('包含删除或重命名');

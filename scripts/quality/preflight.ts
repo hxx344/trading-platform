@@ -59,8 +59,8 @@ export function missingSteps(run: Run, jobs: Job[], full: boolean) {
   // A partial retry keeps earlier successes. A newer failed/skipped job supersedes that same job.
   const latest = new Map<string, Job>();
   for (const job of jobs) {
-    if (job.run_id !== run.id || job.head_sha !== run.head_sha || !Number.isSafeInteger(job.run_attempt)
-      || job.run_attempt < 1 || job.run_attempt > run.run_attempt) continue;
+    if (job.run_id !== run.id || job.head_sha !== run.head_sha) return ['候选任务不属于指定运行'];
+    if (!Number.isSafeInteger(job.run_attempt) || job.run_attempt < 1 || job.run_attempt > run.run_attempt) return ['运行轮次发生变化'];
     if ((latest.get(job.name)?.run_attempt ?? 0) < job.run_attempt) latest.set(job.name, job);
   }
   return requiredSteps(full).filter(([name, step]) => {
@@ -72,10 +72,11 @@ export function missingSteps(run: Run, jobs: Job[], full: boolean) {
   }).map(([name, step]) => name + ' / ' + step);
 }
 
-export function versionOnly(previous: string, next: string, changed: string[]) {
+export function versionOnly(base: string, previous: string, next: string, changed: string[]) {
   const { version: before, ...a } = JSON.parse(previous);
   const { version: after, ...b } = JSON.parse(next);
   const numeric = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+  if (JSON.parse(base).version !== before) throw Error('功能候选的版本与主线不同');
   if (!isDeepStrictEqual(changed, ['package.json']) || !isDeepStrictEqual(a, b)
     || typeof before !== 'string' || typeof after !== 'string' || !numeric.test(before) || !numeric.test(after)
     || after.localeCompare(before, 'en', { numeric: true }) <= 0) throw Error('版本提交只能单独提升 package.json 版本');
@@ -91,18 +92,39 @@ function checkClean(head: string, base: string) {
   if (remote('refs/heads/main') !== base || git('merge-base', base, head) !== base || head === base) throw Error('请先同步 origin/main 并核对待推区间');
 }
 
-function preflight(sha: string, full: boolean, dispatch: boolean): boolean {
-  const origin = git('remote', 'get-url', 'origin');
+export function repository(origin: string, push: string) {
   const repo = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(origin)?.[1];
-  if (!repo || git('remote', 'get-url', '--push', 'origin') !== origin) throw Error('请核对 origin 读写仓库');
+  if (!repo || origin.includes('\n') || push !== origin) throw Error('请核对 origin 唯一的读写仓库');
+  return repo;
+}
+
+function currentRepository() {
+  return repository(git('remote', 'get-url', '--all', 'origin'), git('remote', 'get-url', '--push', '--all', 'origin'));
+}
+
+export function pushArgs(sha: string, tag?: string) {
+  if (!/^[a-f0-9]{40}$/.test(sha) || (tag !== undefined && !/^v\d+\.\d+\.\d+$/.test(tag))) throw Error('推送提交或标签无效');
+  const refs = tag ? [sha + ':refs/heads/main', sha + ':refs/tags/' + tag] : [sha + ':refs/heads/' + candidateBranch(sha)];
+  return ['push', '--atomic', '--no-follow-tags', 'origin', ...refs];
+}
+
+function push(repo: string, sha: string, tag?: string) {
+  if (currentRepository() !== repo) throw Error('远端已变化');
+  execFileSync('git', pushArgs(sha, tag), { stdio: 'inherit', timeout: 120_000 });
+}
+
+function preflight(repo: string, sha: string, full: boolean, dispatch: boolean): boolean {
   const branch = candidateBranch(sha);
   const ref = 'refs/heads/' + branch;
   const tip = remote(ref);
-  if (!tip && dispatch) git('push', 'origin', sha + ':' + ref);
+  if (!tip && dispatch) push(repo, sha);
   if ((tip || remote(ref)) !== sha) throw Error('缺少匹配的预验分支，请先执行 pnpm quality:preflight --dispatch');
   const api = 'repos/' + repo + '/actions/';
-  const runs: Run[] = JSON.parse(gh('api', api + 'workflows/ci.yml/runs?event=workflow_dispatch&head_sha=' + sha + '&per_page=100')).workflow_runs;
-  const run = runs.filter(r => matches(r, repo, sha)).sort((a, b) => b.id - a.id)[0];
+  const latest = () => {
+    const runs: Run[] = JSON.parse(gh('api', api + 'workflows/ci.yml/runs?event=workflow_dispatch&head_sha=' + sha + '&per_page=100')).workflow_runs;
+    return runs.filter(r => matches(r, repo, sha)).sort((a, b) => b.id - a.id)[0];
+  };
+  const run = latest();
   if (run && run.status !== 'completed') {
     console.log('等待已有候选 CI', run.id);
     return false;
@@ -110,6 +132,9 @@ function preflight(sha: string, full: boolean, dispatch: boolean): boolean {
   if (run?.conclusion === 'success') {
     const pages: { jobs: Job[] }[] = JSON.parse(gh('api', '--paginate', '--slurp', api + 'runs/' + run.id + '/jobs?filter=all&per_page=100'));
     const missing = missingSteps(run, pages.flatMap(p => p.jobs), full);
+    const confirmed = latest();
+    if (!confirmed || confirmed.id !== run.id || confirmed.run_attempt !== run.run_attempt
+      || confirmed.status !== 'completed' || confirmed.conclusion !== 'success') throw Error('候选运行已变化，请重新核验');
     if (!missing.length) {
       console.log('候选验收已通过', sha, run.id, 'install_full=' + full);
       return true;
@@ -128,6 +153,7 @@ if (import.meta.main) {
   } });
   if (values.publish && values.dispatch) throw Error('预验和发布必须分步执行');
   if (values.risk && !/^R[123]$/.test(values.risk)) throw Error('风险等级须为 R1/R2/R3');
+  const repo = currentRepository();
   const head = git('rev-parse', 'HEAD');
   const base = git('rev-parse', 'origin/main');
   checkClean(head, base);
@@ -135,7 +161,7 @@ if (import.meta.main) {
   let tag = '';
   if (values.publish) {
     if (!hotfixFor(git('show', '-s', '--format=%B', head))) throw Error('版本提交缺少紧急修复标记');
-    tag = versionOnly(git('show', sha + ':package.json'), git('show', head + ':package.json'),
+    tag = versionOnly(git('show', base + ':package.json'), git('show', sha + ':package.json'), git('show', head + ':package.json'),
       git('diff', '--name-only', '--no-renames', sha, head).split('\n'));
     if (sha === base || git('show', '-s', '--format=%P', head) !== sha || git('rev-parse', 'refs/tags/' + tag) !== head
       || remote('refs/tags/' + tag)) throw Error('请核对候选、单一父提交及未发布的本地轻量标签');
@@ -147,18 +173,18 @@ if (import.meta.main) {
     if (!/^风险等级[：:][ \t]*R[123]\b/m.test(change)) throw Error('代码提交缺少风险等级 ' + change.split('\0')[0]);
   }
   const reviews = reviewEvidence(result.changed.filter(p => /^docs\/reviews\/[^/]+\.md$/.test(p) && git('ls-tree', sha, '--', p)));
-  if (/^风险等级[：:]\s*R[23]/m.test(history) || ['R2', 'R3'].includes(values.risk ?? '')) {
+  if (result.reasons.includes('交易或权限敏感路径') || result.fullInstall || /^风险等级[：:]\s*R[23]/m.test(history) || ['R2', 'R3'].includes(values.risk ?? '')) {
     const lastCode = changes[0]?.split('\0')[0];
     if (!lastCode || !reviews.some(review => lastCode.startsWith(review.reviewed))) throw Error('独立审查记录需要覆盖最新功能提交 ' + lastCode);
   }
   const required = result.preflight || values.require;
   if (!required) console.log('快线，保留正式主线 CI');
   else console.log(result.reasons.join('、') || '显式要求预验');
-  const passed = !required || preflight(sha, result.fullInstall, !!values.dispatch);
+  const passed = !required || preflight(repo, sha, result.fullInstall, !!values.dispatch);
   if (!passed && !values.dispatch) process.exitCode = 1;
   if (values.publish && passed) {
     checkClean(head, base);
     if (git('rev-parse', 'refs/tags/' + tag) !== head) throw Error('本地标签已变化');
-    execFileSync('git', ['push', '--atomic', 'origin', 'HEAD:main', tag], { stdio: 'inherit', timeout: 120_000 });
+    push(repo, head, tag);
   }
 }

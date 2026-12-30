@@ -30,7 +30,7 @@ git merge-base --is-ancestor origin/main HEAD
 
 在版本提交前运行 `pnpm quality:preflight --dispatch`。已提交风险、跨模块、共享能力、工程配置、未知影响及 Linux 验收要求见 [质量治理](quality.md)。普通单模块快线不创建分支。R2/R3 均需审查记录。用户明确要求额外预验时在预验、核验和发布命令同时加 `--require`。
 
-工具只向 `codex/preflight-<完整 SHA>` 推候选，确认远端后手动触发 ci.yml。涉及安装或激活的路径自动选 `install_full=true`，核验完整安装顺序、备份与恢复、五入口验签和九组真实 systemd。普通预验核验五组安装。两者均检查类型、静态检查、全部单测与浏览器分片和两种巡检。相同候选和验收范围的成功证据自动复用。
+工具只向 `codex/preflight-<完整 SHA>` 推候选，确认远端后手动触发 ci.yml。安装、激活及 [CI 进程边界](../.github/workflows/ci.yml) 涉及的路径自动选 `install_full=true`，核验完整安装顺序、备份与恢复、五入口验签和九组真实 systemd。普通预验核验五组安装。两者均检查类型、静态检查、全部单测与浏览器分片和两种巡检。相同候选和验收范围的成功证据自动复用。
 
 等待完成后用 `pnpm quality:preflight` 只读核验。启动或等待中的提示只代表已安排预验。缺项、失败或未完成不得合入。
 
@@ -40,7 +40,7 @@ git merge-base --is-ancestor origin/main HEAD
 
 1. 比较 `node -p "require('./package.json').version"` 与 `git describe --tags --abbrev=0 origin/main`，基准不一致先查明。标签只用于核对版本，回滚目标另查已成功发布、有可用附件且兼容当前数据的正式版。用户指定的版本须高于当前版。默认有 `feat` 升次版本，只有 `fix`、`perf`、`refactor`、`chore` 时升修订号。核对本地和远端均无同名标签。
 2. 版本提交只改 `package.json` 的 `version`，检查暂存差异。标题为 `chore(release): v<版本> <一句摘要>`，正文标 R1，记录实际核对结果和 CI 门禁，另起一行注明 `紧急修复：无` 或 `紧急修复：v<被紧急修复的版本>`。创建指向该提交的轻量标签 `git tag v<版本>`，确认本地标签和 HEAD 一致。
-3. 核对主线基准未变、全部必要检查通过，再使用下列入口。工具只接受单独升版，复核候选和本地轻量标签后执行 `git push --atomic origin HEAD:main v<版本>`。
+3. 核对主线基准未变、全部必要检查通过，再使用下列入口。工具只接受从当前主线单独升版，核对唯一的 origin 读写目标和本地轻量标签。按 `git push --atomic origin HEAD:main v<版本>` 的语义，用已核实的完整提交号及明确的主线和标签引用执行原子推送。候选和正式版都用 `--no-follow-tags` 禁止夹带标签。
 
 ```sh
 pnpm quality:publish

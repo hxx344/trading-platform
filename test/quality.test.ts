@@ -7,27 +7,35 @@ import test from 'node:test';
 import { hasTest, hotfixFor, parseReview, reviewEvidence } from '../scripts/quality/evidence.ts';
 import { classify, reverseGraph, select } from '../scripts/quality/impact.ts';
 import { duplicates, reviewMetrics, windowMetrics } from '../scripts/quality/metrics.ts';
-import { matches, missingSteps, requiredSteps, versionOnly, type Job, type Run } from '../scripts/quality/preflight.ts';
+import { matches, missingSteps, pushArgs, repository, requiredSteps, versionOnly, type Job, type Run } from '../scripts/quality/preflight.ts';
 
 test('普通单模块、跨模块、安装、共享与显式 R3 走对应路径，不能降级', () => {
-  for (const path of ['docs/oil.md', 'test/quality.test.ts', 'web/src/crossex/history.css', 'src/news/feed.ts']) {
+  for (const path of ['docs/oil.md', 'test/quality.test.ts', 'web/src/crossex/history.css', 'src/news/local.ts']) {
     assert.equal(classify([path]).reasons.size, 0, path);
   }
-  assert.ok(classify(['web/src/news/news.css', 'src/news/feed.ts']).reasons.size === 0);
-  assert.ok(classify(['src/news/feed.ts', 'web/src/asset/x.ts']).reasons.has('跨模块'));
+  assert.ok(classify(['web/src/news/news.css', 'src/news/local.ts']).reasons.size === 0);
+  assert.ok(classify(['src/news/local.ts', 'web/src/asset/x.ts']).reasons.has('跨模块'));
   for (const path of ['src/crossex/maker-state.ts', 'src/legs/executor.ts', 'src/unknown/new.ts', 'package.json', 'src/asset/vault.ts']) {
     assert.ok(classify([path], 'R1').reasons.size, path);
   }
-  assert.ok(classify(['src/news/feed.ts'], 'R3').reasons.has('R3'));
+  assert.ok(classify(['src/news/local.ts'], 'R3').reasons.has('R3'));
   assert.ok(classify(['deploy/install.sh']).fullInstall);
   assert.ok(classify(['src/service/update-helper.ts']).fullInstall);
   assert.equal(classify(['.github/workflows/quality.yml']).fullInstall, false);
+  for (const path of ['src/control/probe.ts', 'src/dex/keys-setup.ts', 'src/dex/main.ts', 'src/market/main.ts',
+    'src/http-public.ts', 'src/service/remote-market.ts', 'src/monitor/market-readers.ts', 'src/service/main.ts']) {
+    for (const level of ['R2', 'R3']) assert.ok(classify([path], level).fullInstall, path);
+  }
+  for (const path of ['src/security/totp.ts', 'src/security/step-up.ts', 'web/src/crossex/PairLeverage.tsx',
+    'src/security/key-rotation.ts', 'src/crossex/pair-pricing.ts', 'src/asset/positions-cycle.ts']) {
+    assert.ok(classify([path], 'R1').reasons.size, path);
+  }
 });
 
 test('改动经类型、重导出、动态加载、Worker、TSX 和循环到达测试，忽略无关模块', () => {
   const source: Record<string, string> = {
-    'src/news/feed.ts': '',
-    'src/news/data.ts': "import type { X } from './feed.ts'; export * from './reader.ts';",
+    'src/news/local.ts': '',
+    'src/news/data.ts': "import type { X } from './local.ts'; export * from './reader.ts';",
     'src/news/reader.ts': "export * from './data.ts';",
     'test/fixture.ts': "const url = new URL('../src/news/reader.ts', import.meta.url);",
     'test/fixture.test.ts': "await import('./fixture.ts');",
@@ -36,7 +44,7 @@ test('改动经类型、重导出、动态加载、Worker、TSX 和循环到达�
     'test/other.test.ts': 'export {};',
   };
   const files = Object.keys(source);
-  const result = select(['src/news/feed.ts'], files, reverseGraph(files, f => source[f]));
+  const result = select(['src/news/local.ts'], files, reverseGraph(files, f => source[f]));
   assert.deepEqual(result.units, ['test/fixture.test.ts', 'web/test/view.test.mjs']);
   assert.equal(result.preflight, false);
   assert.ok(select(['src/news/empty.ts'], files, new Map()).preflight);
@@ -53,11 +61,17 @@ test('CrossEx 变更覆盖同账户、Maker、RPI、ADL、恢复、手动调平�
     assert.ok(result.evidence[file], file);
   }
   assert.ok(result.preflight);
+  const crowded = Array.from({ length: 70 }, (_, i) => 'test/active-' + i + '.test.ts');
+  for (const entry of [path, 'src/executor.ts', 'src/legs/executor.ts']) {
+    const all = [...files, ...crowded, entry];
+    const ranked = select([entry], all, new Map([[entry, new Set(crowded)]]));
+    assert.ok(ranked.localUnits.includes('test/trading-faults.test.ts'), entry);
+  }
   assert.ok(select(['src/http.ts'], files, new Map()).units.includes('test/architecture.test.ts'));
 });
 
 test('快线限制日常定向数量，保留直接修改和完整关联清单', () => {
-  const path = 'src/news/feed.ts';
+  const path = 'src/news/local.ts';
   const tests = Array.from({ length: 70 }, (_, i) => 'test/news-' + i + '.test.ts');
   const result = select([path, tests[69]], [path, ...tests], new Map());
   assert.equal(result.units.length, 70);
@@ -123,6 +137,8 @@ test('候选绑定仓库、工作流、分支、SHA、分片和实际成功步�
   assert.ok(missingSteps(run, normal.filter(j => j.name !== 'test (5)'), false).length);
   assert.ok(missingSteps(run, [...normal, { ...normal[0], run_attempt: 2, conclusion: 'skipped' }], false).length);
   assert.ok(missingSteps(run, normal.map(j => ({ ...j, run_id: 0 })), false).length);
+  assert.ok(missingSteps(run, [...normal, { ...normal[0], run_attempt: 3, conclusion: 'failure' }], false).length);
+  assert.deepEqual(missingSteps(run, [...normal, { ...normal[0], run_attempt: 2 }], false), []);
   const full = jobs(true);
   assert.equal(full.filter(j => j.name.startsWith('platform-systemd')).length, 9);
   assert.deepEqual(missingSteps(run, full, true), []);
@@ -130,13 +146,38 @@ test('候选绑定仓库、工作流、分支、SHA、分片和实际成功步�
   assert.ok(missingSteps(run, full, true).length);
 });
 
+test('快线和候选拒绝错仓和多个推送目标，启用 followTags 时也只发送指定引用', () => {
+  const origin = 'https://github.com/org/example.git';
+  assert.equal(repository(origin, origin), repo);
+  assert.throws(() => repository(origin, 'https://github.com/org/other.git'));
+  assert.throws(() => repository(origin, origin + '\n' + origin));
+  assert.throws(() => repository(origin + '\n' + origin, origin + '\n' + origin));
+  using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-push-'));
+  const git = (...args: string[]) => execFileSync('git', ['-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always',
+    '-c', 'push.followTags=true', '-c', 'commit.gpgSign=false', '-c', 'tag.gpgSign=false',
+    '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', ...args],
+    { cwd: dir.path, encoding: 'utf8', stdio: ['ignore','pipe','pipe'] }).trim();
+  git('init', '-q');
+  git('init', '--bare', '-q', 'remote.git');
+  git('remote', 'add', 'origin', join(dir.path, 'remote.git'));
+  git('commit', '--allow-empty', '-qm', 'fixture');
+  const head = git('rev-parse', 'HEAD');
+  git('tag', '-a', 'v9.9.9', '-m', 'unrelated');
+  git(...pushArgs(head));
+  assert.equal(git('ls-remote', '--refs', 'origin'), head + '\trefs/heads/codex/preflight-' + head);
+  git(...pushArgs(head, 'v1.0.0'));
+  const refs = git('ls-remote', '--refs', 'origin').split('\n').map(line => line.split('\t')[1]).sort();
+  assert.deepEqual(refs, ['refs/heads/codex/preflight-' + head, 'refs/heads/main', 'refs/tags/v1.0.0']);
+});
+
 test('版本提交不能夹带脚本变更、降级、重打标签或增删其他路径', () => {
   const prev = '{"version":"1.9.0"}', next = '{"version":"1.10.0"}';
-  assert.equal(versionOnly(prev, next, ['package.json']), 'v1.10.0');
+  assert.equal(versionOnly(prev, prev, next, ['package.json']), 'v1.10.0');
   for (const wrong of ['{"version":"2.0.0","scripts":{}}', prev, '{"version":"1.8.7"}', '{"version":"bad"}']) {
-    assert.throws(() => versionOnly(prev, wrong, ['package.json']));
+    assert.throws(() => versionOnly(prev, prev, wrong, ['package.json']));
   }
-  assert.throws(() => versionOnly(prev, next, ['package.json', 'a']));
+  assert.throws(() => versionOnly(prev, prev, next, ['package.json', 'a']));
+  assert.throws(() => versionOnly('{"version":"1.11.0"}', prev, next, ['package.json']));
   assert.equal(hotfixFor('紧急修复：无'), '无');
   assert.equal(hotfixFor('紧急修复：v1.0.0'), 'v1.0.0');
   assert.equal(hotfixFor('未登记'), undefined);
@@ -164,8 +205,8 @@ test('周报区分首次失败、最终通过与缺失样本，重复片段只�
   assert.equal(metrics.emergency.unknown, 1);
   assert.equal(windowMetrics([], []).firstCI.percent, null);
   const text = 'const demo = 1234;\n'.repeat(14);
-  const debt = duplicates([['a.ts', text], ['b.ts', text]]);
-  assert.equal(debt.filePairs, 1);
+  const debt = duplicates([['a.ts', text], ['b.ts', text], ['c.ts', text]]);
+  assert.equal(debt.filePairs, 3);
   assert.ok(!JSON.stringify(debt).includes('demo'));
   const yaml = readFileSync('.github/workflows/quality.yml', 'utf8');
   assert.match(yaml, /permissions:\s+contents: read\s+actions: read/);

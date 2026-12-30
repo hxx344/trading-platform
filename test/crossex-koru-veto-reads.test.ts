@@ -191,6 +191,55 @@ test('CX-VETO-PREVIEW-EARLY 首次拒单前启动的旧预览在返回前后都�
   });
 });
 
+test('CX-VETO-PREVIEW-EARLY 同户无客户号的候选成交在同步拒绝前后返回均保留原号待核', async t => {
+  for (const makerB of [false, true]) for (const before of [false, true]) {
+    await t.test((makerB ? 'B' : 'A') + (before ? ' 拒前' : ' 拒后'), async t => {
+      const f = await fixture(t, 'open', 'hedge', { makerB });
+      const release = await earlyPreview(f);
+      const report = () => release([{ ...f.filled(), text: '' }]);
+      if (before) {
+        f.hooks.beforeResponse = report;
+        await f.send();
+      } else {
+        await f.refuse();
+        await report();
+      }
+      const error = await f.send().then(() => null, (e: Error) => e.message);
+      assert.equal(f.sends.length, 1);
+      assert.match(error ?? '', /待核|未决/);
+      f.held();
+      f.restart(s => {
+        assert.equal(s.pendingId, null);
+        assert.equal(s.pendingFill, '0');
+        assert.equal(s.pendingConflict, true);
+      });
+      f.held();
+      await assert.rejects(f.send(), /待核|未决/);
+      assert.equal(f.sends.length, 1);
+    });
+  }
+});
+
+test('KORU 旧预览拒后返回异户、异合约、过早或不同客户号的委托时正常补齐', async t => {
+  for (const kind of ['异户', '异合约', '过早', '其他客户号', '不同方向', '不同数量', '不同限价']) await t.test(kind, async t => {
+    const f = await fixture(t);
+    const release = await earlyPreview(f);
+    await f.refuse();
+    const row: Row = { ...f.filled(), text: '' };
+    if (kind === '异户') row.user_id = '99';
+    if (kind === '异合约') row.symbol = symbol('GATE');
+    if (kind === '过早') row.update_time = String(Date.now() - 600_000);
+    if (kind === '其他客户号') row.client_order_id = 'other';
+    if (kind === '不同方向') row.side = 'BUY';
+    if (kind === '不同数量') row.qty = row.executed_qty = '1';
+    if (kind === '不同限价') row.price = '9.5';
+    await release([row]);
+    await f.send();
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.state().job?.status, 'completed');
+  });
+});
+
 test('CX-VETO-PREVIEW-EARLY 挂单腿为 B 的任务走旧式一键平衡时保留早期预览反证', async t => {
   const f = await fixture(t, 'open', 'hedge', { makerB: true });
   const release = await earlyPreview(f);

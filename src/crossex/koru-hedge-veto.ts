@@ -80,11 +80,15 @@ export function checkKoruVeto(
     const { at, positive } = conflictObservation(row, trade);
     return [{ conflict: true, identityConflict: true, at, positive: positive || seen.some(o => o.positive) }];
   };
-  for (const { intent, disputed, id, status, restore } of koruRefusals ?? []) {
+  for (const { intent, at, disputed, id, status, restore } of koruRefusals ?? []) {
     if (priorTexts && !priorTexts.has(intent.text)) continue;
-    if (intent.text === watch?.intent.text || !matches(intent, id)) continue;
-    const target = { uid: binding.uid, intent, orderId: id ?? null, record() {} };
-    const facts = factsFor(target);
+    if (intent.text === watch?.intent.text) continue;
+    const target = { uid: binding.uid, intent, orderId: id ?? null, rebalanceSentAt: at, record() {} };
+    // 同步拒绝没有受理号，仍以原派发时刻和原参数筛选无客户号候选。
+    // 只能保留反证，不绑定候选的编号、数量、价格或逐笔。
+    const facts = matches(intent, id) ? factsFor(target) : id ? [] :
+      candidateAliases(target, lines).map(o => ({ conflict: true, at: o.at, positive: o.positive }));
+    if (!facts.length) continue;
     if (id && !trade && row.order_id === id && row.state === status &&
         facts.every(o => !o.conflict && !o.positive) && koruZeroExecution(row) === 'zero') continue;
     const next = mergeObservations(disputed ?? emptyEvidence(), intent, identifyObservations(null, facts), {

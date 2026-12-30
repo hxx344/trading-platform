@@ -801,6 +801,30 @@ test('KORU 异户同客户号、异合约同受理号和过早的无号记录不
   assert.equal(f.book.state.job!.done, '10');
 });
 
+test('KORU 拒后重启收到无客户号候选只作反证，已知受理号不接收异号', async t => {
+  for (const source of ['近期逐笔', '跨组委托', '推送逐笔', '已核零异号']) await t.test(source, async t => {
+    const f = fixture(t, source === '跨组委托' ? 'koru-bh-' : 'koru-h-');
+    f.hooks.zero = source === '已核零异号';
+    await f.first();
+    f.restart();
+    if (source === '跨组委托') f.peer().routerVeto({ ...f.hooks.latest, text: '' }, false);
+    else if (source === '推送逐笔') capturePush(f.book, f.trade(''), true);
+    else f.recent(f.trade(''));
+    f.hooks.zero = f.hooks.reject = false;
+    await f.retry(4000);
+    if (source === '已核零异号') {
+      assert.equal(f.sends.length, 3, f.book.state.job?.message);
+      assert.equal(f.book.state.job?.done, '10');
+      return;
+    }
+    f.held();
+    assert.equal(f.book.state.pendingId, null);
+    assert.equal(f.book.state.pendingFill, '0');
+    assert.equal(f.book.state.pendingPositive, true);
+    assert.deepEqual(f.book.state.pendingTrades, {});
+  });
+});
+
 test('KORU 拒单前跨组无号委托和在途分页返回的候选均交人工', async t => {
   for (const source of ['同户委托', '分页逐笔']) await t.test(source, async t => {
     const f = fixture(t, 'koru-bh-');

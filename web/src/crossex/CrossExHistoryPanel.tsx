@@ -1,3 +1,4 @@
+import { useDeskJump } from './desk-navigation.ts';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
 import { lazy, Suspense, useMemo } from 'react';
@@ -34,8 +35,13 @@ function HedgeSummary({ quality: q }: { quality: NonNullable<State['hedgeQuality
   </section>;
 }
 
-export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpired: () => void }) {
-  const [{ tab }, changeHistory] = useListFilters('crossex.history', { tab: ['open', 'orders', 'trades', 'all'] });
+type HistoryTab = 'open' | 'orders' | 'trades' | 'all';
+export function CrossExHistoryBody({ state, onExpired, selected, onSelect }: {
+  state: State; onExpired: () => void; selected?: HistoryTab; onSelect?: (tab: HistoryTab) => void;
+}) {
+  const jump = useDeskJump();
+  const [{ tab: last }, changeHistory] = useListFilters('crossex.history', { tab: ['open', 'orders', 'trades', 'all'] });
+  const tab = selected ?? last;
   const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交', all: '全部成交' };
   const unloaded = state.historyLoaded === false;
   const hasCachedHistory = Boolean(state.historyError && (state.orders.length || state.trades.length));
@@ -56,21 +62,17 @@ export function CrossExHistoryBody({ state, onExpired }: { state: State; onExpir
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;
   const s = analysis?.summary;
   const limitText = s && recentHistoryLimitText(s);
-  const showAll = () => changeHistory({ tab: 'all' });
+  const showAll = () => onSelect ? onSelect('all') : changeHistory({ tab: 'all' });
 
   return <div className="panel-body">
-    <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
-      <button key={key} type="button" aria-pressed={tab === key} onClick={() => changeHistory({ tab: key })}>{labels[key]}</button>)}</div>
+    {!selected && <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
+      <button key={key} type="button" aria-pressed={tab === key} onClick={() => changeHistory({ tab: key })}>{labels[key]}</button>)}</div>}
     {tab === 'trades' && state.configured && state.historyLoaded && !state.historyError &&
       (state.hedgeQuality ? <HedgeSummary quality={state.hedgeQuality} />
         : <small className="muted">账户或本地账本归属待核，暂不统计对冲成功率。</small>)}
     {tab === 'trades' && state.job && canReadOpeningHistory(state.job) && <div className="cx-line">
       <span>近期成交仅展示账户最近 100 条。本次开仓会按原单自动补查。</span>
-      <button type="button" className="button secondary" onClick={() => {
-        const section = document.querySelector<HTMLElement>('.cx-opening-history');
-        section?.focus({ preventScroll: true });
-        section?.scrollIntoView({ block: 'center' });
-      }}>查看本次开仓成本</button>
+      <button type="button" className="button secondary" onClick={() => jump('.cx-opening-history')}>查看本次开仓成本</button>
     </div>}
     {tab === 'all' ? (
       <LazyBoundary what="全部成交分页" className="panel-note err">

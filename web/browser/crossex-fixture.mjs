@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
+import { priceStepMs } from '../../src/crossex/price-window.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { launchBrowser, openPage, serve, viewport } from './fixture.mjs';
@@ -176,6 +177,21 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
       moduleHttp: registerModuleHttp([crossExModule(service, books, {
         async read(symbols) { return { at: Date.now(), pools: flags.adlPools?.(symbols) ?? [] }; },
         stop() {},
+      }, {
+        async read(pair, minutes, signal) {
+          if (flags.priceHistory) return flags.priceHistory(pair, minutes, signal);
+          const at = Date.now(), intervalMs = priceStepMs(minutes);
+          const to = Math.floor(at / intervalMs) * intervalMs, from = to - minutes * 60_000;
+          const leg = (symbol, side) => ({
+            symbol, points: Array.from({ length: (to - from) / intervalMs }, (_, i) => {
+              const time = from + (i + 1) * intervalMs, t = time / 60_000;
+              const base = symbol.includes('_MAGMA_') ? 3.37 : 10;
+              const price = base * (1 + 0.003 * Math.sin(t / 7) + 0.002 * Math.sin(t / 3) + 0.0009 * Math.cos(t * 4));
+              return { time, close: Number((price * (1 + side * (0.0015 + 0.0007 * Math.sin(t / 4) + 0.00026 * Math.cos(t * 2)))).toFixed(5)) };
+            }),
+          });
+          return { minutes, at, intervalMs, from, to, a: leg(pair.legA.symbol, 0), b: leg(pair.legB.symbol, 1) };
+        },
       }).http]),
       tradeRequests: { crossex: crossExTradeRequests(service) },
     };

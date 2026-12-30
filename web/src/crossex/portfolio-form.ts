@@ -52,7 +52,7 @@ const pendingTask = (job: PortfolioRow['job']) => !!(job?.pending || job?.ioc ||
 export const settledTask = (job: PortfolioRow['job']) => endedTask(job) && !pendingTask(job);
 
 // 仅供页面分组。保留后端原行和任务，切换、移除、平仓及全部停发仍核对完整快照。
-function portfolioItem(row: PortfolioRow) {
+export function portfolioItem(row: PortfolioRow) {
   const job = endedTask(row.job) ? null : row.job;
   const pending = row.pending || pendingTask(row.job);
   const issue = [row.pendingLeverage && '杠杆未决', pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');

@@ -108,10 +108,10 @@
 .cx-line,.cx-desk summary,.cx-dividend{font-size:var(--cx-note)}
 .cx-grid{grid-template-columns:minmax(0,1.65fr) minmax(370px,1fr);grid-template-areas:"quotes ticket" "risk ticket" "dividend ticket";align-items:start}
 .cx-grid>.panel{min-width:0}
-.cx-quotes{grid-area:quotes}
-.cx-risk{grid-area:risk}
-.cx-dividend{grid-area:dividend}
-.cx-ticket{grid-area:ticket;scroll-margin-top:var(--topbar-height)}
+.cx-grid>.cx-quotes{grid-area:quotes}
+.cx-grid>.cx-risk{grid-area:risk}
+.cx-grid>.cx-dividend{grid-area:dividend}
+.cx-grid>.cx-ticket{grid-area:ticket;scroll-margin-top:var(--topbar-height)}
 .cx-two{grid-template-columns:repeat(2,minmax(0,1fr))}
 .cx-quote{min-width:0;padding:var(--space-md);display:flex;flex-direction:column;gap:var(--space-sm);background:var(--surface-2)}
 .cx-quotes>.cx-two{gap:1px;background:var(--surface-4)}
@@ -127,16 +127,6 @@
 .cx-spreads span,.cx-spreads small{color:var(--text-secondary);font-size:var(--cx-note)}
 .cx-spreads strong{font:600 var(--cx-key)/1.3 var(--font-number);font-variant-numeric:tabular-nums}
 .cx-spreads small b{font-weight:500}
-.cx-trend{display:grid;grid-template-columns:minmax(0,1fr);gap:var(--space-sm);padding:var(--space-md) var(--space-lg);border-top:1px solid var(--border);font-size:var(--cx-body)}
-.cx-trend h3{font-size:var(--cx-title);color:var(--text-primary)}
-.cx-trend>small{text-wrap:balance;word-break:keep-all}
-.cx-trend-key,.cx-trend-key span{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-xs);color:var(--text-secondary)}
-.cx-trend-key{column-gap:var(--space-lg)}
-.cx-trend-key span::before{content:"";width:1.1rem;border-top:2px solid var(--info)}
-.cx-trend-key span+span::before{border-top:2px dashed var(--warning)}
-.cx-trend-key b{color:var(--text-primary);font-size:var(--cx-title)}
-.cx-trend-plot{min-width:0;height:154px}
-.cx-trend-plot .svg-plot-tooltip{font-size:var(--cx-note);line-height:1.65}
 .cx-depth .cx-bids b{color:var(--up)}
 .cx-depth .cx-asks b{color:var(--down)}
 .cx-depth .cx-bids b,.cx-depth .cx-asks b{font-size:var(--cx-body)}
@@ -374,8 +364,6 @@
   .cx-header .button{font-size:var(--cx-note);padding-inline:var(--space-sm)}
   .cx-notes>summary{padding-block:var(--space-sm)}
   .cx-spreads>div{padding:var(--space-sm)}
-  .cx-trend{padding:var(--space-sm) var(--space-md)}
-  .cx-trend .cx-seg button{padding-inline:var(--space-xs);min-width:44px}
   .cx-header .cx-account-tools small:not([role]){display:none}
   .cx-compact-strip{padding:8px 10px}
   .cx-compact-toggle{min-height:34px}

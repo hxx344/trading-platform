@@ -69,7 +69,7 @@ test('CrossEx 登录状态注入账户费率，工作台与组合收益复用盘
   await page.setViewportSize(mobile);
   await page.locator('.cx-workbench[data-compact=true]').waitFor();
   await region.getByText('+5.1 USD', { exact: true }).waitFor();
-  await region.locator('summary').click();
+  assert.ok(await region.locator('details').evaluate(el => el.open), '调整窗口保留展开的整仓明细');
   await region.getByText('+5.42 USD', { exact: true }).waitFor();
   await layout(page, '390-exit-cost');
   if (process.env.TP_CROSSEX_SCREENSHOTS) await region.screenshot({ path: 'output/playwright/crossex-exit-mobile.png', caret: 'initial' });

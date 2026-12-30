@@ -12,9 +12,10 @@ import { clock, stamp } from '../labels.ts';
 import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex-form.ts';
 import { Callout } from '../StateViews.tsx';
 import { VenueMark } from './VenueMark.tsx';
-import { CrossExSpreadChart } from './CrossExSpreadChart.tsx';
+import { WorkbenchTrend } from './WorkbenchTrend.tsx';
+import { tradeIdentity } from './trade-trend.ts';
 import { MakerBookContext } from './CrossExMakerAdvice.tsx';
-import { spreadPair, topSpread } from './spread-series.ts';
+import { topSpread } from './spread-series.ts';
 
 export function Metric({ name, value, tone }: { name: string; value: ReactNode; tone?: 'up' | 'down' | 'warn' }) {
   return <div className="cx-metric"><span>{name}</span><strong className={tone && 'cx-' + tone}>{value}</strong></div>;
@@ -49,8 +50,8 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children, chartHost }: {
-  chartHost?: HTMLDivElement | null;
+export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children, terminal, liveHost, showTrend }: {
+  terminal?: boolean; liveHost?: HTMLDivElement | null; showTrend?: boolean;
   children?: ReactNode;
   onExpired: () => void;
   emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string; onMainConflict: (blocked: boolean) => void;
@@ -94,7 +95,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     [gate.book, rpi.book, hedge.book, next, feeBps, legBQty, showRpiB, sizes],
   );
   const selected = useMemo(() => (isLegacy || !pair ? legacyKoruPair(short) : pair), [isLegacy, pair, short]);
-  const selectedTrend = useMemo(() => spreadPair(selected), [selected]);
+  const identity = useMemo(() => tradeIdentity(selected), [selected]);
   const first = symA === mainSymbol;
   const spec = (first ? market.gate : market.short).bookSpec;
   const ws = first ? frame?.gate : frame?.hedge;
@@ -138,27 +139,39 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   // 分市场与主盘可能同名，不能用主盘小时线指代带前缀的合约。
   const mainBooks = [market.gate, market.short].every(q => q.venue !== 'HYPERLIQUID' ||
     (q.bookSpec?.native === baseCoinOf(q.symbol ?? '') && q.bookSpec.at <= time + 1000 && time - q.bookSpec.at < 30_000));
-  const trend = mainBooks ? selectedTrend : null;
-  // 与盘口共用按合约记住的原生标识，暂缺规格时保留曲线，真正换约才重置。
-  const trendKey = JSON.stringify([pairKey(selected), restSpecs[symA]?.native, restSpecs[symB]?.native]);
   const cards = !switching && <div className="cx-two">
     <QuoteCard quote={market.gate} now={time} long={isLegacy || pair?.legA.side === 'LONG'} label={!isLegacy ? legATitle : undefined} />
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
   </div>;
   // 只向委托区的建议组件传递已核实的普通盘。推送不触发整张委托表单重新试算。
   const books = switching || retired || status === '已暂停' ? null : { a: gate.book, b: hedge.book, time };
-  return <><section className="panel cx-quotes">
-    {chartHost && !trend?.history && createPortal(<section className="cxw-chart cxw-raw" aria-label="双腿一档价格">
-      <h3>双腿一档价格</h3>
+  // 一档独立于输入数量和批量滑点试算。两腿时间、原生标识或规格未核实时不合成价差。
+  const valid = mainBooks && identity && books?.a && books.b && Math.abs(books.a.at - books.b.at) <= 2000;
+  const long = identity?.reverse ? books?.b : books?.a, shortBook = identity?.reverse ? books?.a : books?.b;
+  const units = identity?.sizes;
+  const [longSize, shortSize] = identity?.reverse ? [units?.b, units?.a] : [units?.a, units?.b];
+  const open = valid ? topSpread(shortBook?.bids[0]?.[0], long?.asks[0]?.[0], shortSize, longSize) : undefined;
+  const close = valid ? topSpread(long?.bids[0]?.[0], shortBook?.asks[0]?.[0], longSize, shortSize) : undefined;
+  const live = liveHost && createPortal(<>
+    {([['开仓一档', open], ['平仓一档', close]] as const).map(([name, raw]) =>
+      <div className="cxw-metric cxw-spread" key={name}
+        title={!identity ? '标的、方向、计价或配比不可比' : !valid ? '等待同步普通盘' : '普通盘卖出价 ÷ 买入价 − 1'}>
+        <span>{name}</span><strong className={Number(raw) > 0 ? 'cx-up' : Number(raw) < 0 ? 'cx-down' : ''}>
+          {raw == null ? '—' : formatDecimal(raw, 2, { signed: true }) + ' bp'}
+        </strong>
+      </div>)}
+    <div className="cxw-tape" aria-label="实时盘口">
       {[selected.legA, selected.legB].map((leg, i) => {
         const book = i ? books?.b : books?.a;
-        return <div key={leg.symbol}>
-          <b>{VENUE[leg.venue]} {baseCoinOf(leg.symbol)}/{quoteCoinOf(leg.symbol)}</b>
-          <span>买一 {book?.bids[0]?.[0] ?? '—'}</span><span>卖一 {book?.asks[0]?.[0] ?? '—'}</span>
-        </div>;
+        const buy = leg.side === 'LONG';
+        return <div key={leg.symbol}><span>{VENUE[leg.venue]} {buy ? '卖一' : '买一'}</span>
+          <b>{book?.[buy ? 'asks' : 'bids'][0]?.[0] ?? '—'}</b></div>;
       })}
-      <small>两腿标的、计价币或配比不可直接比较，开仓价差不可用。</small>
-    </section>, chartHost)}
+      <div><span>{valid ? clock(Math.min(books.a!.at, books.b!.at)) : '实时盘口'}</span>
+        <b className={valid ? 'cx-up' : 'cx-warn'}>{!books?.a || !books.b ? '待刷新' : !identity ? '独立报价' : valid ? '同步' : '待同步'}</b></div>
+    </div>
+  </>, liveHost);
+  const depth = <section className="panel cx-quotes">
     <div className="panel-heading"><h2>双腿盘口</h2>
       <small className={status && status !== '连接中' ? 'cx-warn' : 'muted'}>{status && '推送' + status + ' · '}{isLegacy ? 'USDT / 股' : '各腿原计价币 / 标的数量'} · 本地时间</small>
       {!marketOnly && <div className="cx-seg cx-levels" role="group" aria-label="显示档位">
@@ -213,8 +226,8 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 的深度已包含普通盘。实盘只按普通盘复核。</small>}
     </div>
-    {trend && !retired && <CrossExSpreadChart key={trendKey} pair={trend} a={gate.book} b={hedge.book} chartHost={chartHost}
-      now={time} paused={switching || status === '已暂停'} onExpired={onExpired} />}
+    {showTrend && !terminal && !retired && mainBooks && !mismatched &&
+      <WorkbenchTrend key={pairKey(selected)} pair={selected} onExpired={onExpired} />}
     {!marketOnly && cards}
     {showSpreadRows && <details className="cx-fees">
       <summary>价差口径与费用{!bbo && <span>本批往返 {value(fee)} {currency}</span>}</summary>
@@ -222,7 +235,24 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
       <p>价差 =（卖价 − 买价）÷ 买价。未填金额时取普通盘买一和卖一，试算时取本批均价。点差按中间价计算，净额不含股息差和资金费。</p>
     </details>}
     {!showSpreadRows && <div className="panel-body"><small className="muted">{marketOnly ? '展示每侧前五档，点差按本腿中间价计算。' : notionalPair ? '异标的名义对冲模式按各腿标记价与实时汇率折算 USD 后核对比例。' : '各腿点差按本腿中间价计算。'}</small></div>}
-  </section>
+  </section>;
+  return <>{live}
+    {terminal ? <>
+      <div className="cxw-book" aria-label="实时一档">
+        {[selected.legA, selected.legB].map((leg, i) => {
+          const book = i ? books?.b : books?.a, feed = i ? hedge : gate;
+          return <section key={leg.symbol}>
+            <h3 title={leg.symbol}><VenueMark venue={leg.venue} />{VENUE[leg.venue]} <small>{book ? feed.source : '待刷新'}</small></h3>
+            {(['bids', 'asks'] as const).map(side => <div key={side} title={'价格 ' + quoteCoinOf(leg.symbol) + ' · 数量 ' + baseCoinOf(leg.symbol)} className={side === 'bids' ? 'cx-up' : 'cx-down'}>
+              <span>{side === 'bids' ? '买一' : '卖一'}</span>{top(book?.[side][0], '')}
+            </div>)}
+          </section>;
+        })}
+      </div>
+      <details className="cxw-depth"><summary>盘口深度与批量试算
+        <small>{books?.a && books.b ? clock(Math.min(books.a.at, books.b.at)) + ' · 本地' : '等待更新'}</small>
+      </summary>{depth}</details>
+    </> : depth}
     <MakerBookContext.Provider value={books}>{children}</MakerBookContext.Provider>
   </>;
 });

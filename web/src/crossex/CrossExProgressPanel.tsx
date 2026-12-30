@@ -10,7 +10,7 @@ import {
   ownedSymbolMap, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
-import { stamp } from '../labels.ts';
+import { clock, stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
 import {
   allUnsettledConflicted, availableToCloseForPair, canArchiveMissing, canHandoffConflict,
@@ -186,6 +186,14 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
         <button className="cx-warn" type="button" onClick={() => jump('.cx-progress')}>
           {conflict ? '委托冲突' : recovering ? '自动恢复中' : waitingHedge || showResumeHedge ? '待补对冲' : '请核对委托与持仓'} · 查看详情
         </button>}
+      <div className="cxw-events" aria-label="近期任务记录">
+        <h3>任务记录</h3>
+        <div><time title={stamp(job.updatedAt)}>{clock(job.updatedAt)}</time><span>{statusText}{message && ' · ' + message}</span></div>
+        {job.lastOrders.slice(0, 2).map((o, i) => <div key={i}>
+          <time title={stamp(o.at)}>{clock(o.at)}</time><span>{VENUE[o.venue]} {side[o.side]} · {o.status} · 已成 {o.filled}</span>
+        </div>)}
+        <div><time title={stamp(job.createdAt)}>{clock(job.createdAt)}</time><span>创建任务</span></div>
+      </div>
       {resume ? <button type="button" className="cxw-link" disabled={locked || !editable}
         onClick={() => { editPlan(); jump('.cx-progress'); }}><Pencil size={15} aria-hidden="true" />修改参数</button>
         : <button type="button" className="cxw-link" onClick={() => jump('.cx-progress')}>{draft ? '继续修改参数' : '任务详情'}</button>}

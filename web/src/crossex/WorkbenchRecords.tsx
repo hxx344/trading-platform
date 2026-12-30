@@ -1,0 +1,109 @@
+import { lazy, Suspense, useState } from 'react';
+import { ChevronRight } from 'lucide-react';
+import type { State } from '../../../src/crossex/types.ts';
+import { baseCoinOf, quoteCoinOf } from '../../../src/crossex/pair.ts';
+import { LazyBoundary } from '../LazyBoundary.tsx';
+import { TableEmpty } from '../StateViews.tsx';
+import { clock } from '../labels.ts';
+import { formatDecimal, quoteView, VENUE } from './crossex-form.ts';
+import { currentTaskAccount } from './crossex-display.ts';
+import { entryBasisView, holdingView, tradeResult } from './desk-insights.ts';
+import { FundingLedger } from './CrossExInsights.tsx';
+import { OrderRows, TradeRows } from './CrossExOrderRows.tsx';
+import { VenueMark } from './VenueMark.tsx';
+import type { PortfolioItem } from './portfolio-form.ts';
+import type { CrossExVM } from './use-crossex.ts';
+import type { workbenchPosition } from './workbench-view.ts';
+
+const History = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
+const tabs = { positions: '双腿持仓', open: '当前挂单', orders: '历史委托', trades: '成交记录', funding: '资金费账单' };
+export type RecordTab = keyof typeof tabs | 'all';
+type Props = {
+  state: State; vm: CrossExVM; item?: PortfolioItem; position?: ReturnType<typeof workbenchPosition>;
+  tab: RecordTab; select: (tab: RecordTab) => void; onExpired: () => void; onRisk: () => void;
+};
+
+function Legs({ position, item, state, vm, onRisk }: Props) {
+  const entry = item && entryBasisView(item.row, !!position?.confirmed);
+  const legs = [vm.activePair.legA, vm.activePair.legB];
+  return <div className="cxw-positions">
+    <table aria-label="双腿持仓">
+      <thead><tr><th>交易所</th><th>方向</th><th>本组数量</th><th>开仓均价</th><th>标记价</th><th>名义 (USD)</th><th>浮盈 (USD)</th></tr></thead>
+      <tbody>{legs.map((leg, i) => {
+        const line = position?.legs[i], quote = i ? state.market.short : state.market.gate;
+        const mark = !vm.unavailable && quote.symbol === leg.symbol && !quoteView(quote, vm.now).expired ? quote.mark : null;
+        const avg = i ? entry?.avgPriceB : entry?.avgPriceA;
+        return <tr key={leg.symbol}>
+          <th scope="row"><span className="cxw-exchange"><VenueMark venue={leg.venue} />{VENUE[leg.venue]}</span>
+            {line?.shared && <small>共享</small>}</th>
+          <td>{leg.side === 'LONG' ? <b className="cx-up">多</b> : <b className="cx-down">空</b>}</td>
+          <td>{formatDecimal(line?.qty, 18, { signed: true })} {baseCoinOf(leg.symbol)}</td>
+          <td title={entry?.note ?? undefined}>{avg ?? '—'}</td>
+          <td title={quoteCoinOf(leg.symbol) ?? ''}>{formatDecimal(mark, 12)}</td>
+          <td>{formatDecimal(line?.notional, 2)}</td>
+          <td className={Number(line?.pnl) > 0 ? 'cx-up' : Number(line?.pnl) < 0 ? 'cx-down' : ''}>
+            {formatDecimal(line?.pnl, 2, { signed: true })}{line?.pnlNote && <small>{line.pnlNote}</small>}</td>
+        </tr>;
+      })}</tbody>
+    </table>
+    <div className="cxw-line"><small>{position?.status ?? '暂无本组持仓记录'}{entry?.note && ' · ' + entry.note}</small>
+      <button type="button" className="cxw-link" onClick={onRisk}>持仓详情 <ChevronRight size={14} aria-hidden="true" /></button>
+    </div>
+  </div>;
+}
+
+function ContractRecords({ state, tab, vm }: Props) {
+  // 同一合约可由多组共用。只筛交易所与合约，不把账户成交推断为本组独占。
+  const { legA, legB } = vm.activePair;
+  const matches = (r: State['trades'][number] | State['orders'][number]) =>
+    [legA, legB].some(leg => leg.symbol === r.symbol && leg.venue === r.venue);
+  if (tab === 'open' && !state.account) return <TableEmpty>挂单读取失败</TableEmpty>;
+  if (tab !== 'open' && state.historyError) return <TableEmpty>{state.historyError}</TableEmpty>;
+  if (tab !== 'open' && state.historyLoaded === false) return <TableEmpty>正在加载最近 100 条记录…</TableEmpty>;
+  const trades = tab === 'trades' ? state.trades.filter(matches) : null;
+  return <div className="panel-body">
+    <small>按两腿合约筛选，包含共享合约的其他组合，缺少合约代码的记录仅在全账户展示。</small>
+    {trades ? trades.length ? <TradeRows rows={trades} /> : <TableEmpty>暂无匹配的合约成交</TableEmpty>
+      : <OrderRows rows={(tab === 'open' ? state.account!.openOrders : state.orders).filter(matches)} />}
+  </div>;
+}
+
+export function WorkbenchRecords(props: Props) {
+  const [byContract, setByContract] = useState(false);
+  const { vm, state, item, tab, select, onExpired } = props;
+  const account = vm.unavailable || vm.switchingShort ? null : currentTaskAccount(state, vm.now);
+  const ready = !vm.switchingPair && !vm.switchingShort;
+  const row = item?.row;
+  const ledger = ready && !vm.marketOnly && row && account && tradeResult(row, account)
+    && (!item.held || holdingView(state, row, vm.now));
+  return <section className="cxw-records" aria-label="持仓与记录">
+    <nav className="cxw-nav" aria-label="持仓与账单">
+      {(Object.keys(tabs) as (keyof typeof tabs)[]).map(key =>
+        <button type="button" key={key} aria-pressed={key === tab || (key === 'trades' && tab === 'all')}
+          onClick={() => select(key)}>{tabs[key]}{key === 'open' && !!account?.openOrders.length && ' ' + account.openOrders.length}</button>)}
+      <small>{tab === 'positions' ? '账户快照 ' + clock(state.now) : tab === 'funding' ? '本组' : '本地时间'}</small>
+    </nav>
+    {!ready ? <TableEmpty>核对组合中…</TableEmpty>
+      : tab === 'positions' ? <Legs {...props} />
+      : tab === 'funding' ? ledger && row
+        ? <FundingLedger key={row.key} row={row} state={state} onExpired={onExpired} />
+        : <TableEmpty>暂无可核实归属的本组账单，请先核对账户和持仓。</TableEmpty>
+      : <div className="cx-history">
+        <div className="cxw-line"><div className="cxw-scope">
+          {tab !== 'all' && <div className="cx-seg" role="group" aria-label="记录范围">
+            <button type="button" aria-pressed={byContract} onClick={() => setByContract(true)}>本组合约</button>
+            <button type="button" aria-pressed={!byContract} onClick={() => setByContract(false)}>全账户</button>
+          </div>}
+          <small>{tab === 'open' ? '交易所当前挂单' : tab === 'all' ? '全账户 · 分页查询' : '全账户最近 100 条'}</small>
+        </div>
+          {tab !== 'all' && <button type="button" className="cxw-link" onClick={() => select('all')}>全部成交 <ChevronRight size={14} aria-hidden="true" /></button>}
+        </div>
+        <LazyBoundary what="CrossEx 账户记录" className="panel-note err">
+          <Suspense fallback={<TableEmpty>正在读取账户记录…</TableEmpty>}>
+            {byContract && tab !== 'all' ? <ContractRecords {...props} />
+              : <History state={state} onExpired={onExpired} selected={tab} onSelect={select} />}
+          </Suspense>
+        </LazyBoundary>
+      </div>}
+  </section>;
+}

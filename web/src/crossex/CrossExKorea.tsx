@@ -1,3 +1,4 @@
+import { useDeskJump } from './desk-navigation.ts';
 import { useEffect, useState } from 'react';
 import type { State } from '../../../src/crossex/types.ts';
 import type { ExDivStateView } from '../../../src/exdiv-arb/types.ts';
@@ -76,6 +77,7 @@ function useSensitivity(now: number, ia?: string, ib?: string) {
 }
 
 export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => void }) {
+  const jump = useDeskJump();
   const { now, draft, activePair } = vm;
   const [events, setEvents] = useState(false);
   const info = useLiveResource<ExDivStateView>('/api/exdiv-arb/state', { enabled: events, intervalMs: 60000, onExpired });
@@ -100,7 +102,7 @@ export function KoreaPanel({ vm, state, onExpired }: Props & { onExpired: () => 
     const qty = closeAmounts?.[percent];
     if (!qty) return;
     vm.edit({ ...closeSwitchPatch(state, draft, activePair), qty }, percent);
-    document.querySelector('.cx-ticket')?.scrollIntoView({ block: 'start' });
+    jump('.cx-ticket');
   }
   return <section className="panel cx-korea">
     <div className="panel-heading"><h2>KORU / EWY · 组合风险</h2><small className="muted">美股{ koreaSession(now) } · USD · {stamp(Math.min(state.market.gate.markAt, state.market.short.markAt))}</small></div>

@@ -243,6 +243,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/crossex/state?opportunities=0&history=0', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/crossex/state', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/crossex/books', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/crossex/price-history?minutes=60&pair=koru', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/exdiv-arb/state', 'http://x')), 'portfolio');
     assert.equal(readTokenAllows(new URL('/api/exdiv-arb/state?foo=1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/exdiv-arb/bitget-koru/state', 'http://x')), false);

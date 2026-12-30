@@ -25,7 +25,7 @@ const amounts = (values: Record<string, string>) => Object.entries(values)
   .map(([coin, value]) => formatDecimal(value, 8, { signed: true }) + ' ' + coin).join(' · ') || '—';
 const discard = () => true;
 
-function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: State; onExpired: () => void }) {
+export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: State; onExpired: () => void }) {
   const [{ days }, changeWindow] = useListFilters('crossex.funding', { days: [30, 7, 90] });
   const [ends, setEnds] = useState<number[]>([]);
   const [page, setPage] = useState(0);

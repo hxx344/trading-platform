@@ -1,16 +1,22 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import {
-  ArrowRightLeft, Check, ChevronRight, Circle, CirclePause, History, Layers, Pause,
-  Plus, RefreshCw, PanelsTopLeft, Search, Settings, Square, TriangleAlert, ClipboardList,
+  Activity, ArrowRightLeft, ChartLine, CheckCircle2, ChevronDown, ChevronRight, Circle, CirclePause,
+  History, Pause, Plus, RefreshCw, PanelsTopLeft, Search, Settings, ShieldCheck, Square, TriangleAlert, X,
 } from 'lucide-react';
+import { flushSync } from 'react-dom';
 import type { PairConfig, PortfolioRow, PortfolioView, State, Venue } from '../../../src/crossex/types.ts';
-import { baseCoinOf } from '../../../src/crossex/pair.ts';
-import { clock } from '../labels.ts';
+import { PAIR_PRESETS } from '../../../src/crossex/pair.ts';
+import { LazyBoundary } from '../LazyBoundary.tsx';
+import { PairEarnings, PairFundingSummary } from './CrossExInsights.tsx';
+import { entryBasisView } from './desk-insights.ts';
+import { WorkbenchTrend } from './WorkbenchTrend.tsx';
+import { WorkbenchRecords, type RecordTab } from './WorkbenchRecords.tsx';
+import './workbench.css';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { currentTaskAccount } from './crossex-display.ts';
-import { canAddToPair, formatDecimal, VENUE } from './crossex-form.ts';
-import { useDeskJump } from './desk-navigation.ts';
-import { portfolioTitle, type PortfolioItem } from './portfolio-form.ts';
+import { formatDecimal, VENUE } from './crossex-form.ts';
+import { DeskJump } from './desk-navigation.ts';
+import { portfolioItem, portfolioTitle, type PortfolioItem } from './portfolio-form.ts';
 import { currentSpread, itemStatus, pairName, workbenchPosition } from './workbench-view.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { PairPicker } from './CrossExPairBar.tsx';
@@ -22,17 +28,23 @@ interface Props {
   vm: CrossExVM;
   current: PortfolioItem[];
   history: PortfolioRow[];
-  setChartHost: (host: HTMLDivElement | null) => void;
+  setLiveHost: (host: HTMLDivElement | null) => void;
+  setCarryHost: (host: HTMLDivElement | null) => void;
   setTaskHost: (host: HTMLDivElement | null) => void;
-  onTrade: () => void;
+  onSettings: (open: boolean) => void;
+  onSearch: (query: string) => void;
+  onRecords: (open: boolean) => void;
   onDetails: () => void;
-  onSettings: () => void;
-  onHistory: () => void;
-  onEarnings: () => void;
-  onRisk: () => void;
+  onExpired: () => void;
+  search: string;
+  settings: ReactNode;
+  management: ReactNode;
+  quotes: ReactNode;
+  progress: ReactNode;
+  risk: ReactNode;
+  retired: boolean;
 }
 
-type Selected = Props & { item: PortfolioItem };
 function amount(n?: string | null) {
   const value = formatDecimal(n, 2);
   if (value === '—' || value.includes('e')) return value;
@@ -81,203 +93,258 @@ function Summary({ item, vm, expanded, onClick }: {
   </button>;
 }
 
-function Instrument({ state, item, vm, setChartHost, onRisk, onEarnings, onTrade }: Selected) {
-  const { row } = item;
-  const { pair } = row;
-  const unavailable = vm.unavailable || vm.switchingShort;
-  const fresh = !unavailable && currentTaskAccount(state, vm.now);
-  const { legs, status, funding, confirmed, pnl, pnlNote } = workbenchPosition(state, item, vm.now, unavailable);
-  const same = baseCoinOf(pair.legA.symbol) === baseCoinOf(pair.legB.symbol);
-  return <section className="cxw-instrument" aria-label="组合行情与持仓">
-    <div className="cxw-line cxw-title">
-      <h2>{pairName(pair).replace(/\s*\/\s*/g, ' / ')} <small>永续</small></h2>
-      <small title="账户快照时间">{unavailable ? '等待更新' : clock(state.now) + ' 更新'}</small>
-    </div>
-    <button type="button" className="cxw-pair" onClick={onTrade} title="查看两所盘口与委托">
-      <Venues pair={pair} /><span>{pair.ratioMode === 'qty' ? '数量' : '名义'}　<b>1:{pair.ratio}</b></span>
-    </button>
-    <div className="cxw-market" ref={setChartHost}>
-      <div className="cxw-metric cxw-placeholder"><span>开仓价差</span><strong>—</strong></div>
-      <div className="cxw-metric cxw-notional"><span>持仓名义 (USD)</span><strong>{fresh ? amount(row.exposureUsd) : '—'}</strong></div>
-      <div className="cxw-metric cxw-pnl"><span>浮动盈亏 (USD){pnlNote && ' · ' + pnlNote}</span>
-        <strong className={tone(pnl)}>{signed(pnl)}</strong></div>
-      <div className="cxw-wait muted">等待所选组合的行情与持仓…</div>
-    </div>
-    <div className="cxw-positions">
-      <div className="cxw-line"><h3>双腿持仓</h3>
-        <button type="button" className="cxw-link" onClick={onRisk}>持仓详情 <ChevronRight size={15} aria-hidden="true" /></button>
-      </div>
-      <table aria-label="双腿持仓">
-        <thead><tr><th>交易所</th><th>方向</th><th>数量{same && ' (' + baseCoinOf(pair.legA.symbol) + ')'}</th><th>名义 (USD)</th><th>浮盈 (USD)</th></tr></thead>
-        <tbody>{legs.map(({ leg, qty, shared, notional, pnl, pnlNote }) => <tr key={leg.symbol}>
-          <th scope="row"><Exchange venue={leg.venue} />{shared && <small>共享</small>}</th>
-          <td><Direction leg={leg} /></td><td>{signed(qty, 18)}{!same && ' ' + baseCoinOf(leg.symbol)}</td>
-          <td>{amount(notional)}</td><td className={tone(pnl)}>{signed(pnl)}{pnlNote && <small> · {pnlNote}</small>}</td>
-        </tr>)}</tbody>
-      </table>
-      <div className="cxw-line cxw-balance">
-        <span className={!confirmed || status.endsWith('偏离') ? 'cx-warn' : status === '两腿已配平' ? 'cx-up' : ''}>
-          {status === '两腿已配平' && <Check size={17} aria-hidden="true" />}{status}</span>
-        <button type="button" onClick={onEarnings} title="查看组合收益、开仓均价与实际价差">
-          资金费净额 <b className={tone(funding)}>{signed(funding, 4)} USD</b></button>
-      </div>
-      {item.held && <div ref={vm.setBoardExitHost} />}
-    </div>
-  </section>;
-}
-
-function Inspector({ vm, state, item, onTrade, onHistory, onRisk, onEarnings, setTaskHost }: Selected) {
-  const jump = useDeskJump();
-  const { row, job, issue, attention } = item;
-  const ready = !vm.switchingPair && !vm.switchingShort;
-  const active = ready && job && job.id === state.job?.id && job.status === state.job.status;
-  const canTrade = ready && !vm.marketOnly && !vm.busy && !vm.unavailable && !state.autoRecovering
-    && !!currentTaskAccount(state, vm.now) && canAddToPair(row);
-  return <aside className="cxw-inspector" aria-label="组合操作">
-    <nav className="cxw-nav" aria-label="所选组合">
-      <button type="button" aria-pressed="true" onClick={() => active && jump('.cx-progress')} aria-disabled={!active}>当前任务</button>
-      <button type="button" onClick={onTrade}>委托</button>
-      <button type="button" onClick={onHistory}>记录</button>
-    </nav>
-    <div className="cxw-task">
-      {(row.adl || row.rebalance || row.dividendOwned) && <button type="button" className="cxw-link" onClick={onRisk}>
-        {[row.adl && 'ADL 保护', row.rebalance && '自动调仓', row.dividendOwned && '除息持仓'].filter(Boolean).join(' · ')}
-      </button>}
-      {attention && <button type="button" className="cx-warn" disabled={!ready}
-        onClick={() => state.job ? jump('.cx-progress') : onRisk}>{issue || '需核对'} · {row.notice || '查看详情'}</button>}
-      {active ? <>
-        <div className="cxw-active" ref={setTaskHost} />
-        <button className="cxw-task-fallback cxw-link" type="button" onClick={() => jump('.cx-progress')}>查看任务详情</button>
-      </> : <div className="cxw-empty">
-        <h3>{!ready || job ? '正在读取任务…' : '暂无进行中任务'}</h3>
-        <button type="button" className="cxw-link" disabled={!ready} onClick={onEarnings}>组合收益与开仓均价 <ChevronRight size={16} aria-hidden="true" /></button>
-      </div>}
-    </div>
-    <div className="cxw-actions">
-      <h3>持仓操作</h3>
-      <div>
-        <button type="button" className="cxw-outline" disabled={!canTrade || vm.additionDisabled}
-          onClick={() => { vm.fillAddition(row); jump('.cx-ticket', row.key); }}>加仓</button>
-        <button type="button" className="cxw-outline" disabled={!canTrade}
-          onClick={() => { vm.fillClose(row); jump('.cx-ticket'); }}>平仓</button>
-      </div>
-      {job ? <small>请先处理当前任务</small> : !canTrade && <button type="button" className="cxw-link"
-        disabled={!ready} onClick={attention || item.held ? onRisk : onTrade}>{attention || item.held ? '核对持仓与风险' : '查看盘口与委托'}</button>}
-    </div>
-  </aside>;
-}
-
 const filters = { all: '全部', held: '有仓', running: '运行中', attention: '需关注' } as const;
+const tools = { trade: '委托', task: '任务', risk: '风险' } as const;
+const screens = { overview: '总览', ...tools };
+const icons = { overview: ChartLine, trade: ArrowRightLeft, task: Activity, risk: ShieldCheck };
+const dialogs = { list: '切换组合', create: '新建组合', settings: '账户与杠杆', manage: '组合管理' };
+type Tool = keyof typeof tools;
+type Screen = keyof typeof screens;
+type Sheet = keyof typeof dialogs;
 
-export function CrossExWorkbench(props: Props) {
-  const { vm, state, portfolio, current, history, onSettings, onHistory, onEarnings, onDetails, onTrade } = props;
-  const [custom, setCustom] = useState(false);
-  const [past, setPast] = useState(false);
-  const [search, setSearch] = useState('');
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [{ filter }, change] = useListFilters('crossex.workbench', { filter: ['all', 'held', 'running', 'attention'] });
-  const [folded, setFolded] = useState(false);
-  const [compact, setCompact] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
+function Drawer({ name, close, children }: { name: Sheet; close: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const node = ref.current!;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry.contentRect.width) setCompact(entry.contentRect.width < 930);
-    });
-    observer.observe(node);
-    return () => observer.disconnect();
+    node.showModal();
+    return () => node.close();
   }, []);
-  const account = vm.unavailable ? null : currentTaskAccount(state, vm.now);
+  return <dialog ref={ref} className="cxw-drawer" data-sheet={name} aria-label={dialogs[name]}
+    onCancel={e => { e.preventDefault(); close(); }}>
+    <header className="cxw-line"><h2>{dialogs[name]}</h2>
+      <button type="button" onClick={close} aria-label="关闭面板"><X size={20} aria-hidden="true" /></button>
+    </header>
+    {children}
+  </dialog>;
+}
+
+// 筛选只改变候选列表。草稿、盘口、任务与收益始终按完整快照的 activeKey 核对。
+export function CrossExWorkbench(props: Props) {
+  const { vm, state, portfolio, current, history, search, onSearch, onDetails, onExpired, onRecords, onSettings } = props;
+  const [sheet, setSheet] = useState<Sheet | null>(null);
+  const [past, setPast] = useState(false);
+  const [tab, select] = useState<RecordTab>('positions');
+  const [income, setIncome] = useState(false);
+  const [screen, setScreen] = useState<Screen>('overview');
+  const [panel, setPanel] = useState<Tool>();
+  const [compact, setCompact] = useState(() => window.innerWidth < 960);
+  const [{ filter }, change] = useListFilters('crossex.workbench', { filter: ['all', 'held', 'running', 'attention'] });
+  const ref = useRef<HTMLDivElement>(null);
+  const taskDetails = useRef<HTMLDetailsElement>(null);
+  const inspector = useRef<HTMLDivElement>(null);
+  const previousJob = useRef(state.job?.id);
+  const ready = !vm.switchingPair && !vm.switchingShort;
+  const account = ready && !vm.unavailable ? currentTaskAccount(state, vm.now) : null;
+  const row = portfolio.pairs.find(r => r.key === vm.activeKey);
+  const item = row && portfolioItem(row);
+  const active = ready && item?.job && item.job.id === state.job?.id && item.job.status === state.job.status;
+  const tool = panel ?? (active ? 'task' : item?.attention ? 'risk' : 'trade');
+  const overview = !compact || screen === 'overview';
+  const position = item && workbenchPosition(state, item, vm.now, !account);
+  const entry = row && entryBasisView(row, !!position?.confirmed);
+  const pair = vm.activePair;
+  const showChart = overview && !income && (!sheet || sheet === 'list') && !props.retired && ready && !vm.mainBlocked;
   const groups = {
     all: current, held: current.filter(item => item.held), running: current.filter(item => item.job?.status === 'running'),
     attention: current.filter(item => item.attention),
   };
   const query = search.trim().toLowerCase();
   const visible = groups[filter].filter(({ row }) => portfolioTitle(row.pair).toLowerCase().includes(query));
-  const selected = visible.find(item => item.row.key === vm.activeKey);
-  const newPair = <button type="button" className="cxw-primary" disabled={vm.busy} aria-expanded={custom}
-    onClick={() => setCustom(!custom)}><Plus size={20} aria-hidden="true" />新建组合</button>;
-  const details = selected && !past && (!compact || !folded) && <>
-    <Instrument key={selected.row.key} {...props} item={selected} />
-    <Inspector {...props} item={selected} />
-  </>;
-  const noSelection = !current.length ? '暂无当前组合' : !visible.length ? '没有匹配的组合' : '选择一个组合查看行情和任务';
-  return <div className="cx-workbench" ref={ref} data-compact={compact} tabIndex={-1}>
+  const previous = history.filter(row => portfolioTitle(row.pair).toLowerCase().includes(query));
+  useLayoutEffect(() => {
+    const node = ref.current!;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width) setCompact(entry.contentRect.width < 960);
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
+    onRecords(overview && (tab === 'orders' || tab === 'trades'));
+    return () => onRecords(false);
+  }, [onRecords, overview, tab]);
+  useLayoutEffect(() => {
+    if (!ready) return;
+    if (state.job?.id && previousJob.current !== state.job.id && active) {
+      setPanel('task');
+      setScreen(current => current === 'trade' ? 'task' : current);
+    }
+    previousJob.current = state.job?.id;
+  }, [state.job?.id, ready, active]);
+  useLayoutEffect(() => {
+    inspector.current?.scrollTo(0, 0);
+  }, [vm.activeKey, tool]);
+  function open(next: Sheet | null) {
+    setSheet(next);
+    onSettings(next === 'settings');
+  }
+  function navigate(next: Screen) {
+    setScreen(next);
+    if (next !== 'overview') setPanel(next);
+    if (compact) ref.current?.scrollIntoView({ block: 'start' });
+  }
+  function choose(next: PairConfig, mode: 'current' | 'history' | 'new') {
+    vm.selectPair(next);
+    open(null);
+    setPanel(mode === 'new' ? 'trade' : undefined);
+    setScreen(mode === 'new' ? 'trade' : 'overview');
+    setIncome(mode === 'history');
+    select('positions');
+    if (compact) ref.current?.scrollIntoView({ block: 'start' });
+  }
+  function jump(selector: string) {
+    const task = selector === '.cx-progress' || selector === '.cx-opening-history';
+    flushSync(() => navigate(task ? 'task' : selector === '.cx-ticket' ? 'trade' : 'risk'));
+    if (task && taskDetails.current) taskDetails.current.open = true;
+    const target = ref.current?.querySelector<HTMLElement>(selector);
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
+  }
+  const list = <section className="cxw-list" aria-label={past ? '历史组合' : '当前组合'}>
+    <div className="cxw-line cxw-list-title">
+      <h2>{past ? '历史组合' : '组合'} <span>{past ? history.length : current.length}</span></h2>
+      <button type="button" disabled={vm.busy} title="新建组合" aria-label="新建组合" onClick={() => open('create')}>
+        <Plus size={20} aria-hidden="true" />{compact && '新建'}</button>
+    </div>
+    <label className="cxw-search"><Search size={16} aria-hidden="true" />
+      <input type="search" aria-label="搜索币种或交易所" placeholder="搜索币种或交易所" value={search}
+        onChange={e => onSearch(e.target.value)} />
+    </label>
+    {!past && <div className="cxw-tabs" role="group" aria-label="组合筛选">
+      {(Object.keys(filters) as (keyof typeof filters)[]).map(key => <button type="button" key={key}
+        aria-pressed={filter === key} onClick={() => change({ filter: key })}>{filters[key]}
+        {key === 'attention' && !!groups.attention.length && <b className="cx-warn">{groups.attention.length}</b>}</button>)}
+    </div>}
+    <div className="cxw-items">
+      {past ? previous.map(row => <button type="button" className="cxw-past" key={row.key} disabled={vm.busy}
+        onClick={() => choose(row.pair, 'history')}>{portfolioTitle(row.pair)}</button>)
+        : visible.map(candidate => <article key={candidate.row.key} data-selected={candidate.row.key === vm.activeKey}>
+          <Summary item={candidate} vm={vm} expanded={candidate.row.key === vm.activeKey} onClick={() => {
+            if (candidate.row.key === vm.activeKey) open(null);
+            else choose(candidate.row.pair, 'current');
+          }} />
+        </article>)}
+      {!(past ? previous : visible).length && <div className="cxw-empty">
+        <span>{past && !history.length ? '暂无历史组合' : !past && !current.length ? '暂无当前组合' : '没有匹配的组合'}</span>
+        {query || (!past && filter !== 'all') ? <button type="button" className="cxw-link"
+          onClick={() => { onSearch(''); change({ filter: 'all' }); }}>清除筛选</button>
+          : <button type="button" className="cxw-link" onClick={() => open('create')}>新建组合</button>}
+      </div>}
+    </div>
+    <footer>
+      <button type="button" onClick={() => setPast(!past)}><History size={15} aria-hidden="true" />{past ? '当前组合' : '历史组合'}</button>
+      <button type="button" className="cxw-outline" disabled={vm.stopBusy}
+        onClick={() => void vm.changePortfolio({ action: 'pause-opens' })}><Pause size={14} aria-hidden="true" />暂停全部开仓</button>
+    </footer>
+  </section>;
+  const showRisk = () => navigate('risk');
+  const nav = (mobile: boolean) => <nav className={mobile ? 'cxw-bottom' : 'cxw-nav'} aria-label={mobile ? '工作台快捷入口' : '所选组合'}>
+    {(Object.keys(mobile ? screens : tools) as Screen[]).map(key => {
+      const Icon = icons[key];
+      return <button type="button" key={key} aria-pressed={key === (mobile ? screen : tool)}
+        onClick={() => navigate(key)}>{mobile && <Icon size={19} aria-hidden="true" />}
+        {key === 'trade' && vm.marketOnly ? '盘口' : screens[key]}
+        {key === 'task' && !!active && <i className="cxw-dot" aria-hidden="true" title={itemStatus(item!)} />}
+      </button>;
+    })}
+  </nav>;
+  return <DeskJump.Provider value={jump}><div className="cx-workbench" ref={ref} data-compact={compact} tabIndex={-1}>
     <header className="cxw-top">
-      <strong><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M3 15 8 10Q10 8 13 8H29L24 3M29 8l-5 5M29 17l-5 5q-2 2-5 2H3l5 5M3 24l5-5" />
-      </svg>CrossEx</strong>
-      {!compact && <nav className="cxw-nav" aria-label="CrossEx 导航">
-        <button type="button" aria-pressed="true" onClick={() => { setPast(false); setSearch(''); change({ filter: 'all' }); }}>组合工作台</button>
-        <button type="button" onClick={onHistory}>账户记录</button>
-        <button type="button" onClick={onSettings}>设置</button>
-      </nav>}
-      <span className="cxw-connection">{vm.unavailable ? '待刷新' : vm.marketOnly ? '只读行情' : account ? '已连接' : '账户待刷新'}</span>
-      {!compact && <button type="button" className="cxw-link" onClick={onDetails} title="详细面板" aria-label="详细面板"><PanelsTopLeft size={19} aria-hidden="true" /></button>}
-      <button type="button" disabled={vm.busy} aria-label="刷新" onClick={() => void vm.resource.refresh()}><RefreshCw size={19} aria-hidden="true" /></button>
+      <strong><ArrowRightLeft size={22} aria-hidden="true" />CrossEx</strong>
+      {!compact && <>
+        <span>账户净值 <b>{amount(account?.equity)}</b> USD</span>
+        <span title="本组可用，已扣除其他组合预留">可用保证金 <b>{amount(account?.available)}</b> USD</span>
+      </>}
+      <span className="cxw-connection" data-ready={!!account}>{vm.marketOnly ? '只读行情' : account ? '已连接' : '待刷新'}</span>
+      <button type="button" aria-label="详细面板" title="详细面板" onClick={onDetails}><PanelsTopLeft size={17} aria-hidden="true" /></button>
+      {!compact && <button type="button" disabled={vm.busy} aria-label="刷新" onClick={() => void vm.resource.refresh()}><RefreshCw size={16} aria-hidden="true" /></button>}
+      <button type="button" aria-label="设置" title="账户与组合设置" onClick={() => open('settings')}><Settings size={18} aria-hidden="true" /></button>
       <button type="button" className="cxw-halt" disabled={vm.stopBusy} onClick={() => void vm.changePortfolio({ action: 'halt' })}>
-        <Square size={16} aria-hidden="true" />全部急停</button>
+        <Square size={15} aria-hidden="true" />{compact ? '急停' : '全部急停'}</button>
     </header>
-    <div className="cxw-totals">
-      <dl>
-        <div><dt>账户净值 (USD)</dt><dd>{amount(account?.equity)}</dd></div>
-        <div><dt title="本组可用保证金 · USD">可用保证金</dt><dd>{amount(account?.available)}</dd></div>
-        <div><dt title="全户预留 · USD">保证金预留</dt><dd>{amount(portfolio.reservedUsd)}</dd></div>
-        <div><dt>运行中</dt><dd>{groups.running.length}</dd></div>
-        <div><dt>需关注</dt><dd className={groups.attention.length ? 'cx-warn' : ''}>{groups.attention.length}</dd></div>
-      </dl>
-      {newPair}
-    </div>
-    {custom && <PairPicker pair={vm.activePair} disabled={vm.busy} onClose={() => setCustom(false)}
-      onSelect={pair => { vm.selectPair(pair); onTrade(); }} />}
     <div className="cxw-grid">
-      <section className="cxw-list" aria-label={past ? '历史组合' : '当前组合'}>
-        <div className="cxw-line cxw-list-title">
-          <h2>{past ? '历史组合' : '当前组合'} <span>{past ? history.length : current.length}</span></h2>
-          <button type="button" onClick={() => setPast(!past)}><History size={16} aria-hidden="true" />{past ? '当前组合' : '历史组合'}</button>
-          {compact && !past && <button type="button" aria-label="搜索组合" aria-expanded={searchOpen}
-            onClick={() => { setSearchOpen(!searchOpen); setSearch(''); }}><Search size={18} aria-hidden="true" /></button>}
+      {!compact && list}
+      <section className="cxw-instrument" aria-label="组合行情与持仓">
+        <div className="cxw-title">
+          <button type="button" className="cxw-pair" title={portfolioTitle(pair)} onClick={() => open(compact ? 'list' : 'manage')}
+            aria-label={compact ? '切换组合' : '组合管理'}><strong>{pairName(pair)}</strong><ChevronDown size={16} aria-hidden="true" /></button>
+          <Venues pair={pair} />
+          {(!compact || pair.ratio !== '1' || pair.ratioMode !== 'qty') &&
+            <small>{pair.ratioMode === 'qty' ? '' : '名义 '}1:{pair.ratio}</small>}
+          {!compact && <button className={position?.status === '两腿已配平' ? 'cx-up' : item?.attention ? 'cx-warn' : ''}
+            type="button" onClick={showRisk}>{position?.status === '两腿已配平' && <CheckCircle2 size={15} aria-hidden="true" />}
+            {position?.status ?? (ready ? '新组合' : '切换中')}</button>}
         </div>
-        {!past && <>
-          {(!compact || searchOpen || search) && <label className="cxw-search">
-            <Search size={16} aria-hidden="true" />
-            <input type="search" aria-label="搜索币种或交易所" placeholder="搜索币种或交易所" value={search}
-              onChange={e => setSearch(e.target.value)} />
-          </label>}
-          <div className="cxw-tabs" role="group" aria-label="组合筛选">
-            {(Object.keys(filters) as (keyof typeof filters)[]).map(key => <button type="button"
-              key={key} aria-pressed={filter === key} onClick={() => change({ filter: key })}>
-              {filters[key]} {groups[key].length}</button>)}
+        <div className="cxw-market">
+          <div className="cxw-prices" ref={props.setLiveHost} />
+          <div className="cxw-metric cxw-entry" title={entry?.note ?? '已核实成交加权均价折算'}>
+            <span>实际开仓</span><strong className={entry?.spreadTone}>{entry?.spreadText ?? '—'}</strong>
           </div>
-        </>}
-        <div className="cxw-items">
-          {past ? history.length ? history.map(row => <button type="button" className="cxw-past" key={row.key}
-            disabled={vm.busy} onClick={() => { vm.selectPair(row.pair); onEarnings(); }}>{portfolioTitle(row.pair)}</button>)
-            : <p className="muted">暂无历史组合</p>
-            : visible.length ? visible.map(item => <article key={item.row.key} data-selected={item === selected}>
-              <Summary item={item} vm={vm} expanded={item === selected && (!compact || !folded)} onClick={() => {
-                setFolded(compact && item === selected && !folded);
-                if (item !== selected) vm.selectPair(item.row.pair);
-              }} />
-              {compact && item === selected && details}
-            </article>) : <div className="cxw-empty"><span>{noSelection}</span>
-              {current.length > 0 && <button type="button" className="cxw-link"
-                onClick={() => { setSearch(''); change({ filter: 'all' }); }}>清除筛选</button>}
-            </div>}
         </div>
-        <button type="button" className="cxw-outline cxw-pause" disabled={vm.stopBusy}
-          onClick={() => void vm.changePortfolio({ action: 'pause-opens' })}><Pause size={15} fill="currentColor" aria-hidden="true" />暂停全部开仓</button>
+        {item?.attention && <button type="button" className="cxw-attention cx-warn" onClick={() => navigate(active ? 'task' : 'risk')}>
+          <TriangleAlert size={15} aria-hidden="true" />{item.issue || '需核对'} · {item.row.notice || '查看委托与持仓'} <ChevronRight size={14} aria-hidden="true" />
+        </button>}
+        {overview && (income ? <div className="cxw-income">
+          <div className="cxw-line"><button type="button" className="cxw-link" onClick={() => setIncome(false)}>
+            <ChartLine size={16} aria-hidden="true" />返回价格与价差</button><h3>收益明细</h3></div>
+          {ready && !vm.marketOnly && <>
+            {row && (row.revision > 0 || row.job || row.realizedByCoin !== undefined || row.entryBasis)
+              ? <PairEarnings key={row.key} row={row} vm={vm} state={state} onExpired={onExpired} />
+              : <PairFundingSummary row={row} vm={vm} state={state} />}
+            <div ref={props.setCarryHost} />
+          </>}
+        </div> : <>
+          {showChart ? <LazyBoundary key={vm.activeKey} what="成交行情" className="panel-note err">
+            <WorkbenchTrend pair={pair} onExpired={onExpired} />
+          </LazyBoundary> : <div className="cxw-empty" role="status">{vm.mainBlocked ? '合约规格待确认' : '等待所选组合的行情与持仓…'}</div>}
+          <div className="cxw-balance">
+            <div><small>持仓浮盈{position?.pnlNote && ' · ' + position.pnlNote}</small>
+              <b className={tone(position?.pnl)}>{signed(position?.pnl)} USD</b></div>
+            <div><small>资金费净额</small><b className={tone(position?.funding)}>{signed(position?.funding, 4)} USD</b></div>
+            {item?.held && !vm.marketOnly && <div className="cxw-estimate" ref={vm.setBoardExitHost} />}
+            {!vm.marketOnly && <button type="button" className="cxw-link" onClick={() => setIncome(true)}>
+              收益明细 <ChevronRight size={14} aria-hidden="true" /></button>}
+          </div>
+        </>)}
       </section>
-      {!compact && (details || <section className="cxw-empty">
-        <h2>{past ? '选择历史组合查看收益和任务记录' : noSelection}</h2>
-        <button className="cxw-link" type="button" onClick={onDetails}>打开详细面板 <ChevronRight size={16} aria-hidden="true" /></button>
-      </section>)}
+      <aside className="cxw-inspector" aria-label="组合操作" hidden={compact && overview}>
+        {!compact && nav(false)}
+        <div className="cxw-scroll" ref={inspector}>
+          <div hidden={tool !== 'trade'} className="cxw-trade">{props.quotes}</div>
+          <div hidden={tool !== 'task'} className="cxw-task">
+            {!ready ? <small>核对本组任务…</small> : !state.job ? <div className="cxw-empty">暂无进行中任务</div> : <>
+              {active && <div className="cxw-active" ref={props.setTaskHost} />}
+              {!active && <small className="muted">暂无进行中任务</small>}
+              <details ref={taskDetails} key={state.job.id} open={state.job.status === 'review' || !!item?.attention} className="cxw-task-details">
+                <summary>任务记录与执行详情</summary>
+                {props.progress}
+              </details>
+            </>}
+          </div>
+          <div hidden={tool !== 'risk'} className="cxw-risk">
+            <div className="cxw-line"><h3>持仓风险</h3><button className="cxw-link" type="button" onClick={() => open('settings')}>账户与杠杆</button></div>
+            <div className="cxw-line"><span>本组可用 <b>{amount(account?.available)}</b> USD</span>
+              <button type="button" className="cxw-link" onClick={() => open('manage')}>组合限额</button></div>
+            {ready ? props.risk : <small>核对持仓中…</small>}
+          </div>
+        </div>
+      </aside>
+      {overview && <WorkbenchRecords tab={tab} select={select} state={state} vm={vm} item={item} position={position}
+        onExpired={onExpired} onRisk={showRisk} />}
     </div>
-    {compact && <nav className="cxw-bottom" aria-label="工作台快捷入口">
-      <button type="button" onClick={onDetails}><Layers size={17} aria-hidden="true" />详细面板</button>
-      <button type="button" onClick={onTrade}><ArrowRightLeft size={17} aria-hidden="true" />委托</button>
-      <button type="button" onClick={onHistory}><ClipboardList size={17} aria-hidden="true" />记录</button>
-      <button type="button" onClick={onSettings}><Settings size={17} aria-hidden="true" />设置</button>
-    </nav>}
-  </div>;
+    {compact && nav(true)}
+    {sheet && <Drawer key={sheet} name={sheet} close={() => open(null)}>
+      {sheet === 'list' ? list : sheet === 'create' ? <>
+        <div className="cx-preset-row">{PAIR_PRESETS.map(p => <button key={p.id} type="button" disabled={vm.busy}
+          onClick={() => choose(p, 'new')}>{p.label}</button>)}</div>
+        <PairPicker pair={pair} disabled={vm.busy} onClose={() => open(null)} onSelect={pair => choose(pair, 'new')} />
+      </> : <>
+        <div className="cxw-nav"><button type="button" aria-pressed={sheet === 'settings'} onClick={() => open('settings')}>账户与杠杆</button>
+          <button type="button" aria-pressed={sheet === 'manage'} onClick={() => open('manage')}>组合管理</button>
+          <button type="button" onClick={() => void vm.resource.refresh()} disabled={vm.busy}>刷新</button>
+        </div>
+        {sheet === 'settings' ? props.settings : props.management}
+      </>}
+    </Drawer>}
+  </div></DeskJump.Provider>;
 }

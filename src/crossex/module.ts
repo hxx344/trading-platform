@@ -5,6 +5,8 @@ import { readTokenCrossExLocalHistoryView, readTokenCrossExStateView } from '../
 import type { TradeRequestStatusReader } from '../trade-request.ts';
 import { parseShort } from './guards.ts';
 import { createBookStream } from './books.ts';
+import { PRICE_WINDOWS, type PriceWindow, type PriceChart } from './price-window.ts';
+export { createPriceHistory } from './price-history.ts';
 import type { AdlPools } from './adl-pools.ts';
 import { isValidCrossExSymbol, isVenue, PAIR_PRESETS, parsePairConfig } from './pair.ts';
 import { CROSSEX_LOCAL_HISTORY_STATUSES, CROSSEX_LOCAL_HISTORY_VIEWS, type CrossExLocalHistoryStatus, type CrossExLocalHistoryViewMode, type CrossExService, type Operation } from './service.ts';
@@ -33,7 +35,9 @@ export function crossExTradeRequests(service?: CrossExService): TradeRequestStat
   };
 }
 
-export function crossExModule(service?: CrossExService, books = createBookStream(), pools?: AdlPools): ExecutorModule {
+type PriceHistory = { read(pair: PairConfig, minutes: PriceWindow, signal?: AbortSignal): Promise<PriceChart> };
+
+export function crossExModule(service?: CrossExService, books = createBookStream(), pools?: AdlPools, prices?: PriceHistory): ExecutorModule {
   function session(request: ModuleRequest) {
     if (request.access !== 'session') throw new ContractError(403, 'read_only', '仅限已登录的页面会话');
     if (!service) throw new ContractError(404, 'not_configured', 'CrossEx 已关闭');
@@ -92,6 +96,27 @@ export function crossExModule(service?: CrossExService, books = createBookStream
             throw new ContractError(400, 'invalid_param', 'symbols 须为 1 至 4 个有效 CrossEx 合约代码');
           }
           return { status: 200, body: pools ? await pools.read(symbols) : { at: Date.now(), pools: [] } };
+        },
+      },
+      {
+        method: 'GET', path: '/api/crossex/price-history', timeoutMs: 20_000,
+        async handle(request) {
+          session(request);
+          const params = request.url.searchParams;
+          const raw = params.get('pair');
+          const minutes = PRICE_WINDOWS.find(n => String(n) === params.get('minutes'));
+          if (!minutes || !raw || raw.length > 1024 || params.size !== 2) {
+            throw new ContractError(400, 'invalid_param', '请选择有效的 CrossEx 组合和时间范围');
+          }
+          const pair = parsePairParam(raw);
+          if (!pair) throw new ContractError(400, 'invalid_pair', '缺少双腿合约');
+          if (!prices) throw new ContractError(503, 'history_unavailable', '历史行情暂不可用');
+          try {
+            return { status: 200, body: await prices.read(pair, minutes, request.signal) };
+          } catch {
+            if (request.signal?.aborted) throw new ContractError(504, 'history_timeout', '读取历史行情超时');
+            throw new ContractError(503, 'history_unavailable', '历史行情暂不可用，请稍后重试');
+          }
         },
       },
       {

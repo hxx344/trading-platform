@@ -157,7 +157,8 @@ function PairRow({ item, vm, fresh }: { item: PortfolioItem; vm: CrossExVM; fres
   </tr>;
 }
 
-export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired, carryRef }: {
+export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired, carryRef, managementOnly }: {
+  managementOnly?: boolean;
   state: State; portfolio: PortfolioView; currentPairs: PortfolioItem[]; vm: CrossExVM; onExpired: () => void;
   carryRef?: (node: HTMLDivElement | null) => void;
 }) {
@@ -209,7 +210,7 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
       <div><dt>发单并发上限</dt><dd>{limits.concurrency} 组</dd></div>
     </dl>
     {settings && <PortfolioLimitsForm limits={limits} vm={vm} />}
-    {pairs.length > 0 && <div className="cx-portfolio-list">
+    {!managementOnly && pairs.length > 0 && <div className="cx-portfolio-list">
       {currentPairs.length > 0 && <div className="cx-portfolio-note">
         <div className="cx-seg" role="group" aria-label="筛选组合">
           {([['all', '当前'], ['held', '有仓'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>
@@ -238,9 +239,9 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
         {items.length > 0 && ' · 持仓按本组入账数量列示 · 综合净收益按本轮持仓计 · 累计交易净额不含资金费'}
       </small>
     </div>}
-    {current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined || current.entryBasis !== undefined)
+    {!managementOnly && (current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined || current.entryBasis !== undefined)
       ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
-      : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>}
+      : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>)}
     {carryRef && <div ref={carryRef} />}
   </section>;
 }

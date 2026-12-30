@@ -1055,3 +1055,92 @@ test('审计提前拒绝截断回包时仅保留同户有效非零持仓字段�
   assert.equal(positionVetoes(new ReadFailure('同文案')), undefined);
   assert.equal(f.orders.length, 0);
 });
+
+test('CX-MANUAL-INHERIT 上一笔余仓的迟到换仓反证不能被下一笔核仓或重启覆盖', async t => {
+  for (const mode of ['断线后重启', '旧账仅余仓冲突', '不断线', '同仓续减', '末笔正常全平', '末笔正常补齐']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t, true);
+      const last = mode.startsWith('末笔'), deny = !last && mode !== '同仓续减';
+      f.flags.max = last ? '3' : '2';
+      await f.send((await f.preview('reduce')).previewId);
+      f.pending();
+      const next = await f.preview(mode === '末笔正常补齐' ? 'hedge' : 'reduce');
+      let read = f.observe;
+      if (!last) {
+        let begin!: () => void, release!: () => void;
+        const entered = new Promise<void>(resolve => { begin = resolve; });
+        const held = new Promise<void>(resolve => { release = resolve; });
+        f.flags.delay = async () => { f.flags.delay = async () => {}; begin(); await held; };
+        if (deny) f.ids.GATE = '99';
+        const earlier = f.observe();
+        await entered;
+        f.ids.GATE = '1';
+        read = async () => { release(); return earlier; };
+      }
+      let observed = false;
+      f.flags.onLookup = async () => {
+        f.flags.onLookup = async () => {};
+        await read();
+        observed = true;
+        f.flags.loseRead = mode !== '不断线';
+      };
+      await f.send(next.previewId, 'second');
+      assert.equal(observed, true);
+      const filled = last ? ['3', '2'] : ['2', '2'];
+      assert.deepEqual(f.orders.map(o => o.filled), filled);
+      assert.equal(f.state().job!.pending, null);
+      assert.deepEqual(f.state().owned, f.positions);
+      if (deny) assert.equal(f.state().job!.manualResidual?.conflict, true);
+      f.flags.loseRead = false;
+      if (mode === '旧账仅余仓冲突') {
+        await f.inspect(book => book.update(s => { delete s.job!.manualBalance!.conflict; }));
+      }
+      if (mode !== '不断线') await f.restart();
+      const retry = async () => f.send((await f.preview('reduce')).previewId, 'third');
+      if (deny) {
+        await assert.rejects(retry(), /持仓身份/);
+        await assert.rejects(f.reconcile('recheck'), /持仓身份/);
+        assert.deepEqual(f.orders.map(o => o.filled), filled);
+        assert.equal(f.state().job!.manualResidual?.conflict, true);
+        if (mode !== '旧账仅余仓冲突') assert.equal(f.state().job!.manualBalance?.conflict, true);
+        assert.equal(f.state().job!.manualBalance?.text, f.orders[1].text);
+        assert.equal(f.state().owned.GATE, '1');
+        assert.equal(f.state().inBatch, true);
+      } else {
+        if (!last) await retry();
+        assert.deepEqual(f.orders.map(o => o.filled), last ? filled : ['2', '2', '1']);
+        assert.deepEqual(f.state().owned, f.positions);
+        assert.equal(f.state().inBatch, false);
+        assert.equal(f.state().job!.manualBalance, undefined);
+        assert.equal(f.state().job!.manualResidual, undefined);
+      }
+      assert.equal(f.flags.reserved, 0);
+    });
+  }
+});
+
+test('手动平衡查原号已见首仓或归零后核零，重启不得恢复上一笔余仓授权', async t => {
+  for (const strategy of ['hedge', 'reduce'] as const) {
+    await t.test(strategy, async t => {
+      const f = await fixture(t, true);
+      f.flags.max = '3';
+      await f.send((await f.preview('reduce')).previewId);
+      f.flags.zero = true;
+      f.flags.onLookup = async () => {
+        f.flags.onLookup = async () => {};
+        f.flags.snapshot = strategy === 'hedge' ? { ...f.positions, BINANCE: '-2' } : flat();
+        await f.observe();
+        f.flags.snapshot = undefined;
+      };
+      await f.send((await f.preview(strategy)).previewId, 'second');
+      assert.equal(f.state().job!.manualBalance, undefined);
+      assert.equal(f.state().job!.manualResidual?.conflict, true);
+      f.flags.zero = false;
+      await f.restart();
+      await assert.rejects(f.preview('reduce'), /持仓身份/);
+      assert.deepEqual(f.orders.map(o => o.filled), ['3', '0']);
+      assert.equal(f.state().owned.GATE, '2');
+      assert.equal(f.state().inBatch, true);
+    });
+  }
+});

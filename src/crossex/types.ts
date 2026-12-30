@@ -683,6 +683,8 @@ export interface ManualBalanceProof {
   /** 空腿首次非零读数只用于否决异号，不能凭此确认原单成交或仓位归属。 */
   firstSeen?: [string, string];
   transition?: 'open' | 'flat';
+  /** 查原号期间已见预期归零，若本次实际未成交则不能恢复原余仓。 */
+  sawFlat?: true;
   conflict?: true;
 }
 

@@ -11,7 +11,7 @@ import type { Account, BalancePreview, Intent, PairConfig, Receipt } from './typ
 import type { GuardL205 } from './service-access.ts';
 import type { CommandJournal } from './service-command.ts';
 import type { Quote } from './market.ts';
-import { legacyBalancePosition, manualBalanceBasis, verifyManualBalance } from './service-balance-position.ts';
+import { discardManualBalance, legacyBalancePosition, manualBalanceBasis, verifyManualBalance } from './service-balance-position.ts';
 
 export type BalanceItem = {
   subject: string; revision: number; view: BalancePreview; position?: string; project(account: Account): Account;
@@ -292,7 +292,7 @@ function pendingBalance(
     return send(guardDispatch, msg => {
       book.rejectAccepted(cmd.requestId, msg, draft => {
         if (generic) draft.inBatch = false;
-        if (draft.job!.manualBalance?.text === intent.text) delete draft.job!.manualBalance;
+        discardManualBalance(draft.job!, intent.text);
         draft.job!.pending = null;
         draft.pendingAt = null;
         Object.assign(draft, emptyEvidence());

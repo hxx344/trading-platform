@@ -9,7 +9,7 @@ import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefu
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { hedgeCloseFence } from './batch-settlement.ts';
-import { autoCloseSource, observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
+import { autoCloseSource, discardManualBalance, observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { otherLegResult } from './pair-leverage.ts';
@@ -155,7 +155,7 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
     } else delete job.autoCloseSource;
   }
   if (filled.isZero()) {
-    if (job.manualBalance?.text === order.text) delete job.manualBalance;
+    discardManualBalance(job, order.text);
     if (isKoruRepair(s)) rememberKoruRefusal(s, order);
     rememberCloseZero(s, order, fokZeroKey(order));
   }

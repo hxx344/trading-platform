@@ -9,13 +9,14 @@
 | 首审 | `ff21fae2..0febc4f5` | 以正式版 `v0.430.0` 为基线，分路查原号及交接、调仓及杠杆、残腿及查撤。 |
 | FIX1 | `0febc4f5..c02c0ea0` | 只复核首审修复、相关调用与回归断言。续调持仓身份、部分撤单反证和无受理号查撤仍有遗漏，进入 FIX2。 |
 | FIX2 | `c02c0ea0..b2d5c8fd` | 复核续片联读失败、各段累计成交和无受理号截止。 |
+| 候选测试补充 | `77ab3c5a..80bd311c` | 仅修改两项替身测试，按 R1 独立复核。生产代码仍为 `b2d5c8fd`，本批按 R3 验收。 |
 
 首审和增量复核使用与作者上下文隔离的只读审查，独立核对固定本地差异。Codex Security 宿主提示 `Review changes requires a non-bare Git worktree with a resolvable HEAD.`。通过 `git rev-parse` 核对主树与开发树均为有效工作树且能解析 HEAD 后，在 Windows 原生环境按上述区间做本地独立审查和隔离回放。未使用 Daybreak。FIX2 的两路独立复核分别检查 A4 的逐段金额、旧记录、迟到与重启，以及 B1 联读失败清除余量与 C1 无受理号截止。两路均复用对应回归，各自对限定差异执行 `git diff --check`，确认原问题闭环，未发现新增 P0、P1 或 P2。
 
-功能范围共 31 个文件，以下路径均相对仓库根目录。审查记录另计。
+功能和测试共 32 个文件，以下路径均相对仓库根目录。加本审查记录共 33 个文件。
 
 - `src/crossex/{adl,auto-resume,client,evidence,execution,generic-exec,ledger,pair-leverage-command,pair-pricing,portfolio-policy,portfolio-risk,portfolio,rebalance,service,types}.ts`
-- `test/crossex-{book-r3-audit,client,generic-recovery-speed,multi-pair,original-orders,portfolio-adl,portfolio-repair,portfolio}.test.ts`
+- `test/crossex-{book-r3-audit,client,generic-recovery-speed,multi-pair,original-orders,portfolio-adl,portfolio-repair,portfolio,r3-hardening}.test.ts`
 - `web/src/crossex/{CrossExProgressPanel.tsx,crossex-form.ts,use-crossex.ts}`、`web/test/crossex-form.test.mjs`、`web/browser/crossex-portfolio.test.mjs`
 - `docs/crossex.md`、`docs/crossex-repair.md`、`docs/module-index.md`
 
@@ -81,17 +82,27 @@
 | `0febc4f5` | `pnpm check`、`pnpm lint:ts`、`pnpm build:web`、`git diff --check`、`pnpm quality:test --risk R3` 均通过。首轮拒绝提示契约指出新增文案缺失，补齐精确映射后契约及防反射测试通过。`test/security-audit.test.ts` 的交易模式和任务控制 2 项通过。`web/browser/crossex-portfolio.test.mjs` 的未知对冲交接与满额组合切换 2 项通过，核查 1280 和 390 宽度及原号正文重放。另行复验 `portfolio-adl` 104/104、`execution` 138/138，仅对应这一基线。 |
 | `c02c0ea0` | `pnpm check`、`pnpm lint:ts`、`pnpm build:web`、`git diff --check` 均通过。`pnpm quality:test --risk R3` 16 文件通过，19:56:28 至 20:00:31，dot 报告 669 个通过标记。原号与客户端 105/105，部分撤单原号定向 1/1，调仓与杠杆 18/18，通用执行与多组合 47/47，撤余及限频定向 22/22。浏览器未知交接 1/1，补验错误密码、取消校验、重新确认和原正文重放。 |
 | `b2d5c8fd` | `pnpm check`、`pnpm lint:ts`、`git diff --check` 通过。部分撤单定向 8/8、原号与客户端 110/110、收盘续调与手动调仓 6/6、查撤上限及限频 4/4。前端输入未变，复用 FIX1 构建和浏览器结果。`pnpm quality:test --risk R3` 16 文件通过，20:05:43 至 20:09:51，dot 报告 676 个通过标记。 |
+| `80bd311c` | `pnpm check`、`pnpm lint:ts`、`git diff --check` 通过。`node --import=./scripts/test-stdout-guard.mjs --test --test-reporter=spec test/crossex-r3-hardening.test.ts` 26/26 通过，未跳过。仅补两项单测，复用未变生产代码和页面的上述结果。 |
 
 定向选择覆盖 `test/crossex-{book-r3-audit,client,generic-recovery-speed,multi-pair,original-orders,portfolio-adl,portfolio-repair,portfolio,execution}.test.ts`、`test/{l205-arbiter,mcp-readonly,read-token,trading-faults,analytics-ledger,audit-exec-crossex-bench}.test.ts` 和 `web/test/crossex-form.test.mjs`。用 `node --import=./scripts/test-stdout-guard.mjs --test --test-reporter=spec` 指定文件与上述场景的 `--test-name-pattern` 可复跑故障用例。浏览器通过 `node --test --test-reporter=spec --test-name-pattern="对冲结果未知时确认全平交接" web/browser/crossex-portfolio.test.mjs` 复验。
 
-本记录截至候选预验前。Linux 全量与专项交由候选 CI，正式版主线、标签及签名发布按相应门禁另行核验。回滚至 [v0.430.0](https://github.com/hxx344/trading-platform/releases/tag/v0.430.0) 前停发，逐笔核清在途原号、ADL、杠杆、调仓和各组实仓，处理残腿或完成人工交接，再备份账本与配置。旧版不得恢复已交接任务或重建本次会话的收盘余量。
+### 首次候选预验与测试复核
+
+[候选 77ab3c5a 的首次运行](https://github.com/hxx344/trading-platform/actions/runs/52747227239/job/163254907310) 中，`test (2)` 分片有两项沿用旧条件的断言失败。两项均在 Windows 隔离回放复现，以下行号定位到 `80bd311c` 的 `test/crossex-r3-hardening.test.ts`。
+
+- 第 2091 行「R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SIGTERM drain 后走真实定时退避，不发生 0ms 查单风暴」。原断言按重撤延长窗口期望 11 查，实为 6 查。改为核对急停后 0、1000、2000 毫秒撤余，0 至 2500 毫秒每 500 毫秒查一次，3000 毫秒保留原号待核、零进度且不重发。暂停和 SIGTERM 另验逐次退避和原号。
+- 第 3040 行「Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核并预留，两腿互换同样生效」。原时钟为纽约 03:00，窗外只发手动单。保留该时钟核对自动不发单、不占额度，手动按限价 101.05 预留 990.29 美元。另在纽约 15:50 以对应组合授权验证两腿互换，自动和手动各 9.8，限价分别 101.1 和 101.05，预留分别 990.78 和 990.29 美元。
+
+独立复核 `77ab3c5a..80bd311c` 的暂停、急停、SIGTERM 与两方向窗口内外的断言，未发现阻断问题。该增量只改测试，未更改下单条件、时限或资金保护。
+
+本记录截至修订后候选预验前。Linux 全量与专项由新候选 CI 复验，正式版主线、标签及签名发布按相应门禁另行核验。回滚至 [v0.430.0](https://github.com/hxx344/trading-platform/releases/tag/v0.430.0) 前停发，逐笔核清在途原号、ADL、杠杆、调仓和各组实仓，处理残腿或完成人工交接，再备份账本与配置。旧版不得恢复已交接任务或重建本次会话的收盘余量。
 
 ## 质量登记
 
 沿用原清单两项 P1，另登记本次首审的 1 项 P0 和 5 项 P1。A3 与 B4 合并，同一根因在 FIX2 补强的回归见上文。
 
 ~~~quality
-{"reviewed":"b2d5c8fd02cce0b3d1aca326f7e94c7e2f990c9f","findings":[
+{"reviewed":"80bd311c3a8e68987e3fd649abe593ec3c43c1bc","findings":[
 {"id":"CX-IOC-HANDOFF","severity":"P1","cause":"crossex-unknown-ioc-handoff","file":"test/crossex-generic-recovery-speed.test.ts","title":"首腿成交后 cx-i 对冲超时，自动核对和重启均只查原号，200 秒后人工双读交接不重发"},
 {"id":"CX-PARTIAL-TIME","severity":"P1","cause":"crossex-partial-cancel-trade-time","file":"test/crossex-generic-recovery-speed.test.ts","title":"原号部分撤单早末笔 1 毫秒，去重逐笔齐全才按 3000 对冲一次"},
 {"id":"A1","severity":"P1","cause":"crossex-ioc-peer-evidence","file":"test/crossex-original-orders.test.ts","title":"单批 IOC 在 running 时同户别组已见活单或逐笔，转待核并重启仍不可交接"},

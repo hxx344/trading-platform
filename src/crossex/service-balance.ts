@@ -14,7 +14,7 @@ import type { Quote } from './market.ts';
 import { legacyBalancePosition } from './service-balance-position.ts';
 
 export type BalanceItem = {
-  subject: string; revision: number; view: BalancePreview; position?: string; latest(): Account | undefined;
+  subject: string; revision: number; view: BalancePreview; position?: string; project(account: Account): Account;
 };
 type BalanceOutcome = Awaited<ReturnType<typeof executeAcceptedBalance>>;
 
@@ -161,11 +161,14 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
   balancePreviews.delete(view.previewId);
   const checkPosition = (account: Account) => {
     if (view.expiresAt <= now()) throw conflict('一键平衡预览失效，请重新预览');
-    if (!item.position || legacyBalancePosition(book.state, account, view.shortVenue, item.latest()) !== item.position) {
+    const latest = runtime.latestAccount?.();
+    if (!latest || !item.position ||
+        legacyBalancePosition(book.state, account, view.shortVenue, latest, runtime.positionEpoch) !== item.position) {
       throw conflict('持仓身份已变化，请重新预览一键平衡');
     }
     requireBalanceDirection(book.state, view.reduceOnly);
     requireExitBalance(book.state, resolvePair(book.state.job!.plan), account);
+    return latest;
   };
   const readTarget = async () => {
     if (market.readQuote) {
@@ -183,15 +186,17 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
     if (spec.venue !== view.venue || spec.side !== view.side || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
       throw conflict('残腿持仓已变化，请重新预览一键平衡');
     }
-    if (!view.reduceOnly && !new D(account.leverage[view.venue]).eq(view.account.leverage[view.venue])) {
-      throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
-    }
     const feeBps = book.state.job!.plan.feeBps;
-    const priceNow = () => priceBalance(targetQuote, {
-      strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly, qty: view.residualQty,
-      slippageBps: view.slippageBps, feeBps,
-    }, now(), account);
-    const freshPricing = priceNow();
+    const priceNow = (snapshot: Account) => {
+      if (!view.reduceOnly && !new D(snapshot.leverage[spec.venue]).eq(view.account.leverage[spec.venue])) {
+        throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
+      }
+      return priceBalance(targetQuote, {
+        strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly, qty: view.residualQty,
+        slippageBps: view.slippageBps, feeBps,
+      }, now(), snapshot);
+    };
+    const freshPricing = priceNow(account);
     if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
       throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
     }
@@ -222,13 +227,17 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
     };
     const beforeBalance = { ...book.state.owned };
     const guardDispatch = () => {
-      checkPosition(account);
+      const latest = item.project(checkPosition(account));
       requireOwned(book.state, account, now());
-      // 落盘和网络排队可能跨过盘口、规则、标记价或增仓容量的截止时间，按读取时的原始时戳再验一次。
-      const current = priceNow();
-      if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
-        || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice) {
-        throw conflict('盘口条件已变化，请重新预览一键平衡');
+      requireOwned(book.state, latest, now());
+      // 旧报价和授权仍须有效。排队期间的新读数只能收紧保护，不能追加预留或替代确认读数。
+      for (const snapshot of new Set([account, latest])) {
+        const current = priceNow(snapshot);
+        if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
+          || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice
+          || new D(current.requiredMargin ?? '0').gt(freshPricing.requiredMargin ?? '0')) {
+          throw conflict('盘口条件已变化，请重新预览一键平衡');
+        }
       }
     };
     return pendingBalance(options, {

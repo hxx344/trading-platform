@@ -20,8 +20,9 @@ function identity(account: Account, venue: LegacyVenue) {
 
 // positionVersion 可能只覆盖部分腿。先从私有原始证据生成不可变摘要，不能从预览副本恢复或补授。
 // latest 是全户快照。排队期间有新读数时，仅核对这两份合约，保留其他组合已经核实的份额。
-export function legacyBalancePosition(s: Ledger, account: Account, short: ShortVenue, latest?: Account) {
-  if (!s.binding?.uid || s.binding.uid !== account.uid || !s.bindingVersion || !s.job ||
+export function legacyBalancePosition(s: Ledger, account: Account, short: ShortVenue, latest: Account | undefined,
+  positionEpoch: ((symbol: string) => number) | undefined) {
+  if (!positionEpoch || !s.binding?.uid || s.binding.uid !== account.uid || !s.bindingVersion || !s.job ||
       !/^[a-f0-9]{64}$/.test(account.positionVersion ?? '') || !latest || latest.uid !== account.uid ||
       !/^[a-f0-9]{64}$/.test(latest.positionVersion ?? '') || latest.at < account.at ||
       (!account.peerPositionsBySymbol && latest.positionVersion !== account.positionVersion)) throw changed();
@@ -32,7 +33,7 @@ export function legacyBalancePosition(s: Ledger, account: Account, short: ShortV
     const own = identity(account, venue);
     const raw = identity(latest, venue);
     if (!total.eq(latest.positions[venue]) || (own && (own[0] !== raw?.[0] || own[1] !== raw?.[1]))) throw changed();
-    return [symbol, qty.toFixed(), total.toFixed(), raw];
+    return [symbol, qty.toFixed(), total.toFixed(), raw, positionEpoch(symbol)];
   });
   return digest(JSON.stringify([s.bindingVersion, account.uid, s.job.id, s.job.batches, s.job.pendingHedge?.batchId,
     account.positionVersion, legs]));

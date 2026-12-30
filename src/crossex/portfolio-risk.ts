@@ -8,6 +8,7 @@ import { accountDetailFor, accountPosFor, canAutoResume, closeOrderSide, fxRateF
   isLegacyKoruPair, ownedQtyFor, ownedSymbolMap, pairKey, quoteCoinOf, resolveMakerLeg, resolvePair,
   resolveRoleSpecs, signedFactor, supportsMinSpread } from './pair.ts';
 import { defaultLimits, portfolioErrors as error } from './portfolio-policy.ts';
+import { projectAccount } from './portfolio-account.ts';
 import { isGenericChildOrder, type Account, type Intent, type PairConfig, type PortfolioRow, type PortfolioView } from './types.ts';
 import type { Market } from './market.ts';
 import type { Pricing } from './pricing.ts';
@@ -67,6 +68,32 @@ function observePositions(store: LedgerStore, binding: string, account: Account)
   }
 }
 
+function portfolioReservations(store: LedgerStore) {
+  const peers = (id: string) => [...store.rows].filter(([key, row]) => key !== id && occupied(row.state));
+  const reservation = (id: string) => store.reservations.get(id) ?? store.rows.get(id)?.state.reservation;
+  const reservedMargin = (id: string) => new D(reservation(id)?.margin ?? 0)
+    .plus(store.rows.get(id)?.state.leverage?.additionalMargin ?? 0);
+  const total = (except: string, field: 'margin' | 'usd') => {
+    let value = new D(0);
+    for (const key of new Set([...store.rows.keys(), ...store.reservations.keys()])) {
+      if (key !== except) value = value.plus(field === 'margin' ? reservedMargin(key) : reservation(key)?.usd ?? '0');
+    }
+    return value;
+  };
+  return { peers, reservation, reservedMargin, total };
+}
+
+// 已观察的原始快照只能否决发单。沿用读账时的归属核验，扣除其他组合仍占用的保证金。
+export function projectBalanceAccount(store: LedgerStore, id: string, account: Account) {
+  const { peers, total } = portfolioReservations(store);
+  return projectAccount(account, {
+    self: () => store.rows.get(id)!.state,
+    peers: () => peers(id).map(([, row]) => row.state),
+    availableDebit: () => total(id, 'margin').toFixed(),
+    observe() {},
+  });
+}
+
 export function portfolioRisk(store: LedgerStore, now: () => number) {
   const prices = new Map<string, Market>();
   const running = new Map<string, PairConfig>();
@@ -88,17 +115,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       !!s.rebalance?.config.enabled, s.adl?.arm?.since]).sort()])).slice(0, 12), 16);
   const handoffVersion = () => Number.parseInt(digest(JSON.stringify([config().version,
     [...store.rows].map(([id, row]) => [id, row.revision]).sort()])).slice(0, 12), 16);
-  const peers = (id: string) => [...store.rows].filter(([key, row]) => key !== id && occupied(row.state));
-  const reservation = (id: string) => store.reservations.get(id) ?? store.rows.get(id)?.state.reservation;
-  const reservedMargin = (id: string) => new D(reservation(id)?.margin ?? 0)
-    .plus(store.rows.get(id)?.state.leverage?.additionalMargin ?? 0);
-  const total = (except: string, field: 'margin' | 'usd') => {
-    let value = new D(0);
-    for (const key of new Set([...store.rows.keys(), ...store.reservations.keys()])) {
-      if (key !== except) value = value.plus(field === 'margin' ? reservedMargin(key) : reservation(key)?.usd ?? '0');
-    }
-    return value;
-  };
+  const { peers, reservation, reservedMargin, total } = portfolioReservations(store);
   function observe(id: string, account: Account) {
     if (account.uid !== primary().binding?.uid || !fresh(account.at, now())) return;
     observePositions(store, primary().bindingVersion, account);

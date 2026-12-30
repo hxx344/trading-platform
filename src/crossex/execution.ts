@@ -19,7 +19,7 @@ import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettle
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
 import { captureFokGate, checkKoruResidualIdentity, recordKoruBasis, requireKoruHedge } from './koru-basis.ts';
-import { koruFokBatch } from './order-identity.ts';
+import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
 
@@ -291,6 +291,12 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
   return order;
 }
 
+// 平衡原号查清后已移入 lastOrders。首次核仓、延迟重读和重启恢复都不能接受截断列表。
+function readKoruSettlement(client: CrossExClient, book: Book) {
+  const balance = koruBalanceKind(book.state.job?.lastOrders[0]?.text ?? '');
+  return client.account(undefined, undefined, balance ? { requireComplete: true } : undefined);
+}
+
 export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string) => void): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
   const closeReview = book.state.closeReview;
@@ -320,7 +326,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   // Read after lookup, never settle a pending order from a position delta alone.
   const account = settled.length
     ? await readAccountAfterSettled(runtime, client, settled)
-    : await client.account();
+    : await readKoruSettlement(client, book);
   requireCurrent(account, now());
   if (account.uid !== book.state.binding?.uid) throw conflict('账户身份不符');
   checkKoruResidualIdentity(book, account, now(), giveUp);
@@ -804,7 +810,7 @@ async function waitOwned(
     if (current + delay > deadline) break;
     await pause(delay);
     waited = true;
-    account = await client().account();
+    account = await readKoruSettlement(client(), book);
     checkKoruResidualIdentity(book, account, now());
   }
   if (waited && samePositions(account.positions, book.state.owned)) await refreshFresh?.();
@@ -1168,7 +1174,8 @@ export async function executeAcceptedBalance(
   }
   const revision = book.revision;
   try {
-    const post = await waitOwned(runtime, beforeBalance, await runtime.client().account(), [250, 500, 750], now() + 3000);
+    const post = await waitOwned(runtime, beforeBalance, await readKoruSettlement(runtime.client(), book),
+      [250, 500, 750], now() + 3000);
     requireOwned(book.state, post, now());
     requireKoruVetoClear(book);
   } catch (error) {

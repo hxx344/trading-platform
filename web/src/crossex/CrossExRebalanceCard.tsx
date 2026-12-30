@@ -60,8 +60,8 @@ export function CrossExRebalanceCard({
   const cfg: RebalanceConfig = reb?.config ?? DEFAULT_REBALANCE_CONFIG;
   const cfgSig = rebalanceConfigSignature(cfg);
 
-  const [draft, setDraft] = useState<RebalanceConfigDraft>(() => (
-    persistedDraft?.dirty ? persistedDraft.draft : rebalanceDraftFromConfig(cfg)
+  const [{ draft, dirty }, setDraftState] = useState(() => (
+    persistedDraft?.dirty ? { draft: persistedDraft.draft, dirty: true } : { draft: rebalanceDraftFromConfig(cfg), dirty: false }
   ));
   const [formError, setFormError] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
@@ -74,8 +74,6 @@ export function CrossExRebalanceCard({
   const onPersistedRef = useRef(onPersistedDraftChange);
   onPersistedRef.current = onPersistedDraftChange;
 
-  // 写入后旧基线可能已经失效。手动填回原值也是新编辑，直到本次保存成功或主动载入。
-  const dirty = saveAttempted || rebalanceDraftDirty(draft, lastSyncedCfgRef.current);
   const serverUpdated = dirty && cfgSig !== lastSyncedSigRef.current;
   dirtyRef.current = dirty;
 
@@ -115,7 +113,7 @@ export function CrossExRebalanceCard({
     if (dirtyRef.current || cfgSig === lastSyncedSigRef.current) return;
     lastSyncedSigRef.current = cfgSig;
     lastSyncedCfgRef.current = cfg;
-    setDraft(rebalanceDraftFromConfig(cfg));
+    setDraftState({ draft: rebalanceDraftFromConfig(cfg), dirty: false });
     setFormError(null);
   }, [cfgSig, cfg]);
 
@@ -144,7 +142,13 @@ export function CrossExRebalanceCard({
 
   function updateDraft(patch: Partial<RebalanceConfigDraft>) {
     setFormError(null);
-    setDraft(prev => ({ ...prev, ...patch }));
+    // 只有编辑起点仍有效时，填回原值才是撤销。写入未确认或另一端已改规则时保留本次输入。
+    const preserve = saveAttempted || cfgSig !== lastSyncedSigRef.current;
+    const base = lastSyncedCfgRef.current;
+    setDraftState(prev => {
+      const next = { ...prev.draft, ...patch };
+      return { draft: next, dirty: preserve || rebalanceDraftDirty(next, base) };
+    });
   }
 
   const pairLabel = formatPairLabel(pair);
@@ -155,7 +159,7 @@ export function CrossExRebalanceCard({
   function loadLatestServerConfig() {
     lastSyncedSigRef.current = cfgSig;
     lastSyncedCfgRef.current = cfg;
-    setDraft(rebalanceDraftFromConfig(cfg));
+    setDraftState({ draft: rebalanceDraftFromConfig(cfg), dirty: false });
     setSaveAttempted(false);
     setFormError(null);
     setToggleError(null);
@@ -231,7 +235,7 @@ export function CrossExRebalanceCard({
     if (saved && dialog.isAlive() && latestRef.current.draft === draft) {
       lastSyncedSigRef.current = rebalanceConfigSignature(parsed.config);
       lastSyncedCfgRef.current = parsed.config;
-      setDraft(rebalanceDraftFromConfig(parsed.config));
+      setDraftState({ draft: rebalanceDraftFromConfig(parsed.config), dirty: false });
       setSaveAttempted(false);
       setFormError(null);
       onPersistedRef.current?.(null);

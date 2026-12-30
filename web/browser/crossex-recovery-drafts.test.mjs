@@ -82,6 +82,76 @@ test('CX-RECOVERED 调仓规则找回旧号保留新草稿，保存期间的后�
   assert.deepEqual(orders, []);
 });
 
+test('CX-DRAFT-STALE 编辑期间另一端更新调仓规则，填回旧值仍保留草稿和更新提示', { timeout: 30000 }, async t => {
+  const { page, service, button, writes, orders } = await desk(t, viewport);
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  const updateElsewhere = async minDriftPct => {
+    const s = await service.state('BINANCE');
+    await service.command('rebalance-config', {
+      confirm: true, requestId: 'external-' + s.revision, revision: s.revision, bindingVersion: s.bindingVersion,
+      config: { ...s.rebalance.config, minDriftPct },
+    }, 'other');
+    await refresh();
+  };
+  await cxView(page, '风险');
+  await button('展开详情').click();
+  const summary = page.locator('summary', { hasText: '调仓规则设置' });
+  const drift = page.getByLabel('最小偏离 (%)');
+  const updated = page.getByText(/服务端调仓规则已更新/);
+  await summary.click();
+  assert.equal(await drift.inputValue(), '2');
+  await drift.fill('3');
+  await updateElsewhere(4.25);
+  await updated.waitFor();
+  assert.equal(await drift.inputValue(), '3');
+  await drift.fill('2');
+  const warning = await updated.isVisible(), dirty = /有未保存修改/.test(await summary.innerText());
+  await summary.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  await layout(page, '1280-rules-external');
+  await button('收起详情').click();
+  const cached = await page.getByText(/有未保存草稿/).isVisible();
+  await button('展开详情').click();
+  assert.deepEqual({ warning, dirty, cached, value: await drift.inputValue() },
+    { warning: true, dirty: true, cached: true, value: '2' });
+  await updated.waitFor();
+  await page.getByLabel('收盘自动调仓').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/偏离 ≥ 4\.25%/).waitFor();
+  await dialog.getByText(/未保存的规则草稿/).waitFor();
+  await button('取消').click();
+  await page.setViewportSize(mobile);
+  const statePath = '**/api/crossex/state?*';
+  await page.route(statePath, async route => {
+    const s = await (await route.fetch()).json();
+    s.account.at = s.now - 7000;
+    await route.fulfill({ json: s });
+  });
+  await refresh();
+  const stale = page.getByText(/账户现场已过期，请刷新/).first();
+  await stale.waitFor();
+  assert.ok(await button('保存规则').isDisabled());
+  assert.equal(await drift.inputValue(), '2');
+  assert.equal(await updated.count(), 1);
+  await layout(page, '390-rules-external');
+  await page.unroute(statePath);
+  await refresh();
+  await stale.waitFor({ state: 'hidden' });
+  await button('载入最新').click();
+  assert.equal(await drift.inputValue(), '4.25');
+  assert.doesNotMatch(await summary.innerText(), /有未保存修改/);
+  assert.equal(await updated.count(), 0);
+  // 未发生并发更新，手动撤回普通编辑后应继续跟随服务端。
+  await summary.click();
+  await drift.fill('5');
+  await drift.fill('4.25');
+  assert.doesNotMatch(await summary.innerText(), /有未保存修改/);
+  await updateElsewhere(6);
+  await drift.and(page.locator('[value="6"]')).waitFor({ state: 'attached' });
+  assert.equal(await updated.count(), 0);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
 test('CX-DRAFT-RETURN 调仓规则丢回执后填回原值，刷新和旧号恢复保留草稿直到本次保存', { timeout: 30000 }, async t => {
   const { page, service, button, writes, loseReceipt, orders } = await desk(t, viewport);
   await cxView(page, '风险');

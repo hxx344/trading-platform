@@ -231,6 +231,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         short: job.plan.short,
         ...(job.plan.mode !== undefined ? { mode: job.plan.mode } : {}),
         ...(job.plan.makerLeg !== undefined ? { makerLeg: job.plan.makerLeg } : {}),
+        ...(job.plan.hedgeOrderType !== undefined ? { hedgeOrderType: job.plan.hedgeOrderType } : {}),
         qty: job.plan.qty,
         slice: job.plan.slice,
         intervalSec: job.plan.intervalSec,
@@ -271,6 +272,8 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
           reduced: job.genericRepair.reduced,
           reductions: job.genericRepair.reductions,
           priorReductions: job.genericRepair.priorReductions,
+          ...(job.genericRepair.pendingChecks !== undefined ? { pendingChecks: job.genericRepair.pendingChecks } : {}),
+          ...(job.genericRepair.residualChecks !== undefined ? { residualChecks: job.genericRepair.residualChecks } : {}),
           ...(job.genericRepair.slices !== undefined ? { slices: job.genericRepair.slices } : {}),
           ...(job.genericRepair.target !== undefined ? { target: job.genericRepair.target } : {}),
         },
@@ -285,6 +288,14 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
           ...(job.autoResume.generic ? { generic: true } : {}),
         },
       } : {}),
+      // 不转发内部对象。reason / resultMessage 走诊断文本脱敏，保留最近一次的盘口证据。
+      pushChecks: (job.pushChecks ?? []).slice(0, 20).map(({ at, reason, result, count, depth }) => ({
+        at, reason, resultMessage: result, count: count ?? 1,
+        ...(depth && { depth: {
+          symbol: depth.symbol, side: depth.side, bookAt: depth.bookAt, best: depth.best,
+          limit: depth.limit, requested: depth.requested, fillable: depth.fillable, minimum: depth.minimum,
+        } }),
+      })),
       lastOrders: job.lastOrders.map(o => ({
         orderId: o.id,
         clientOrderId: o.text,

@@ -34,3 +34,12 @@
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
 }
+
+.cx-quick-spread {
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-sm) var(--space-md);
+  background: var(--surface-2);
+  border-radius: var(--radius-md);
+}
+.cx-quick-spread strong { font-variant-numeric: tabular-nums; }

@@ -109,6 +109,36 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
   assert.deepEqual(orders, []);
 });
 
+test('CrossEx PEPE 显式市价与快速成交建议，1280 / 390 只改草稿', async t => {
+  const { site, page, items, orders } = await pepeSite(t);
+  await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
+  await expectVenues(page, 'Binance', 'OKX');
+  await page.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲', exact: true }).click();
+  const fill = page.getByRole('button', { name: '填入快速成交参考值' });
+  assert.equal(await fill.count(), 0);
+  await page.getByLabel('主腿参考金额').fill('20');
+  const hedge = page.getByRole('group', { name: '对冲方式' });
+  assert.equal(await hedge.getByRole('button', { name: '限价 IOC' }).getAttribute('aria-pressed'), 'true');
+  await hedge.getByRole('button', { name: '市价（无保护限价）' }).click();
+  await page.getByLabel('挂单前对冲滑点上限').waitFor();
+  const threshold = page.getByLabel('挂单准入价差');
+  await threshold.fill('200');
+  const group = page.getByRole('group', { name: '快速成交参考' });
+  await group.getByText('100.1 bp', { exact: true }).waitFor({ timeout: 6000 });
+  assert.match(await group.innerText(), /建议挂单准入价差/);
+  assert.equal(await group.getByLabel('最低价差').count(), 0, '保持最低价差标签归原输入框独占');
+  assert.equal(await threshold.inputValue(), '200');
+  await fill.click();
+  assert.equal(await threshold.inputValue(), '100.1');
+  await layout(page, '1280-pepe-quick');
+  await page.setViewportSize(mobile);
+  await cxView(page, '委托');
+  await page.getByRole('group', { name: '挂单腿', exact: true }).getByRole('button', { name: /OKX PEPE/ }).click();
+  await group.getByText('100.1 bp', { exact: true }).waitFor({ timeout: 6000 });
+  await layout(page, '390-pepe-quick');
+  assert.equal(orders.length, 0);
+});
+
 test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
   const { site, page, items, orders, nextFunding } = await pepeSite(t);
   await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
@@ -783,7 +813,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   assert.deepEqual(writes, []);
 });
 
-test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认与不支持场所禁用，1280 / 390', async t => {
+test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认与切换组合后重选，1280 / 390', async t => {
   const { site, service, flags } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'mk-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
@@ -877,7 +907,7 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
   assert.doesNotMatch(await dialog.innerText(), /触发 IOC 对冲/);
   await dialog.getByRole('button', { name: '取消', exact: true }).click();
 
-  // 切到不支持市价对冲的组合（PEPE 跨单位）时，市价按钮自动禁用且显示明确提示
+  // 切换到正确配比的 PEPE 组合后重新显式选择市价。
   const pepeA = 'BINANCE_FUTURE_1000PEPE_USDT', pepeB = 'OKX_FUTURE_PEPE_USDT';
   items.push(
     { venue: 'BINANCE', symbol: pepeA, base: '1000PEPE', quote: 'USDT', supportCross: true },
@@ -886,7 +916,9 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
   await page.goto(`${site.origin}/#/crossex/${pepeA}/${pepeB}`);
   await expectVenues(page, 'Binance', 'OKX');
   await page.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲', exact: true }).click();
-  const disabledMarket = page.getByRole('group', { name: '对冲方式' }).getByRole('button', { name: '市价（无保护限价）', exact: true });
-  assert.equal(await disabledMarket.isDisabled(), true);
-  assert.match((await disabledMarket.getAttribute('title')) ?? '', /PEPE/);
+  const pepeMarket = page.getByRole('group', { name: '对冲方式' }).getByRole('button', { name: '市价（无保护限价）', exact: true });
+  assert.equal(await pepeMarket.isEnabled(), true);
+  await pepeMarket.click();
+  assert.equal(await pepeMarket.getAttribute('aria-pressed'), 'true');
+  await page.getByText(/市价对冲不设保护限价/).first().waitFor();
 });

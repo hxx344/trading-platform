@@ -10,6 +10,7 @@ import { makeTempDir, removeTempDir, withTempDir } from './helpers/temp-dir.ts';
 import { CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER } from '../src/http-public.ts';
 import { LoginThrottle } from '../src/login-password.ts';
 import { READ_SCOPES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_FILE, READ_TOKEN_MAX, READ_TOKEN_PER_MINUTE, READ_TOKEN_ROUTES, READ_TOKEN_TOTAL_CONCURRENT, READ_TOKEN_TTL_MS, createReadTokens, readTokenAllows, readTokenApyxExecView, readTokenApyxFlashLoopView, readTokenAssetPositionsView, readTokenCapYtView, readTokenCrossExLocalHistoryView, readTokenCrossExStateView, readTokenCrowdSecView, readTokenExDivStateView, readTokenFundingArbBackfillView, readTokenFundingArbDetailView, readTokenFundingArbStateView, readTokenHostView, readTokenScope, readTokenSystemStatus, readTokenTokenRegimeAlphaControlView, readTokenTokenRegimeDetailView, readTokenTokenRegimeStateView, type ReadScope } from '../src/read-token.ts';
+import { DEFAULT_REBALANCE_CONFIG } from '../src/crossex/pair.ts';
 import { registerModuleHttp } from '../src/module-routes.ts';
 import { tokenRegimeHttp } from '../src/token-regime/http.ts';
 import { ASSET_DB_FILE, openAssetDb } from '../src/asset/db.ts';
@@ -2625,7 +2626,7 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
   const cxBr = 'cx-br-87654321-4321-4321-8321-cba987654321';
   const cxRebAdl = 'cx-reb-adl-abcdef01-2345-4678-9abc-def012345678';
   const cxAdl = 'cx-adl-fedcba98-7654-4321-89ab-0123456789ab';
-  const stateProj = readTokenCrossExStateView({
+  const snap: Parameters<typeof readTokenCrossExStateView>[0] = {
     now: 1000, revision: 2, configured: true, bindingVersion: 'bv-1', accountUid: '99887766',
     ledgerBlocked: false, working: false, commanding: false, inBatch: false, leverageBlocked: null,
     pendingLeverage: null, absentAfter: null, pendingId: 'ext-1', pendingFill: '0', pendingPositive: false,
@@ -2639,7 +2640,13 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     job: {
       id: 'job-1', status: 'review', message: `补差 ${cxIoc} 与回退 ${cxBr} 与 ADL ${cxAdl}，文件 crossex-koru-credentials.json`,
       done: '10', batches: 0, nextAt: null, createdAt: 1, validUntil: 99999, updatedAt: 1000,
-      plan: { action: 'open', short: 'BINANCE', mode: 'maker', qty: '10', slice: '10', intervalSec: 10, spreadBps: '0', slippageBps: '200', capital: '100', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
+      pushChecks: [
+        { at: 990, reason: '自动修复保护价内深度不足', count: 7, result: '继续自动复查',
+          depth: { symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SELL', bookAt: 989, limit: '1.5', best: '1.4', requested: '10', fillable: '0', minimum: '1' } },
+        { at: 980, reason: '已核清委托 2249486671820135，原号 ' + cxMaker, result: '订单号 2249486671820135，核对 ' + cxIoc + ' https://secret.test/path?secret=not-public' },
+        ...Array.from({length: 20}, (_, i) => ({ at: 970 - i, reason: '旧记录', result: '继续复核' })),
+      ],
+      plan: { action: 'open', short: 'BINANCE', mode: 'maker', hedgeOrderType: 'market', qty: '10', slice: '10', intervalSec: 10, spreadBps: '0', slippageBps: '200', capital: '100', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
       pending: null,
       genericRepair: {
         batch: '12345678-1234-4123-8123-123456789abc', binding: 'bv-1', until: 99999, pair: pairKey,
@@ -2654,8 +2661,13 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
         filled: '0', average: null, at: 950, rejectionCode: 'INSUFFICIENT_DEPTH', rejectionReason: `拒单 ${cxRebAdl}`,
       }],
     },
-    notice: null,
-  });
+    rebalance: {
+      config: DEFAULT_REBALANCE_CONFIG, lastAutoAt: null, lastAutoNyDate: null, pending: null, metrics: null,
+      lastResult: { at: 980, status: 'failed', orderId: '2249486671820135', message: '调仓委托 2249486671820135 未成交' },
+    },
+    notice: '自动调仓委托 2249486671820135 被拒绝',
+  };
+  const stateProj = readTokenCrossExStateView(snap);
   const histProj = readTokenCrossExLocalHistoryView({
     now: 1000, source: 'local_ledger', complete: false, note: 'local', pairKey, view: 'failures',
     status: null, truncated: false, page: 1, limit: 30, total: 1,
@@ -2672,9 +2684,28 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
   for (const raw of [cxMaker, cxIoc, cxBr, cxRebAdl, cxAdl, 'ext-ord-77', 'first-raw-id', '99887766', '12345678-1234-4123-8123-123456789abc']) {
     assert.equal(dump.includes(raw), false, `不得泄露原文: ${raw}`);
   }
+  assert.equal(sOut.job.plan.hedgeOrderType, 'market');
+  const checks = sOut.job.pushChecks;
+  assert.equal(checks.length, 20);
+  assert.equal(checks[0].count, 7);
+  assert.equal(checks[0].depth.limit, '1.5');
+  assert.equal(checks[0].depth.fillable, '0');
+  assert.equal(checks[1].count, 1);
+  assert.ok(checks[1].resultMessage.includes(sOut.job.lastOrders[0].clientOrderId));
+  assert.doesNotMatch(dump, /2249486671820135|not-public/);
   assert.ok(sOut.job.message.includes('crossex-koru-credentials.json'));
   assert.equal(sOut.selectedPairKey, pairKey);
   assert.equal(sOut.job.genericRepair.hasFirst, true);
+  assert.ok(!('pendingChecks' in sOut.job.genericRepair) && !('residualChecks' in sOut.job.genericRepair));
+  Object.assign(snap.job!.genericRepair!, { pendingChecks: 9, residualChecks: 2 });
+  const fresh = readTokenCrossExStateView(snap) as typeof sOut;
+  assert.equal(fresh.job.genericRepair.pendingChecks, 9);
+  assert.equal(fresh.job.genericRepair.residualChecks, 2);
+  const { orderId, message } = sOut.rebalance.lastResult;
+  assert.match(orderId, /^acct-[0-9a-f]{8}$/);
+  assert.equal(message, '调仓委托 ' + orderId + ' 未成交');
+  assert.equal(sOut.notice, '自动调仓委托 ' + orderId + ' 被拒绝');
+  assert.ok(checks[1].reason.includes(orderId) && checks[1].resultMessage.includes(orderId));
   assert.equal(sOut.job.genericRepair.batch, undefined);
   assert.equal(sOut.job.autoResume.tries, 2);
   assert.equal(sOut.job.lastOrders[0].orderId, hOut.orders[0].orderId, 'state 与 local-history 须共享订单别名');

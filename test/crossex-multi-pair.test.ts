@@ -9,12 +9,12 @@ import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
 import { createBookStream } from '../src/crossex/books.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
-import { runAutoResume } from '../src/crossex/auto-resume.ts';
+import { autoResumeAt, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { HL_MAX_NOTIONAL } from '../src/crossex/limit-orders.ts';
 import { computeLegATargetQty, computePairPricing } from '../src/crossex/pair-pricing.ts';
 import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, pairKey, residualInfoForPair, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
-import { verifyResolveConflict } from '../src/crossex/execution.ts';
+import { markRestart, verifyResolveConflict } from '../src/crossex/execution.ts';
 import { usesMarketHedge } from '../src/crossex/types.ts';
 import {
   DEFAULT_REBALANCE_CONFIG,
@@ -193,8 +193,9 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
       const blocked = computePairPricing(shallow, { ...plan, spreadBps: '94' }, account, {}, clock);
       assert.ok(blocked.waitForSpread && Number(blocked.open?.spreadBps) > 94 && Number(blocked.worstBps) < 94);
     }
-    for (const scenario of ['A', 'B', 'moved', 'mismatch'] as const) {
-      const makerLeg = scenario === 'B' ? 'B' : 'A';
+    for (const scenario of ['A', 'B', 'marketA', 'marketB', 'moved', 'mismatch'] as const) {
+      const marketHedge = scenario.startsWith('market');
+      const makerLeg = scenario.endsWith('B') ? 'B' : 'A';
       const fok = scenario === 'moved' || scenario === 'mismatch';
       const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-'));
       let book = openLedger(dir, () => {}, undefined, () => clock);
@@ -204,7 +205,7 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
         s.binding = { uid: account.uid, fingerprint: 'fp' };
         s.activePair = pair;
         s.job = { id: 'job-pepe', plan: fok ? { ...plan, qty: new D(qty).mul(2).toFixed(), spreadBps: forward ? '100' : '-100' }
-          : { ...plan, mode: 'maker', makerLeg }, status: 'running', message: '',
+          : parsePlan({ ...plan, mode: 'maker', makerLeg, ...(marketHedge && { hedgeOrderType: 'market' }) }), status: 'running', message: '',
           ...(fok ? { autoResume: { attempts: 0, until: clock + 86_400_000, generic: true as const } } : {}),
           done: '0', batches: 0, nextAt: clock, createdAt: clock, validUntil: clock + 86_400_000, updatedAt: clock, pending: null, lastOrders: [] };
       });
@@ -230,7 +231,8 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
             guard!();
             const id = String(orders.size + 1);
             const filled = fok ? intent.qty : intent.symbol === bn ? '1000' : '1000000';
-            orders.set(intent.text, { ...intent, id, at: clock, filled, average: intent.price, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
+            const average = intent.orderType === 'MARKET' ? quote(intent.symbol === bn).mark : intent.price;
+            orders.set(intent.text, { ...intent, id, at: clock, filled, average, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' });
             positions[intent.symbol!] = new D(positions[intent.symbol!]!).add(intent.side === 'BUY' ? filled : '-' + filled).toFixed();
             return id;
           },
@@ -269,6 +271,10 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
       assert.deepEqual([...orders.values()].map(o => [o.symbol, o.qty]), makerLeg === 'A'
         ? [[pair.legA.symbol, qty], [pair.legB.symbol, half(other)]] : [[pair.legB.symbol, other], [pair.legA.symbol, half(qty)]], book.state.job!.message);
       assert.equal(book.state.job!.done, half(qty));
+      const hedge = [...orders.values()][1];
+      assert.equal(hedge.tif, 'IOC');
+      assert.equal(hedge.orderType ?? 'LIMIT', marketHedge ? 'MARKET' : 'LIMIT');
+      assert.equal(hedge.price === '', marketHedge);
     }
   }
 });
@@ -3038,4 +3044,179 @@ test('R3 复核补测：runAutoResume 驱动 partial_hedged/partial_reduced 与�
   await runAutoResume({ runtime, lock: async () => {}, checkLock: () => {}, guardL205: () => {} });
   assert.equal(book.state.job!.autoResume, undefined, 'repair_slices_exhausted 须立即放弃自动续跑: ' + book.state.job!.message);
   assert.match(book.state.job!.message, /分片次数已达上限/);
+});
+
+test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回退有界，迟到只减与核仓重启保留冷却', async t => {
+  const bn = 'BINANCE_FUTURE_1000PEPE_USDT', ok = 'OKX_FUTURE_PEPE_USDT';
+  const pair: PairConfig = { id: 'spread', ratio: '1000', ratioMode: 'qty',
+    legA: { venue: 'BINANCE', symbol: bn, side: 'LONG' },
+    legB: { venue: 'OKX', symbol: ok, side: 'SHORT' } };
+  for (const mode of ['normal', 'deep', 'late', 'restart', 'A'] as const) {
+    const depthReturns = mode === 'deep', aFirst = mode === 'A';
+    let late = mode === 'late', interrupted = mode === 'restart';
+    let clock = 1798623224427;
+    const until = clock + 86_400_000;
+    const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-recovery-'));
+    let book = openLedger(dir, () => {}, undefined, () => clock);
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const plan = parsePlan({ action: 'open', short: 'OKX', mode: 'maker', makerLeg: aFirst ? 'A' : 'B', pair, qty: '8000000',
+      slice: '50000', spreadBps: '2', slippageBps: '10', intervalSec: 2, feeBps: '5', dividend: '0',
+      capital: '100000', gateLeverage: '5', shortLeverage: '5', ...(depthReturns && { hedgeOrderType: 'market' }) });
+    const positions = { [bn]: '2000000', [ok]: '-2000000000' };
+    const placed: Intent[] = [];
+    const orders = new Map<string, Order>();
+    let deep = false;
+    const read = async (): Promise<Market> => {
+      const gate = quoteOf('BINANCE', bn, '0.0038469', clock, ruleOf({ step: '1', min: '1', tick: '0.0000001', maxLimit: '500000', maxMarket: '500000' }));
+      const short = quoteOf('OKX', ok, '0.0000038468', clock, ruleOf({ step: '1000000', min: '1000000', tick: '0.0000000001', maxLimit: '100000000', maxMarket: '100000000' }));
+      return {
+        gate: { ...gate, bid: '0.0038468', ask: '0.0038469', bids: [['0.0038468', '100000']], asks: [['0.0038469', deep ? '100000' : '1']] },
+        short: { ...short, bid: '0.0000038467', ask: '0.0000038468', bids: [['0.0000038467', aFirst ? '1' : '50000000']], asks: [['0.0000038468', '50000000']] },
+      };
+    };
+    const runtime = (): Parameters<typeof executePairBatch>[0] => ({
+      book, now: () => clock, stopping: () => false, pause: async ms => { clock += ms; },
+      market: { read, readPair: read }, reads: privateReads(book), checkL205BeforeOpen: () => () => {},
+      async cancelMaker() { assert.fail('已核清终态'); },
+      client: guard => ({
+        async account() {
+          if (interrupted && placed.length && !book.state.job?.pending) throw new Error('模拟终态已入账、核仓中断');
+          return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [bn]: '5', [ok]: '5' } });
+        },
+        async history() { return { orders: [], trades: [] }; },
+        async lookup(i) {
+          if (late && i.text.startsWith('cx-br-')) return null;
+          return orders.get(i.text) ?? null;
+        },
+        async place(i) {
+          guard!();
+          assert.equal(book.state.job?.pending?.text, i.text);
+          assert.ok(!orders.has(i.text));
+          placed.push(i);
+          const id = String(1000 + placed.length);
+          orders.set(i.text, { ...i, filled: i.qty, average: i.price, status: 'FILLED', id, at: clock, terminal: true });
+          if (i.venue === 'BINANCE') positions[bn] = new D(positions[bn]).plus(i.side === 'BUY' ? i.qty : '-' + i.qty).toFixed();
+          else positions[ok] = new D(positions[ok]).plus(i.qty).toFixed();
+          return id;
+        },
+        async proveMissing() {}, async setLeverage() {},
+      }),
+    });
+    const notices: string[] = [];
+    const resume = async () => {
+      clock = Math.max(clock, autoResumeAt(book.state)!);
+      await runAutoResume({ runtime: runtime(), lock: async () => {}, checkLock() {}, guardL205() {}, notify(_, text) { notices.push(text); } });
+    };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fixture' };
+      s.activePair = pair;
+      setOwnedSymbol(s, bn, positions[bn]);
+      setOwnedSymbol(s, ok, positions[ok]);
+      s.job = { id: 'job', plan, done: '0', startOwned: '2000000', batches: 0, status: 'running', nextAt: clock,
+        updatedAt: clock, createdAt: clock, validUntil: until, message: '', pending: null, lastOrders: [],
+        autoResume: { attempts: 12, until, done: '0', reduces: 0, tries: 3, generic: true } };
+    });
+    for (let round = 0; round < 3; round++) {
+      const batch = '12345678-1234-4123-8123-123456789ab' + round;
+      const id = String(101 + round), filled = aFirst ? '35000' : round ? '50000000' : '35000000';
+      const intent: Intent = { text: 'cx-m-' + batch, venue: 'OKX', symbol: ok, side: 'SELL', reduceOnly: false,
+        orderType: 'LIMIT', tif: 'POC', qty: '50000000', price: '0.0000038468' };
+      if (aFirst) {
+        Object.assign(intent, { venue: 'BINANCE', symbol: bn, side: 'BUY', qty: '50000', price: '0.0038468' });
+        positions[bn] = new D(positions[bn]).plus(filled).toFixed();
+      } else positions[ok] = new D(positions[ok]).minus(filled).toFixed();
+      orders.set(intent.text, { ...intent, id, filled, average: intent.price, at: clock, terminal: true, status: round ? 'FILLED' : 'CANCELLED' });
+      book.update(s => {
+        s.inBatch = true;
+        s.pendingAt = clock; s.pendingId = id;
+        const j = s.job!;
+        j.status = 'review'; j.updatedAt = clock; j.pending = intent; j.nextAt = null;
+        j.genericRepair = { batch, pair: pairKey(pair), binding: s.bindingVersion, until, beforeDone: '0',
+          beforeA: '2000000', beforeB: '-2000000000', maxA: '50000', maxB: '50000000',
+          reduced: '0', hedged: '0', reductions: 0, priorReductions: round };
+      });
+      assert.equal(autoResumeAt(book.state), clock);
+      const since = clock;
+      await resume();
+      assert.equal(placed.length, round);
+      const first = book.state.job!;
+      assert.equal(first.autoResume?.tries, 1, first.message);
+      assert.equal(first.autoResume?.residualAt, since);
+      if (aFirst) {
+        assert.equal(first.done, '35000');
+        assert.equal(first.autoResume?.attempts, 1);
+        assert.match(first.message, /自动恢复（1\/40）/);
+        assert.deepEqual(notices, []);
+        clock += 3100;
+        await resume();
+        assert.equal(book.state.job!.autoResume?.tries, 2);
+        await resume();
+        assert.equal(book.state.job!.autoResume?.tries, 3);
+        assert.equal(placed.length, 0);
+        await resume();
+        assert.equal(placed.length, 1);
+        assert.equal(placed[0]!.reduceOnly, true);
+        assert.equal(placed[0]!.symbol, bn);
+        assert.equal(book.state.job!.done, '0');
+        break;
+      }
+      assert.equal(first.pushChecks?.[0]?.depth?.fillable, '1');
+      assert.equal(first.pushChecks?.[0]?.depth?.limit, '0.0038507');
+      assert.equal(autoResumeAt(book.state), clock + 100);
+      book.close();
+      book = openLedger(dir, () => {}, undefined, () => clock);
+      deep = depthReturns;
+      for (let i = 0; i < 10 && placed.length === round; i++) await resume();
+      assert.equal(placed.length, round + 1, book.state.job!.message);
+      const sent = placed.at(-1)!;
+      assert.equal(sent.tif, 'IOC');
+      assert.equal(sent.orderType, 'LIMIT');
+      if (deep) {
+        assert.equal(sent.symbol, bn);
+        assert.equal(sent.qty, '35000');
+        assert.equal(sent.reduceOnly, false);
+        assert.ok(new D(sent.price).gt('0.0038469'));
+        assert.equal(book.state.job!.done, '35000');
+        break;
+      }
+      assert.ok(clock - since >= 3000);
+      assert.equal(sent.symbol, ok);
+      assert.equal(sent.qty, filled);
+      assert.equal(sent.reduceOnly, true);
+      if (late) {
+        assert.equal(book.state.job!.pending?.text, sent.text);
+        book.update(s => {
+          s.job!.genericRepair!.pendingChecks = 8;
+          s.job!.autoResume!.nextAt = clock + 20000;
+        });
+        book.close();
+        book = openLedger(dir, () => {}, undefined, () => clock);
+        markRestart(book, clock);
+        assert.equal(autoResumeAt(book.state), clock);
+        await resume();
+        assert.equal(book.state.job!.genericRepair!.pendingChecks, 9);
+        assert.equal(autoResumeAt(book.state), clock + 30000);
+        late = false;
+        await resume();
+        assert.equal(book.state.job!.pending, null);
+      }
+      const settledAt = clock;
+      if (interrupted) {
+        assert.equal(book.state.inBatch, true);
+        assert.equal(book.state.job!.pending, null);
+        interrupted = false;
+        book.close();
+        clock += 1000;
+        book = openLedger(dir, () => {}, undefined, () => clock);
+        markRestart(book, clock);
+        await resume();
+      }
+      assert.equal(placed.length, round + 1);
+      assert.equal(book.state.job!.autoResume?.reduces, round + 1);
+      assert.equal(autoResumeAt(book.state), settledAt + 15000 * (round + 1), mode + ' ' + book.state.job!.message);
+      await resume();
+      assert.equal(book.state.job!.status, round === 2 ? 'paused' : 'running', book.state.job!.message);
+      if (round === 2) assert.equal(book.state.job!.autoResume, undefined);
+    }
+  }
 });

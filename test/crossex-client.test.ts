@@ -2880,6 +2880,19 @@ test('validateReport 满成 10s 跨通道时间偏移边界及冲突/非满成 f
     ...makerIntent, id: '2245', status: 'FILLED', terminal: true, filled: '10', average: '6.565', at,
   };
 
+  // 只有可丢弃的旧活单可走再读。同号时仍拒绝终态倒挂和数量、价格或成交证据不符。
+  const open = { ...fullOrder, status: 'OPEN', terminal: false, filled: '0', average: null };
+  const before = { pendingUpdate: at + 20, pendingPositive: false, pendingFill: '0' };
+  const defer = { deferOlderOpen: true };
+  assert.equal(validateReport(mkBook(before), open, 'pending', defer), 'reread');
+  assert.throws(() => validateReport(mkBook(before), open), /回执时间/);
+  assert.throws(() => validateReport(mkBook({ ...before, pendingUpdate: at + 1001 }), open, 'pending', defer), /回执时间/);
+  assert.throws(() => validateReport(mkBook(before), { ...open, status: 'CANCELLED', terminal: true }, 'pending', defer), /回执时间/);
+  assert.throws(() => validateReport(mkBook(before), { ...open, qty: '9' }, 'pending', defer), /委托量/);
+  assert.throws(() => validateReport(mkBook(before), { ...open, id: '2246' }, 'pending', defer), /编号/);
+  assert.throws(() => validateReport(mkBook({ ...before, pendingPositive: true }), open, 'pending', defer), /成交下限/);
+  assert.throws(() => validateReport(mkBook({ ...before, pendingConflict: true }), open, 'pending', defer), /证据冲突/);
+
   // 正向：无冲突满成（含 creditOnly 暂留 terminal: false）在 <= 10s 偏移内通过
   assert.doesNotThrow(() => validateReport(mkBook({ pendingUpdate: at + 50 }), fullOrder, 'pending'));
   assert.doesNotThrow(() => validateReport(mkBook({ pendingUpdate: at + FULL_FILL_TIME_SKEW_MS }), fullOrder, 'pending'));

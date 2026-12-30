@@ -4,7 +4,7 @@ import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck } from './entry-rejects.ts';
 import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, MAX_ROUTER_FAILURES, reconcileGenericAccount, repairGenericResidual } from './generic-exec.ts';
+import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, MAX_ROUTER_FAILURES, reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
@@ -77,7 +77,11 @@ const used = (s: Ledger) => {
 const delayMs = (s: Ledger, attempts: number) => {
   const delays = hasResidual(s) ? URGENT_DELAYS
     : (s.job?.pending || s.job?.ioc || s.job?.autoResume?.generic) ? PENDING_DELAYS : DELAYS;
-  return delays[Math.min(attempts, delays.length - 1)]! * 1000;
+  // 换原号立即查，未知结果按该原号退避。任务累计次数仍按 attempts 熔断。
+  const repair = s.job?.autoResume?.generic ? s.job.genericRepair : undefined;
+  const checks = repair && s.job?.pending ? repair.pendingChecks ?? 0
+    : repair && hasResidual(s) ? repair.residualChecks ?? 0 : attempts;
+  return delays[Math.min(checks, delays.length - 1)]! * 1000;
 };
 
 export function autoResumeAt(s: Ledger) {
@@ -622,20 +626,26 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     else if (a.at !== undefined && at - a.at > STABLE_MS + plan.intervalSec * 1000) a.attempts = 0;
     // 原单未核清时保留标记，核清后仍是同一处单腿就继续累计，避免反复清零绕过次数上限。
     if (key !== undefined) {
-      if (a.residual !== key) a.residualAt = at;
+      if (a.residual !== key) {
+        a.residualAt = at;
+        if (j.genericRepair) j.genericRepair.residualChecks = 0;
+      }
+      if (j.genericRepair) j.genericRepair.residualChecks = (j.genericRepair.residualChecks ?? 0) + 1;
       a.residual = key;
     } else if (!j.pending && !j.ioc) {
       delete a.residual;
       delete a.residualAt;
     }
+    if (j.pending && a.generic && j.genericRepair) {
+      j.genericRepair.pendingChecks = (j.genericRepair.pendingChecks ?? 0) + 1;
+    }
     a.attempts++;
     a.at = at;
     delete a.nextAt;
   });
-  const { attempts } = book.state.job!.autoResume!;
   try { requireJobWindow(job, now()); }
   catch { return giveUp('本次确认已满 24 小时或时钟异常'); }
-  if (attempts > MAX_ATTEMPTS) return giveUp('同一进度自动恢复 ' + MAX_ATTEMPTS + ' 次仍未通过');
+  if (book.state.job!.autoResume!.attempts > MAX_ATTEMPTS) return giveUp('同一进度自动恢复 ' + MAX_ATTEMPTS + ' 次仍未通过');
   try {
     await lock();
     if (checkingConflict) {
@@ -682,6 +692,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
       book.update(change);
     } else {
+      const resolvingFirst = Boolean(book.state.job?.pending && isMakerMode(plan.mode) &&
+        book.state.job.genericRepair && !book.state.job.genericRepair.first);
       const checked = await reconcileGenericAccount(runtime);
       if (!alive()) return;
       checkLock();
@@ -691,6 +703,19 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           checkLock();
           if (!alive()) throw conflict('自动修复期间任务、账户或授权已变化');
         };
+        // 本轮查原单才发现首腿成交时，进入本批补差前就建立时间窗。
+        // 包括升级前留下的原单，不能沿用上一批 tries，也不能反复重置同一笔未决。
+        if (resolvingFirst && book.state.job?.genericRepair?.first) {
+          book.update(s => {
+            const a = s.job!.autoResume!;
+            // A 腿入账已推进进度。同步计次基准，避免下一次复查抹掉本轮失败。
+            if (a.done !== s.job!.done) Object.assign(a, { done: s.job!.done, attempts: 1, reduces: 0 });
+            a.tries = 0;
+            a.residual = residualKey(s);
+            a.residualAt = now();
+            s.job!.genericRepair!.residualChecks = 1;
+          });
+        }
         const repairState = book.state.job!.genericRepair;
         const inRollback = Boolean(repairState?.first && new D(repairState.reduced).gt(0));
         const auto = book.state.job!.autoResume!;
@@ -742,6 +767,19 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     const settled = book.state.job!;
     if (settled.status === 'completed' || settled.status === 'stopped') return;
     if (settled.status !== 'paused' || book.state.inBatch) throw conflict('委托或两腿仍待核对');
+    // 原号迟到结算或记账后重启，可能没有经历同步修复的等待分支。
+    // 仅在核实两腿配平后拦截重开，不能拖慢在途查单和剩余单腿只减。
+    const grant = settled.autoResume!;
+    if (plan.action === 'open' && grant.lastReductionAt !== undefined) {
+      const deadline = grant.lastReductionAt + REOPEN_WAIT_MS * (grant.reduces ?? 1);
+      if (now() < deadline) {
+        book.update(s => {
+          s.job!.autoResume!.nextAt = Math.min(grant.until, deadline);
+          s.job!.message = '已只减本批多出的一腿，等待自动复核';
+        });
+        return;
+      }
+    }
     if (plan.action === 'open' && (settled.autoResume?.reduces ?? 0) >= MAX_REDUCES) {
       return giveUp('同一进度已连续 ' + MAX_REDUCES + ' 次补齐失败并减仓');
     }
@@ -756,6 +794,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (plan.action === 'open') guardL205(plan.short, null, false, resolvePair(plan));
     book.update(s => {
       delete s.job!.openRetry;
+      delete s.job!.autoResume!.lastReductionAt;
       transition(s, 'running', '已自动核清委托和两腿持仓，继续执行', now());
     });
   } catch (error) {
@@ -772,6 +811,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
+    // 核清首腿后进度可能已推进，提示和通知均使用当前进度的实际次数。
+    const { attempts } = book.state.job!.autoResume!;
     const hurried = urgent(book.state), delay = delayMs(book.state, attempts);
     const retry = closeBackoff > 0 && residual ? closeBackoff
       : closeRuleIssue && residual ? Math.min(delay, CLOSE_RULE_RETRY_MAX_MS) : delay;
@@ -781,7 +822,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       j.autoResume!.nextAt = now() + wait;
       j.updatedAt = now();
       j.message = reason + '。' + wait / 1000 + ' 秒后自动恢复（' + attempts + '/' + MAX_ATTEMPTS + '）';
-      logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
+      logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查',
+        error instanceof RepairDepthError ? error.depth : undefined);
     });
     if (attempts >= (hurried ? URGENT_NOTICE_AT : NOTICE_AT)) {
       try {

@@ -611,7 +611,7 @@ test('阶段二：parsePlan / pairModeIssue 校验通用市价对冲白名单并
   assert.equal(canUseGenericMarketHedge(MAGMA_PAIR, 'maker', 'A'), true);
   assert.equal(canUseGenericMarketHedge(MAGMA_PAIR, 'maker', 'B'), true);
 
-  // 禁止双 FOK、limitOnlyVenue（Aster/HL/Lighter）、PEPE、Korea、Legacy
+  // 禁止双 FOK、limitOnlyVenue（Aster/HL/Lighter）、错配 PEPE、Korea、Legacy
   assert.throws(() => parsePlan({ ...baseRaw, mode: 'fok', hedgeOrderType: 'market' }), /仅普通 Maker 或 RPI/);
   const asterPair: PairConfig = {
     id: 'bybit-aster-magma', ratioMode: 'qty', ratio: '1',
@@ -626,7 +626,13 @@ test('阶段二：parsePlan / pairModeIssue 校验通用市价对冲白名单并
     legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
     legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
   };
-  assert.match(genericMarketHedgeIssue(pepePair, 'maker', 'A') ?? '', /PEPE/);
+  for (const leg of ['A', 'B'] as const) {
+    assert.equal(genericMarketHedgeIssue(pepePair, 'maker', leg), undefined);
+    assert.equal(canUseGenericMarketHedge(pepePair, 'rpi', leg), true);
+    assert.match(genericMarketHedgeIssue({ ...pepePair, ratio: '1' }, 'maker', leg) ?? '', /PEPE/);
+    assert.match(genericMarketHedgeIssue({ ...pepePair, legA: { ...pepePair.legA, side: 'SHORT' } }, 'maker', leg) ?? '', /PEPE/);
+    assert.equal(canUseGenericMarketHedge(pepePair, 'fok', leg), false);
+  }
   const legacyPair: PairConfig = {
     id: 'gate-bn-koru-1x', ratioMode: 'qty', ratio: '1',
     legA: { venue: 'GATE', symbol: 'GATE_FUTURE_KORU_USDT', side: 'LONG' },

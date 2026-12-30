@@ -11,7 +11,7 @@ import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRouterFailure, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
 import { InvalidOpenProtection, type Quote, type Tier } from './market.ts';
-import { executionReason, finishOpenCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
+import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
 import { capturePush, hasPrivateRead, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
@@ -68,7 +68,7 @@ import { isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, MAKER_TTL_MS, type
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
 
-// 二腿换盘和重启补齐都要遵守首腿已成交价格对应的最低价差。缺均价时沿用首腿委托限价。
+// PEPE 双 FOK 换盘和重启补齐都要遵守首腿已成交价格对应的最低价差。
 function pepeSecondLimit(sizes: NonNullable<ReturnType<typeof pepeHedge>>, aFirst: boolean, first: Order,
   buy: boolean, spreadBps: string, tick: string, limit: Decimal) {
   const anchor = new D(first.average ?? first.price).mul(aFirst ? sizes.b : sizes.a).div(aFirst ? sizes.a : sizes.b);
@@ -406,6 +406,14 @@ function samePairPositionIdentity(
   return true;
 }
 
+export class RepairDepthError extends ContractError {
+  readonly depth: import('./types.ts').RepairDepth;
+  constructor(depth: import('./types.ts').RepairDepth) {
+    super(409, 'precondition_failed', '自动修复保护价内深度不足');
+    this.depth = depth;
+  }
+}
+
 // Written with the first intent. The starting positions and confirmed fills
 // are independent of the display tail and survive lost replies and restarts.
 export interface GenericRepair {
@@ -424,6 +432,9 @@ export interface GenericRepair {
   reduced: string;
   reductions: number;
   priorReductions: number;
+  /** 仅用于本张未决单的查单间隔，不能给任务的恢复/只减额度退款。 */
+  pendingChecks?: number;
+  residualChecks?: number;
   slices?: number;
   /** 核零拒单按本批累计，进度变化和重启均不退款。每笔只允许下一张对冲消耗一次。 */
   routerRejects?: { text: string; id: string; qty: string; hedged: string }[];
@@ -594,6 +605,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     if (rollback && job.autoResume) {
       job.autoResume.done = job.done;
       job.autoResume.reduces = repair!.priorReductions + 1;
+      job.autoResume.lastReductionAt = now;
     }
     if (isGenericHedgeText(order.text) && (!repair || new D(repair.hedged).eq(filled))) {
       job.batches += 1;
@@ -690,6 +702,7 @@ async function resolvePendingOrder(
     let lastCancelAt = 0;
     let nextRefreshAt = 0;
     let resting: Order | undefined;
+    let deferredOpen = false;
     const korea = book.state.job && koreaPair(resolvePair(book.state.job.plan));
     const streamed = korea || !!runtime.link;
     while (true) {
@@ -759,10 +772,16 @@ async function resolvePendingOrder(
             validateReport(book, latest);
             staleCopy = true;
           } else {
-            validateReport(book, order, 'pending', {
+            const verdict = validateReport(book, order, 'pending', {
               cancelLaggingOpen: streamed || Boolean(book.state.job && splitOpenPlan(book.state.job.plan) && isMakerMode(book.state.job.plan.mode)),
+              deferOlderOpen: !deferredOpen && !!canExpedite() && isMakerTif(watch.intent.tif) && cleanMakerReport(order)
+                && book.state.pendingAt !== null && order.at >= book.state.pendingAt - 1000 && order.at <= now() + 1000,
             });
-            resting = { ...order };
+            if (verdict === 'reread') {
+              deferredOpen = true;
+              order = null;
+              book.update(s => logCheck(s.job!, now(), '挂单查询时间落后于已见证据', '丢弃旧活单，按原号再查'));
+            } else resting = { ...order };
           }
         }
       } catch (error) {
@@ -892,9 +911,18 @@ async function submitAndWait(
     Object.assign(s, emptyEvidence());
     s.pendingAt = now();
     if (opts?.hedgeQuote) s.hedgeReference = hedgeReference(intent, opts.hedgeQuote, s.pendingAt);
-    if (opts?.start) s.job!.genericRepair = opts.start;
-    else if (isGenericFirstText(intent.text)) delete s.job!.genericRepair;
+    if (opts?.start) {
+      s.job!.genericRepair = opts.start;
+      // 新挂单与前一批可能同量、主腿进度也可能不变。只清本批补差计数。
+      const auto = s.job!.autoResume;
+      if (auto?.generic && isMakerTif(intent.tif)) {
+        auto.tries = 0;
+        delete auto.residual;
+        delete auto.residualAt;
+      }
+    } else if (isGenericFirstText(intent.text)) delete s.job!.genericRepair;
     if (s.job!.genericRepair) {
+      s.job!.genericRepair.pendingChecks = 0;
       delete s.job!.genericRepair.shrinkNext;
       if (opts?.secondTarget) s.job!.genericRepair.target = opts.secondTarget;
       if (opts?.reduction) s.job!.genericRepair.reductions++;
@@ -1653,6 +1681,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       book.update(s => {
         s.job!.status = 'review';
         s.job!.message = executionReason(error, `${firstLabel} 结果待核对，已停止追加`);
+        logCheck(s.job!, now(), s.job!.message, '首腿待核，按原号复查');
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });
@@ -1794,6 +1823,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         s.job!.status = 'review';
         s.job!.message = msg;
+        logCheck(s.job!, now(), msg, '首腿已成交，等待核对对冲量');
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });
@@ -2237,6 +2267,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (error instanceof OrderRejected && !s.job?.pending && !firstLegFilled) s.inBatch = false;
       s.job!.status = 'review';
       s.job!.message = executionReason(error, '执行出现异常，请核对订单与持仓');
+      logCheck(s.job!, now(), s.job!.message, '本批待核，核清前不重发');
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
     });
@@ -2355,7 +2386,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   let limit = buy ? down(new D(q.ask!).times(slip.plus(1)), rule.tick)
     : up(new D(q.bid!).times(new D(1).minus(slip)), rule.tick);
   const sizes = pepeHedge(pair);
-  if (sizes && !rollback && (add || !isMakerMode(plan.mode))) {
+  // 与首轮一致，Maker/RPI 成交后按新盘和滑点减险。双 FOK 保留首腿成交锚价。
+  if (sizes && !rollback && !isMakerMode(plan.mode)) {
     limit = pepeSecondLimit(sizes, aFirst, first, buy, plan.spreadBps, rule.tick, limit);
   }
   limit = inwardPrice(q, limit, buy);
@@ -2408,8 +2440,6 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     if (!wholeA.mod(quotes.gate.rule!.step).isZero() || !expected.eq(wholeB)) {
       throw conflict('自动补齐时原批次配比已变化');
     }
-    // 非 PEPE 通用残腿补齐以用户滑点上限为保护边界，不被开仓最低价差门槛卡死。
-    limit = inwardPrice(q, limit, buy);
     if (rule.minNotional !== null && qty.times(D.min(limit, buy ? q.ask! : q.bid!)).lt(rule.minNotional)) {
       throw conflict('自动补齐数量低于最小名义额');
     }
@@ -2449,7 +2479,10 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     ? D.max(rule.min, new D(rule.minNotional).div(D.min(limit, buy ? q.ask! : q.bid!)))
     : new D(rule.min);
   if (!limit.gt(0) || !fillable.gt(0) || fillable.lt(D.min(qty, minFill))) {
-    throw conflict('自动修复保护价内深度不足');
+    throw new RepairDepthError({
+      symbol: leg.symbol, side, bookAt: q.at, best: buy ? q.ask! : q.bid!, limit: limit.toFixed(),
+      requested: qty.toFixed(), fillable: fillable.toFixed(), minimum: D.min(qty, up(minFill, rule.step)).toFixed(),
+    });
   }
   const issue = limitOrderIssue(q, qty.toFixed(), limit.toFixed(), !add, side);
   if (issue) throw conflict(issue);

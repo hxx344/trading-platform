@@ -9,7 +9,7 @@ import { accountLevFor, baseCoinOf, genericMarketHedgeIssue, limitOnlyVenue, VEN
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, QuoteSource, Risk } from './CrossExMarket.tsx';
-import { MakerAdvice } from './CrossExMakerAdvice.tsx';
+import { MakerAdvice, QuickSpread } from './CrossExMakerAdvice.tsx';
 import { CrossExWorkbench } from './CrossExWorkbench.tsx';
 import { CrossExCarry } from './CrossExCarry.tsx';
 import { portfolioLists } from './portfolio-form.ts';
@@ -283,6 +283,8 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
           </div>}
         </>}
         {!spread ? field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp') : <div className="cx-two">{field('spreadBps', spread.label, 'bp')}{field('slippageBps', marketHedge ? '挂单前对冲滑点上限' : maker ? '对冲滑点上限' : '单腿滑点上限', 'bp')}</div>}
+        {spread && !preview && !draft.exit && !vm.unavailable && !switchingShort && !vm.switchingPair &&
+          <QuickSpread label={spread.label} pair={activePair} draft={draft} state={state} apply={spreadBps => edit({ spreadBps })} />}
         {spread?.admissionOnly && !preview && <small className="muted">{spread.hint}</small>}
         {!live && <div className="cx-two">{field('gateLeverage', isLegacyPair ? 'Gate 模拟杠杆' : '主腿模拟杠杆', '×')}{field('shortLeverage', isLegacyPair ? '空腿模拟杠杆' : '对冲腿模拟杠杆', '×')}</div>}
         <details className="cx-advanced">

@@ -5,7 +5,7 @@ import { legacyKoruPair } from '../../src/crossex/pair.ts';
 import { computePricing } from '../../src/crossex/pricing.ts';
 import { entryDraft, toPlan } from '../src/crossex/crossex-form.ts';
 import { hedgeBatch, makerAdvice } from '../src/crossex/maker-advice.ts';
-import { entryCosts } from '../src/crossex/entry-costs.ts';
+import { entryCosts, quickSpread } from '../src/crossex/entry-costs.ts';
 
 const time = 100_000;
 const pair = {
@@ -238,4 +238,26 @@ test('切换、撤盘、过期、跨腿时间差、无效档位和输入均撤�
   assert.match(advise({}, {}, { ...batch, expiresAt: time }), /刷新/);
   assert.match(advise({}, { slippageBps: '501' }), /滑点/);
   assert.match(makerAdvice({ a, b, time }, pair, { ...market, gate: { ...market.gate, ruleAt: time - 30000 } }, draft, null), /规则/);
+});
+
+test('快速成交建议按首批末档向下取整，原门槛不污染建议，未同步、深度缺失或超限时撤回', () => {
+  const state = { market, account: null, owned: { GATE: '0', BINANCE: '0', OKX: '0' } };
+  const inputs = { ...draft, makerLeg: 'A', spreadBps: '250' };
+  const snapshot = structuredClone({ inputs, state });
+  const value = (patch = {}, books = {}, source = state) =>
+    quickSpread({ a, b, time, ...books }, pair, { ...inputs, ...patch }, source)?.bps;
+  assert.equal(value(), '1');
+  const unrelated = { ...pair, legB: { ...pair.legB, symbol: 'GATE_FUTURE_ETH_USDT' } };
+  assert.equal(quickSpread({ a, b, time }, unrelated, { ...inputs, pair: unrelated },
+    { ...state, market: { ...market, short: quote(unrelated.legB, b) } }), null);
+  assert.equal(value({ spreadBps: '-80' }), '1');
+  assert.equal(value({}, { b: { ...b, bids: [['99.99', '9'], ['99.96', '40']] } }), '-2.01');
+  assert.equal(value({ mode: 'fok' }), '-3');
+  assert.equal(value({}, { time: time + 6000 }), undefined);
+  assert.equal(value({}, { a: { ...a, at: time - 2001 } }), undefined);
+  assert.equal(value({}, { b: { ...b, bids: [['99.99', '9']] } }), undefined);
+  assert.equal(value({}, {}, { ...state, market: { ...market, short: { ...market.short, withdrawnAt: time } } }), undefined);
+  assert.equal(value({ hedgeOrderType: 'market' }, {}, { ...state, market: { ...market, short: {
+    ...market.short, rule: { ...market.short.rule, maxMarket: '9' } } } }), undefined);
+  assert.deepEqual({ inputs, state }, snapshot);
 });

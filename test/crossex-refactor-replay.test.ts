@@ -1,0 +1,338 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
+import { markRestart, type Runtime } from '../src/crossex/execution.ts';
+import { executeAcceptedGenericBalance, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
+import { requirePairBalanceReady } from '../src/crossex/guards.ts';
+import { emptyEvidence, flat, ledgerStore, openLedger } from '../src/crossex/ledger.ts';
+import type { Quote } from '../src/crossex/market.ts';
+import { ownedQtyFor } from '../src/crossex/pair.ts';
+import { pricePairBalance } from '../src/crossex/pair-pricing.ts';
+import { projectAccount } from '../src/crossex/portfolio-account.ts';
+import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
+import type { Account, Intent, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
+
+const pair: PairConfig = {
+  id: 'custom', ratioMode: 'qty', ratio: '1',
+  legA: { venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'LONG' },
+  legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SHORT' },
+};
+const a = pair.legA.symbol, b = pair.legB.symbol;
+const shared: PairConfig = { ...pair, legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' } };
+const uid = '1001';
+
+function quote(leg: LegSpec, at: number): Quote {
+  const bid = leg === pair.legA ? '100' : '101', ask = leg === pair.legA ? '100.01' : '101.01';
+  return {
+    symbol: leg.symbol, venue: leg.venue, quoteCoin: 'USDT', at, bid, ask, bids: [[bid, '100']], asks: [[ask, '100']],
+    mark: bid, markAt: at, funding: '0', nextFunding: at + 3600_000, capacity: null, capacityAt: at,
+    capacityError: null, error: null, ruleAt: at,
+    rule: { step: '1', min: '1', tick: '0.01', minNotional: '5', maxLimit: '100', maxMarket: '100',
+      supportRpi: true, supportCross: true, defaultLeverage: '5',
+      tiers: [{ min: '0', max: '1000000', leverage: '20', maintenance: '0.01', deduction: '0' }] },
+  };
+}
+
+// 交易所独立保存实仓和原单。重启仅重开本地账本，不重置交易所或重建任务进度。
+function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-refactor-'));
+  let at = 1_800_000_000_000;
+  const now = () => at;
+  let store = ledgerStore(), book = openLedger(dir, () => {}, undefined, now, undefined, store);
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  book.update(s => {
+    s.binding = { uid, fingerprint: 'fixture' };
+    s.activePair = pair;
+    s.job = {
+      id: randomUUID(), status: 'running', message: '', done: '0', batches: 0, nextAt: at, createdAt: at,
+      updatedAt: at, validUntil: at + 86_400_000, pending: null, lastOrders: [],
+      plan: { pair, mode, action: 'open', short: 'BINANCE', qty: '12', slice: '6', intervalSec: 2,
+        spreadBps: '0', slippageBps: '10', capital: '10000', gateLeverage: '5', shortLeverage: '5',
+        feeBps: '5', dividend: '0' },
+    };
+    grantAutoResume(s.job);
+  });
+  const peer = structuredClone(book.state);
+  peer.activePair = shared;
+  peer.job!.id = randomUUID();
+  peer.job!.plan.pair = shared;
+  const positions: Record<string, string> = { [a]: '0', [b]: '0' };
+  const orders = new Map<string, Order>();
+  const sends: Intent[] = [], cancels: [string, string][] = [], queries: string[] = [];
+  const atSend: { pending: Intent | null; done: string; settled: string[] }[] = [];
+  const hedgeFills: string[] = [];
+  const fault = { timeout: false, hideHedge: false, hideCancelled: false };
+  let missingAfterCancel = false;
+  const account = (): Account => projectAccount({
+    uid, at, equity: '50000', initialMargin: '100', available: '40000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
+    positions: flat(), positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' },
+    assetPrices: { USDT: '1' }, assetCoins: ['USDT'], openOrders: [], risks: {}, openBlocked: null, positionVersion: 'v1',
+  }, { self: () => book.state, peers: () => [peer], observe() {}, availableDebit: () => '0' });
+  const read = async () => ({ gate: quote(pair.legA, at), short: quote(pair.legB, at) });
+  function report(i: Intent, id: string, filled: string, terminal: boolean) {
+    const delta = Number(filled) - Number(orders.get(i.text)?.filled ?? 0);
+    positions[i.symbol!] = String(Number(positions[i.symbol!]) + (i.side === 'BUY' ? delta : -delta));
+    orders.set(i.text, { ...i, id, at, filled, average: i.price, terminal,
+      status: !terminal ? 'OPEN' : filled === i.qty ? 'FILLED' : 'CANCELLED' });
+  }
+  const runtime = (): Runtime => ({
+    book, now, reads: privateReads(book, now), market: { read, readPair: read },
+    link: {
+      job: book.state.job!.id, binding: book.state.bindingVersion, version: 1, reconnects: 0, lastGroup: [], close() {},
+      ws: { uid, alive: true, close() {}, request: () => undefined },
+      prices: {
+        read, latest: m => m, guard() {}, track() {}, close() {}, snapshot: () => undefined,
+        onUpdate: () => () => {}, onTicker: () => () => {}, adverseAt: () => 0,
+        needsProtection: () => false, refreshProtection: async () => false,
+        hedge: () => undefined, reservation: () => undefined,
+      },
+    },
+    pause: async ms => { at += ms; }, stopping: () => false, checkL205BeforeOpen: () => () => {},
+    async cancelMaker(i, id) {
+      cancels.push([i.text, id]);
+      // 首次查到 2，撤单时再成 2，撤单确认后的首次查询暂时查无。
+      report(i, id, '4', true);
+      missingAfterCancel = true;
+    },
+    client: guard => ({
+      async account() { return account(); },
+      async place(i) {
+        sends.push(i);
+        guard!();
+        const job = book.state.job!;
+        atSend.push({ pending: job.pending, done: job.done, settled: book.currentExecutions(10).map(o => o.text) });
+        const id = String(100 + sends.length);
+        if (i.tif === 'POC' || i.tif === 'RPI') report(i, id, '2', false);
+        else {
+          report(i, id, hedgeFills.shift() ?? i.qty, true);
+          if (fault.timeout) throw new Error('成交后回执丢失');
+        }
+        return id;
+      },
+      async lookup(i) {
+        queries.push(i.text);
+        if (missingAfterCancel) { missingAfterCancel = false; return null; }
+        const order = orders.get(i.text);
+        if (fault.hideHedge && i.tif === 'IOC') return null;
+        if (fault.hideCancelled && order?.status === 'CANCELLED') return null;
+        return order ?? null;
+      },
+      async history() { return { orders: [], trades: [] }; },
+      async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
+    }),
+  });
+  function restart() {
+    book.close();
+    store = ledgerStore();
+    book = openLedger(dir, () => {}, undefined, now, undefined, store);
+    markRestart(book, at);
+  }
+  async function resume() {
+    const due = autoResumeAt(book.state);
+    assert.ok(due, book.state.job!.message);
+    at = Math.max(at, due);
+    await runAutoResume({ runtime: runtime(), lock: async () => {}, checkLock() {}, guardL205() {} });
+  }
+  function progress() {
+    const job = book.state.job!;
+    return [job.status, job.done, job.batches, ownedQtyFor(book.state, a), ownedQtyFor(book.state, b)];
+  }
+  return { get book() { return book; }, get job() { return book.state.job!; }, get store() { return store; },
+    runtime, restart, resume, progress, now, account, peer, positions, orders, sends, atSend, cancels, queries, hedgeFills, fault };
+}
+
+for (const mode of ['maker', 'rpi'] as const) {
+  test(`通用 ${mode === 'maker' ? 'Maker' : 'RPI'} 撤余时又成交 2，查无后只按原号累计量对冲，重启不重复记账`, async t => {
+    const r = replay(t, mode);
+    await executePairBatch(r.runtime());
+    assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4'], r.job.message);
+    const [first, hedge] = r.sends;
+    assert.deepEqual(r.sends.map(i => [i.symbol, i.side, i.tif, i.qty, i.reduceOnly]), [
+      [a, 'BUY', mode === 'maker' ? 'POC' : 'RPI', '6', false], [b, 'SELL', 'IOC', '4', false],
+    ]);
+    assert.deepEqual(r.cancels, [[first.text, '101']]);
+    assert.deepEqual(r.queries, [first.text, first.text, first.text, hedge.text]);
+    assert.deepEqual(r.atSend, [
+      { pending: first, done: '0', settled: [] },
+      { pending: hedge, done: '4', settled: [first.text] },
+    ]);
+    assert.ok(first.text.startsWith(mode === 'maker' ? 'cx-m-' : 'cx-r-'));
+    assert.ok(hedge.text.startsWith('cx-i-' + first.text.slice(5) + '-'));
+    r.restart();
+    await reconcileGenericPending(r.runtime());
+    assert.deepEqual(r.progress(), ['paused', '4', 1, '4', '-4']);
+    assert.deepEqual(r.book.currentExecutions(10).map(o => [o.text, o.filled]), [[first.text, '4'], [hedge.text, '4']]);
+    assert.equal(r.sends.length, 2);
+  });
+}
+
+test('撤余后持续查无，实仓已增加也不发对冲，重启核清迟到终态才补齐一次', async t => {
+  const r = replay(t);
+  r.fault.hideCancelled = true;
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['review', '0', 0, '0', '0'], r.job.message);
+  const [first] = r.sends;
+  assert.equal(r.sends.length, 1);
+  assert.equal(r.positions[a], '4');
+  assert.equal(r.job.pending?.text, first.text);
+  assert.deepEqual(r.book.currentExecutions(10), []);
+  assert.deepEqual(r.cancels, Array(3).fill([first.text, '101']));
+  r.restart();
+  r.fault.hideCancelled = false;
+  await r.resume();
+  assert.deepEqual(r.sends.map(i => [i.tif, i.qty]), [['POC', '6'], ['IOC', '4']], r.job.message);
+  assert.deepEqual(r.progress(), ['review', '4', 1, '4', '-4']);
+  assert.equal(r.job.pending, null);
+  await r.resume();
+  assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4']);
+  assert.deepEqual(r.book.currentExecutions(10).map(o => o.text), [first.text, r.sends[1].text]);
+  assert.equal(r.sends.length, 2);
+});
+
+test('两批同量同价，第二批对冲已成但回执丢失，跨重启只查该批原号并仅推进一次', async t => {
+  const r = replay(t);
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4'], r.job.message);
+  await r.runtime().pause(r.job.nextAt! - r.now());
+  r.fault.timeout = r.fault.hideHedge = true;
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['review', '8', 1, '8', '-4'], r.job.message);
+  const [first, hedge, next, pending] = r.sends;
+  assert.notEqual(first.text, next.text);
+  assert.notEqual(hedge.text, pending.text);
+  assert.deepEqual([next.qty, next.price, pending.qty, pending.price], [first.qty, first.price, hedge.qty, hedge.price]);
+  assert.ok(pending.text.startsWith('cx-i-' + next.text.slice(5) + '-'));
+  assert.equal(r.job.pending?.text, pending.text);
+  assert.equal(r.positions[b], '-8');
+  r.restart();
+  const queries = r.queries.length;
+  await r.resume();
+  assert.equal(r.job.pending?.text, pending.text);
+  assert.deepEqual(r.progress(), ['review', '8', 1, '8', '-4']);
+  assert.deepEqual(r.queries.slice(queries), [pending.text, pending.text, pending.text]);
+  assert.deepEqual(r.book.currentExecutions(10).map(o => o.text), [first.text, hedge.text, next.text]);
+  r.fault.hideHedge = false;
+  await r.resume();
+  assert.deepEqual(r.progress(), ['running', '8', 2, '8', '-8'], r.job.message);
+  r.restart();
+  await reconcileGenericPending(r.runtime());
+  assert.equal(r.job.pending, null);
+  assert.deepEqual(r.progress(), ['paused', '8', 2, '8', '-8']);
+  assert.deepEqual(r.book.currentExecutions(10).map(o => o.text), [first.text, hedge.text, next.text, pending.text]);
+  assert.equal(r.sends.length, 4);
+});
+
+test('同 UID 共享腿在补差退避及重启时让行，分片只补净缺口，配平才释放', async t => {
+  const r = replay(t);
+  r.hedgeFills.push('2', '1');
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['review', '4', 1, '4', '-2'], r.job.message);
+  await r.resume();
+  assert.deepEqual(r.progress(), ['review', '4', 1, '4', '-3'], r.job.message);
+  assert.equal(autoResumeAt(r.book.state), r.now() + 250);
+  assert.equal(r.job.genericRepair?.slices, 2);
+  r.restart();
+  assert.equal(r.job.genericRepair?.slices, 2);
+  assert.equal(autoResumeAt(r.book.state), r.now() + 250);
+  const risk = portfolioRisk(r.store, r.now);
+  assert.equal(risk.enter('peer', r.peer), false);
+  assert.equal(risk.enter('primary', r.book.state), true);
+  try { await r.resume(); } finally { risk.leave('primary'); }
+  assert.deepEqual(r.sends.map(i => [i.symbol, i.qty, i.tif, i.reduceOnly]), [
+    [a, '6', 'POC', false], [b, '4', 'IOC', false], [b, '2', 'IOC', false], [b, '1', 'IOC', false],
+  ], r.job.message);
+  assert.deepEqual(r.book.currentExecutions(10).map(o => o.filled), ['4', '2', '1', '1']);
+  assert.deepEqual(r.progress(), ['review', '4', 1, '4', '-4']);
+  assert.equal(risk.enter('peer', r.peer), true);
+});
+
+test('上批首腿迟到回报不串入本批，本批反证撤权，核清在途二腿也不能自动续跑', async t => {
+  const r = replay(t);
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4'], r.job.message);
+  await r.runtime().pause(r.job.nextAt! - r.now());
+  r.fault.hideHedge = true;
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['review', '8', 1, '8', '-4'], r.job.message);
+  const [prior, , current, pending] = r.sends;
+  function late(i: Intent) {
+    const o = r.orders.get(i.text)!;
+    checkLateRouterEvidence(r.book, {
+      user_id: uid, symbol: o.symbol, exchange_type: o.venue, order_id: o.id, text: o.text,
+      business_type: 'FUTURE', attribute: 'COMMON', position_side: 'NONE', side: o.side, type: 'LIMIT',
+      time_in_force: o.tif, reduce_only: 'false', state: 'FILLED', price: o.price, qty: o.qty,
+      executed_qty: o.qty, executed_avg_price: o.price, update_time: String(r.now()),
+    }, false, r.now());
+  }
+  late(prior);
+  assert.ok(r.job.autoResume?.generic);
+  assert.equal(r.book.hedgeDisputed(prior.text), false);
+  late(current);
+  assert.equal(r.book.hedgeDisputed(current.text), true);
+  assert.equal(r.job.autoResume, undefined);
+  assert.equal(r.job.pending?.text, pending.text);
+  r.restart();
+  assert.equal(r.book.state.pendingId, r.orders.get(pending.text)?.id);
+  assert.equal(autoResumeAt(r.book.state), null);
+  r.fault.hideHedge = false;
+  await assert.rejects(reconcileGenericPending(r.runtime()), /首腿原号/);
+  assert.deepEqual(r.progress(), ['review', '8', 2, '8', '-8']);
+  assert.equal(r.job.pending, null);
+  assert.equal(autoResumeAt(r.book.state), null);
+  assert.deepEqual(r.book.currentExecutions(10).map(o => o.filled), ['4', '4', '4', '4']);
+  assert.equal(r.sends.length, 4);
+});
+
+test('撤销自动修复后手动只减本组多出的 2，保留共享多腿的另组 9，不复用自动补差授权', async t => {
+  const r = replay(t);
+  const c = shared.legB.symbol;
+  r.peer.ownedBySymbol = { [a]: '9', [c]: '-9' };
+  Object.assign(r.positions, r.peer.ownedBySymbol);
+  r.hedgeFills.push('2');
+  await executePairBatch(r.runtime());
+  assert.deepEqual(r.progress(), ['review', '4', 1, '4', '-2'], r.job.message);
+  assert.equal(r.positions[a], '13');
+  const risk = portfolioRisk(r.store, r.now);
+  assert.equal(risk.enter('peer', r.peer), false);
+  r.book.update(s => grantAutoResume(s.job!, false));
+  assert.equal(risk.enter('peer', r.peer), true);
+  risk.leave('peer');
+  r.restart();
+  assert.equal(autoResumeAt(r.book.state), null);
+  const account = r.account();
+  const info = requirePairBalanceReady(r.book.state, account, r.now(), 'reduce', pair);
+  const spec = info.reduceOrder;
+  assert.deepEqual([spec.symbol, spec.side, spec.qty, spec.reduceOnly], [a, 'SELL', '2', true]);
+  const bp = pricePairBalance(quote(pair.legA, r.now()), {
+    ...spec, leg: info.excessLeg, strategy: 'reduce', slippageBps: '10', feeBps: '5',
+  }, r.now(), account);
+  assert.deepEqual(bp.errors, []);
+  assert.equal(bp.qty, '2');
+  const view = {
+    ...spec, strategy: 'reduce', pair, previewId: randomUUID(), expiresAt: r.now() + 30_000, revision: r.book.revision,
+    qty: bp.qty, tif: 'FOK', limitPrice: bp.limitPrice!, worstPrice: bp.worstPrice!, slippageBps: '10',
+    estimatedNotional: bp.estimatedNotional!, requiredMargin: bp.requiredMargin, shortVenue: 'BINANCE',
+    residualSide: info.residualSide, residualVenue: info.excessLeg.venue, residualQty: info.residualQty, account,
+  } as const;
+  const intent: Intent = { ...spec, qty: bp.qty, price: view.limitPrice, tif: 'FOK', orderType: 'LIMIT', text: 'cx-br-' + randomUUID() };
+  const before = r.book.state.ownedBySymbol!;
+  r.book.update(s => {
+    Object.assign(s, emptyEvidence());
+    s.job!.pending = intent;
+    s.pendingAt = r.now();
+    s.inBatch = true;
+  });
+  const outcome = await executeAcceptedGenericBalance(r.runtime(), view, intent, before, () => {});
+  assert.equal(outcome.status, 'done', outcome.message);
+  assert.deepEqual(r.progress(), ['paused', '2', 1, '2', '-2'], r.job.message);
+  assert.deepEqual(r.positions, { [a]: '11', [b]: '-2', [c]: '-9' });
+  assert.deepEqual(r.sends.slice(2), [intent]);
+  assert.equal(r.job.genericRepair, undefined);
+  assert.equal(autoResumeAt(r.book.state), null);
+  assert.throws(() => requirePairBalanceReady(r.book.state, r.account(), r.now(), 'reduce', pair), /已平衡/);
+});

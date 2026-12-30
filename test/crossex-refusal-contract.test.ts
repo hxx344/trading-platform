@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,7 +11,23 @@ import type { Account, CrossExClient, Venue } from '../src/crossex/types.ts';
 import { createL205Arbiter } from '../src/service/l205-arbiter.ts';
 import { refusalHint } from '../web/src/crossex/crossex-form.ts';
 
-// Helper: extract single-quoted literal messages from a backend source file by regex.
+// 静态拒绝和模板共用同一组来源。服务、执行和采证拆分后仍要检查新文件中的命令拒绝。
+const conflictFiles = [
+  'src/crossex/guards.ts',
+  'src/crossex/conditional-exit.ts',
+  'src/crossex/service.ts',
+  'src/crossex/opening-history.ts',
+  'src/crossex/rebalance.ts',
+  'src/crossex/execution.ts',
+  'src/crossex/evidence.ts',
+  'src/crossex/ledger.ts',
+  'src/crossex/koru-settlement.ts',
+  'src/crossex/order-identity.ts',
+  'src/crossex/order-contract.ts',
+  ...readdirSync(join(import.meta.dirname, '..', 'src', 'crossex'))
+    .filter(name => /^(?:service|execution|evidence)-.+\.ts$/.test(name))
+    .sort().map(name => 'src/crossex/' + name),
+];
 function extractLiterals(relPath: string, pattern: RegExp): string[] {
   const src = readFileSync(join(import.meta.dirname, '..', relPath), 'utf8');
   const out: string[] = [];
@@ -74,21 +90,12 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
 
   const conflictRe = /\bconflict\(\s*'([^']+)'\s*\)/g;
   const backendMessages = new Set<string>();
-  for (const file of [
-    'src/crossex/guards.ts',
-    'src/crossex/conditional-exit.ts',
-    'src/crossex/service.ts',
-    'src/crossex/opening-history.ts',
-    'src/crossex/rebalance.ts',
-    'src/crossex/execution.ts',
-    'src/crossex/evidence.ts',
-    'src/crossex/ledger.ts',
-  ]) {
+  for (const file of conflictFiles) {
     for (const msg of extractLiterals(file, conflictRe)) {
       if (!nonCommandOnly.has(msg)) backendMessages.add(msg);
     }
   }
-  // #85 P2-1：rebalance.ts 中 parseRebalanceConfig 的 ContractError(400) 与 blockedReason/cappedReason 经 service.ts:1123/rebalance.ts:852 转为 HTTP 409
+  // #85 P2-1：rebalance.ts 中 parseRebalanceConfig 的 ContractError(400) 与 blockedReason/cappedReason 经 service-rebalance.ts 或 rebalance.ts 转为 HTTP 409
   for (const msg of extractLiterals('src/crossex/rebalance.ts', /new ContractError\(\s*400\s*,\s*'invalid_rebalance_config'\s*,\s*'([^']+)'\s*\)/g)) {
     backendMessages.add(msg);
   }
@@ -153,18 +160,8 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
 
 test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance 阻断与封顶样本均被 refusalHint 精确覆盖且防反射', () => {
   // 静态扫描确保未出现未登记到下方样本表的新增反引号 conflict/invalid_rebalance_config 模板
-  const templateFiles = [
-    'src/crossex/guards.ts',
-    'src/crossex/conditional-exit.ts',
-    'src/crossex/service.ts',
-    'src/crossex/opening-history.ts',
-    'src/crossex/rebalance.ts',
-    'src/crossex/execution.ts',
-    'src/crossex/evidence.ts',
-    'src/crossex/ledger.ts',
-  ];
   const discoveredTemplates: string[] = [];
-  for (const file of templateFiles) {
+  for (const file of conflictFiles) {
     for (const tpl of extractLiterals(file, /\bconflict\(\s*`([^`]+)`\s*\)/g)) {
       discoveredTemplates.push(`${file}: ${tpl}`);
     }
@@ -175,8 +172,8 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
   const expectedTemplateKeys = [
     'src/crossex/guards.ts: 实际持仓（${sym}）与本模块成交不符，禁止操作外部仓位',
     'src/crossex/guards.ts: 缺少 ${coin} 折 USD 实时估值，暂不支持开仓',
-    'src/crossex/service.ts: 目标杠杆 ${target}× 超过当前档位上限 ${maxLev.toFixed()}×',
-    'src/crossex/service.ts: 可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}',
+    'src/crossex/service-leverage.ts: 目标杠杆 ${target}× 超过当前档位上限 ${maxLev.toFixed()}×',
+    'src/crossex/service-leverage.ts: 可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}',
     'src/crossex/rebalance.ts: 调仓参数 ${key} 超出合法范围（${min}–${max}）',
   ];
   assert.deepEqual([...discoveredTemplates].sort(), [...expectedTemplateKeys].sort(), '后端新增或修改了反引号 409 模板，请同步更新前端正则与下方样本');
@@ -186,7 +183,7 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
     '实际持仓（BINANCE_FUTURE_KORU_USDT）与本模块成交不符，禁止操作外部仓位',
     '缺少 USDC 折 USD 实时估值，暂不支持异标的开仓',
     '缺少 USDC 折 USD 实时估值，暂不支持开仓',
-    // service.ts:1319, 1323
+    // service-leverage.ts
     '目标杠杆 25× 超过当前档位上限 20×',
     '可用保证金不足以降低杠杆：需补约 1234.56，当前 800.00',
     '可用保证金不足以降低杠杆：需补约 500.00，当前 -12.34',
@@ -206,7 +203,7 @@ test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance
     '触及风险红线，且锚腿可减量不足起订量',
     '触及风险红线，已按策略改为减锚腿对齐',
     '封顶后可加量 0.05 低于最小下单量 0.2',
-    // parsePairConfig -> service.ts:1126-1127
+    // parsePairConfig -> service-rebalance.ts
     '主腿 合约代码与交易所不匹配',
     '对冲腿 方向须为做多或做空',
     '配比倍数须在 0 到 100 之间',
@@ -314,7 +311,7 @@ test('P1-12 端到端：真实 service.command 抛出 guards.ts:48、动态杠�
     return { message: caught.message, hint };
   }
 
-  // 1) 动态杠杆拒单（service.ts:855）
+  // 1) 动态杠杆拒单（service-leverage.ts）
   rejectLeverage = true;
   const st1 = await service.state('BINANCE', subject, { history: false });
   const levRes = await expectMapped409(service.command('leverage', {
@@ -324,7 +321,7 @@ test('P1-12 端到端：真实 service.command 抛出 guards.ts:48、动态杠�
   assert.match(levRes.hint, /Gate 杠杆未调整/);
   rejectLeverage = false;
 
-  // 2) L205 配额不足（l205-arbiter -> service.ts:781 -> 409）
+  // 2) L205 配额不足（l205-arbiter -> guardL205Open -> 409）
   const preview = await service.preview({
     action: 'open', short: 'BINANCE', qty: '50', slice: '50', intervalSec: 60,
     slippageBps: '10', spreadBps: '-100', capital: '100000',
@@ -336,7 +333,7 @@ test('P1-12 端到端：真实 service.command 抛出 guards.ts:48、动态杠�
   }, subject), 'L205 quota exceeded');
   assert.match(quotaRes.hint, /跨策略 L205 名义配额不足/);
 
-  // 3) L205 冲突（l205-wiring -> service.ts:781 -> 409）
+  // 3) L205 冲突（l205-wiring -> guardL205Open -> 409）
   l205Mode = 'conflict';
   const conflictRes = await expectMapped409(service.command('start', {
     requestId: crypto.randomUUID(), confirm: true, previewId: preview.previewId,

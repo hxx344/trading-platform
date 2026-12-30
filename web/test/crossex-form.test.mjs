@@ -1371,11 +1371,15 @@ test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/
 
   // 汇总逻辑：同窗净额、错窗不相加、空仓、未选中空腿、实仓差异提示
   const posMatched = { GATE: '615.8', BINANCE: '-615.8', OKX: '0' };
-  const same = summarizeLegFunding([gateLong, bnShort, unsel], posMatched, false);
+  const same = summarizeLegFunding([gateLong, bnShort, unsel], posMatched, false, true);
   assert.equal(same.summary.kind, 'same-window');
   assert.equal(same.summary.tone, 'up');
   assert.equal(formatDecimal(same.summary.netFee, 4, { signed: true }), '+0.4033');
   assert.match(same.note, /本配对累计资金费与下期年化见「收益明细」/);
+  const single = summarizeLegFunding([gateLong, bnShort, unsel], posMatched, false, false);
+  assert.deepEqual(single.summary, same.summary);
+  assert.match(single.note, /按当前实仓估算/);
+  assert.doesNotMatch(single.note, /收益明细/);
 
   const diffBn = legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, nextFunding: next + 120_000 }, now);
   const diff = summarizeLegFunding([gateLong, diffBn, unsel], posMatched, true);

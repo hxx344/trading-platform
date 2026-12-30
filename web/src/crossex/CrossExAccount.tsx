@@ -407,8 +407,10 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   }
   const showKoruSummary = isLegacyPair && legFundings.size > 0;
   const useShares = isLegacyPair && legFundings.size === held.length;
+  const showPairEarnings = !vm.marketOnly && !!state.portfolio?.pairs.some(row =>
+    row.key === vm.activeKey && (row.ownedA !== '0' || row.ownedB !== '0'));
   const fundingSummary = account && showKoruSummary
-    ? summarizeLegFunding([...legFundings.values()], account.positions, hasMismatch)
+    ? summarizeLegFunding([...legFundings.values()], account.positions, hasMismatch, showPairEarnings)
     : null;
   const pairedShort = !hasMismatch && residual.kind === 'matched' ? residual.shortVenue : null;
   const canFillClose = !vm.marketOnly && !state.job && !vm.busyJob && (

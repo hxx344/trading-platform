@@ -1555,6 +1555,7 @@ export function summarizeLegFunding(
   legs: readonly LegFundingInfo[],
   positions: Record<LegacyVenue, string>,
   hasMismatch: boolean,
+  showPairEarnings: boolean,
 ): { summary: FundingSummary; note: string } {
   const activeLegs = legs.filter(leg => {
     try {
@@ -1565,7 +1566,7 @@ export function summarizeLegFunding(
   });
   const suffix = [
     hasMismatch ? '当前实仓与本模块有差异，资费按实仓估算' : null,
-    '本配对累计资金费与下期年化见「收益明细」',
+    showPairEarnings ? '本配对累计资金费与下期年化见「收益明细」' : '按当前实仓估算，实际资金费以入账为准',
   ].filter(Boolean).join(' · ');
   if (activeLegs.length === 0) {
     return {

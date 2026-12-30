@@ -1596,6 +1596,9 @@ test('CrossEx 单组在途持仓不标为空仓或新组合，桌面和手机均
     await button('返回价格与价差').click();
     await button('持仓详情').click();
     await board.locator('.cx-positions-panel').getByText('10 / 10', { exact: true }).first().waitFor();
+    const riskFunding = board.locator('.cx-positions-panel .cx-funding-strip');
+    await riskFunding.waitFor();
+    assert.doesNotMatch(await riskFunding.innerText(), /收益明细/);
     await layout(page, 'single-held-' + size.width);
   }
   assert.equal(orders.length, 2);

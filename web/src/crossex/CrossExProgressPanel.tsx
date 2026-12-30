@@ -276,10 +276,10 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
       </Callout>}
       {waitingHedge && job.pendingHedge && <Callout tone="warning">
         <p>正在自动等待价差补对冲。本轮目标 {job.pendingHedge.gateFilled} 股（Gate 均价 {job.pendingHedge.gateAvgPrice} USDT），本轮已补 {job.pendingHedge.hedgedQty} 股，当前待补 {residual.abs().toFixed()} 股。未配平前不会开启下一批。{job.autoResume && !job.pendingHedge.manual ? '等满 60 秒仍未补齐，将改按任务滑点上限自动处理单腿。' : ''}</p>
-        <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可暂停后到持仓区一键平衡。</p>
+        <p>已尝试 {job.pendingHedge.attempts} 次{job.pendingHedge.lastReason ? ' · ' + job.pendingHedge.lastReason : ''}。可暂停后到「风险」使用「双腿一键平衡」。</p>
       </Callout>}
       {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对账户、委托和持仓，未核实前不能继续执行。</Callout>}
-      {paused && canResumeHedge && <Callout tone="warning">自动补对冲已暂停，仍有未对冲残腿 {canResumeHedge.residualQty} 股。可继续等价差补对冲，或到持仓区一键平衡。</Callout>}
+      {paused && canResumeHedge && <Callout tone="warning">自动补对冲已暂停，仍有未对冲残腿 {canResumeHedge.residualQty} 股。可继续等价差补对冲，或到「风险」使用「双腿一键平衡」。</Callout>}
       {review && !unsettled && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在「设置 → 组合管理」交接整户。</Callout>}
       {review && !unsettled && !multiHeld && !isLegacyPair && <Callout tone="error">请核对两腿配比。确认无未决委托后，选择「核实归属并停止」再修复持仓。若已在 CrossEx 平掉全部归属合约，选择「已在外部全平」。</Callout>}
       {review && !unsettled && !multiHeld && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在「风险 → 当前持仓情况」中使用「双腿一键平衡」。如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}

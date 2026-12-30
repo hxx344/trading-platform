@@ -908,6 +908,8 @@ test('CX-FLAT-BALANCE 分次只减的本次原号、意图及上次余仓原号�
   await f.restart(false, s => {
     s.pendingPositive = false;
     s.job = structuredClone(original);
+    // 缺少本笔原仓摘要的旧库尚未同时在上笔余仓记录这次异号。
+    delete s.job.manualResidual!.conflict;
     delete s.job.manualBalance!.conflict;
     delete s.job.manualBalance!.identities;
   });
@@ -917,6 +919,39 @@ test('CX-FLAT-BALANCE 分次只减的本次原号、意图及上次余仓原号�
   await handoff('manual-only', await request());
   assert.equal(f.state().job!.status, 'stopped');
   assert.equal(f.state().job!.manualBalance!.identities, undefined);
+  assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
+});
+
+test('CX-FLAT-INTEGRATED 同一原仓异号双记后只准人工终止，仅上笔冲突或摘要不符仍待核', async t => {
+  const { f, view, request, handoff } = await flatBalance(t, false);
+  await f.restart();
+  const job = structuredClone(f.state().job!);
+  assert.equal(job.manualBalance!.conflict, true);
+  assert.equal(job.manualResidual!.conflict, true);
+  for (const phase of ['prior-only', 'different-position', 'missing-proof']) {
+    await f.restart(false, s => {
+      s.job = structuredClone(job);
+      if (phase === 'different-position') s.job.manualResidual!.identities!.GATE![0] = 'a'.repeat(64);
+      else {
+        delete s.job.manualBalance!.conflict;
+        if (phase === 'missing-proof') delete s.job.manualBalance!.identities;
+      }
+    });
+    t.mock.timers.tick(10000);
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    await assert.rejects(handoff(phase, await request()));
+    assert.equal(f.state().inBatch, true);
+  }
+  await f.restart(false, s => { s.job = job; });
+  await assert.rejects(f.reconcile('ordinary-retry'), /持仓身份/);
+  t.mock.timers.tick(10000);
+  assert.equal((await view()).flatKoruBalance, true);
+  await handoff('manual-confirm', await request());
+  await f.restart();
+  const stopped = f.state().job!;
+  assert.equal(stopped.status, 'stopped');
+  assert.deepEqual(stopped.manualResidual, job.manualResidual);
+  assert.deepEqual(stopped.manualBalance, job.manualBalance);
   assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
 });
 

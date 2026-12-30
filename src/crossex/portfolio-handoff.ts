@@ -97,8 +97,17 @@ function manualFlatBalance(book: Book) {
   if (proof.intent !== intent) return false;
   if (prior) {
     const previous = tail.slice(1).find(o => o.filled !== '0');
-    if (prior.conflict || !previous || previous.text !== prior.text || previous.id === order.id ||
+    if (!previous || previous.text !== prior.text || previous.id === order.id ||
         !sameOrderContract(previous, order) || !fullReduction(job, previous)) return false;
+    // 末笔核仓发现异号会同时否决上次余仓和本笔。只有两笔指向同一原仓时，
+    // 这组反证才允许走全平人工终止。保留两处标记，普通核对仍不能据此恢复。
+    if (prior.conflict) {
+      const venue = order.venue === 'GATE' ? 'GATE' : job.plan.short;
+      const identity = prior.identities?.[venue];
+      if (proof.conflict !== true || !Array.isArray(identity) || identity.length !== 2 ||
+          !identity.every(field => /^[a-f0-9]{64}$/.test(field)) ||
+          JSON.stringify(prior.identities) !== JSON.stringify(proof.identities)) return false;
+    }
   }
   return true;
 }

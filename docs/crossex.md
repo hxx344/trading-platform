@@ -58,6 +58,12 @@
 
 在上述范围内，`src/crossex/portfolio-risk.ts` 按合约记录换仓，`maker-state.ts` 保留续挂所需的原仓证据。`test/global-risk.test.ts` 与 `test/loss-breaker-gate-crossex.test.ts` 仅补充持仓替身，保留急停与熔断验证。失败时按下节停发、核查、交接并备份，回退 `v0.430.2` 后仍禁止自动续跑未核任务。
 
+### 旧账已平后的人工交接（P1，CX-FLAT-HANDOFF）
+
+旧 KORU 开仓批次缺少拒单原号索引，自动只减已按原号核清且账面归零后，重启与普通核对仍须停在待核。仅在自动权限已撤销、没有在途或冲突证据时，允许用户核实原单后单独确认本组交接。复用全户写锁、任务及组合版本、10 秒等待和间隔至少 3 秒的两次全户完整空仓读取。账户、版本、读取或证据异常，有挂单、其他组占仓或未决时，保留待核。交接只终止该计划，保留成交和核对记录，不补发、不重新结算、不恢复授权。
+
+改动限 `src/crossex/` 的 `portfolio-handoff.ts`、`portfolio.ts`、`service*.ts` 和 `types.ts` 的可选只读标记，工作台的 `CrossExProgressPanel.tsx`、`portfolio-form.ts`、`task-commands.ts` 及对应回放。普通交接与冲突核单规则不变。回退前核清全部原号、交接并备份，回退 `v0.430.2` 时禁止续跑未核任务。
+
 ### 验收、范围外与回退
 
 1. Windows 原生使用隔离账本、模拟交易所及[故障回放](../test/trading-faults.test.ts)，逐项核对失败与正常对照的实际发单次数、原号、持仓归属、入账金额、重启后状态和等待时间。集成后运行 `pnpm quality:plan`、`pnpm check`、`pnpm quality:test`、`pnpm build:web` 并补齐未选中的直接回归。替身浏览器核验 1280 和 390 宽度的确认、过期、回执与草稿交互，检查 CSP 和横向溢出。

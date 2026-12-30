@@ -1474,13 +1474,14 @@ test('24 小时持久交易模式覆盖日常交易、调杠杆与策略参数�
     setProof(value: string, maxAgeSeconds?: number) { this.proof = value; this.proofMaxAge = maxAgeSeconds; },
     setUpdateProof(value: string) { this.updateProof = value; },
   };
-  const auth = () => ({ sessionId: 'a', ipKey: 'client', password: PASSWORD, browser });
+  const sid = 'session-persist-9f2c8d1a4b6e';
+  const auth = () => ({ sessionId: sid, ipKey: 'client', password: PASSWORD, browser });
   const mode = () => rt.stepUp.issue({ ...auth(), scope: 'trade', tradingMode: true });
   const allowed = (path: string, opts: { token?: string; controlAction?: unknown; device?: typeof browser; sessionId?: string } = {}) =>
     rt.stepUp.checkWrite({
       method: 'POST',
       path,
-      sessionId: opts.sessionId ?? 'a',
+      sessionId: opts.sessionId ?? sid,
       token: opts.token,
       controlAction: opts.controlAction,
       userAgent: (opts.device ?? browser).userAgent,
@@ -1492,8 +1493,8 @@ test('24 小时持久交易模式覆盖日常交易、调杠杆与策略参数�
   await assert.rejects(mode(), { code: 'trading_mode_unavailable' });
 
   rt.stepUp.setRequireWithout2fa(true);
-  const setup = rt.totp.beginSetup('a');
-  await rt.totp.confirmSetup('a', generateTotp(setup.secretBase32, at));
+  const setup = rt.totp.beginSetup(sid);
+  await rt.totp.confirmSetup(sid, generateTotp(setup.secretBase32, at));
 
   // 非 trade 范围绝不允许开启交易模式
   for (const scope of ['risk', 'standard', 'disable', 'regenerate', 'update'] as const) {
@@ -1585,8 +1586,8 @@ test('24 小时持久交易模式覆盖日常交易、调杠杆与策略参数�
   const brief = await rt.stepUp.issue({ ...auth(), scope: 'trade' });
   assert.ok(brief.token.startsWith('tps_'));
   assert.equal(brief.ttlMs, 300_000);
-  assert.equal(rt.stepUp.status('a', browser).tradingMode, null);
-  assert.equal(rt.stepUp.status('a', browser).sessionStepUpExpiresAt, null);
+  assert.equal(rt.stepUp.status(sid, browser).tradingMode, null);
+  assert.equal(rt.stepUp.status(sid, browser).sessionStepUpExpiresAt, null);
   for (const [path, action] of includedPaths) {
     for (const candidate of [path, tradeRequestWritePath(path as `/api/${string}`)]) {
       assert.equal(allowed(candidate, { token: brief.token, controlAction: action }), true, `短时 trade 应放行 ${candidate} ${String(action ?? '')}`);
@@ -1608,13 +1609,13 @@ test('24 小时持久交易模式覆盖日常交易、调杠杆与策略参数�
   assert.equal(started.ttlMs, 86_400_000);
   assert.equal(started.expiresAt, at + 86_400_000);
   assert.equal(browser.proofMaxAge, 86_400);
-  const initialLeft = rt.stepUp.status('a', browser).tradingMode?.remainingMs ?? 0;
+  const initialLeft = rt.stepUp.status(sid, browser).tradingMode?.remainingMs ?? 0;
   assert.ok(initialLeft <= 86_400_000 && initialLeft > 86_395_000);
-  assert.equal(rt.stepUp.status('a', browser).sessionStepUpExpiresAt, null);
+  assert.equal(rt.stepUp.status(sid, browser).sessionStepUpExpiresAt, null);
 
   const persistedRow = rt.database.db.prepare('SELECT * FROM trading_grants').get()!;
   assert.equal(JSON.stringify(persistedRow).includes(browser.proof), false, 'trading_grants 绝不可明文落盘 proof');
-  assert.equal(JSON.stringify(persistedRow).includes('session-a'), false);
+  assert.equal(JSON.stringify(persistedRow).includes(sid), false, 'trading_grants 绝不可明文落盘 sessionId');
 
   for (const [path, action] of includedPaths) {
     for (const candidate of [path, tradeRequestWritePath(path as `/api/${string}`)]) {
@@ -1644,7 +1645,7 @@ test('24 小时持久交易模式覆盖日常交易、调杠杆与策略参数�
   assert.equal(allowed('/api/crossex/start'), true, '无空闲锁且重启后 12 小时仍有效');
   assert.equal(allowed('/api/crossex/leverage'), true);
   assert.equal(allowed('/api/crossex/control', { controlAction: 'edit-plan' }), true);
-  const midLeft = rt.stepUp.status('a', browser).tradingMode?.remainingMs ?? 0;
+  const midLeft = rt.stepUp.status(sid, browser).tradingMode?.remainingMs ?? 0;
   assert.ok(midLeft <= 12 * 3_600_000 && midLeft > 12 * 3_600_000 - 5_000);
 
   // 24h - 1ms 有效，满 24h 精确失效
@@ -1652,7 +1653,7 @@ test('24 小时持久交易模式覆盖日常交易、调杠杆与策略参数�
   assert.equal(allowed('/api/crossex/start'), true);
   at++;
   assert.equal(allowed('/api/crossex/start'), false);
-  assert.equal(rt.stepUp.status('a', browser).tradingMode, null);
+  assert.equal(rt.stepUp.status(sid, browser).tradingMode, null);
 
   // 3. 缺少 Cookie 或更换 User-Agent 立即撤销交易授权，但绝不影响同会话独立的系统更新证明
   await mode();
@@ -3497,7 +3498,7 @@ test('P1-1: isNonAuditedWriteRoute 与 EXEMPT_WRITE_ROUTES 严格同步，只读
     }
   }
 
-  // 2. 真实 HTTP 集成验证：scanner-data、preview、trading-mode/activity、未变更 var-screener/watch 不落盘审计；变更与真实写操作正常入链。
+  // 2. 真实 HTTP 集成验证：scanner-data、preview 与未变更 var-screener/watch 不落盘审计；变更与真实写操作正常入链。
   const dir = makeDir('tp-sec-p1-1-');
   const h = createHarness();
   bindAccounts(h.ex);
@@ -3867,4 +3868,211 @@ test('P2-8: 无 Sec-Fetch-Site 时同源 https Origin 登录放行，拆分部�
     security.close();
     h.dispose();
   }
+});
+
+test('P1-B1: 交易模式退出遇安全库删除失败仍先清 _trade Cookie 并显式报错，登出与重登同步清持久 Cookie', async t => {
+  const dir = makeDir('tp-sec-p1-b1-');
+  const h = createHarness();
+  let rt = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
+  rt.stepUp.setRequireWithout2fa(true);
+  const server = createExecutorServer({
+    executor: h.ex,
+    accessToken: ACCESS_TOKEN,
+    password: PASSWORD_HASH,
+    security: rt.bridge,
+    log() {},
+  });
+  const { base } = await listenServer(server);
+  t.after(async () => {
+    await closeServer(server);
+    rt.close();
+    h.dispose();
+    removeTempDir(dir);
+  });
+
+  const post = (path: string, cookie: string, body: unknown = {}) => fetch(base + path, {
+    method: 'POST',
+    headers: { cookie, 'user-agent': 'exit-ua', 'content-type': 'application/json', 'x-pa-executor': '1' },
+    body: JSON.stringify(body),
+  });
+
+  // 1. 正常退出：清除 _trade Cookie 并删表，重启后不再复活
+  let sessionCookie = await loginCookie(base, ACCESS_TOKEN);
+  const issued1 = await post('/api/security/step-up', sessionCookie, { password: PASSWORD, scope: 'trade', tradingMode: true });
+  assert.equal(issued1.status, 200);
+  const tradeCookie1 = issued1.headers.get('set-cookie')!.split(';')[0]!;
+  const exitOk = await post('/api/security/trading-mode/exit', `${sessionCookie}; ${tradeCookie1}`);
+  assert.equal(exitOk.status, 200);
+  assert.match(exitOk.headers.get('set-cookie') ?? '', /_trade=; Path=\/api\/; HttpOnly; SameSite=Strict; Max-Age=0$/);
+  assert.equal(rt.database.db.prepare('SELECT COUNT(*) AS n FROM trading_grants').get()!.n, 0);
+
+  // 已删除的 /api/security/trading-mode/activity 返回 404
+  assert.equal((await post('/api/security/trading-mode/activity', sessionCookie)).status, 404);
+
+  // 2. BEFORE DELETE 失败路径：必须先发 Max-Age=0 清 _trade Cookie，且返回显式 500 trading_mode_exit_not_persisted，本进程立即可拒
+  const issued2 = await post('/api/security/step-up', sessionCookie, { password: PASSWORD, scope: 'trade', tradingMode: true });
+  assert.equal(issued2.status, 200);
+  const tradeCookie2 = issued2.headers.get('set-cookie')!.split(';')[0]!;
+  rt.database.db.exec("CREATE TRIGGER deny_exit_delete BEFORE DELETE ON trading_grants BEGIN SELECT RAISE(ABORT, 'disk readonly'); END");
+  const exitFail = await post('/api/security/trading-mode/exit', `${sessionCookie}; ${tradeCookie2}`);
+  assert.equal(exitFail.status, 500);
+  const failBody = await exitFail.json() as { code: string; message: string };
+  assert.equal(failBody.code, 'trading_mode_exit_not_persisted');
+  assert.match(exitFail.headers.get('set-cookie') ?? '', /_trade=; Path=\/api\/; HttpOnly; SameSite=Strict; Max-Age=0$/, '安全库删行失败时仍必须立即清除浏览器 _trade Cookie');
+  const statusAfterFail = await (await fetch(base + '/api/security/status', {
+    headers: { cookie: `${sessionCookie}; ${tradeCookie2}`, 'user-agent': 'exit-ua' },
+  })).json() as { stepUp: { tradingMode: unknown } };
+  assert.equal(statusAfterFail.stepUp.tradingMode, null, '本进程必须立即撤销交易模式');
+  assert.equal((await post('/api/crossex/start', `${sessionCookie}; ${tradeCookie2}`)).status, 403);
+  rt.database.db.exec('DROP TRIGGER deny_exit_delete');
+
+  // 3. 登出与重登同步清除持久 _trade 与 _update Cookie
+  const issued3 = await post('/api/security/step-up', sessionCookie, { password: PASSWORD, scope: 'trade', tradingMode: true });
+  const tradeCookie3 = issued3.headers.get('set-cookie')!.split(';')[0]!;
+  const relogin = await fetch(`${base}/login?token=${ACCESS_TOKEN}`, {
+    redirect: 'manual',
+    headers: { cookie: `${sessionCookie}; ${tradeCookie3}` },
+  });
+  assert.equal(relogin.status, 303);
+  const reloginCookies = relogin.headers.getSetCookie();
+  assert.ok(reloginCookies.some(c => /_trade=; Path=\/api\/; HttpOnly; SameSite=Strict; Max-Age=0$/.test(c)), '重登换会话应清除旧 _trade Cookie');
+  assert.ok(reloginCookies.some(c => /_update=; Path=\/api\/update\/apply; HttpOnly; SameSite=Strict; Max-Age=0$/.test(c)), '重登换会话应清除旧 _update Cookie');
+
+  sessionCookie = reloginCookies[0]!.split(';')[0]!;
+  const logoutRes = await post('/api/session/logout', `${sessionCookie}; ${tradeCookie3}`);
+  assert.equal(logoutRes.status, 200);
+  const logoutCookies = logoutRes.headers.getSetCookie();
+  assert.ok(logoutCookies.some(c => /_trade=; Path=\/api\/; HttpOnly; SameSite=Strict; Max-Age=0$/.test(c)), '登出应清除 _trade Cookie');
+  assert.ok(logoutCookies.some(c => /_update=; Path=\/api\/update\/apply; HttpOnly; SameSite=Strict; Max-Age=0$/.test(c)), '登出应清除 _update Cookie');
+});
+
+test('P1-B2: 交易模式 24 小时自然到期不误杀同会话 risk/standard 令牌与在途异步校验', async t => {
+  const dir = makeDir('tp-sec-p1-b2-');
+  let at = 1_705_000_000_000;
+  let steady = 0;
+  const now = () => at;
+  const db = openSecurityDatabase(dir);
+  t.after(() => { db.close(); removeTempDir(dir); });
+  let releaseVerify: (() => void) | null = null;
+  const verifyGate = new Promise<void>(resolve => { releaseVerify = resolve; });
+  let blockNextVerify = false;
+  const step = createStepUpManager({
+    db: db.db,
+    totp: openTotpManager({ dir, now, log() {} }),
+    throttle: createPersistentLoginThrottle(db.db, { now }),
+    now,
+    monotonicNow: () => steady,
+    verifyLoginPassword: async input => {
+      if (blockNextVerify) {
+        blockNextVerify = false;
+        await verifyGate;
+      }
+      return input === PASSWORD;
+    },
+  });
+  step.setRequireWithout2fa(true);
+  const sid = 'session-expiry-isolation-123456';
+  const browser = { userAgent: 'expiry-ua', proof: '', isCurrent: () => true, setProof(v: string) { this.proof = v; } };
+  await step.issue({ sessionId: sid, ipKey: 'client', password: PASSWORD, scope: 'trade', tradingMode: true, browser });
+
+  // 在 24h 到期前 1 分钟签发 30m risk 与 5m standard 令牌
+  at += 24 * 3_600_000 - 60_000;
+  steady += 24 * 3_600_000 - 60_000;
+  const riskTok = await step.issue({ sessionId: sid, ipKey: 'client', password: PASSWORD, scope: 'risk', browser });
+  const stdTok = await step.issue({ sessionId: sid, ipKey: 'client', password: PASSWORD, scope: 'standard', browser });
+
+  // 推进至交易模式精确到期，同时发起在途异步 step-up 校验并触发 status()/checkWrite()
+  at += 60_000;
+  steady += 60_000;
+  blockNextVerify = true;
+  const inFlight = step.issue({ sessionId: sid, ipKey: 'client', password: PASSWORD, scope: 'standard', browser });
+  assert.equal(step.status(sid, browser).tradingMode, null, '24 小时到期后交易模式应结束');
+  assert.equal(step.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: sid, token: undefined, ...browser }).ok, false);
+  // 同会话未到期的 risk 与 standard 令牌均须继续有效
+  assert.equal(step.checkWrite({ method: 'POST', path: '/api/risk/l205/quotas', sessionId: sid, token: riskTok.token, ...browser }).ok, true, '自然到期不得误杀同会话未到期 risk 令牌');
+  assert.equal(step.checkWrite({ method: 'POST', path: '/api/crossex/setup', sessionId: sid, token: stdTok.token, ...browser }).ok, true, '自然到期不得误杀同会话未到期 standard 令牌');
+  releaseVerify!();
+  const completed = await inFlight;
+  assert.ok(completed.token.startsWith('tps_'), '自然到期不得误杀同会话在途异步校验');
+
+  // 对照：Cookie 失配（潜在劫持）仍须立即清空同会话短时令牌
+  await step.issue({ sessionId: sid, ipKey: 'client', password: PASSWORD, scope: 'trade', tradingMode: true, browser });
+  assert.equal(step.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: sid, token: undefined, userAgent: browser.userAgent, proof: '' }).ok, false);
+  assert.equal(step.checkWrite({ method: 'POST', path: '/api/risk/l205/quotas', sessionId: sid, token: riskTok.token, ...browser }).ok, false, '证明失配须清空同会话短时令牌');
+});
+
+test('P2-B2: /api/shell security 门控、trading_grants 128 上限 LRU、totp 损坏与策略切换拒删 fail-closed', async t => {
+  const dir = makeDir('tp-sec-p2-b2-');
+  const h = createHarness();
+  let at = 1_706_000_000_000;
+  const open = () => createSecurityRuntime({ dir, password: PASSWORD_HASH, now: () => at, log() {} });
+  let rt = open();
+  const readTokens = createReadTokens({ dir, log() {} });
+  const ro = readTokens.generate({ name: 'ro-shell', scopes: [...READ_SCOPES] });
+  const withSec = createExecutorServer({ executor: h.ex, accessToken: ACCESS_TOKEN, security: rt.bridge, readTokens, log() {} });
+  const withoutSec = createExecutorServer({ executor: h.ex, accessToken: ACCESS_TOKEN, log() {} });
+  const [{ base: baseSec }, { base: baseBare }] = await Promise.all([listenServer(withSec), listenServer(withoutSec)]);
+  t.after(async () => {
+    await Promise.all([closeServer(withSec), closeServer(withoutSec)]);
+    rt.close();
+    h.dispose();
+    removeTempDir(dir);
+  });
+
+  // 1. /api/shell security 门控：有桥接的会话返回 security: true，只读令牌和无桥接均隐藏
+  const cookieSec = await loginCookie(baseSec, ACCESS_TOKEN);
+  const cookieBare = await loginCookie(baseBare, ACCESS_TOKEN);
+  const shellSec = await (await fetch(`${baseSec}/api/shell`, { headers: { cookie: cookieSec } })).json() as { security?: boolean };
+  const shellRo = await (await fetch(`${baseSec}/api/shell`, { headers: { authorization: `Bearer ${ro.token}` } })).json() as { security?: boolean };
+  const shellBare = await (await fetch(`${baseBare}/api/shell`, { headers: { cookie: cookieBare } })).json() as { security?: boolean };
+  assert.equal(shellSec.security, true);
+  assert.equal(shellRo.security, undefined, '只读令牌不得暴露 security 门控标记');
+  assert.equal(shellBare.security, undefined, '未挂载安全桥接时不返回 security 标记');
+
+  // 2. trading_grants 128 上限 LRU 驱逐（含重启后核对）
+  rt.stepUp.setRequireWithout2fa(true);
+  const proofs: string[] = [];
+  for (let i = 0; i < 129; i++) {
+    let p = '';
+    await rt.stepUp.issue({
+      sessionId: `lru-session-${i}`,
+      ipKey: `ip-${i}`,
+      password: PASSWORD,
+      scope: 'trade',
+      tradingMode: true,
+      browser: { userAgent: 'lru-ua', isCurrent: () => true, setProof(v: string) { p = v; } },
+    });
+    proofs.push(p);
+  }
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-0', token: undefined, userAgent: 'lru-ua', proof: proofs[0] }).ok, false, '第 1 条应被 LRU 驱逐');
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-1', token: undefined, userAgent: 'lru-ua', proof: proofs[1] }).ok, true);
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-128', token: undefined, userAgent: 'lru-ua', proof: proofs[128] }).ok, true);
+  rt.close();
+  rt = open();
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-0', token: undefined, userAgent: 'lru-ua', proof: proofs[0] }).ok, false);
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-128', token: undefined, userAgent: 'lru-ua', proof: proofs[128] }).ok, true);
+
+  // 3. setRequireWithout2fa 切换叠加 BEFORE DELETE 拒删触发器：本进程与重启后均 fail-closed
+  rt.database.db.exec("CREATE TRIGGER deny_policy_trade_del BEFORE DELETE ON trading_grants BEGIN SELECT RAISE(ABORT, 'fixture'); END");
+  rt.stepUp.setRequireWithout2fa(true);
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-128', token: undefined, userAgent: 'lru-ua', proof: proofs[128] }).ok, false);
+  rt.close();
+  rt = open();
+  assert.equal(rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'lru-session-128', token: undefined, userAgent: 'lru-ua', proof: proofs[128] }).ok, false, '策略变更即使删表失败，重启后也不能复活旧交易模式');
+  rt.database.db.exec('DROP TRIGGER deny_policy_trade_del');
+
+  // 4. totp.json 外部损坏：持久化 trading_grants 立即 fail-closed（methods 为空）
+  let validProof = '';
+  await rt.stepUp.issue({
+    sessionId: 'corrupt-test-sid',
+    ipKey: 'corrupt-ip',
+    password: PASSWORD,
+    scope: 'trade',
+    tradingMode: true,
+    browser: { userAgent: 'corrupt-ua', isCurrent: () => true, setProof(v: string) { validProof = v; } },
+  });
+  writeFileSync(join(dir, TOTP_FILE), '{broken-json', { mode: 0o600 });
+  const denied = rt.stepUp.checkWrite({ method: 'POST', path: '/api/crossex/start', sessionId: 'corrupt-test-sid', token: undefined, userAgent: 'corrupt-ua', proof: validProof });
+  assert.equal(denied.ok, false);
+  if (!denied.ok) assert.deepEqual(denied.methods, []);
 });

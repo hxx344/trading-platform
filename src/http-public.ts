@@ -79,12 +79,12 @@ export function allowedPageHost(value: string, host?: string): boolean {
     || (host !== undefined && (value === host || (value.startsWith(`${host}:`) && /^\d{1,5}$/.test(value.slice(host.length + 1)))));
 }
 
-export function sendJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
+export function sendJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
   sendJsonText(response, status, JSON.stringify(body), headers);
 }
 
 /** sendJson for a body already serialized. */
-export function sendJsonText(response: ServerResponse, status: number, payload: string | Buffer, headers: Record<string, string> = {}): void {
+export function sendJsonText(response: ServerResponse, status: number, payload: string | Buffer, headers: Record<string, string | string[]> = {}): void {
   response.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', ...headers });
   response.end(payload);
 }

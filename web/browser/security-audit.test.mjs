@@ -112,7 +112,19 @@ for (const size of [viewport, mobile]) {
     assert.equal(verifications, 1);
     assert.equal(service.readonlyState().job.plan.intervalSec, 9);
 
-    // 顶栏一键锁定后立即清除 Cookie 与交易模式，再次改策略重新弹窗且取消不提交
+    // 顶栏一键锁定遇服务端 500 故障时弹出明确告警（绝不静默吞错），重试后正常清除 Cookie 与交易模式
+    await page.route('**/api/security/trading-mode/exit', route => route.fulfill({
+      status: 500,
+      json: { code: 'exit_failed', message: '模拟锁定接口故障，请重试' },
+    }), { times: 1 });
+    await topbarLock.click();
+    const lockAlert = page.getByRole('dialog', { name: '锁定交易模式失败' });
+    await lockAlert.waitFor();
+    await lockAlert.getByText('模拟锁定接口故障，请重试').waitFor();
+    await lockAlert.getByRole('button', { name: '知道了', exact: true }).click();
+    await lockAlert.waitFor({ state: 'hidden' });
+    await topbarActive.waitFor();
+
     await topbarLock.click();
     await topbarActive.waitFor({ state: 'hidden' });
     assert.equal((await page.context().cookies()).some(c => c.name.endsWith('_trade')), false);
@@ -670,6 +682,33 @@ for (const size of [viewport, mobile]) {
     await page.waitForTimeout(150);
     assert.equal(await stepUpModal.count(), 0, '收到 totp_file_invalid 绝不弹出或循环弹窗');
     assert.equal(ksNetworkLog.length, countBeforeCorrupt + 2);
+  });
+
+  test(`P1-F1: 无登录密码仅开启 2FA 时，即使本地偏好为 password，设置页仍强制用 TOTP 且不覆盖偏好 ${size.width}`, async t => {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-sec-nopass-'));
+    let clockMs = Date.now() - 60_000;
+    const runtime = createSecurityRuntime({ dir, password: null, now: () => clockMs, log() {} });
+    const setup = runtime.totp.beginSetup('seed');
+    await runtime.totp.confirmSetup('seed', generateTotp(setup.secretBase32, clockMs));
+    clockMs += 30_000;
+    t.after(() => {
+      runtime.close();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    });
+    const site = await serve(t, () => ({ security: runtime.bridge }));
+    const page = await openPage(t, browser, site, size);
+    await page.addInitScript(() => { localStorage.setItem('tp:stepup-method:v1', 'password'); });
+    await page.goto(site.origin + '/#/settings');
+    const secPanel = page.locator('[data-security-panel]');
+    await secPanel.waitFor();
+    await secPanel.locator('[data-totp-badge]').getByText('已开启').waitFor();
+    assert.equal(await secPanel.locator('#sec-stepup-mode').count(), 0, '无登录密码时不展示方式切换器');
+    const input = secPanel.locator('[data-stepup-input]');
+    assert.equal(await input.getAttribute('type'), 'text', '无登录密码仅 2FA 时输入框必须为 TOTP 文本而非密码框');
+    await input.fill(generateTotp(setup.secretBase32, clockMs));
+    await secPanel.locator('[data-stepup-submit]').click();
+    await secPanel.getByText(/本会话二次校验有效/).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('tp:stepup-method:v1')), 'password', '单因子校验不得覆盖既有密码偏好');
   });
 }
 

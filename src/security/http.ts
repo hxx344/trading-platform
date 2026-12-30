@@ -192,8 +192,17 @@ export function securityHttp({ totp, throttle, audit, stepUp, keyRotation, clien
         async handle(request) {
           const sid = requireSession(request);
           exactKeys(await request.readJson(), []);
-          stepUp.revokeSession(sid);
+          // 无论安全库删除是否成功，先清除浏览器 _trade Cookie，防止重启后凭证残留复活。
           request.stepUpBrowser?.setProof('');
+          try {
+            stepUp.revokeSession(sid);
+          } catch {
+            throw new ContractError(
+              500,
+              'trading_mode_exit_not_persisted',
+              '当前进程已锁定交易模式并清除浏览器凭证，但安全库未能清理持久化记录；请检查数据目录写权限，或退出登录后再重启服务',
+            );
+          }
           return ok({ active: false });
         },
       },

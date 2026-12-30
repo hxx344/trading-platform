@@ -19,11 +19,22 @@ export interface PersistentGrantOptions {
   readonly bootCleanupFailureLog: string;
 }
 
+export type PersistentGrantCheck =
+  | { readonly ok: true; readonly remainingMs: number }
+  | { readonly ok: false; readonly reason: 'missing' | 'expired' | 'revoked' | 'mismatch' };
+
 export interface PersistentGrantStore {
   has(sessionId: string): boolean;
   revoke(sessionId: string): void;
   revokeAll(): void;
   issue(sessionId: string, userAgent: string, at: Clock): string;
+  check(
+    sessionId: string,
+    userAgent: string | undefined,
+    proof: string | undefined,
+    at: Clock,
+    options?: { revokeOnMismatch?: boolean },
+  ): PersistentGrantCheck;
   remainingMs(
     sessionId: string,
     userAgent: string | undefined,
@@ -90,6 +101,45 @@ export function createPersistentGrants(db: DatabaseSync, {
     try { revoke(sessionId); } catch { steadyEnds.delete(key); }
   }
 
+  function check(
+    sessionId: string,
+    userAgent: string | undefined,
+    proof: string | undefined,
+    at: Clock,
+    options?: { revokeOnMismatch?: boolean },
+  ): PersistentGrantCheck {
+    const key = digest(sessionId);
+    const steadyEnd = steadyEnds.get(key);
+    if (steadyEnd === undefined) return { ok: false, reason: 'missing' };
+    const row = find.get(key);
+    if (!row) {
+      steadyEnds.delete(key);
+      return { ok: false, reason: 'missing' };
+    }
+    const issued = row.issued_at;
+    const currentEpoch = epoch();
+    if (typeof issued !== 'number' || !Number.isSafeInteger(issued) || at.wall < issued ||
+        typeof row.epoch !== 'string' || currentEpoch === null || row.epoch !== currentEpoch) {
+      dropSafe(sessionId, key);
+      return { ok: false, reason: 'revoked' };
+    }
+    if (at.wall >= issued + ttlMs || at.steady >= steadyEnd) {
+      dropSafe(sessionId, key);
+      return { ok: false, reason: 'expired' };
+    }
+    if (!userAgent || !proof || !PROOF_PATTERN.test(proof) ||
+        row.proof_hash !== digest(key, proof, userAgent, row.epoch, issued)) {
+      if (options?.revokeOnMismatch) dropSafe(sessionId, key);
+      return { ok: false, reason: 'mismatch' };
+    }
+    const left = Math.min(issued + ttlMs - at.wall, steadyEnd - at.steady);
+    if (left <= 0) {
+      dropSafe(sessionId, key);
+      return { ok: false, reason: 'expired' };
+    }
+    return { ok: true, remainingMs: Math.max(1, Math.floor(left)) };
+  }
+
   function remainingMs(
     sessionId: string,
     userAgent: string | undefined,
@@ -97,33 +147,8 @@ export function createPersistentGrants(db: DatabaseSync, {
     at: Clock,
     options?: { revokeOnMismatch?: boolean },
   ): number | null {
-    const key = digest(sessionId);
-    const steadyEnd = steadyEnds.get(key);
-    if (steadyEnd === undefined) return null;
-    const row = find.get(key);
-    if (!row) {
-      steadyEnds.delete(key);
-      return null;
-    }
-    const issued = row.issued_at;
-    const currentEpoch = epoch();
-    if (typeof issued !== 'number' || !Number.isSafeInteger(issued) || at.wall < issued ||
-        at.wall >= issued + ttlMs || at.steady >= steadyEnd ||
-        typeof row.epoch !== 'string' || currentEpoch === null || row.epoch !== currentEpoch) {
-      dropSafe(sessionId, key);
-      return null;
-    }
-    if (!userAgent || !proof || !PROOF_PATTERN.test(proof) ||
-        row.proof_hash !== digest(key, proof, userAgent, row.epoch, issued)) {
-      if (options?.revokeOnMismatch) dropSafe(sessionId, key);
-      return null;
-    }
-    const left = Math.min(issued + ttlMs - at.wall, steadyEnd - at.steady);
-    if (left <= 0) {
-      dropSafe(sessionId, key);
-      return null;
-    }
-    return Math.max(1, Math.floor(left));
+    const result = check(sessionId, userAgent, proof, at, options);
+    return result.ok ? result.remainingMs : null;
   }
 
   return {
@@ -152,8 +177,9 @@ export function createPersistentGrants(db: DatabaseSync, {
       steadyEnds.set(key, at.steady + ttlMs);
       return proof;
     },
+    check,
     remainingMs,
-    valid: (sessionId, userAgent, proof, at) => remainingMs(sessionId, userAgent, proof, at) !== null,
+    valid: (sessionId, userAgent, proof, at) => check(sessionId, userAgent, proof, at).ok,
   };
 }
 

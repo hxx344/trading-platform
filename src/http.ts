@@ -212,16 +212,30 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (active) requestSessions.set(request, active);
     return active !== null;
   };
+  const clearedStepUpCookies = (request: IncomingMessage): string[] => {
+    const secure = request.headers.origin?.startsWith('https://') ? '; Secure' : '';
+    return [
+      `${cookieName(request)}_trade=; Path=/api/; HttpOnly; SameSite=Strict${secure}; Max-Age=0`,
+      `${cookieName(request)}_update=; Path=/api/update/apply; HttpOnly; SameSite=Strict${secure}; Max-Age=0`,
+    ];
+  };
   /** A new session for the browser, with its cookie; the one the browser still carried, if any, ends (it is replaced). */
-  const sessionCookie = (request: IncomingMessage): string => {
+  const sessionCookie = (request: IncomingMessage): string | string[] => {
     const previous = activeCookie(request);
     if (previous) {
       security?.stepUp?.revokeSession(previous.session.id);
       sessions.remove(previous.value);
     }
-    return `${cookieName(request)}=${sessions.create()}; HttpOnly; SameSite=Strict; Path=/${sessions.maxAgeS ? `; Max-Age=${sessions.maxAgeS}` : ''}`;
+    const main = `${cookieName(request)}=${sessions.create()}; HttpOnly; SameSite=Strict; Path=/${sessions.maxAgeS ? `; Max-Age=${sessions.maxAgeS}` : ''}`;
+    if (security?.stepUp && (previous || browserProof(request).proof || browserProof(request).updateProof)) {
+      return [main, ...clearedStepUpCookies(request)];
+    }
+    return main;
   };
-  const clearedCookie = (request: IncomingMessage): string => `${cookieName(request)}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+  const clearedCookie = (request: IncomingMessage): string | string[] => {
+    const main = `${cookieName(request)}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`;
+    return security?.stepUp ? [main, ...clearedStepUpCookies(request)] : main;
+  };
   const loginThrottles = addressFailures(() => makeThrottle());
   const globalThrottle = makeThrottle(GLOBAL_LOGIN_LIMITS);
   const loginWaitMs = (key: string): number => {
@@ -466,7 +480,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       tokenGzipByEtag.delete(oldest);
     }
   };
-  const send = (response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}, validate = true): void => {
+  const send = (response: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}, validate = true): void => {
     const refusal = validate ? checkReply(response, status) : undefined;
     if (refusal) ({ status, body } = refusal);
     if (body && typeof body === 'object' && !Array.isArray(body) && typeof (body as { code?: unknown }).code === 'string') {
@@ -477,7 +491,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       const read = negotiated.get(response);
       let outStatus = status;
       let payload: string;
-      let outHeaders: Record<string, string> = headers;
+      let outHeaders: Record<string, string | string[]> = headers;
       let cachedGzip: Buffer | undefined;
       let rememberGzip: ((zipped: Buffer) => void) | undefined;
       let replyVersion: string | undefined;

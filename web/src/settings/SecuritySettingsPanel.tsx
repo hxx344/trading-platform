@@ -74,15 +74,27 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
 
   const sec = statusRes.data;
   const kr = rotationRes.data;
+  const grant = sec?.stepUp.tradingMode;
+  const received = statusRes.receivedAt ?? now;
+  const tradeLeft = grant ? stepUpRemainingText(received + grant.remainingMs, now) : null;
+  const hasTradingGrant = Boolean(tradeLeft);
+  const canSwitchStepUpMode = Boolean(sec?.totp.enabled && sec?.stepUp.hasPassword);
+  const effectiveStepUpMode: 'totp' | 'password' = sec?.totp.enabled
+    ? (sec.stepUp.hasPassword ? stepUpMode : 'totp')
+    : 'password';
+  const useTotp = Boolean(sec?.totp.enabled && effectiveStepUpMode === 'totp');
+  const willStartTrading = Boolean(startTrading && sec?.stepUp.active && !hasTradingGrant);
+
+  useEffect(() => {
+    if (hasTradingGrant) setStartTrading(false);
+  }, [hasTradingGrant]);
+
   if (!sec && statusRes.status === 'error') return null;
 
   const activeToken = localStepUp && now < localStepUp.expiresAt ? localStepUp : getStepUpToken(now);
   const effectiveExpiresAt = activeToken?.expiresAt ?? null;
   const effectiveMethod = activeToken?.method ?? null;
   const remainingText = stepUpRemainingText(effectiveExpiresAt, now);
-  const grant = sec?.stepUp.tradingMode;
-  const received = statusRes.receivedAt ?? now;
-  const tradeLeft = grant && stepUpRemainingText(received + grant.remainingMs, now);
 
   const runAction = async (work: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -142,16 +154,15 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   });
 
   const issueStepUp = () => void runAction(async () => {
-    const useTotp = sec?.totp.enabled && stepUpMode === 'totp';
     const raw = stepUpInput.trim();
     if (!raw) {
       setMessage({ tone: 'err', text: useTotp ? '请输入 6 位 TOTP 验证码或一次性恢复码' : '请输入当前登录密码' });
       return;
     }
     const body = { ...(useTotp ? { code: raw } : { password: stepUpInput }),
-      ...(startTrading && sec?.stepUp.active ? { scope: 'trade', tradingMode: true } : {}) };
+      ...(willStartTrading ? { scope: 'trade', tradingMode: true } : {}) };
     const issued = await api<{ token: string; expiresAt: number; ttlMs?: number; method: StepUpMethod; tradingMode?: true }>('/api/security/step-up', { body });
-    if (sec?.totp.enabled && sec?.stepUp.hasPassword) savePreferredStepUpMethod(stepUpMode);
+    if (canSwitchStepUpMode) savePreferredStepUpMethod(effectiveStepUpMode);
     if (!dialog.isAlive()) return;
     setStepUpInput('');
     setStartTrading(false);
@@ -366,9 +377,9 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
             </label>
 
             {(sec.totp.enabled || sec.stepUp.hasPassword) ? <form className="sec-inline-form" onSubmit={event => { event.preventDefault(); issueStepUp(); }} data-stepup-form>
-              {sec.totp.enabled && sec.stepUp.hasPassword ? <label htmlFor="sec-stepup-mode">
+              {canSwitchStepUpMode ? <label htmlFor="sec-stepup-mode">
                 校验方式
-                <select id="sec-stepup-mode" value={stepUpMode} disabled={busy} onChange={event => {
+                <select id="sec-stepup-mode" value={effectiveStepUpMode} disabled={busy} onChange={event => {
                   const next = event.target.value as 'totp' | 'password';
                   setStepUpMode(next);
                   savePreferredStepUpMethod(next);
@@ -379,20 +390,20 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
                 </select>
               </label> : null}
               <label htmlFor="sec-stepup-input">
-                {sec.totp.enabled && stepUpMode === 'totp' ? '6 位动态码或恢复码' : '当前登录密码'}
+                {useTotp ? '6 位动态码或恢复码' : '当前登录密码'}
                 <input
                   id="sec-stepup-input"
                   data-stepup-input
-                  type={sec.totp.enabled && stepUpMode === 'totp' ? 'text' : 'password'}
-                  autoComplete={sec.totp.enabled && stepUpMode === 'totp' ? 'one-time-code' : 'current-password'}
-                  placeholder={sec.totp.enabled && stepUpMode === 'totp' ? '6 位数字或 XXXX-XXXX' : '输入当前登录密码'}
+                  type={useTotp ? 'text' : 'password'}
+                  autoComplete={useTotp ? 'one-time-code' : 'current-password'}
+                  placeholder={useTotp ? '6 位数字或 XXXX-XXXX' : '输入当前登录密码'}
                   value={stepUpInput}
                   disabled={busy}
                   onChange={event => setStepUpInput(event.target.value)}
                 />
               </label>
               <button type="submit" className="button primary" data-stepup-submit disabled={busy || !stepUpInput.trim()} title={!stepUpInput.trim() ? '请先输入验证码或登录密码' : undefined}>
-                {startTrading && sec.stepUp.active ? '验证并开启交易模式' : '验证凭据等操作（5 分钟）'}
+                {willStartTrading ? '验证并开启交易模式' : '验证凭据等操作（5 分钟）'}
               </button>
             </form> : null}
 

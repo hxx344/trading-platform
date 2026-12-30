@@ -11,7 +11,7 @@
   - 顶栏直观显示交易模式状态与剩余时长，并支持一键退出锁定（桌面端显示状态与锁定按钮，移动端开启态显示紧凑锁定胶囊、未开启态保持简洁），开启、退出或跨标签变更时即时同步，无高频后台轮询。
 - **影响面与待改文件**：
   - 后端：`src/security/types.ts`、`src/security/update-grants.ts`（抽象持久化授权表引擎，共用支撑 `update_grants` 与 `trading_grants`）、`src/security/step-up-scope.ts`、`src/security/step-up.ts`、`src/security/http.ts`、`src/security/write-route-policy.ts`、`src/service/security-wiring.ts`（将登录密码指纹并入共享因子代次）、`src/module-routes.ts`、`src/http.ts`（`_trade` Cookie 携带 `Max-Age=86400`，`/api/shell` 会话响应新增 `security: true` 门控）、`src/shell-view.ts`。
-  - 前端：移除 `web/src/shared/trading-activity.ts`，新增 `web/src/shared/trading-mode-state.ts`；更新 `web/src/shared/step-up-client.ts`、`web/src/api.ts`、`web/src/shared/StepUpModal.tsx`、`web/src/shared/step-up-modal.css`、`web/src/TerminalShell.tsx`、`web/src/shell.css`、`web/src/App.tsx`、`web/src/settings/SecuritySettingsPanel.tsx`、`web/src/settings/security-audit-form.ts`。
+  - 前端：移除 `web/src/shared/trading-activity.ts`，新增 `web/src/shared/trading-mode-state.ts` 与 `web/src/shared/TradingModeTopbar.tsx`；更新 `web/src/shared/step-up-client.ts`、`web/src/api.ts`、`web/src/shared/StepUpModal.tsx`、`web/src/TerminalShell.tsx`、`web/src/shell.css`、`web/src/App.tsx`、`web/src/settings/SecuritySettingsPanel.tsx`、`web/src/settings/security-audit-form.ts`。
   - 测试与文档：`test/security-audit.test.ts`、`test/native-rule-control.test.ts`、`test/exdiv-bitget-koru-wiring.test.ts`、`test/control-transport.test.ts`、`web/test/api.test.mjs`、`web/browser/security-audit.test.mjs`、`docs/security-audit.md`、`docs/module-index.md`、`docs/frontend.md`。
 - **失败路径与回滚版本**：
   - `trading_grants` 仅存单向 SHA-256 摘要（绝不落盘明文证明或会话值），使用墙钟与单调时钟双校验防系统校时延期；写入失败返回 `503 trading_grant_failed` 且不发 Cookie；跨会话、缺/错 `_trade` Cookie、更换 User-Agent 立即拒绝并撤权（不影响独立 `_update` 授权）；在途异步验证遇登出/退出/策略变更抛 `step_up_revoked`；修改登录密码、2FA 绑定/关闭、重置恢复码、外部删改/损坏 `totp.json` 或切换 `requireWithout2fa` 均推进共享因子代次，即使旧表行删除失败也在本进程与重启后 fail-closed 拒绝。
@@ -196,6 +196,7 @@
   - `audit_log(seq, ts, session_id_hash, ip, method, path, action, target, summary_redacted, outcome, status_code, prev_hash, entry_hash)`
   - `security_settings(key, value, updated_at)`
   - `update_grants(session_hash, proof_hash, epoch, issued_at)` 保存更新授权摘要、验证策略与因子标记及签发时间。每个会话一条，最长 24 小时，最多 128 条。
+  - `trading_grants(session_hash, proof_hash, epoch, issued_at)` 保存 24 小时交易模式授权摘要（覆盖日常交易、调杠杆与策略参数）、共享因子代次及签发时间。每个会话一条，最长 24 小时，最多 128 条，重启保留。
   - `key_rotation_records(id, kind, label, source, created_at, last_rotated_at, cycle_days, last_reminded_at, last_reminded_cycle, note, updated_at)`
 
 ### 2.2 哈希链算法
@@ -220,9 +221,8 @@ entry_hash = SHA-256(JSON.stringify([
 | `POST /api/security/totp/confirm` | 校验首个 6 位 TOTP 码、落盘 `totp.json`、吊销旧 Step-Up 令牌并一次性返回 8 个恢复码 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `POST /api/security/totp/disable` | 关闭 2FA 并删除 `totp.json` | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
 | `POST /api/security/totp/regenerate-recovery` | 重置 8 个一次性恢复码并立即吊销既有 Step-Up 令牌 | `x-pa-executor: 1` + TOTP/恢复码 `x-pa-stepup-token` |
-| `POST /api/security/step-up` | 分范围校验。`scope: 'trade'` 可分别选择 `tradingSetup: true`（另发独立的 `tradingSetup.leverage` 和 `tradingSetup.strategy` 短时令牌）和 `tradingMode: true`（日常交易改用会话 Cookie） | `x-pa-executor: 1` + 持久化限速 |
-| `POST /api/security/trading-mode/activity` | 仅记录仍有效的交易模式下的人工活动 | `x-pa-executor: 1` + 登录会话、浏览器证明及 User-Agent |
-| `POST /api/security/trading-mode/exit` | 清除本会话二次校验授权和本浏览器交易模式 Cookie | `x-pa-executor: 1` |
+| `POST /api/security/step-up` | 分范围校验。`scope: 'trade'` 支持 `tradingMode: true`（下发 24 小时持久 `_trade` Cookie，`Max-Age=86400`，重启保留；未开启时下发 5 分钟页内内存 `trade` 令牌） | `x-pa-executor: 1` + 持久化限速 |
+| `POST /api/security/trading-mode/exit` | 立即清除本浏览器 `_trade` Cookie（`Max-Age=0`）并撤销本会话持久化与内存二次校验授权；安全库删除失败时仍清除 Cookie 并返回 `500 trading_mode_exit_not_persisted` | `x-pa-executor: 1` |
 | `POST /api/security/settings` | 开关未启用 2FA 时的密码二次校验策略 | `x-pa-executor: 1`（已激活二次校验时须带 `x-pa-stepup-token`） |
 | `GET /api/security/key-rotation` | 密钥与热钱包轮换元数据与超期提醒列表 | 会话 |
 | `POST /api/security/key-rotation/mark-rotated` | 标记条目已轮换并重置本周期提醒状态 | `x-pa-executor: 1` |

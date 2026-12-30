@@ -55,14 +55,6 @@ export function notifyTradingModeClearedIfUnchanged(expectedRevision: number): b
   return true;
 }
 
-/** 退出响应可能晚于本页再次开启交易模式，只清理发起退出时对应的那一轮。 */
-export function captureTradingModeExit(): () => void {
-  const startRevision = revision;
-  return () => {
-    notifyTradingModeClearedIfUnchanged(startRevision);
-  };
-}
-
 type StorageEventLike = { key?: string | null };
 type WindowSyncTarget = {
   addEventListener?(type: 'storage', listener: (event: StorageEventLike) => void): void;

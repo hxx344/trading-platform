@@ -7,7 +7,7 @@ import {
   STEP_UP_METHOD_PREF_KEY,
 } from '../src/shared/step-up-client.ts';
 import {
-  captureTradingModeExit, notifyTradingModeCleared, notifyTradingModeIssued, subscribeTradingModeSync,
+  notifyTradingModeCleared, notifyTradingModeIssued, subscribeTradingModeSync,
 } from '../src/shared/trading-mode-state.ts';
 
 test('统一 trade 范围从交易、调杠杆和改策略入口均只验证一次，敏感操作不附带 trade 令牌', async t => {
@@ -77,18 +77,61 @@ test('校验方式偏好仅存非敏感页签且严格服从服务端 methods �
   assert.doesNotThrow(() => savePreferredStepUpMethod('password', broken));
 });
 
-test('交易模式退出竞态保护：迟到退出回调不得覆盖新一轮开启事件', t => {
+test('P1-F4: 策略/2FA 变更经弹窗等待且期间收到跨标签同步后，成功重放仍广播清除交易模式；退出并发重开不误清', async t => {
   const events = [];
   const off = subscribeTradingModeSync(event => events.push(event));
-  t.after(off);
-  notifyTradingModeIssued(Date.now() + 86_400_000);
-  const finishExit = captureTradingModeExit();
-  notifyTradingModeIssued(Date.now() + 86_400_000);
-  finishExit();
-  assert.equal(events.at(-1).kind, 'issued', '新一轮开启后旧退出回执不得清零');
-  const finishCurrent = captureTradingModeExit();
-  finishCurrent();
-  assert.equal(events.at(-1).kind, 'cleared');
+  const detach = attachStepUpHost(prompt => {
+    if (!prompt) return;
+    queueMicrotask(() => {
+      // 模拟用户在 StepUpModal 输入验证码期间，另一标签开启了交易模式导致本页 revision 推进
+      notifyTradingModeIssued(Date.now() + 86_400_000);
+      completeStepUp({ token: 'totp-once', expiresAt: Date.now() + 60_000, method: 'totp' }, prompt.id);
+    });
+  });
+  t.after(() => { off(); detach(); invalidateStepUpSession(); });
+
+  let disableCalls = 0;
+  await withFetch(async (url, init) => {
+    if (url === '/api/security/totp/disable') {
+      disableCalls += 1;
+      if (disableCalls === 1) {
+        return Response.json({ code: 'step_up_required', scope: 'disable', methods: ['totp'] }, { status: 403 });
+      }
+      assert.equal(init.headers['x-pa-stepup-token'], 'totp-once');
+      return Response.json({ disabled: true });
+    }
+    return Response.json({ ok: true });
+  }, async () => {
+    await api('/api/security/totp/disable', { body: {} });
+  });
+  assert.equal(events.at(-1)?.kind, 'cleared', '全局策略/2FA 变更重放成功后必须无条件广播清除交易模式');
+
+  // 并发竞态：退出交易模式请求在途期间本页开启新一轮交易模式，迟到的退出 200 不得误清新一轮
+  events.length = 0;
+  const pendingExit = Promise.withResolvers();
+  await withFetch(async url => {
+    if (url === '/api/security/trading-mode/exit') return pendingExit.promise;
+    return Response.json({ ok: true });
+  }, async () => {
+    const exiting = api('/api/security/trading-mode/exit', { body: {} });
+    notifyTradingModeIssued(Date.now() + 86_400_000);
+    pendingExit.resolve(Response.json({ active: false }));
+    await exiting;
+  });
+  assert.equal(events.at(-1)?.kind, 'issued', '在途退出回执晚于新一轮开启时不得覆盖 cleared');
+
+  // 500 trading_mode_exit_not_persisted：既同步清本地态，又抛出 ApiError 供顶栏向用户告警
+  events.length = 0;
+  await withFetch(async () => Response.json(
+    { code: 'trading_mode_exit_not_persisted', message: '安全库只读，未能清理持久化记录' },
+    { status: 500 },
+  ), async () => {
+    await assert.rejects(
+      api('/api/security/trading-mode/exit', { body: {} }),
+      err => err instanceof ApiError && err.status === 500 && err.code === 'trading_mode_exit_not_persisted',
+    );
+  });
+  assert.equal(events.at(-1)?.kind, 'cleared', 'trading_mode_exit_not_persisted 须同步清本地状态');
   notifyTradingModeCleared();
 });
 
@@ -130,17 +173,40 @@ test('交易模式验证后迟到的同档挑战按原编号复核一次，人�
   });
 });
 
-test('trade 令牌被服务端撤销后不复发旧 standard 令牌，也不与不同档并发合并弹窗', async () => {
+test('trade 令牌被服务端撤销后不复发旧 standard 令牌，也不与不同档并发合并弹窗', async t => {
   const client = createStepUpClient();
   let lastId = 0;
   client.attachStepUpHost(prompt => { if (prompt) lastId = prompt.id; });
   const first = client.requestStepUp({ scope: 'trade', methods: ['password'] });
   await assert.rejects(client.requestStepUp({ scope: 'standard', methods: ['password'] }), { code: 'step_up_unavailable' });
-  cancelStepUp(undefined, lastId);
   client.cancelStepUp(undefined, lastId);
   await assert.rejects(first, { code: 'step_up_cancelled' });
-  setStepUpToken('old-std', Date.now() + 300_000, 'password', 'standard');
+  client.setStepUpToken('old-std', Date.now() + 300_000, 'password', 'standard');
   assert.equal(client.getStepUpToken(Date.now(), 'trade'), null);
+
+  // 真实 api() 路径：已有 standard 内存令牌且 trade 令牌被服务端 403 撤销时，必须重新弹窗，绝不拿 standard 令牌重放
+  const sent = [];
+  const prompts = [];
+  const detach = attachStepUpHost(prompt => {
+    if (!prompt) return;
+    prompts.push(prompt.scope);
+    queueMicrotask(() => completeStepUp({ token: 'fresh-trade', expiresAt: Date.now() + 300_000, method: 'password' }, prompt.id));
+  });
+  t.after(() => { detach(); invalidateStepUpSession(); });
+  setStepUpToken('old-std', Date.now() + 300_000, 'password', 'standard');
+  setStepUpToken('revoked-trade', Date.now() + 300_000, 'password', 'trade');
+  await withFetch(async (_url, init) => {
+    const tok = init.headers['x-pa-stepup-token'];
+    sent.push(tok);
+    if (tok !== 'fresh-trade') {
+      return Response.json({ code: 'step_up_required', scope: 'trade', methods: ['password'] }, { status: 403 });
+    }
+    return Response.json({ ok: true });
+  }, async () => {
+    await api('/api/crossex/start', { body: { requestId: 'req-revoked' } });
+  });
+  assert.deepEqual(prompts, ['trade']);
+  assert.deepEqual(sent, ['revoked-trade', 'fresh-trade']);
 });
 
 function withFetch(handler, fn) {

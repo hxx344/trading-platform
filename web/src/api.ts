@@ -70,11 +70,13 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const isApiWrite = verb !== 'GET' && pathname.startsWith('/api/');
   const isStepUpEndpoint = pathname === '/api/security/step-up';
   const isLogoutEndpoint = pathname === '/api/session/logout' || pathname === '/api/session/logout-all';
-  const revokesStepUp = ['/api/security/totp/disable', '/api/security/totp/confirm', '/api/security/totp/regenerate-recovery',
-    '/api/security/settings', '/api/security/trading-mode/exit'].includes(pathname);
-  const tradingRevAtStart = getTradingModeRevision();
+  const isTradingExitEndpoint = pathname === '/api/security/trading-mode/exit';
+  const isPolicyRevokeEndpoint = ['/api/security/totp/disable', '/api/security/totp/confirm',
+    '/api/security/totp/regenerate-recovery', '/api/security/settings'].includes(pathname);
+  const revokesStepUp = isTradingExitEndpoint || isPolicyRevokeEndpoint;
 
   async function sendOnce(controller: AbortController, known?: string, token?: string): Promise<Response> {
+    const attemptRev = getTradingModeRevision();
     const headers: Record<string, string> = {};
     if (verb !== 'GET') {
       headers['content-type'] = 'application/json';
@@ -84,9 +86,12 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     if (known) headers[READ_CACHE] = known;
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
     if (response.ok) {
-      if (isLogoutEndpoint || revokesStepUp) {
+      if (isLogoutEndpoint || isPolicyRevokeEndpoint) {
         tradingVerification = null;
-        notifyTradingModeClearedIfUnchanged(tradingRevAtStart);
+        notifyTradingModeCleared();
+      } else if (isTradingExitEndpoint) {
+        tradingVerification = null;
+        notifyTradingModeClearedIfUnchanged(attemptRev);
       }
       if (isLogoutEndpoint) invalidateStepUpSession();
       else if (revokesStepUp) clearStepUpToken();
@@ -110,6 +115,10 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       tradingVerification = null;
       notifyTradingModeCleared();
       invalidateStepUpSession();
+    } else if (isTradingExitEndpoint && errorCode === 'trading_mode_exit_not_persisted') {
+      tradingVerification = null;
+      clearStepUpToken();
+      notifyTradingModeClearedIfUnchanged(attemptRev);
     } else if (key && [403, 404, 409, 423].includes(response.status)) {
       invalidateReadViews(key);
     }
@@ -175,6 +184,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     const action = pathname === '/api/crossex/control' && payload ? JSON.parse(payload)?.action : undefined;
     const scope = stepUpScope(pathname, action);
     const modeAtStart = tradingVerification;
+    const tradingRevAtAttempt = getTradingModeRevision();
     const useToken = isApiWrite && !isStepUpEndpoint;
     const cachedAtStart = useToken ? getStepUpToken(undefined, scope) : null;
     const initialToken = useToken ? (stepUpToken ?? cachedAtStart?.token) : undefined;
@@ -201,7 +211,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
 
       const challengeScope = parsed.challenge.scope ?? scope;
       if (challengeScope === 'trade' && tradingVerification === modeAtStart) {
-        notifyTradingModeClearedIfUnchanged(tradingRevAtStart);
+        notifyTradingModeClearedIfUnchanged(tradingRevAtAttempt);
       }
 
       // 只复用并发验证刚写入的令牌或新一轮交易模式，避免旧令牌耗掉唯一重放机会。

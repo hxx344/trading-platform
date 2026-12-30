@@ -27,7 +27,7 @@ export function advanceUpdateFactorEpoch(db: DatabaseSync, at: number): void {
       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
     `).run(UPDATE_FACTOR_EPOCH, randomBytes(16).toString('hex'), at);
   } catch {
-    throw new ContractError(503, 'update_epoch_failed', '未能撤销原系统更新授权，验证方式未变更，请稍后重试');
+    throw new ContractError(503, 'update_epoch_failed', '未能撤销原持久化二次校验授权，验证方式未变更，请稍后重试');
   }
 }
 
@@ -565,12 +565,15 @@ export function createStepUpManager({
       revokeTradingSession(sessionId);
       return { at, remainingMs: null };
     }
-    const left = tradingGrants.remainingMs(sessionId, browser.userAgent, browser.proof, at, { revokeOnMismatch: true });
-    if (left === null) {
-      // 交易模式 Cookie 缺失或设备不符仅撤销交易授权与本会话短时内存令牌，不影响独立的系统更新证明。
-      clearSessionVolatile(sessionId);
+    const checked = tradingGrants.check(sessionId, browser.userAgent, browser.proof, at, { revokeOnMismatch: true });
+    if (!checked.ok) {
+      // 仅在 Cookie/设备失配或策略/校时异常时清空同会话短时令牌与在途验证；自然满 24 小时到期不得误杀同会话 risk/standard 令牌或在途验证。
+      if (checked.reason === 'mismatch' || checked.reason === 'revoked') {
+        clearSessionVolatile(sessionId);
+      }
+      return { at, remainingMs: null };
     }
-    return { at, remainingMs: left };
+    return { at, remainingMs: checked.remainingMs };
   }
 
   function availableMethods(requireTotpOnly = false): ('totp' | 'password')[] {

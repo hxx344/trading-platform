@@ -386,6 +386,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         pruneCmds: handle.prepare(`
           DELETE FROM commands WHERE requestId NOT IN (SELECT value FROM json_each(?)) AND requestId IS NOT ? AND rowid NOT IN (
             SELECT rowid FROM commands ORDER BY rowid DESC LIMIT 500
+          ) AND rowid NOT IN (
+            SELECT MAX(rowid) FROM commands WHERE operation='balance' AND rejection IS NULL
+              AND json_extract(receipt, '$.jobId') IN (SELECT value FROM json_each(?))
+            GROUP BY json_extract(receipt, '$.jobId')
           )
         `),
         pruneExecs: handle.prepare(`
@@ -630,7 +634,9 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       if ((commits + 1) % 64 === 0) {
         const pendingIds = [...next.values()].flatMap(({ state }) => state.leverage ? [state.leverage.requestId] : []);
         if (decisionChange) pendingIds.push(decisionChange.requestId);
-        s.pruneCmds.run(JSON.stringify(pendingIds), result?.requestId ?? decisionChange?.requestId ?? null);
+        // 旧库缺原仓依据时，交接仍需核对本任务的受理回执。每个未结组最多额外保留一条。
+        const batches = [...next.values()].flatMap(({ state }) => state.inBatch && state.job ? [state.job.id] : []);
+        s.pruneCmds.run(JSON.stringify(pendingIds), result?.requestId ?? decisionChange?.requestId ?? null, JSON.stringify(batches));
         s.pruneExecs.run(main.state.job?.id ?? null);
       }
       handle.exec('COMMIT');
@@ -1044,14 +1050,21 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         WHERE text=? AND jobId=? AND json_extract(payload, '$._hedgeConflict') = 1`).get(text, state.job.id));
     },
     // 只读核对手动只减交接。旧命令只关联任务，不能据此把分批计划的自动回退认作手动委托。
-    settledBalanceTail(text: string, requireReceipt: boolean) {
+    settledBalanceTail(requireReceipt: boolean) {
       assertOpen();
       const job = state.job;
-      if (!db || !job?.id || db.prepare('SELECT text FROM executions WHERE jobId=? ORDER BY rowid DESC LIMIT 1')
-        .get(job.id)?.text !== text) return false;
-      if (db.prepare(`SELECT 1 FROM executions WHERE jobId=? AND json_extract(payload, '$._hedgeConflict') = 1`).get(job.id)) return false;
-      return !requireReceipt || !!db.prepare(`SELECT 1 FROM commands WHERE operation='balance' AND rejection IS NULL
-        AND json_extract(receipt, '$.jobId')=?`).get(job.id);
+      if (!db || !job?.id || db.prepare(`SELECT 1 FROM executions WHERE jobId=? AND json_extract(payload, '$._hedgeConflict') = 1`).get(job.id)) return;
+      if (requireReceipt && !db.prepare(`SELECT 1 FROM commands WHERE operation='balance' AND rejection IS NULL
+        AND json_extract(receipt, '$.jobId')=?`).get(job.id)) return;
+      // 跨过全部核零单找到前一笔实成，不依赖页面最近 20 笔。范围内每笔均须属于原绑定与原组。
+      const tail: Order[] = [];
+      for (const row of db.prepare('SELECT text, payload FROM executions WHERE jobId=? ORDER BY rowid DESC LIMIT ?')
+        .all(job.id, Math.max(job.lastOrders.length, (state.koruRefusals?.length ?? 0) + 2))) {
+        const { order, binding, scope } = readExecution(String(row.payload));
+        if (row.text !== order.text || binding !== state.bindingVersion || scope !== id) return;
+        tail.push(order);
+      }
+      if (JSON.stringify(tail.slice(0, job.lastOrders.length)) === JSON.stringify(job.lastOrders)) return tail;
     },
     // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
     currentMakerExecution(key: 'text' | 'id', value: string): Order | undefined {

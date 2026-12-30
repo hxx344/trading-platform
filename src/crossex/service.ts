@@ -41,7 +41,7 @@ import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-s
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
   isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery,
-  type Account, type Intent, type Job, type PairConfig, type Receipt, type ShortVenue, type State, type Venue,
+  type Account, type Intent, type Job, type PairConfig, type ReadBatch, type Receipt, type ShortVenue, type State, type Venue,
 } from './types.ts';
 import { fingerprint, sessionScope, normL205Sym } from './service-access.ts';
 import { createServiceHistory } from './service-history.ts';
@@ -1232,12 +1232,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       connected();
       return snapshot;
     },
-    handoffAccount: async (requireComplete = false) => {
+    handoffAccount: async (requireComplete = false, watch?: ReadBatch) => {
       await ready;
       assertActive();
       const key = connected();
       return clientFactory(key, undefined, undefined, book.state.binding!.uid, undefined, () => ['*'])
-        .account(undefined, undefined, requireComplete ? { requireComplete } : undefined);
+        .account(watch, undefined, requireComplete ? { requireComplete } : undefined);
     },
     interruptQuota() {
       if (book.state.job?.status === 'running' && book.state.job.plan.action === 'open') {

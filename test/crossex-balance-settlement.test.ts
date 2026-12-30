@@ -29,7 +29,8 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
   const created = { GATE: '1700000000000', BINANCE: '1700000000000' };
   const flags = {
     snapshot: undefined as typeof positions | undefined, delay: async () => {}, afterOrder: () => {},
-    live: false, leverage: '20', available: '9000', truncated: '', loseRead: false, hideOrder: false, max: '50000',
+    live: false, openRows: undefined as object[] | undefined,
+    leverage: '20', available: '9000', truncated: '', loseRead: false, hideOrder: false, max: '50000',
     reads: 0, lookups: [] as string[], reserved: 0, update: undefined as number | undefined,
     rejectBefore: false, rejectPost: false, refusals: 0, zero: false, onLookup: async () => {},
     beforeGuard: undefined as (() => Promise<void>) | undefined, accountUid: uid,
@@ -63,6 +64,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     const rows = (body: unknown[]) => Response.json(body, {
       headers: { 'x-pagination-total': String(body.length + Number(flags.truncated === path)) },
     });
+    if (path === 'open_orders' && flags.openRows) return rows(flags.openRows);
     if (path === 'open_orders') return rows(flags.live ? [{ user_id: uid, order_id: '22', text: 'other',
       symbol: short, type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'SELL',
       qty: '2', price: '10', executed_qty: '0', executed_avg_price: '0', state: 'OPEN', update_time: String(Date.now()) }] : []);
@@ -1143,4 +1145,255 @@ test('手动平衡查原号已见首仓或归零后核零，重启不得恢复�
       assert.equal(f.state().inBatch, true);
     });
   }
+});
+
+// 从预览、启动和首腿成交进入真实残腿，次腿核仓超时。B 腿挂单沿用已有待核任务，平衡仍发送 KORU FOK。
+async function manualFlat(t: TestContext, scenario: 'zero' | 'close' | 'makerB', secondary = false, zeroCount = 1) {
+  const f = await fixture(t, true, scenario === 'makerB');
+  const pair = legacyKoruPair('BINANCE'), portfolioKey = pairKey(pair);
+  const view = () => f.service.state('BINANCE', subject, { pair });
+  const close = scenario === 'close', zero = scenario === 'zero';
+  if (scenario !== 'makerB') {
+    const plan = f.state().job!.plan;
+    Object.assign(f.positions, flat());
+    await f.restart(false, s => {
+      s.owned = flat();
+      s.inBatch = false;
+      s.job = secondary ? { ...s.job!, plan: { ...plan, short: 'OKX' }, status: 'stopped', stopRequested: true } : null;
+      if (secondary) s.activePair = legacyKoruPair('OKX');
+    });
+    const start = async (action: 'open' | 'close') => {
+      const { previewId } = await f.service.preview({ ...plan, pair, action }, subject);
+      await f.service.command('start', { confirm: true, requestId: action, previewId }, subject);
+      await f.service.tick();
+    };
+    if (close) {
+      await start('open');
+      assert.equal((await view()).job!.status, 'completed');
+    }
+    f.flags.afterOrder = () => { f.flags.loseRead = true; };
+    await start(close ? 'close' : 'open');
+    f.flags.loseRead = false;
+    f.flags.afterOrder = () => {};
+    assert.deepEqual(f.orders.map(o => [o.venue, o.side, o.filled]), close
+      ? [['GATE', 'BUY', '5'], ['BINANCE', 'SELL', '5'], ['GATE', 'SELL', '5']] : [['GATE', 'BUY', '5']]);
+    assert.equal((await view()).job!.status, 'review');
+  }
+  const reduce = async (requestId: string) => {
+    const { previewId } = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10', portfolioKey }, subject);
+    await f.send(previewId, requestId);
+  };
+  f.flags.max = '3';
+  const first = f.orders.length;
+  await reduce('first-reduce');
+  if (zero) {
+    f.flags.zero = true;
+    for (let i = 0; i < zeroCount; i++) await reduce('zero-reduce-' + i);
+    f.flags.zero = false;
+  }
+  const venue = close ? 'BINANCE' : 'GATE';
+  f.flags.afterOrder = () => {
+    f.ids[venue] = '99';
+    f.flags.snapshot = { ...flat(), [venue]: close ? '-2' : '2' };
+    // 真实查单解析在限价 FOK 上省略默认时效。
+    if (scenario === 'makerB') delete f.orders.at(-1)!.tif;
+  };
+  await reduce('last-reduce');
+  f.flags.snapshot = undefined;
+  const sent = f.orders.slice(first);
+  assert.deepEqual(sent.map(o => o.filled), zero ? ['3', ...Array(zeroCount).fill('0'), '2'] : ['3', '2']);
+  assert.ok(sent.every(o => o.venue === venue && o.side === (close ? 'BUY' : 'SELL') && o.reduceOnly));
+  assert.deepEqual(f.positions, flat());
+  assert.deepEqual(f.state().owned, flat());
+  const original = (await view()).job!;
+  assert.equal(original.manualBalance?.conflict, true);
+  assert.equal(original.manualResidual?.text, sent[0].text);
+  await assert.rejects(f.service.command('control', { requestId: 'check', action: 'reconcile', confirm: true,
+    jobId: original.id }, subject), /持仓身份/);
+  await f.restart();
+  t.mock.timers.tick(10000);
+  const handoff = async (requestId: string, current?: Awaited<ReturnType<typeof view>>) => {
+    const s = current ?? await view();
+    return f.service.command('control', { requestId, action: 'handoff', confirm: true, jobId: s.job!.id, portfolioKey,
+      version: s.portfolio!.handoffVersion!, revision: s.revision, bindingVersion: s.bindingVersion }, subject);
+  };
+  const finish = async () => {
+    const s = await view(), count = f.orders.length;
+    assert.equal(s.job!.status, 'review');
+    assert.equal(s.job!.autoResume, undefined);
+    assert.equal(s.flatKoruBalance, true);
+    const reads = f.flags.reads, at = Date.now();
+    await handoff('manual-finish', s);
+    assert.equal(f.flags.reads - reads, 2);
+    assert.equal(Date.now() - at, 3000);
+    await f.restart();
+    t.mock.timers.tick(90000);
+    await f.service.tick();
+    const job = (await view()).job!;
+    assert.equal(job.status, 'stopped');
+    assert.equal(job.stopRequested, true);
+    assert.deepEqual(job.lastOrders, original.lastOrders);
+    assert.deepEqual(job.manualBalance, original.manualBalance);
+    assert.equal(job.done, original.done);
+    assert.equal(f.orders.length, count);
+  };
+  return { f, view, handoff, finish, sent };
+}
+
+test('CX-FLAT-ZERO 分次手动只减夹一笔已核零，须逐笔核对原意图、受理号和执行账才能交接', async t => {
+  const { f, view, handoff, finish, sent } = await manualFlat(t, 'zero');
+  let saved!: Ledger['koruRefusals'];
+  let index = 0;
+  for (const edit of [
+    (s: Ledger) => { delete s.koruRefusals![0].id; },
+    (s: Ledger) => { s.koruRefusals![0].id = '99'; },
+    (s: Ledger) => { s.koruRefusals![0].intent.qty = '1'; },
+    (s: Ledger) => { s.koruRefusals![0].intent.side = 'BUY'; },
+    (s: Ledger) => { s.koruRefusals![0].intent.price = '1'; },
+    (s: Ledger) => { s.koruRefusals![0].intent.venue = 'OKX'; },
+    (s: Ledger) => { s.koruRefusals![0].intent.text = sent[0].text; },
+    (s: Ledger) => { s.koruRefusals![0].status = 'REJECT'; },
+    (s: Ledger) => { s.koruRefusals!.push(s.koruRefusals![0]); },
+    (s: Ledger) => { s.koruRefusals = []; },
+    (s: Ledger) => { delete s.koruRefusals; },
+  ]) {
+    await f.restart(false, s => {
+      saved ??= structuredClone(s.koruRefusals);
+      assert.equal(saved![0].intent.text, sent[1].text);
+      s.koruRefusals = structuredClone(saved);
+      edit(s);
+    });
+    t.mock.timers.tick(10000);
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    await assert.rejects(handoff('denied-' + index++));
+    assert.equal(f.state().inBatch, true);
+  }
+  await f.restart(false, s => {
+    delete s.koruHistoryMissing;
+    s.koruRefusals = saved;
+  });
+  t.mock.timers.tick(10000);
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const swap = db.prepare('UPDATE executions SET jobId=? WHERE text=?');
+    const jobId = f.state().job!.id;
+    assert.equal(swap.run('other', sent[1].text).changes, 1);
+    await assert.rejects(handoff('missing-zero'));
+    swap.run(jobId, sent[1].text);
+    const current = await view();
+    assert.equal(current.flatKoruBalance, true);
+    f.flags.delay = async () => {
+      db.prepare("UPDATE executions SET payload=json_set(payload,'$._hedgeConflict',1) WHERE text=?").run(sent[1].text);
+    };
+    await assert.rejects(handoff('late-conflict', current));
+    assert.equal(f.state().inBatch, true);
+    f.flags.delay = async () => {};
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    db.prepare("UPDATE executions SET payload=json_remove(payload,'$._hedgeConflict') WHERE text=?").run(sent[1].text);
+    await finish();
+    assert.equal(db.prepare('SELECT count(*) AS n FROM executions WHERE jobId=?').get(jobId)!.n, 4);
+  } finally { db.close(); }
+});
+
+test('CX-FLAT-ZERO 超过最近二十笔的核零和余仓原号仍须逐笔匹配，漏掉首个索引时不得交接', async t => {
+  const { f, view, handoff, finish } = await manualFlat(t, 'zero', false, 21);
+  assert.equal((await view()).job!.lastOrders.length, 20);
+  let saved!: Ledger['koruRefusals'];
+  await f.restart(false, s => {
+    saved = structuredClone(s.koruRefusals);
+    s.koruRefusals!.shift();
+  });
+  t.mock.timers.tick(10000);
+  assert.equal((await view()).flatKoruHandoff, undefined);
+  await assert.rejects(handoff('incomplete-index'));
+  await f.restart(false, s => { s.koruRefusals = saved; });
+  t.mock.timers.tick(10000);
+  await finish();
+});
+
+test('CX-FLAT-ZERO 副组交接二读的原始挂单页出现同号成交，后续空页与重启不能消除反证', async t => {
+  for (const other of [false, true]) await t.test(other ? '异户不认领' : '同户原号冲突', async t => {
+    const { f, view, sent, handoff, finish } = await manualFlat(t, 'zero', true);
+    const zero = sent[1], s = await view();
+    assert.equal(s.flatKoruBalance, true);
+    const reads = f.flags.reads;
+    f.flags.delay = async () => {
+      f.flags.openRows = [{ user_id: other ? '98' : uid, order_id: zero.id, text: zero.text, symbol: gate,
+        type: 'LIMIT', time_in_force: 'FOK', position_side: 'NONE', side: zero.side, reduce_only: 'true',
+        price: zero.price, qty: zero.qty, executed_qty: zero.qty, executed_avg_price: zero.price,
+        state: 'FILLED', update_time: String(Date.now()) }];
+    };
+    await assert.rejects(handoff('contradiction', s));
+    assert.equal(f.flags.reads - reads, 2);
+    f.flags.delay = async () => {};
+    f.flags.openRows = undefined;
+    if (other) return finish();
+    for (const phase of ['clean', 'restart']) {
+      if (phase === 'restart') await f.restart();
+      t.mock.timers.tick(10000);
+      const current = await view();
+      assert.equal(current.flatKoruHandoff, undefined);
+      assert.equal(current.job!.pending?.text, zero.text);
+      await assert.rejects(handoff(phase, current));
+      assert.equal(f.state().inBatch, true);
+      assert.deepEqual(f.orders.map(o => o.filled), ['5', '3', '0', '2']);
+    }
+  });
+});
+
+test('CX-FLAT-CLOSE 平仓首腿已卖出，手动买回全部空腿后只终止对应组合并保留换仓反证', async t => {
+  for (const secondary of [false, true]) await t.test(secondary ? '副组交接' : '主组交接', async t => {
+    const { f, view, handoff, finish } = await manualFlat(t, 'close', secondary);
+    const current = await view();
+    assert.equal(current.job!.done, '5');
+    const main = () => f.service.state('OKX', subject, { pair: legacyKoruPair('OKX') });
+    const before = secondary && await main();
+    const reads = f.flags.reads;
+    f.flags.delay = async () => { f.flags.live = true; };
+    await assert.rejects(handoff('second-read-order', current), /挂单/);
+    assert.equal(f.flags.reads - reads, 2);
+    f.flags.delay = async () => {};
+    f.flags.live = false;
+    assert.equal((await view()).job!.status, 'review');
+    await finish();
+    if (before) {
+      const after = await main();
+      assert.deepEqual(after.job, before.job);
+      assert.deepEqual(after.owned, before.owned);
+    }
+  });
+  await t.test('B 腿挂单任务中的手动 FOK 省略默认时效', async t => {
+    const { finish } = await manualFlat(t, 'makerB');
+    await finish();
+  });
+});
+
+test('CX-FLAT-PRUNE 未结任务保留已受理的手动平衡回执，已丢失且无直接依据的旧账拒绝交接', async t => {
+  const { f, view, request, handoff } = await flatBalance(t, true);
+  const status = () => f.service.status('balance', 'balance', subject).state;
+  assert.equal(status(), 'accepted');
+  const save = async (i: number) => {
+    const s = f.state();
+    await f.service.command('portfolio', { confirm: true, action: 'save', requestId: 'save-' + i,
+      bindingVersion: s.bindingVersion, version: s.portfolio!.version, pair: legacyKoruPair('BINANCE') }, subject);
+  };
+  for (let i = 0; i < 565; i++) await save(i);
+  await f.restart();
+  t.mock.timers.tick(10000);
+  assert.equal(f.service.status('portfolio', 'save-0', subject).state, 'unknown');
+  assert.equal(status(), 'accepted');
+  assert.equal((await view()).flatKoruBalance, true);
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const prior = db.prepare("SELECT receipt FROM commands WHERE requestId='balance'").get()!.receipt;
+    db.exec("UPDATE commands SET receipt=NULL WHERE requestId='balance'");
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    await assert.rejects(handoff('missing-receipt', await request()));
+    db.prepare("UPDATE commands SET receipt=? WHERE requestId='balance'").run(prior);
+    await handoff('preserved', await request());
+    assert.equal(f.state().job!.status, 'stopped');
+    assert.deepEqual(f.orders.map(o => o.filled), ['5']);
+    for (let i = 565; i < 629; i++) await save(i);
+    assert.equal(status(), 'unknown');
+  } finally { db.close(); }
 });

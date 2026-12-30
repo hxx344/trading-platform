@@ -1,15 +1,17 @@
 import Decimal from '../vendor/decimal.mjs';
 import { autoResumeJob } from './auto-resume.ts';
 import { completeOpenOrderList } from './client.ts';
-import { hasPrivateRead, hasSubmissionEvidence } from './evidence.ts';
+import { hasPrivateRead, hasSubmissionEvidence, koruVetoWatch, rememberEvidence } from './evidence.ts';
 import { transition } from './execution.ts';
 import { requireCurrent, residualInfo } from './guards.ts';
+import { hasUnindexedKoruZero, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, digest, flat, venues, type Book, type Ledger } from './ledger.ts';
+import { sameOrderContract } from './order-contract.ts';
 import { isJobFok, koruBalanceKind } from './order-identity.ts';
-import { intentSymbol, isLegacyExecution, isValidCrossExSymbol, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
+import { intentSymbol, isLegacyExecution, isLegacyKoruPair, isValidCrossExSymbol, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { unsettled } from './portfolio-risk.ts';
-import type { Account } from './types.ts';
+import type { Account, Job, Order, ReadBatch } from './types.ts';
 
 const D = Decimal.clone({ precision: 144 });
 const mismatch = '全户实仓与交接后应保留的组合归属不符，请核实共享合约及其他仓位';
@@ -50,43 +52,79 @@ function stoppedHedge(s: Ledger) {
       o.reduceOnly === !open && qty(o.filled).gt(0) && o.average !== null && qty(o.average).eq(hedge.gateAvgPrice));
 }
 
+// KORU 手动平衡始终发限价 FOK，包括 B 腿挂单任务。查单解析会省略默认 FOK。
+function fullReduction(job: Job, order: Order) {
+  return order.terminal && !!order.id && order.status === 'FILLED' && order.reduceOnly === true &&
+    koruBalanceKind(order.text) === 'reduce' && isJobFok('fok', order) &&
+    (order.venue === 'GATE' && order.side === 'SELL' || order.venue === job.plan.short && order.side === 'BUY') &&
+    intentSymbol(order) === legacyKoruSymbol(order.venue) && qty(order.filled).gt(0) && qty(order.filled).eq(order.qty);
+}
+
+// 拒单索引还保存已核零原号。只核对已入账的终态，不把同步拒绝、查无或持仓归零当成核零。
+function verifiedZeros(book: Book, tail: Order[]) {
+  const s = book.state, job = s.job!;
+  const verified = new Set<string>();
+  const ids = new Set<string>();
+  for (const { intent, id, status, disputed, restore } of s.koruRefusals ?? []) {
+    if (!id || disputed || restore || !intent || !isKoruRepair(s, intent) || verified.has(intent.text)) return false;
+    const zero = tail.find(o => o.text === intent.text) ?? book.currentMakerExecution('text', intent.text);
+    if (!zero?.terminal || zero.text !== intent.text || zero.id !== id || zero.status !== status ||
+        !['CANCELLED', 'REJECT', 'FAIL'].includes(status) || zero.filled !== '0' || zero.average !== null ||
+        zero.executedAmount !== undefined || !isJobFok('fok', zero) || !isJobFok('fok', intent) ||
+        (zero.venue !== 'GATE' && zero.venue !== job.plan.short) || intentSymbol(zero) !== legacyKoruSymbol(zero.venue) ||
+        (zero.side === 'BUY') !== ((zero.venue === 'GATE') !== zero.reduceOnly) ||
+        !sameOrderContract(zero, intent) || zero.reduceOnly !== intent.reduceOnly || zero.side !== intent.side ||
+        !qty(zero.qty).gt(0) || !qty(zero.qty).eq(intent.qty) || !qty(zero.price).gt(0) || !qty(zero.price).eq(intent.price)) return false;
+    const key = zero.venue + ':' + id;
+    if (ids.has(key) || tail.some(o => o.id === id && o.venue === zero.venue && o.text !== zero.text)) return false;
+    ids.add(key);
+    verified.add(intent.text);
+  }
+  // 同批还有漏记的核零原号时，不能只凭索引中剩余的几笔解锁。
+  return !hasUnindexedKoruZero({ ...s, job: { ...job, lastOrders: tail.filter(o => !verified.has(o.text)) } });
+}
+
 // 只减原号前缀与自动回退共用。缺少手动依据时，只接受不分批且有本任务平衡受理回执的旧账。
 function manualFlatBalance(book: Book) {
   const job = book.state.job!, order = job.lastOrders[0]!;
   const proof = job.manualBalance, prior = job.manualResidual;
-  if (!proof) {
-    return !prior && qty(job.plan.qty).gt(0) && qty(job.plan.qty).eq(job.plan.slice) && book.settledBalanceTail(order.text, true);
-  }
+  if (!proof && (prior || !qty(job.plan.qty).gt(0) || !qty(job.plan.qty).eq(job.plan.slice))) return false;
+  const tail = book.settledBalanceTail(!proof);
+  if (!tail || !verifiedZeros(book, tail)) return false;
+  if (!proof) return true;
   if (proof.text !== order.text || proof.transition !== 'flat' || (proof.conflict !== true && proof.identities)) return false;
   const intent = digest(JSON.stringify([order.text, order.venue, order.side, qty(order.qty).toFixed(), order.reduceOnly]));
   if (proof.intent !== intent) return false;
   if (prior) {
-    const previous = book.currentMakerExecution('text', prior.text);
-    if (prior.text === order.text || !previous || previous.text !== prior.text || !previous.id || !previous.terminal ||
-        previous.status !== 'FILLED' || !qty(previous.filled).gt(0) || !qty(previous.filled).eq(previous.qty)) return false;
+    const previous = tail.slice(1).find(o => o.filled !== '0');
+    if (prior.conflict || !previous || previous.text !== prior.text || previous.id === order.id ||
+        !sameOrderContract(previous, order) || !fullReduction(job, previous)) return false;
   }
-  return book.settledBalanceTail(order.text, false);
+  return true;
 }
 
 // 最后一笔必须确为本绑定、本任务已入账的只减终态。
 // 此处只确定是否可申请人工交接，不据此认定其他委托核零或恢复自动权限。
 export function canHandoffFlatKoru(book: Book) {
   const s = book.state, job = s.job, order = job?.lastOrders[0];
-  if (!s.inBatch || s.koruRefusals !== undefined || s.closeReview || s.hedgeVeto ||
-      !s.binding || book.blocked || job?.status !== 'review' || job.plan.action !== 'open' || !isLegacyExecution(job.plan) ||
+  if (!s.inBatch || s.closeReview || s.hedgeVeto ||
+      !s.binding || book.blocked || job?.status !== 'review' || !isLegacyKoruPair(resolvePair(job.plan)) ||
+      resolvePair(job.plan).legB.venue !== job.plan.short || !['open', 'close'].includes(job.plan.action) ||
       job.nextAt !== null || job.autoResume || job.genericRepair || job.conditionalExit || job.pending || job.ioc ||
       job.pendingHedge || job.hedgeCheck || s.rebalance?.pending || s.rebalance?.config.enabled || s.adl?.arm || s.leverage ||
       s.pendingAt != null || s.pendingReads || hasSubmissionEvidence(book.evidence) || s.iocEvidence || s.pendingOrderRegressed ||
       s.pendingFill !== '0' || (s.pendingOrderFill ?? '0') !== '0' || s.pendingAliases?.length ||
-      Object.keys(s.pendingTrades).length || s.pendingVetoId ||
-      !order?.terminal || !order.id || order.status !== 'FILLED' || !order.reduceOnly || order.side !== 'SELL' ||
-      order.venue !== 'GATE' || intentSymbol(order) !== legacyKoruSymbol('GATE') || !isJobFok(job.plan.mode, order) ||
-      koruBalanceKind(order.text) !== 'reduce' || !qty(order.filled).gt(0) || !qty(order.filled).eq(order.qty) ||
+      Object.keys(s.pendingTrades).length || s.pendingVetoId || s.pendingHedgeTerminal || s.pendingRouterOutcome ||
+      !order || !fullReduction(job, order) ||
       [...quantities(s.owned, s.ownedBySymbol).values()].some(value => !value.isZero())) return false;
+  if (!s.koruHistoryMissing) return manualFlatBalance(book);
+  // 缺拒单索引的旧自动回退仍仅限开仓 Gate 卖平，不能绕过手动原号和意图核验。
+  if (s.koruRefusals !== undefined || job.manualBalance || job.manualResidual || job.plan.action !== 'open' ||
+      !isLegacyExecution(job.plan) || order.venue !== 'GATE' || !isJobFok(job.plan.mode, order)) return false;
   // 按客户原号查执行账时同时限定任务、绑定和分组。显示用的最近 20 笔不能独自证明入账。
   const settled = book.currentMakerExecution('text', order.text);
   return !!settled && JSON.stringify(settled) === JSON.stringify(order) &&
-    (s.koruHistoryMissing ? !job.lastOrders.some(o => book.hedgeDisputed(o.text)) : manualFlatBalance(book));
+    !job.lastOrders.some(o => book.hedgeDisputed(o.text));
 }
 
 function ownership(before: Map<string, Ledger>, target: string | undefined, at: number, conflictRead: boolean, flatKoru?: string) {
@@ -121,7 +159,7 @@ function ownership(before: Map<string, Ledger>, target: string | undefined, at: 
     }
     // 仅释放本组已平旧批次的占用。其他组须全部停稳且空仓，不能同时代为交接。
     if (flatKoru) {
-      check(!s.closeReview && !s.koruRefusals?.length && adl?.incident?.status !== 'review' &&
+      check(!s.closeReview && (id === flatKoru || !s.koruRefusals?.length) && adl?.incident?.status !== 'review' &&
         rebalance?.lastResult?.status !== 'unknown' && (id === flatKoru || !job || job.status === 'stopped' || job.status === 'completed'));
       if (id === flatKoru) clearing.add(id);
     }
@@ -197,7 +235,7 @@ export async function verifyPortfolioHandoff(input: {
   states: () => Map<string, Ledger>;
   target?: string;
   targetBook?: Book;
-  account: (requireComplete?: boolean) => Promise<Account>;
+  account: (requireComplete?: boolean, watch?: ReadBatch) => Promise<Account>;
   now: () => number;
   pause: (ms: number) => Promise<void>;
 }): Promise<(groups: Record<string, Ledger>) => void> {
@@ -220,7 +258,10 @@ export async function verifyPortfolioHandoff(input: {
   async function read() {
     unchanged(states());
     const start = now();
-    const a = await account(!!flatKoru);
+    // 由主组读全户，反证仍归申请交接的组。先看原始挂单页，即使整页解析失败也保留原号争议。
+    const watch = flatKoru && targetBook ? koruVetoWatch(targetBook) : undefined;
+    const a = await account(!!flatKoru, watch);
+    if (watch && a.uid === uid) rememberEvidence(watch, a.openOrders);
     requireCurrent(a, now());
     if (flatKoru) check(completeOpenOrderList(a.openOrders), '未取得核单后的完整空仓现场，请重新核对');
     check(a.uid === uid && a.peerPositionsBySymbol === undefined && a.at >= start, portfolioErrors.changed);
@@ -247,7 +288,10 @@ export async function verifyPortfolioHandoff(input: {
       s.owned = flat();
       s.ownedBySymbol = {};
       s.inBatch = false;
-      if (id === flatKoru) delete s.koruHistoryMissing;
+      if (id === flatKoru) {
+        delete s.koruHistoryMissing;
+        delete s.koruRefusals;
+      }
       delete s.closeReview;
       s.job!.pendingHedge = null;
       delete s.reservation;

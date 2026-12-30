@@ -1,4 +1,4 @@
-import { completeAccountLists, makerBase } from './client.ts';
+import { completeAccountLists, makerBase, type PositionVeto } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
@@ -76,8 +76,8 @@ function positionHashes(uid: string, symbol: string, row: [string, string]): [st
   return [fieldHash(uid, symbol, 0, row[0]), fieldHash(uid, symbol, 1, row[1])];
 }
 
-function changedField(account: Account, symbol: string, expected: [string, string]) {
-  const fields = makerBase(account)?.positionsBySymbol[symbol];
+function changedField(account: Account | PositionVeto, symbol: string, expected: [string, string]) {
+  const fields = 'identity' in account ? account.identity : makerBase(account)?.positionsBySymbol[symbol];
   return fields?.some((value, index) => value && fieldHash(account.uid, symbol, index, value) !== expected[index]);
 }
 
@@ -134,9 +134,10 @@ export function watchManualBalance(book: Book, now: () => number, project: (raw:
   const { job, bindingVersion, binding, inBatch } = book.state;
   const target = job?.manualBalance ?? job?.manualResidual;
   if (!inBatch || !job || !binding || !target?.identities || target.conflict) return;
-  return (raw: Account) => {
-    const s = book.state, current = s.job, meta = makerBase(raw), at = now();
-    if (!meta || !s.inBatch || current?.id !== job.id || current.plan.short !== job.plan.short ||
+  return (raw: Account | PositionVeto) => {
+    const s = book.state, current = s.job, at = now();
+    const partial = 'identity' in raw;
+    if ((!partial && !makerBase(raw)) || !s.inBatch || current?.id !== job.id || current.plan.short !== job.plan.short ||
         current.ioc || bindingVersion !== s.bindingVersion ||
         raw.uid !== binding.uid || raw.uid !== s.binding?.uid ||
         !Number.isSafeInteger(raw.at) || raw.at > at || at - raw.at >= 6000) return;
@@ -149,12 +150,21 @@ export function watchManualBalance(book: Book, now: () => number, project: (raw:
     if (!saved?.identities || saved.conflict) return;
     const order = active ? current.pending ?? current.lastOrders[0] : undefined;
     if (active && (!order || order.text !== saved.text || saved.intent !== intentHash(order))) return;
-    const complete = completeAccountLists(raw);
+    const complete = !partial && completeAccountLists(raw);
     let firstSeen: ManualBasis['firstSeen'];
     let lostResidual = false;
     const mismatch = (['GATE', current.plan.short] as const).some(venue => {
       const symbol = legacyKoruSymbol(venue), transition = order?.venue === venue && saved.transition;
       const row = saved.identities![venue] ?? (transition === 'open' ? saved.firstSeen : undefined);
+      if (partial) {
+        if (symbol !== raw.symbol) return false;
+        if (row) return changedField(raw, symbol, row);
+        // 首报只留否决摘要。完整核仓仍须另验原号、成交时间、实际仓量和其他组合归属。
+        if (transition !== 'open' || !/^[1-9]\d{0,39}$/.test(raw.identity[0]) ||
+            !/^[1-9]\d{12}$/.test(raw.identity[1]) || Number(raw.identity[1]) > raw.at + 1000) return true;
+        firstSeen = positionHashes(raw.uid, symbol, raw.identity);
+        return false;
+      }
       const qty = new D(accountPosFor(raw, symbol));
       if (qty.isZero()) {
         if (!complete || !row) return false;
@@ -165,7 +175,7 @@ export function watchManualBalance(book: Book, now: () => number, project: (raw:
         return transition !== 'flat';
       }
       // 截断列表中的明确异号也能否决，但不能从缺行推断空仓。
-      if (row) return changedField(raw, symbol, row) || complete && !meta.positionsBySymbol[symbol]?.every(Boolean);
+      if (row) return changedField(raw, symbol, row) || complete && !makerBase(raw)?.positionsBySymbol[symbol]?.every(Boolean);
       if (transition !== 'open') return true;
       // 先排除其他组合份额。读数可能只反映部分数量，此处不以数量确认成交。
       try {

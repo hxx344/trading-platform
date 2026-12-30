@@ -95,6 +95,10 @@ type ReadVeto = {
 };
 const readVetoes = new WeakMap<ReadFailure, ReadVeto>();
 export const readVeto = (error: ReadFailure) => readVetoes.get(error);
+// 严格读账拒绝截断列表时，只提供逐行核实的非零持仓反证。不能将缺行解释为空仓或构造 Account。
+export type PositionVeto = { at: number; uid: string; symbol: string; identity: [string, string] };
+const rejectedPositions = new WeakMap<Error, readonly PositionVeto[]>();
+export const positionVetoes = (error: unknown) => error instanceof Error ? rejectedPositions.get(error) : undefined;
 /** Even an inconsistent order response bars an operator from later declaring it absent. */
 export class OrderEvidence extends Error {
   readonly unrelated: boolean;
@@ -888,6 +892,29 @@ function parseAccount(at: number, uid: string | undefined, account: unknown, pos
 
 type PositionFields = Pick<Account, 'positions' | 'positionsBySymbol' | 'leverage' | 'risks' | 'risksBySymbol' |
   'positionMaxLeverage' | 'positionMaxLeverageBySymbol' | 'positionDetails' | 'positionDetailsBySymbol'>;
+
+function keepPositionVetoes(error: unknown, at: number, uid: string | undefined, balance: unknown, positions: unknown) {
+  if (!(error instanceof Error) || !uid || !isRecord(balance) || balance.user_id !== uid || !Array.isArray(positions)) return;
+  const facts: PositionVeto[] = [], allowed = new Set(legacySymbols);
+  for (const row of positions) {
+    if (!isRecord(row) || row.user_id !== uid || !cleanMakerFields(row)) continue;
+    const venue = usable(() => koru(row, uid));
+    if (!venue) continue;
+    const observed: PositionFields = {
+      positions: { GATE: '0', BINANCE: '0', OKX: '0' }, positionsBySymbol: {},
+      leverage: { GATE: '', BINANCE: '', OKX: '' }, risks: {}, risksBySymbol: {},
+    };
+    const parsed = usable(() => parsePositions(observed, [row], uid, allowed, {}));
+    if (!parsed || observed.positions[venue] === '0') continue;
+    const [ref, created] = parsed.identities[venue] ?? ['', ''];
+    facts.push({ at, uid, symbol: symbol(venue), identity: [
+      usable(() => id(ref)) ?? '',
+      /^[1-9]\d{12}$/.test(created) && Number(created) <= at + 1000 ? created : '',
+    ] });
+  }
+  if (facts.length) rejectedPositions.set(error, facts);
+}
+
 const positionAmounts = {
   notional: ['position_value', 'notional'],
   pnl: ['upnl', 'unrealized_pnl', 'unrealised_pnl', 'pnl'],
@@ -2087,12 +2114,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       if ('capture' in watch) watch.openOrdersDone();
     }
   }
-  async function readPositions(auditMaker: boolean) {
+  async function readPositions(auditMaker: boolean, onTruncated?: (rows: unknown[]) => void) {
     const reply = await request('GET', 'positions');
     const data = accountData(reply, auditMaker);
     if (Array.isArray(data) && isTruncated(data.length, reply.headers, 10_000)) {
       truncatedPositions.add(data);
-      if (auditMaker) throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'positions', 'pagination');
+      if (auditMaker) {
+        onTruncated?.(data);
+        throw new ReadFailure('CrossEx 列表不完整或格式异常', false, false, 'positions', 'pagination');
+      }
     }
     return data;
   }
@@ -2369,7 +2399,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const orders = candidate ? undefined : openList(watch, auditMaker);
       const funds = candidate ? undefined : readBalance(auditMaker);
       const accountReads = candidate ? candidateAccount(watch, auditMaker) : collect([orders!, funds!]);
-      const holdings = readPositions(auditMaker);
+      const owner = uid ?? watch?.uid;
+      let truncated: unknown[] | undefined;
+      const holdings = readPositions(auditMaker, rows => { truncated = rows; });
       const levels = skipLev
         ? Promise.resolve<Record<string, unknown>>({})
         : readLeverage(leverageSyms, requiredLevs, auditMaker ? expected.plan : undefined);
@@ -2490,6 +2522,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         if (failure !== error) veto.failedRead = { source: error.source, reason: error.reason, transient: error.transient };
         readVetoes.set(failure, veto);
         throw failure;
+      }).catch(async error => {
+        // 审计可能在 parseAccount 前拒绝。等并发读取全部结束，仍须以同次账户回包核实归属。
+        const [funding, rows] = await Promise.allSettled([funds, holdings]);
+        if (funding.status === 'fulfilled') {
+          keepPositionVetoes(error, at, owner, funding.value, rows.status === 'fulfilled' ? rows.value : truncated);
+        }
+        throw error;
       });
       const [open, balance] = pair as unknown[];
       let account: Account;
@@ -2497,6 +2536,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         account = parseAccount(at, uid ?? watch?.uid, balance, positions, open, leverage, trackedSet, requiredLevs, auditMaker, skipLev,
           allowTerminalRisk, fullAccount, closeAudit === 'reduce');
       } catch (error) {
+        keepPositionVetoes(error, at, owner, balance, positions);
         if (error instanceof TerminalOpenOrdersError) {
           if (error.riskSnapshot) makerBases.get(error.riskSnapshot)!.requestOrder = requestOrder;
           if (watch) capturedLists.set(error.openOrders, watch);

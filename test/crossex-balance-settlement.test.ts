@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
-import { createClient } from '../src/crossex/client.ts';
+import { createClient, positionVetoes, ReadFailure } from '../src/crossex/client.ts';
 import { digest, flat, ledgerStore, openLedger, type Book, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair, legacyKoruSymbol, pairKey } from '../src/crossex/pair.ts';
@@ -33,6 +33,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     reads: 0, lookups: [] as string[], reserved: 0, update: undefined as number | undefined,
     rejectBefore: false, rejectPost: false, refusals: 0, zero: false, onLookup: async () => {},
     beforeGuard: undefined as (() => Promise<void>) | undefined, accountUid: uid,
+    extraRows: [] as Record<string, unknown>[],
   };
   const http: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
@@ -69,10 +70,10 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
       flags.reads++;
       if (flags.loseRead) throw new Error('核仓断线');
       const snapshot = flags.snapshot ?? positions;
-      const reply = rows((['GATE', 'BINANCE'] as const).filter(v => snapshot[v] !== '0').map(v => ({
+      const reply = rows([...(['GATE', 'BINANCE'] as const).filter(v => snapshot[v] !== '0').map(v => ({
         symbol: legacyKoruSymbol(v), position_qty: snapshot[v], user_id: flags.accountUid, position_side: 'NONE', margin_mode: 'CROSS',
         position_id: ids[v], create_time: created[v], update_time: String(flags.update ?? Date.now()),
-      })));
+      })), ...flags.extraRows]);
       await flags.delay();
       return reply;
     }
@@ -189,7 +190,10 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     try { check(current, await createClient(credentials, http).account(undefined, undefined, { requireComplete: true })); }
     finally { current.close(); }
   };
-  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending, inspect,
+  const audit = () => createClient(credentials, http, undefined, uid).account(undefined, {
+    plan: { ...state().job!.plan, mode: 'maker', slice: '2' }, owned: state().owned,
+  }, { requireComplete: true });
+  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending, inspect, audit,
     get service() { return service; }, dir };
 }
 
@@ -963,4 +967,91 @@ test('CX-FLAT-BALANCE 单组确认须等满、验证版本和同户范围，二�
   assert.equal(after.revision, before.revision);
   assert.equal(f.state().job!.status, 'stopped');
   assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
+});
+
+test('CX-MANUAL-TRUNCATED 截断回包保留手动平衡原仓反证，缺行和同仓均须完整重读', async t => {
+  for (const list of ['positions', 'open_orders']) {
+    for (const phase of ['确认换号', '预览换创建时间', '仅仓号', '首次核仓换号', '首仓随后换号', '首仓同号', '同仓', '异户']) {
+      await t.test(list + ' ' + phase, async t => {
+        const initial = phase === '首次核仓换号', opening = phase.startsWith('首仓');
+        const f = await fixture(t, !initial);
+        f.flags.max = '3';
+        const strategy = initial || opening ? 'hedge' : 'reduce';
+        const first = await f.preview(strategy);
+        if (initial || opening) f.flags.afterOrder = () => {
+          f.flags.truncated = list;
+          if (initial) f.ids.GATE = '99';
+        };
+        await f.send(first.previewId);
+        f.pending();
+        if (!initial && !opening) {
+          const next = await f.preview('reduce');
+          f.flags.truncated = list;
+          if (phase !== '同仓') f.ids.GATE = '99';
+          if (phase === '仅仓号') f.created.GATE = '';
+          if (phase === '异户') f.flags.accountUid = '43';
+          if (phase === '预览换创建时间') {
+            f.ids.GATE = '1';
+            f.created.GATE = '1700000000100';
+            await assert.rejects(f.preview('reduce'), { detail: /列表不完整/ });
+          } else {
+            await assert.rejects(f.send(next.previewId, 'incomplete'), phase === '异户' ? /账户/ : /缺失或异常/);
+          }
+          f.pending();
+        }
+        const proof = initial || opening ? f.state().job!.manualBalance : f.state().job!.manualResidual;
+        if (opening) assert.ok(proof?.firstSeen);
+        f.flags.accountUid = uid;
+        f.flags.truncated = '';
+        f.flags.afterOrder = () => {};
+        f.ids.GATE = '1';
+        f.created.GATE = '1700000000000';
+        t.mock.timers.tick(100);
+        if (phase === '首仓随后换号') f.ids.BINANCE = '99';
+        await f.restart();
+        const retry = async () => f.send((await f.preview(strategy)).previewId, 'retry');
+        if (phase === '同仓' || phase === '首仓同号' || phase === '异户') {
+          assert.equal(proof?.conflict, undefined);
+          await retry();
+          assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
+          assert.equal(f.state().inBatch, false);
+        } else {
+          if (initial) await assert.rejects(f.reconcile('recheck'), /持仓身份/);
+          else await assert.rejects(retry(), /持仓身份/);
+          if (!opening) assert.equal(proof?.conflict, true);
+          f.pending();
+          assert.equal(f.flags.reserved, 0);
+        }
+      });
+    }
+  }
+});
+
+test('审计提前拒绝截断回包时仅保留同户有效非零持仓字段，不能认领未知归属', async t => {
+  const f = await fixture(t, true);
+  f.flags.snapshot = flat();
+  f.flags.truncated = 'positions';
+  const row = { user_id: uid, symbol: gate, position_qty: '2', position_side: 'NONE', position_id: '99',
+    create_time: '1700000000000', margin_mode: 'CROSS' };
+  f.flags.extraRows = [
+    { ...row, user_id: '43' }, { ...row, user_id: undefined }, { ...row, symbol: 'GATE_FUTURE_BTC_USDT' },
+    { ...row, exchange_type: 'BINANCE' }, { ...row, margin_mode: 'ISOLATED' }, { ...row, position_qty: '0' },
+    { ...row, position_qty: '?' }, { ...row, error: 'bad' }, row,
+    { ...row, symbol: short, position_id: 'bad' }, { ...row, create_time: String(Date.now() + 1001) },
+  ];
+  for (const owner of [uid, '43']) {
+    f.flags.accountUid = owner;
+    await assert.rejects(f.audit(), error => {
+      assert.ok(error instanceof ReadFailure);
+      assert.equal(error.reason, 'pagination');
+      assert.equal(error.source, 'positions');
+      const expected = { at: Date.now(), symbol: gate, uid, identity: ['99', row.create_time] };
+      assert.deepEqual(positionVetoes(error), owner === uid ? [
+        expected, { ...expected, symbol: short, identity: ['', row.create_time] }, { ...expected, identity: ['99', ''] },
+      ] : undefined);
+      return true;
+    });
+  }
+  assert.equal(positionVetoes(new ReadFailure('同文案')), undefined);
+  assert.equal(f.orders.length, 0);
 });

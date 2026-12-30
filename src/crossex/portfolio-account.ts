@@ -1,7 +1,8 @@
 import Decimal from '../vendor/decimal.mjs';
 import {
   accountOrderVerified, AccountDataError, classify, cleanMakerFields, makerBase, portfolioReadOptions,
-  projectAccountEvidence, projectedTerminalError, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError,
+  positionVetoes, projectAccountEvidence, projectedTerminalError, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError,
+  type PositionVeto,
 } from './client.ts';
 import type { Ledger } from './ledger.ts';
 import { accountPosFor, intentSymbol, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap, parseSymbolInfo, resolvePair } from './pair.ts';
@@ -16,7 +17,7 @@ export interface PortfolioAccountContext {
   availableDebit: () => string;
   observe: (account: Account) => void;
   /** 在发起读账时捕获当时待核的意图，迟到的结果不得归到后来的任务。 */
-  watchBalance?: () => ((account: Account) => void) | undefined;
+  watchBalance?: () => ((account: Account | PositionVeto) => void) | undefined;
 }
 
 const D = Decimal.clone({ precision: 144 });
@@ -215,11 +216,14 @@ function reservation(amount: string) {
 }
 
 // The remote balance can predate a reservation released during this read.
-function readContext(context: PortfolioAccountContext): PortfolioAccountContext {
+function readContext(context: PortfolioAccountContext) {
   const start = reservation(context.availableDebit());
   const watch = context.watchBalance?.();
   return { ...context, availableDebit: () => D.max(start, reservation(context.availableDebit())).toFixed(),
-    observe(account) { context.observe(account); watch?.(account); } };
+    observe(account: Account) { context.observe(account); watch?.(account); },
+    rejected(error: unknown) {
+      if (watch) for (const fact of positionVetoes(error) ?? []) watch(fact);
+    } };
 }
 
 function debit(value: string, amount: string) {
@@ -358,6 +362,7 @@ export function portfolioClient(raw: CrossExClient, context: PortfolioAccountCon
     let account: Account;
     try { account = await raw.account(watch, expected, opts); }
     catch (error) {
+      current.rejected(error);
       // TerminalOpenOrdersError 也带有可投影的账户快照。
       if (options?.refreshActive?.() === false) throw error;
       return projectError(error, current);
@@ -369,7 +374,7 @@ export function portfolioClient(raw: CrossExClient, context: PortfolioAccountCon
     const current = readContext(context);
     const multi = !!context.peers().length;
     const snapshot = await raw.adlAccount!(multi ? { ...opts, allowStaleOpen: true } : opts)
-      .catch(error => projectError(error, current, true));
+      .catch(error => { current.rejected(error); return projectError(error, current, true); });
     const account = projectAccount(snapshot.account, current, true);
     if (multi && !opts?.allowStaleOpen && account.openOrders.length) throw new AccountDataError('CrossEx 仍有挂单，请先核对');
     return account === snapshot.account ? snapshot : { ...snapshot, account };

@@ -2,7 +2,7 @@ import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { disarmAdl } from './adl-outcome.ts';
-import { makerBase, OrderRejected } from './client.ts';
+import { makerBase, OrderRejected, type PositionVeto } from './client.ts';
 import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
@@ -167,7 +167,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
             for (const owner of engines.values()) observeKoruShort(owner.book, a, at);
           },
           watchBalance() {
-            const watches: ((account: Account) => void)[] = [];
+            const watches: ((account: Account | PositionVeto) => void)[] = [];
             for (const [key, target] of engines) {
               const watch = watchManualBalance(target.book, now, a => projectBalanceAccount(store, key, a));
               if (watch) watches.push(account => { if (engines.get(key) === target) watch(account); });

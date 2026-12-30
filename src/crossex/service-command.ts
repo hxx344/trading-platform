@@ -2,9 +2,11 @@ import { canonical } from './portfolio.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import type { Runtime } from './execution.ts';
+import { currentAsterQuote } from './aster-rules.ts';
 import { conflict, digest, type Command, type Ledger } from './ledger.ts';
+import type { Market } from './market.ts';
 import { resolveMakerLeg } from './pair.ts';
-import { isFokMode, isMakerMode, type Order, type Preview, type Receipt } from './types.ts';
+import { isFokMode, isMakerMode, type Order, type PairConfig, type Preview, type Receipt } from './types.ts';
 import { sessionScope, reason } from './service-access.ts';
 
 const options = {
@@ -124,3 +126,21 @@ export function commandJournal(
 }
 
 export type CommandJournal = ReturnType<typeof commandJournal>;
+
+export function validateCommandMarkets(
+  { market, now }: Pick<Runtime, 'market' | 'now'>, pair: PairConfig, markets: (Market | undefined)[],
+  adlConfig: Record<string, unknown> | undefined,
+) {
+  for (const quotes of markets) {
+    for (const [leg, q] of [[pair.legA, quotes?.gate], [pair.legB, quotes?.short]] as const) {
+      if (leg.venue === 'ASTER') {
+        if (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false) {
+          throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
+        }
+      } else if (adlConfig?.adl === true && (!q?.rule || q.symbol !== leg.symbol || q.venue !== leg.venue ||
+          q.halted || q.error || !(q.ruleAt <= now() + 1000 && now() - q.ruleAt < 30_000) || market.isBookCurrent?.(q) === false)) {
+        throw conflict('合约规则或风险档位缺失或过期');
+      }
+    }
+  }
+}

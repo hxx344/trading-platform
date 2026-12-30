@@ -3,7 +3,7 @@ import { inferPendingHedge, transition } from './execution.ts';
 import { computePairPricing, estimatePairBatchUsd } from './generic-exec.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { D, parsePlan, requireOwned, requirePlan } from './guards.ts';
-import { conflict, type Ledger, type Book } from './ledger.ts';
+import { conflict, makerCloseReview, type Ledger, type Book } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import { fxRateForCoin, isLegacyExecution, isLegacyKoruPair, ownedSymbolMap, quoteCoinOf, resolvePair, supportsMinSpread } from './pair.ts';
 import { pricePlan } from './pricing.ts';
@@ -23,6 +23,17 @@ interface JobControl {
   guardL205Open: GuardL205;
   accept: Accept;
   assertNotPreempted(): void;
+}
+
+export function closeReviewGuard(book: Book, s: Ledger, body: Record<string, unknown>, jobId: string) {
+  // An earlier request can arrive after a late fill has already revoked the job.
+  // Only the revision seen while reviewing that conflict may discharge it.
+  return () => {
+    if ((makerCloseReview(s.closeReview) || makerCloseReview(book.state.closeReview)) &&
+        (body.revision !== book.revision || book.state.job?.id !== jobId || s.closeReview !== book.state.closeReview)) {
+      throw conflict('账户或任务状态已变化，请刷新后重新确认');
+    }
+  };
 }
 
 export function editPausedPlan(

@@ -6,7 +6,7 @@ import { computePairPricing } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import {
-  active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceDirection,
+  active, D, isFlat, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceDirection,
   requireBalanceReady, requireOwned, requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo,
 } from './guards.ts';
 import { EXIT_DAY } from './exit-conditions.ts';

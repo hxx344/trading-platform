@@ -36,7 +36,7 @@ interface ViewOptions extends ServiceReads {
   readonly stopping: boolean;
   readonly working: boolean;
   readonly commanding: boolean;
-  readonly heldUid?: string;
+  readonly held?: { uid: string };
 }
 
 type StateSnapshot = {
@@ -265,7 +265,7 @@ export function createServiceViews(options: ViewOptions) {
       assetPrices: Object.fromEntries(Object.entries(cached.assetPrices).filter(([coin]) => quotes.has(coin))),
     } : undefined;
     const isBlocked = blocked();
-    const lockMissing = Boolean(s.binding) && options.heldUid !== s.binding!.uid;
+    const lockMissing = Boolean(s.binding) && (!options.held || options.held.uid !== s.binding!.uid);
     const leverageBlocked = isBlocked
       ? '执行账本暂不可写'
       : lockMissing
@@ -322,7 +322,7 @@ export function createServiceViews(options: ViewOptions) {
     const s = book.state;
     const isBlocked = blocked();
     const uid = s.binding?.uid ?? null;
-    const lockMissing = Boolean(uid) && options.heldUid !== uid;
+    const lockMissing = Boolean(uid) && (!options.held || options.held.uid !== uid);
     const hasBusy = isBlocked || options.working || options.commanding || active(s) || Boolean(s.leverage) || !isFlat(s.owned, s.ownedBySymbol);
     const activeVenues = new Set<Venue>();
     const activeSyms = new Set<string>();

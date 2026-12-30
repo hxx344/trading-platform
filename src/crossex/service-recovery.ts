@@ -1,9 +1,8 @@
 import { ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlFirstDeadline, adlHardDeadline, disarmAdl, ensureAdlRecovery } from './adl.ts';
-import { autoResumeJob, runAutoResume } from './auto-resume.ts';
+import { autoResumeJob } from './auto-resume.ts';
 import { fullMakerConflict } from './auto-conflict.ts';
 import type { Runtime } from './execution.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { conflict } from './ledger.ts';
 import { isLegacyExecution } from './pair.ts';
 import { isMakerMode, isMakerTif } from './types.ts';
 

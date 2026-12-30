@@ -14,7 +14,7 @@ interface ScheduleOptions {
   hooks: Pick<EngineHooks, 'waiting'>;
   blocked(): boolean;
   readonly busy: boolean;
-  readonly heldUid?: string;
+  readonly held?: { uid: string };
   notifyOnce: ServiceOptions['notifyOnce'];
   warn(key: string, detail: string): void;
 }
@@ -22,7 +22,7 @@ interface ScheduleOptions {
 export function createBatchSchedule(options: ScheduleOptions) {
   const { runtime, adl, hooks, blocked, notifyOnce, warn } = options;
   const { book, now } = runtime;
-  const recovery = createRecovery(runtime, () => options.heldUid !== undefined);
+  const recovery = createRecovery(runtime, () => Boolean(options.held));
   let nextHedgeAt = 0, consecutiveQuoteErrors = 0;
 
   function resetHedge() {
@@ -96,7 +96,7 @@ export function createBatchSchedule(options: ScheduleOptions) {
     if (resumeAt !== null) delay = Math.min(delay, Math.max(0, resumeAt - now()));
     if (recovery.needsRebalanceRecovery()) delay = Math.min(delay, Math.max(0, recovery.recoveryDueAt(nextCheck) - now()));
     if ((leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking') || recovery.needsLegacyRecovery() || recovery.needsGenericPendingRecovery() ||
-        (book.state.rebalance?.config.enabled && options.heldUid === book.state.binding?.uid && !active(book.state))) {
+        (book.state.rebalance?.config.enabled && options.held?.uid === book.state.binding?.uid && !active(book.state))) {
       delay = Math.min(delay, Math.max(0, nextCheck - now()));
     }
     return delay;

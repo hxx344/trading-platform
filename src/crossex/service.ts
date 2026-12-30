@@ -17,18 +17,17 @@ import { createClient, makerBase } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, validateCredentials } from './credentials.ts';
 import {
-  absentAfter, conflictHandoffAfter, executeBatch, executeHedgeTick, markRestart, reconcile, transition,
-  unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile,
+  executeBatch, executeHedgeTick, markRestart, reconcile, transition,
+  verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile,
   verifyResolveConflict, type Runtime,
 } from './execution.ts';
 import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
-import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
+import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
-import { buildCrossExLocalHistory, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot } from './history.ts';
 import { executionReason } from './open-retry.ts';
 import { requireExitOwnership } from './conditional-exit.ts';
-import { conflict, digest, makerCloseReview, openLedger, venues, type Command, type Ledger } from './ledger.ts';
+import { conflict, digest, openLedger, type Command, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
   accountLevFor, continuousRepriceScope, closeOrderSide, collectRequiredSymbols, defaultPair, intentSymbol,
@@ -43,18 +42,21 @@ import {
   isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery,
   type Account, type Intent, type Job, type PairConfig, type Receipt, type ShortVenue, type State, type Venue,
 } from './types.ts';
-import { fingerprint, reason, sessionScope, normL205Sym } from './service-access.ts';
+import { fingerprint, sessionScope, normL205Sym } from './service-access.ts';
 import { createServiceHistory } from './service-history.ts';
 import { createServiceViews } from './service-views.ts';
 import { createBatchSchedule } from './service-scheduler.ts';
 import { prepareAutoRebalance } from './service-auto-rebalance.ts';
-import { isOperation, normalizeCommand, checkInFlight, executionConfirmation, commandJournal, type Operation } from './service-command.ts';
+import {
+  isOperation, normalizeCommand, checkInFlight, executionConfirmation, commandJournal, type Operation,
+  validateCommandMarkets,
+} from './service-command.ts';
 import { prepareLeverage } from './service-leverage.ts';
 import { createBindingCommands, prepareRotation } from './service-setup.ts';
 import { prepareBalance } from './service-balance.ts';
 import { automationRules, prepareRebalanceConfig, prepareAdl, prepareManualRebalance } from './service-rebalance.ts';
 import { prepareStart, resumePolicy } from './service-start.ts';
-import { editPausedPlan, pauseRecovery, prepareJobTransition, resumeHedge } from './service-control.ts';
+import { editPausedPlan, pauseRecovery, prepareJobTransition, resumeHedge, closeReviewGuard } from './service-control.ts';
 import { createServicePreviews } from './service-previews.ts';
 
 export { sessionScope } from './service-access.ts';
@@ -568,7 +570,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     get stopping() { return stopping; },
     get working() { return working; },
     get commanding() { return Boolean(commanding); },
-    get heldUid() { return held?.uid; },
+    get held() { return held; },
   });
   const { history, fundingHistory, openingHistory, clearHistoryCache } = createServiceHistory({
     ...serviceReads, hooks, assertActive, latestAccount, stopped: () => stopping || Boolean(context?.stopped()),
@@ -640,15 +642,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
 
   const { bind, unbind } = createBindingCommands({ book, now, dir, acquire, release, assertActive, clearHistoryCache, clearAccount });
 
-  async function command(operation: Operation, raw: unknown, subject: string, portfolioRefusal?: string): Promise<Receipt> {
-    const entryFence = killFence;
-    const entryOpenPause = openPauseFence;
-    const conflictVersion = hooks.store.sequence;
-    await ready;
+  // 重放和同号在途不占用命令位。只有本次新认领的命令进入受理、拒绝和释放流程。
+  function claimCommand(
+    operation: Operation, raw: unknown, subject: string, portfolioRefusal: string | undefined,
+    { entryFence, entryOpenPause, conflictVersion }: { entryFence: number; entryOpenPause: number; conflictVersion: number },
+  ) {
     const { body, action, maxPair, cmd } = normalizeCommand(operation, raw, subject);
     checkInFlight(commanding, cmd);
     const prior = book.replay(cmd);
-    if (prior) return prior;
+    if (prior) return { prior };
     const confirmation = executionConfirmation(body);
     assertActive();
     if (commanding || portfolioRefusal !== undefined) {
@@ -680,8 +682,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         throw conflict('账户或任务状态已变化，请刷新后重新确认');
       }
     }, wake);
-    const { accept } = journal;
-    try {
+    function authorize() {
       const s = book.state;
       const { protectedNav, nextConfig, authorizesAutomation } = automationRules(operation, body, s, adlConfig, dividendPosition);
       isRiskWrite ||= authorizesAutomation;
@@ -697,19 +698,25 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             (authorizesAutomation && body.bindingVersion !== book.state.bindingVersion)) {
           throw conflict('账户或任务状态已变化，请刷新后重新确认');
         }
-        for (const quotes of markets) {
-          for (const [leg, q] of [[pair.legA, quotes?.gate], [pair.legB, quotes?.short]] as const) {
-            if (leg.venue === 'ASTER') {
-              if (!currentAsterQuote(q, leg.symbol, now()) || q.error || market.isBookCurrent?.(q) === false) {
-                throw conflict('Aster 交易规格或行情不可用，请刷新后重新确认');
-              }
-            } else if (adlConfig?.adl === true && (!q?.rule || q.symbol !== leg.symbol || q.venue !== leg.venue ||
-                q.halted || q.error || !(q.ruleAt <= now() + 1000 && now() - q.ruleAt < 30_000) || market.isBookCurrent?.(q) === false)) {
-              throw conflict('合约规则或风险档位缺失或过期');
-            }
-          }
-        }
+        validateCommandMarkets(runtime, pair, markets, adlConfig);
       };
+      return { s, protectedNav, nextConfig, authorizesAutomation, isRiskWrite, confirmAsterRules };
+    }
+    return { prior: undefined, body, maxPair, cmd, confirmation, adlConfig, assertNotPreempted, journal, authorize };
+  }
+
+  // 保留每种操作原有的等待点，尤其同步拒绝和同步受理不能等到下一微任务才释放命令位。
+  async function command(operation: Operation, raw: unknown, subject: string, portfolioRefusal?: string): Promise<Receipt> {
+    const entryFence = killFence;
+    const entryOpenPause = openPauseFence;
+    const conflictVersion = hooks.store.sequence;
+    await ready;
+    const claim = claimCommand(operation, raw, subject, portfolioRefusal, { entryFence, entryOpenPause, conflictVersion });
+    if (claim.prior) return claim.prior;
+    const { body, maxPair, cmd, confirmation, adlConfig, assertNotPreempted, journal } = claim;
+    const { accept } = journal;
+    try {
+      const { s, protectedNav, nextConfig, authorizesAutomation, isRiskWrite, confirmAsterRules } = claim.authorize();
       if (adlConfig) {
         const grant = prepareAdl(runtime, s, adlConfig, body, () => adl.view()?.checkedAt, () => Boolean(working || idleGrant));
         if (!grant) {
@@ -770,14 +777,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if ((job.plan.exit || job.conditionalExit) && (action === 'edit-plan' || action === 'resume' || action === 'resume-hedge')) {
           throw conflict('条件退出不可修改或续期，请停止后重新预览');
         }
-        // An earlier request can arrive after a late fill has already revoked the job.
-        // Only the revision seen while reviewing that conflict may discharge it.
-        const requireCloseReview = () => {
-          if ((makerCloseReview(s.closeReview) || makerCloseReview(book.state.closeReview)) &&
-              (body.revision !== book.revision || book.state.job?.id !== jobId || s.closeReview !== book.state.closeReview)) {
-            throw conflict('账户或任务状态已变化，请刷新后重新确认');
-          }
-        };
+        const requireCloseReview = closeReviewGuard(book, s, body, jobId);
         const control = {
           book, now, job, s, body, confirmation, assertNotPreempted, guardL205Open, accept,
           get working() { return working; },
@@ -862,7 +862,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (working) throw conflict('请先等待当前批次完成');
       if (operation === 'setup' && body.bindingVersion !== s.bindingVersion) throw conflict('账户连接版本已变化，请刷新后重新确认');
       if (operation === 'setup' && body.credentials !== null && s.binding) {
-        const { credentials, trackedRotate } = prepareRotation(runtime, s, body.credentials, currentActivePair);
+        const { credentials, trackedRotate } = prepareRotation(runtime, s, body, currentActivePair);
         let account: Account;
         if (s.job?.pending || s.job?.ioc || s.rebalance?.pending) {
           const read = reads.begin();
@@ -992,7 +992,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   const schedule = createBatchSchedule({
     runtime, adl, hooks, blocked, notifyOnce, warn,
     get busy() { return Boolean(commanding || working); },
-    get heldUid() { return held?.uid; },
+    get held() { return held; },
   });
   const { recovery } = schedule;
   const { needsLegacyRecovery, needsGenericPendingRecovery, hasGenericPendingForDrain,

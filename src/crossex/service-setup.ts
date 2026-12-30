@@ -3,7 +3,6 @@ import { disarmAdl } from './adl.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { saveCredentials, validateCredentials } from './credentials.ts';
 import type { Runtime } from './execution.ts';
-import { active } from './guards.ts';
 import { conflict, type Ledger, type Book } from './ledger.ts';
 import { collectRequiredSymbols } from './pair.ts';
 import { emptyRebalanceState } from './rebalance.ts';
@@ -90,10 +89,10 @@ export function createBindingCommands({ book, now, dir, acquire, release, assert
 }
 
 export function prepareRotation(
-  { book }: Pick<Runtime, 'book'>, s: Ledger, credentialsInput: unknown, currentActivePair: () => PairConfig,
+  { book }: Pick<Runtime, 'book'>, s: Ledger, body: Record<string, unknown>, currentActivePair: () => PairConfig,
 ) {
   if (s.job?.status === 'running') throw conflict('请先暂停计划');
-  const credentials = validateCredentials(credentialsInput);
+  const credentials = validateCredentials(body.credentials);
   const trackedRotate = () => collectRequiredSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol, [
     ...(book.state.leverage?.symbol ? [book.state.leverage.symbol] : []),
     ...(book.state.rebalance?.pending ? [book.state.rebalance.pending.pair.legA.symbol, book.state.rebalance.pending.pair.legB.symbol] : []),

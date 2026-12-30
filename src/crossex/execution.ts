@@ -1,4 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { ContractError } from '../contracts.ts';
 import { disarmAdl } from './adl-outcome.ts';
 import { retainFillEvidence } from './batch-budget.ts';
@@ -1346,19 +1347,47 @@ export async function executeAcceptedBalance(
 }
 
 // 仅已结清的分批开仓可在下一批开始前暂停。单看两腿等量，不能排除首仓缺证或在途委托。
-function settledKoruOpenBasis(book: Book) {
+function settledKoruOpenBasis(book: Book, rechecking?: Order[]) {
   const s = book.state;
   const job = s.job!, basis = job.autoResume?.koruBasis ?? job.koruPlanBasis;
   if (!splitOpenPlan(job.plan) || !usesKoruOpenRecovery(job.plan) || job.status !== 'running' ||
       s.inBatch || job.pending || job.ioc || job.pendingHedge || job.hedgeCheck || s.pendingAt != null ||
       s.rebalance?.pending || s.reservation || s.iocEvidence || hasSubmissionEvidence(s) || s.pendingAliases?.length ||
       s.pendingReads || s.pendingFill !== '0' || Object.keys(s.pendingTrades).length ||
-      s.closeReview || s.koruHistoryMissing || s.koruRefusals?.length || !basis?.gate || !basis.short ||
-      !basis.id || !basis.gateAt || !basis.shortAt || basis.gateRevoked || basis.job !== job.id ||
-      basis.binding !== s.bindingVersion || basis.action !== 'open' || basis.pair !== pairKey(resolvePair(job.plan)) ||
+      s.closeReview || s.koruHistoryMissing || s.koruRefusals?.length ||
       !matched(s.owned, job.plan.short) || !new D(job.done).lt(job.plan.qty)) return;
+  if (basis && (!basis.gate || !basis.short || !basis.id || basis.gateRevoked || basis.job !== job.id ||
+      basis.binding !== s.bindingVersion || basis.action !== 'open' || basis.pair !== pairKey(resolvePair(job.plan)))) return;
   // 只在拒绝时查执行账。IOC 可先于挂单终态入账，后续补齐则按本任务首腿之后的结算顺序核对。
   const { rows, contiguousFrom } = book.recentExecutions(10_000);
+  // 批间手动暂停已撤销自动恢复依据，核零撤单也没有成交时间。仅在复查原号本身被拒时，
+  // 核对本任务执行账的最近一组和累计进度，只裁决停发状态，不据此补录仓号或重新授权。
+  if (rechecking && (!basis || basis.filled === '0')) {
+    const [gate] = rechecking;
+    if (makerBatch(gate.text, gate.tif)?.prefix !== 'koru') return;
+    if (basis && (basis.text !== gate.text || basis.id !== gate.id || gate.filled !== '0' ||
+        basis.done !== job.done || basis.before !== s.owned.GATE)) return;
+    const records = rows.filter(r => r.jobId === job.id);
+    const orders = records.map(r => r.order).reverse();
+    if (!isDeepStrictEqual(settledMakerGroup({ ...job, lastOrders: orders }), rechecking)) return;
+    const ids = new Set<string>();
+    let opened = new D(0), hedged = new D(0);
+    for (const { rowid, binding, hedgeConflict, order } of records) {
+      const key = order.venue + ':' + order.id;
+      if (rowid < contiguousFrom || binding !== s.bindingVersion || hedgeConflict || !order.terminal ||
+          order.reduceOnly || !isLegacyVenue(order.venue) || !order.id || ids.has(key) ||
+          (order.symbol && order.symbol !== legacyKoruSymbol(order.venue))) return;
+      ids.add(key);
+      const qty = new D(order.filled);
+      if (order.status === 'FILLED' ? !qty.gt(0) || !qty.eq(order.qty)
+        : order.status !== 'CANCELLED' || qty.lt(0) || !qty.lt(order.qty)) return;
+      if (order.venue === 'GATE' && order.side === 'BUY') opened = opened.plus(qty);
+      else if (order.venue === job.plan.short && order.side === 'SELL') hedged = hedged.plus(qty);
+      else return;
+    }
+    return opened.eq(job.done) && hedged.eq(job.done) && opened.plus(job.startOwned ?? '0').eq(s.owned.GATE);
+  }
+  if (!basis?.gateAt || !basis.shortAt) return;
   const first = rows.find(r => r.jobId === job.id && r.order.text === basis.text);
   if (!first || first.binding !== basis.binding || first.hedgeConflict || first.rowid < contiguousFrom) return;
   const gate = first.order, batch = makerBatch(gate.text, gate.tif);
@@ -1387,7 +1416,7 @@ function settledKoruOpenBasis(book: Book) {
     filled = filled.plus(qty);
   }
   if (!filled.eq(gate.filled)) return;
-  return basis;
+  return true;
 }
 
 export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> {
@@ -1400,6 +1429,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   const batchStartDone = job.done;
   const split = splitOpenPlan(plan);
   let betweenBatches = split && usesKoruOpenRecovery(plan) && new D(job.done).gt(0);
+  let rechecking: Order[] | undefined;
   const checkPosition = koruDispatchGuard(runtime, reason => {
     // 已配平的批间拒绝由下方 catch 一次提交暂停、撤权和复查结果。
     if (!betweenBatches) stopKoruPlan(book, reason, now());
@@ -1439,8 +1469,11 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     if (accountCheck) {
       if (!link || !checkAssets || !unchanged()) throw conflict('挂单前专户状态有变化，请重新核对');
       const group = link.lastGroup.length ? link.lastGroup : settledMakerGroup(job);
-      if (group.length) await recheckMakerGroup(api, group, true);
-      else if (new D(job.done).gt(0) || job.lastOrders.length) throw conflict('挂单前专户状态有变化，请重新核对');
+      if (group.length) {
+        if (!link.lastGroup.length) rechecking = group;
+        await recheckMakerGroup(api, group, true);
+        rechecking = undefined;
+      } else if (new D(job.done).gt(0) || job.lastOrders.length) throw conflict('挂单前专户状态有变化，请重新核对');
       if (!sameJob()) return {};
       requireWindow();
     }
@@ -1649,7 +1682,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     for (const detail of [preflightAsset, asset?.reason]) {
       if (detail && !reason.includes(detail)) reason += '，' + detail;
     }
-    if (betweenBatches && sameJob() && !book.state.inBatch && !settledKoruOpenBasis(book)) {
+    if (betweenBatches && sameJob() && !book.state.inBatch && !settledKoruOpenBasis(book, rechecking)) {
       stopKoruPlan(book, reason, now());
       return {};
     }

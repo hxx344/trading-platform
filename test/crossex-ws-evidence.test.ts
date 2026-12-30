@@ -285,6 +285,11 @@ for (const conflict of [false, true]) {
     assert.equal(job.status, conflict ? 'paused' : 'completed', job.message);
     assert.equal(job.done, conflict ? '10' : '20');
     assert.equal(f.orders.length, conflict ? 2 : 4);
+    if (conflict) {
+      assert.equal(job.autoResume, undefined);
+      assert.equal(job.nextAt, null);
+      assert.doesNotMatch(JSON.stringify(job.pushChecks), /尚未完成/);
+    }
   });
 }
 
@@ -324,8 +329,53 @@ for (const done of ['0', '10']) {
     assert.ok(checked, f.ledger().job!.message);
     assert.equal(f.ledger().job!.status, 'paused');
     assert.equal(f.orders.length, count);
+    assert.equal(f.ledger().job!.done, done);
+    if (done === '10') {
+      assert.equal(f.ledger().job!.autoResume, undefined);
+      assert.equal(f.ledger().job!.koruPlanBasis?.text, last.text);
+      assert.equal(f.ledger().job!.koruPlanBasis?.filled, '0');
+    }
   });
 }
+
+test('CX-KORU-BETWEEN 手动继续后原号复查被拒须撤权，执行账与待查原号不符仍待核', async t => {
+  for (const mismatch of [false, true]) await t.test(mismatch ? '原号不符' : '原号一致', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const id = await f.start({ qty: '20' });
+    await f.service.tick();
+    const first = f.ledger();
+    assert.equal(first.job!.done, '10');
+    assert.equal(first.inBatch, false);
+    await f.pause(id);
+    if (mismatch) f.mutateLedger(s => { s.job!.lastOrders.find(o => o.venue === 'BINANCE')!.id = '999'; });
+    f.restart();
+    await f.resume(id, '10');
+    f.hooks.restAssets = () => { f.hooks.restAssets = poolRows; return []; };
+    await f.service.tick();
+    assert.match(f.ledger().job!.message, /自动复查/);
+    f.hooks.lookupReply = o => o === f.orders[0] ? { ...o, executed_qty: '1' } : o;
+    t.mock.timers.tick(1200);
+    f.publish('GATE'); f.publish('BINANCE');
+    await f.service.tick();
+    const rejected = f.ledger();
+    assert.equal(rejected.job!.status, mismatch ? 'review' : 'paused', rejected.job!.message);
+    assert.equal(rejected.job!.autoResume, undefined);
+    assert.equal(rejected.job!.nextAt, null);
+    assert.equal(rejected.job!.done, '10');
+    assert.deepEqual(rejected.owned, first.owned);
+    assert.equal(f.orders.length, 2);
+    f.hooks.lookupReply = o => o;
+    f.restart();
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(5000);
+      await f.service.tick();
+    }
+    assert.equal(f.dispatched.length, 2);
+    assert.equal(f.ledger().job!.done, '10');
+    assert.deepEqual(f.ledger().owned, first.owned);
+  });
+});
 
 for (const change of ['cash', 'debt', 'upnl', 'available-upnl', 'before-hedge', 'negative']) {
   test('KORU 全户折算风险不能被同量旧价或后来的好价覆盖 ' + change, async t => {

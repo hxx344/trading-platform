@@ -686,3 +686,213 @@ test('v0.431.1: wTAO 主网地址校验、SPL Mint 82 字节解码、DexScreener
   assert.equal(top2.coins.find(c => c.coinId === 'custom-new-coin')?.platforms[1], '0x4444444444444444444444444444444444444444');
   await clients.close();
 });
+
+test('v0.432.2-P1-1: CoinGecko 目录重试失败绝不刷新 marketsAt 缓存时间戳，满 30 分钟后正常重拉 markets 且过期价不通过 cgFresh', async () => {
+  const t0 = 1_767_300_000_000;
+  let now = t0;
+  let marketsCalls = 0;
+  let listCalls = 0;
+  let failSecondMarkets = false;
+  let listShouldSucceed = false;
+
+  const clients = createOnchainDiscountClients({
+    clock: () => now,
+    fetchImpl: async url => {
+      if (url.includes('api.coingecko.com/api/v3/coins/markets')) {
+        marketsCalls++;
+        if (marketsCalls >= 2 && failSecondMarkets) {
+          return jsonRes({ error: 'service unavailable' }, 503);
+        }
+        return jsonRes([
+          {
+            id: 'custom-coin',
+            symbol: 'cst',
+            name: 'CustomCoin',
+            market_cap_rank: 50,
+            market_cap: 500_000_000,
+            circulating_supply: 5_000_000,
+            current_price: marketsCalls === 1 ? 100 : 125,
+          },
+        ]);
+      }
+      if (url.includes('api.coingecko.com/api/v3/coins/list')) {
+        listCalls++;
+        if (!listShouldSucceed) return jsonRes({ error: 'rate limit' }, 429);
+        return jsonRes([
+          { id: 'custom-coin', platforms: { ethereum: '0x5555555555555555555555555555555555555555' } },
+        ]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  // T0：/coins/markets 成功，/coins/list 失败
+  const r0 = await clients.fetchTopMarkets();
+  assert.equal(marketsCalls, 1);
+  assert.equal(listCalls, 1);
+  assert.equal(r0.fresh, true);
+  assert.equal(r0.updatedAt, t0);
+  assert.equal(r0.directoryUpdatedAt, null);
+
+  // T0 + 4m / +10m / +20m / +28m：目录重试连续失败，绝不能推进 updatedAt(marketsAt)
+  for (const mins of [4, 10, 20, 28]) {
+    now = t0 + mins * 60_000;
+    const r = await clients.fetchTopMarkets();
+    assert.equal(marketsCalls, 1, `第 ${mins} 分钟不应提前重拉 markets`);
+    assert.equal(r.updatedAt, t0, `第 ${mins} 分钟目录失败不得伪造刷新 updatedAt`);
+    assert.equal(r.directoryUpdatedAt, null);
+    assert.equal(r.fresh, true);
+  }
+  assert.equal(listCalls, 5);
+
+  // T0 + 31m：超出 30m TTL 且此时第二轮 markets 失败 -> 必须重新尝试 /coins/markets，失败后 fresh=false 且 updatedAt 保持 t0（被 cgFresh 拒用）
+  now = t0 + 31 * 60_000;
+  failSecondMarkets = true;
+  const rExpired = await clients.fetchTopMarkets();
+  assert.equal(marketsCalls, 2, '满 30 分钟后必须触发 /coins/markets 刷新，不能被目录重试饿死');
+  assert.equal(rExpired.fresh, false);
+  assert.equal(rExpired.updatedAt, t0);
+  const expiredSpot = aggregateSpotVenues('CST', [], 100, now, rExpired.updatedAt);
+  assert.equal(expiredSpot.quorum, 'unavailable', '真实 marketsAt 超 30m 后不得通过 cgFresh 兜底');
+
+  // T0 + 32m：/coins/markets 恢复成功，updatedAt 推进到 T0+32m 且拿到新价格 125
+  now = t0 + 32 * 60_000;
+  failSecondMarkets = false;
+  const rRecovered = await clients.fetchTopMarkets();
+  assert.equal(marketsCalls, 3);
+  assert.equal(rRecovered.fresh, true);
+  assert.equal(rRecovered.updatedAt, now);
+  assert.equal(rRecovered.coins[0]?.currentPriceUsd, 125);
+
+  // T0 + 36m：目录重试成功，updatedAt 保持 T0+32m（不篡改 markets 时效），directoryUpdatedAt 推进到 T0+36m
+  const marketsRefreshAt = now;
+  now = t0 + 36 * 60_000;
+  listShouldSucceed = true;
+  const rDirOk = await clients.fetchTopMarkets();
+  assert.equal(marketsCalls, 3);
+  assert.equal(rDirOk.updatedAt, marketsRefreshAt);
+  assert.equal(rDirOk.directoryUpdatedAt, now);
+  assert.equal(rDirOk.coins[0]?.platforms[1], '0x5555555555555555555555555555555555555555');
+
+  await clients.close();
+});
+
+test('v0.432.2-P2-2: Solana getMultipleAccounts 支持 Token-2022 并对批失败/空账户/非 SPL Owner 严格 fail-closed，DexScreener 429 冷却期由 GeckoTerminal 兜底且互不污染健康态', async () => {
+  let now = 1_767_400_000_000;
+  const curated = buildCuratedTargets(now);
+  const jitoSol = curated.find(t => t.id === 'curated:solana:jitosol')!;
+  const usdt = curated.find(t => t.id === 'curated:1:usdt')!;
+  const token2022Target = {
+    ...jitoSol,
+    id: 'custom:solana:token2022',
+    tokenSymbol: 'T22',
+    tokenAddress: '2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo',
+    category: 'canonical_onchain' as const,
+    origin: 'custom' as const,
+    rateSpec: null,
+  };
+  const nullAcctTarget = {
+    ...token2022Target,
+    id: 'custom:solana:nullacct',
+    tokenSymbol: 'NULLT',
+    tokenAddress: 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB',
+  };
+  const wrongOwnerTarget = {
+    ...token2022Target,
+    id: 'custom:solana:wrongowner',
+    tokenSymbol: 'WRONG',
+    tokenAddress: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+  };
+
+  const mintBuf = Buffer.alloc(82, 0);
+  mintBuf.writeBigUInt64LE(500_000_000_000n, 36);
+  mintBuf[44] = 6;
+  mintBuf[45] = 1;
+
+  let solBatchFail = false;
+  let dsCalls = 0;
+  let dsMode: 'ok_empty' | 'rate_limit' = 'ok_empty';
+  let gtMode: 'rate_limit' | 'ok' = 'rate_limit';
+
+  const clients = createOnchainDiscountClients({
+    clock: () => now,
+    rpcUrls: { solana: ['https://sol-edge.local'] },
+    fetchImpl: async (url, init) => {
+      if (url === 'https://sol-edge.local') {
+        if (solBatchFail) return jsonRes({ jsonrpc: '2.0', id: 1, error: { code: -32602, message: 'batch rejected' } });
+        const body = JSON.parse(String(init?.body ?? '{}')) as { params: [string[], unknown] };
+        return jsonRes({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 311_000_000 },
+            value: body.params[0].map(addr => {
+              if (addr === token2022Target.tokenAddress) {
+                return { owner: 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb', data: [mintBuf.toString('base64'), 'base64'] };
+              }
+              if (addr === nullAcctTarget.tokenAddress) return null;
+              if (addr === wrongOwnerTarget.tokenAddress) {
+                return { owner: '11111111111111111111111111111111', data: [mintBuf.toString('base64'), 'base64'] };
+              }
+              return null;
+            }),
+          },
+        });
+      }
+      if (url.includes('api.dexscreener.com/tokens/v1/')) {
+        dsCalls++;
+        if (dsMode === 'rate_limit') return jsonRes({ error: 'too many requests' }, 429, { 'retry-after': '120' });
+        return jsonRes([]);
+      }
+      if (url.includes('api.geckoterminal.com/api/v2/networks/eth/tokens/multi/')) {
+        if (gtMode === 'rate_limit') return jsonRes({ error: 'gt 429' }, 429, { 'retry-after': '60' });
+        return jsonRes({
+          data: [{
+            attributes: { address: usdt.tokenAddress, price_usd: '1.0002', total_reserve_in_usd: '250000000', volume_usd: { h24: '500000000' } },
+            relationships: { top_pools: { data: [] } },
+          }],
+          included: [],
+        });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  // 1) Token-2022 解码成功，null 账户与非 SPL Owner 均严格 fail-closed
+  const solRes = await clients.fetchSupplySnapshots([token2022Target, nullAcctTarget, wrongOwnerTarget]);
+  assert.equal(solRes.get(token2022Target.id)?.fresh, true);
+  assert.equal(solRes.get(token2022Target.id)?.totalSupplyRaw, '500000000000');
+  assert.equal(solRes.get(token2022Target.id)?.resolvedDecimals, 6);
+  assert.equal(solRes.get(nullAcctTarget.id)?.fresh, false);
+  assert.equal(solRes.get(nullAcctTarget.id)?.totalSupplyRaw, null);
+  assert.equal(solRes.get(wrongOwnerTarget.id)?.fresh, false);
+  assert.equal(solRes.get(wrongOwnerTarget.id)?.totalSupplyRaw, null);
+
+  // 2) Solana RPC 批失败时整批 fail-closed 且 solana_rpc 健康态置 false
+  solBatchFail = true;
+  const solFailRes = await clients.fetchSupplySnapshots([token2022Target]);
+  assert.equal(solFailRes.get(token2022Target.id)?.fresh, false);
+  assert.equal(clients.getSourceHealth().find(h => h.key === 'solana_rpc')?.ok, false);
+
+  // 3) GeckoTerminal 429 冷却不得污染 DexScreener 健康态
+  const d1 = await clients.fetchDexSnapshots([usdt]);
+  assert.equal(d1.size, 0);
+  assert.equal(clients.getSourceHealth().find(h => h.key === 'dexscreener')?.ok, true, 'GeckoTerminal 429 不得污染 DexScreener 健康态');
+
+  // 4) 过了 GeckoTerminal 60s 冷却后，DexScreener 触发 429 进入 120s 冷却；冷却期内再次请求不再调用 DexScreener，但 GeckoTerminal 仍继续兜底报价
+  now += 65_000;
+  dsMode = 'rate_limit';
+  gtMode = 'ok';
+  const d2 = await clients.fetchDexSnapshots([usdt]);
+  assert.equal(d2.get(usdt.id)?.onchainPriceUsd, 1.0002);
+  assert.equal(clients.getSourceHealth().find(h => h.key === 'dexscreener')?.ok, false);
+  const callsAfterLimit = dsCalls;
+
+  now += 30_000;
+  const d3 = await clients.fetchDexSnapshots([usdt]);
+  assert.equal(dsCalls, callsAfterLimit, 'DexScreener 冷却期内不得重发 DexScreener 请求');
+  assert.equal(d3.get(usdt.id)?.onchainPriceUsd, 1.0002, 'DexScreener 冷却期内仍应由 GeckoTerminal 兜底报价');
+  assert.equal(clients.getSourceHealth().find(h => h.key === 'dexscreener')?.ok, false);
+
+  await clients.close();
+});

@@ -217,10 +217,11 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
             }
           }
         }
-        if (topRes.coins.length > 0 && (top100UpdatedAt === null || (topRes.updatedAt !== null && topRes.updatedAt > top100UpdatedAt))) {
+        const topSyncAt = Math.max(topRes.updatedAt ?? 0, topRes.directoryUpdatedAt ?? 0);
+        if (topRes.coins.length > 0 && (top100UpdatedAt === null || (topSyncAt > 0 && topSyncAt > top100UpdatedAt))) {
           const { discovered, metaByCoinId } = buildAutoTargetsFromTopMarkets(topRes.coins, clock());
           store!.syncDiscoveredTop100(discovered, metaByCoinId, clock());
-          top100UpdatedAt = topRes.updatedAt ?? clock();
+          top100UpdatedAt = topSyncAt > 0 ? topSyncAt : clock();
         }
 
         const allTargets = store!.listTargets();

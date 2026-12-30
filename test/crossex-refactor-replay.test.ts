@@ -308,6 +308,38 @@ function firstGuard(t: TestContext, transport?: 'WS' | 'REST', current = false) 
   return { r, runtime, quota, checks };
 }
 
+test('CX-POS-INITIAL 首腿意图落盘后空腿曾出现持仓，WS 和 REST 临发都撤权并释放预扣', async t => {
+  for (const transport of ['WS', 'REST'] as const) {
+    const { r, runtime, quota } = firstGuard(t, transport, true);
+    const client = runtime.client;
+    let pending = '';
+    runtime.positionEpoch = () => 0;
+    runtime.positionSeen = () => true; // 上一计划已平，新旧仓号相同
+    runtime.positionStateEpoch = symbol => symbol === b && pending ? 4 : 2;
+    runtime.client = guard => {
+      const api = client(guard), place = api.place;
+      api.place = (...args) => {
+        pending ||= r.job.pending!.text;
+        return place(...args);
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.match(pending, /^cx-m-/);
+    assert.deepEqual(r.receivedVia, []);
+    assert.deepEqual(r.sends, []);
+    assert.deepEqual(r.progress(), ['paused', '0', 0, '0', '0'], r.job.message);
+    assert.match(r.job.message, /持仓身份/);
+    assert.equal(r.job.autoResume, undefined);
+    assert.equal(r.job.pending, null);
+    assert.equal(r.job.genericRepair, undefined);
+    assert.equal(r.book.state.inBatch, false);
+    assert.deepEqual(quota, [606, 'released']);
+    r.restart();
+    assert.equal(autoResumeAt(r.book.state), null);
+  }
+});
+
 test('首腿意图落盘后临发盘口失效，WS 和 REST 明确未发时暂停并释放本批预扣', async t => {
   for (const transport of ['WS', 'REST'] as const) {
     const { r, runtime, quota, checks } = firstGuard(t, transport);

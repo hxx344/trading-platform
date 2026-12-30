@@ -1,5 +1,5 @@
 import { MAX_GENERIC_REPRICES } from './batch-rules.ts';
-import { batchPositions } from './batch-positions.ts';
+import { batchPositions, POSITION_REVIEW } from './batch-positions.ts';
 import { requireExitWindow } from './conditional-exit.ts';
 import { rejectPause } from './entry-rejects.ts';
 import { ContractError } from '../contracts.ts';
@@ -24,7 +24,7 @@ const GENERIC_REPOST_MS = 500;
 // 入账后仅用本批已见的逐笔对迟到推送去重。缺失和冲突不补猜。
 export function firstSubmission(
   runtime: Runtime, job: Job, control: BatchControl, first: FirstPlan, reads: MakerReads,
-  monitor: MakerMonitor, account: Account, freshMarket: Market,
+  monitor: MakerMonitor, account: Account, freshMarket: Market, positionsChanged: (account: Account) => boolean,
 ) {
   const { book, now, market } = runtime;
   const { korea, conditional, opening, closing, pair, notRunning, sleepInterruptible } = control;
@@ -46,6 +46,7 @@ export function firstSubmission(
         link.ws.uid !== book.state.binding?.uid)) || (initialLink && !link)) {
       throw conflict('任务已暂停、停止或被急停抢占，取消发单');
     }
+    if (positionsChanged(account)) throw conflict(POSITION_REVIEW);
     if (conditional) requireExitWindow(book.state, now(), account, true);
     requireJobWindow(book.state.job!, now());
     requirePlan(book.state, account, job.plan, now(), job.done, job.startOwned ?? '0');
@@ -145,7 +146,7 @@ export function firstFailed(
       const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
       s.inBatch = false;
       s.job!.status = nextStatus;
-      s.job!.message = error.message;
+      if (s.job!.message !== POSITION_REVIEW) s.job!.message = error.message;
       s.job!.nextAt = nextStatus === 'running' ? now() + job.plan.intervalSec * 1000 : null;
       s.job!.updatedAt = now();
     });

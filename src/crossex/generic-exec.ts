@@ -20,7 +20,7 @@ import {
 } from './batch-entry.ts';
 import { bufferMakerReads, observeFirstOrder } from './batch-maker.ts';
 import { firstSubmission, firstFailed, finishEmptyFirst } from './batch-first.ts';
-import { POSITION_REVIEW, verifyBatchPositions } from './batch-positions.ts';
+import { POSITION_REVIEW, verifyBatchPositions, watchFirstPositions } from './batch-positions.ts';
 import { submitAndWait } from './batch-orders.ts';
 import { closePositions, finishHedge, hedgeSnapshot, hedgeSubmission } from './batch-hedge.ts';
 import { priceHedge, reviewHedge } from './batch-hedge-pricing.ts';
@@ -57,6 +57,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
   let firstLegFilled = false;
   try {
     if (!mayStartBatch(runtime, control)) return {};
+    const positionsChanged = watchFirstPositions(runtime, job);
     let api: CrossExClient, freshMarket: Market, account: Account;
     // Both initial orders use reduceOnly: closing. Keep full data for conditional and special plans.
     const execution = conditional ? undefined : executionRead(job.plan, closing);
@@ -70,9 +71,11 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       api = client();
       [freshMarket, account] = await readBatchInputs(job, readPairMarket(), api.account(undefined, openReadCheck(runtime)), book.state);
     } catch (error) {
+      if (!notRunning() && positionsChanged()) return {};
       initialReadFailed(runtime, job, control, error);
       return {};
     }
+    if (!notRunning() && positionsChanged(account)) return {};
     const entry = priceEntry(runtime, job, control, freshMarket, account);
     if (!entry) return {};
     const { plan, ownedMap } = entry;
@@ -151,7 +154,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     releaseQuota = ready.releaseQuota;
     const first = planFirstOrder(job, control, plan, ownedMap, pricing, ready);
     const monitor = observeFirstOrder(runtime, job, control, reads, first, api, account, freshMarket);
-    const submission = firstSubmission(runtime, job, control, first, reads, monitor, account, freshMarket);
+    const submission = firstSubmission(runtime, job, control, first, reads, monitor, account, freshMarket, positionsChanged);
     let orderFirst: Order;
     try {
       orderFirst = await submitAndWait(runtime, first.intentFirst, submission.guard, submission.options());

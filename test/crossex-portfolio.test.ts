@@ -172,14 +172,14 @@ async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, seco
   await f.launch(positionPair);
   await f.svc.tick();
   const {uid} = f.a;
-  const position = { id: '701', idB: '702', from: f.a.at - 1000, fromB: '', other: 800, fundingA: '0', fundingB: '0' };
+  const position = { id: '701', idB: '702', from: f.a.at - 1000, fromB: '', omitTime: '', other: 800, fundingA: '0', fundingB: '0' };
   const portfolioKey = pairKey(positionPair);
   const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
     const rows = Object.entries(f.a.positionsBySymbol!).map(([symbol, qty], i) => ({
       symbol, position_qty: qty, user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
       position_id: symbol === positionPair.legA.symbol ? position.id : symbol === positionPair.legB.symbol ? position.idB : String(position.other + i),
-      create_time: (symbol === positionPair.legB.symbol && position.fromB) || String(position.from),
+      create_time: position.omitTime === symbol ? undefined : (symbol === positionPair.legB.symbol && position.fromB) || String(position.from),
       update_time: String(f.a.at), leverage: '5', max_leverage: '25',
       mark_price: symbol === positionPair.legA.symbol ? '20' : '5', funding_fee: symbol === positionPair.legA.symbol ? position.fundingA : position.fundingB,
     })).filter(p => p.position_qty !== '0');
@@ -305,50 +305,123 @@ test('CX-POS-REPAIR 平仓残腿同量换号后重启不得只减新空仓或共
   }
 });
 
-test('CX-POS-EPOCH 并发读到共享腿换号后旧快照不得批准首轮或修复，对其他合约换号不误拦', async t => {
-  for (const initial of [false, true]) for (const delta of [200, 0, -1, null]) {
-    const { f, position, job } = initial ? await exitFixture(t) : await splitResidual(t, 'close', true);
-    if (initial) {
-      f.a.leverageBySymbol![peerB.legA.symbol] = '5';
-      await f.launch(peerB);
-      await f.svc.tick();
-      await f.launch(btc, 'close', splitBatch);
-    } else f.restart();
-    f.a.at += 5000;
-    const calls = f.flags.calls + Number(initial), read = f.flags.readAccount!;
-    let quoted = false, observed = false;
-    f.flags.onMarket = async p => { if (pairKey(p) === pairKey(btc) && f.flags.calls === calls) quoted = true; };
+test('CX-POS-INITIAL 首腿取价前锁定目标腿，迟到旧快照不能批准同量换仓后的首单', async t => {
+  for (const change of ['same', 'newer', 'same-ms', 'other-leg'] as const) {
+    const { f, job, position } = await exitFixture(t);
+    await f.launch(btc, 'close', splitBatch);
+    const calls = f.flags.calls, read = f.flags.readAccount!;
+    let observed = false;
     f.flags.readAccount = async (...args) => {
-      const prior = await read(...args);
-      if (observed || !quoted || f.flags.calls !== calls) return prior;
+      const old = await read(...args);
+      if (observed) return old;
       observed = true;
-      f.a.at += Math.max(delta ?? 200, 0);
-      if (delta === null) position.other++;
-      else position.idB = '799';
-      // 另一条读取先返回。其快照可以与迟到快照同毫秒，甚至采样更早。
-      f.flags.readAccount = async (...params) => {
-        const concurrent = await read(...params);
-        if (delta === -1) concurrent.at--;
-        return concurrent;
-      };
+      if (change === 'newer') f.a.at += 200;
+      if (change === 'other-leg') position.idB = '799';
+      else if (change !== 'same') { position.id = '799'; position.from++; }
       await f.state(btc);
-      position.idB = '702';
-      return prior;
+      return old;
     };
     await f.svc.tick();
     const after = await job();
-    assert.ok(observed, after.message);
-    assert.equal(f.flags.calls, calls + Number(delta === null), JSON.stringify({ initial, delta, msg: after.message }));
-    assert.equal(f.a.positionsBySymbol![btc.legB.symbol], delta === null ? '-15' : '-20');
-    if (delta !== null) {
-      assert.equal(after.autoResume, undefined);
-      assert.equal(after.genericRepair?.hedged, '0');
-      f.restart();
-      f.a.at += 5000;
-      await f.svc.tick();
-      assert.equal(f.flags.calls, calls);
-    }
+    assert.ok(observed);
+    const sent = f.orders.slice(calls).map(o => [o.side, o.qty, o.reduceOnly]);
+    assert.deepEqual(sent, change === 'same' ? [['SELL', '5', true], ['BUY', '5', true]] : [], change);
+    if (change === 'same') continue;
+    assert.equal(after.autoResume, undefined);
+    assert.equal(after.pending, null);
+    assert.equal(after.done, '0');
+    assert.equal(f.a.positionsBySymbol![btc.legA.symbol], '10');
+    assert.equal(f.a.positionsBySymbol![btc.legB.symbol], '-10');
+    f.restart();
+    f.a.at += 5000;
+    await f.svc.tick();
+    assert.equal(f.flags.calls, calls);
   }
+});
+
+type ConcurrentChange = 'id-only' | 'time-only' | 'same-id' | 'other-partial' | 'same' | 'other' | 'full' | 'flat';
+async function concurrentPosition(t: TestContext, initial: boolean, change: ConcurrentChange, delta = 0) {
+  const unchanged = change === 'same' || change === 'other' || change === 'other-partial';
+  const { f, position, job } = initial ? await exitFixture(t) : await splitResidual(t, 'close', true);
+  if (initial) {
+    f.a.leverageBySymbol![peerB.legA.symbol] = '5';
+    await f.launch(peerB);
+    await f.svc.tick();
+    await f.launch(btc, 'close', splitBatch);
+  } else f.restart();
+  f.a.at += 5000;
+  const calls = f.flags.calls + Number(initial), read = f.flags.readAccount!;
+  let quoted = false, observed = false;
+  f.flags.onMarket = async p => { if (pairKey(p) === pairKey(btc) && f.flags.calls === calls) quoted = true; };
+  f.flags.readAccount = async (...args) => {
+    const prior = await read(...args);
+    if (observed || !quoted || f.flags.calls !== calls) return prior;
+    observed = true;
+    f.a.at += Math.max(delta, 0);
+    const before = { ...position };
+    if (change === 'other' || change === 'other-partial') position.other++;
+    if (change === 'other-partial') position.omitTime = peerB.legA.symbol;
+    if (change === 'id-only') position.omitTime = btc.legB.symbol;
+    if (change === 'time-only') position.idB = '';
+    if (change === 'flat') f.a.positionsBySymbol![btc.legB.symbol] = '0';
+    if (change === 'same-id' || change === 'time-only') position.fromB = String(position.from + 1);
+    if (change === 'full' || change === 'id-only') position.idB = '799';
+    // 另一条读取先返回。其快照可以与迟到快照同毫秒，甚至采样更早。
+    f.flags.readAccount = async (...params) => {
+      const concurrent = await read(...params);
+      if (delta === -1) concurrent.at--;
+      return concurrent;
+    };
+    await f.state(change === 'time-only' ? peerB : btc);
+    if (change === 'flat') f.a.positionsBySymbol![btc.legB.symbol] = '-20';
+    Object.assign(position, before);
+    return prior;
+  };
+  await f.svc.tick();
+  const after = await job();
+  assert.ok(observed, after.message);
+  assert.equal(f.flags.calls, calls + Number(unchanged), JSON.stringify({ initial, delta, change, msg: after.message }));
+  assert.equal(f.a.positionsBySymbol![btc.legB.symbol], unchanged ? '-15' : '-20');
+  if (!unchanged) {
+    assert.equal(after.autoResume, undefined);
+    assert.equal(after.genericRepair?.hedged, '0');
+    assert.equal(after.pending, null);
+    f.restart();
+    f.a.at += 5000;
+    await f.svc.tick();
+    assert.equal(f.flags.calls, calls);
+  } else {
+    const order = f.orders.at(-1)!;
+    assert.deepEqual([order.symbol, order.side, order.qty, order.reduceOnly], [btc.legB.symbol, 'BUY', '5', true]);
+  }
+}
+
+test('CX-POS-EPOCH 并发读到共享腿换号后旧快照不得批准首轮或修复，对其他合约换号不误拦', async t => {
+  for (const initial of [false, true]) for (const delta of [200, 0, -1, null]) {
+    await concurrentPosition(t, initial, delta === null ? 'other' : 'full', delta ?? 200);
+  }
+});
+
+test('CX-POS-PARTIAL 共享腿异号缺建仓时间或时间变化缺编号，旧读数不能授权首轮只减', async t => {
+  for (const change of ['id-only', 'time-only', 'same-id', 'same'] as const) await concurrentPosition(t, true, change);
+});
+
+test('CX-POS-PARTIAL 重启补差保留共享腿单字段反证，其他合约缺字段不误拦', async t => {
+  for (const change of ['id-only', 'time-only', 'same-id', 'other-partial'] as const) await concurrentPosition(t, false, change);
+});
+
+test('CX-POS-INITIAL 共享腿曾全平后旧持仓不能授权在途补单，全平核实后允许同号新计划', async t => {
+  for (const initial of [false, true]) await concurrentPosition(t, initial, 'flat', -1);
+  const { f, job } = await exitFixture(t);
+  await f.launch(btc, 'close');
+  await f.svc.tick();
+  assert.equal((await job()).status, 'completed');
+  const calls = f.flags.calls;
+  await f.launch(btc, 'open', splitBatch);
+  await f.svc.tick();
+  assert.deepEqual(f.orders.slice(calls).map(o => [o.side, o.qty, o.reduceOnly]),
+    [['BUY', '5', false], ['SELL', '5', false]]);
+  assert.equal((await job()).done, '5');
 });
 
 test('CX-POS-EPOCH 全平后合法新开只认首次仓号，核仓先见异号再读回原号不得增空', async t => {

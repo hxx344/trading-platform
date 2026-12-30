@@ -19,18 +19,54 @@ function position(account: Account, { symbol }: LegSpec) {
 }
 
 // 代次与全户观察同寿命，不能把上次进程的计数拿到重启后比较。每个账本只留当前一批。
-type Observation = { epoch: number; seen: boolean };
+type Observation = { epoch: number; stateEpoch: number; seen: boolean };
 const epochs = new WeakMap<Book, { scope: string; a: Observation; b: Observation }>();
 
 function observed(runtime: Runtime, symbol: string): Observation {
-  return { epoch: runtime.positionEpoch?.(symbol) ?? 0, seen: runtime.positionSeen?.(symbol) ?? false };
+  return {
+    epoch: runtime.positionEpoch?.(symbol) ?? 0, stateEpoch: runtime.positionStateEpoch?.(symbol) ?? 0,
+    seen: runtime.positionSeen?.(symbol) ?? false,
+  };
+}
+
+function revokePositions(book: Book, now: number, status: 'paused' | 'review') {
+  book.update(s => {
+    const j = s.job!;
+    delete j.autoResume;
+    j.status = status;
+    j.nextAt = null;
+    j.updatedAt = now;
+    j.message = POSITION_REVIEW;
+  });
+}
+
+// 在启动并发读账和取价前固定起点，不能把等待期间的换仓纳入本批授权。
+// 第一次有仓读数可能是原持仓，只有读回空仓或已见变动才构成反证。
+export function watchFirstPositions(runtime: Runtime, job: Job) {
+  const { book } = runtime, binding = book.state.bindingVersion;
+  const { legA, legB } = resolvePair(job.plan);
+  const start = [legA, legB].map(leg => ({ leg, prior: observed(runtime, leg.symbol) }));
+  return (account?: Account) => {
+    if (book.state.bindingVersion !== binding || book.state.job?.id !== job.id) return true;
+    const latest = runtime.latestAccount?.();
+    const changed = start.some(({ leg, prior }) => {
+      const current = observed(runtime, leg.symbol);
+      if (current.epoch !== prior.epoch || current.stateEpoch !== prior.stateEpoch) return true;
+      if (!account) return false;
+      const actual = position(account, leg);
+      if (actual === null && !prior.seen && current.seen) return true;
+      return latest && latest.uid === account.uid && latest.at >= account.at && position(latest, leg) !== actual;
+    });
+    if (changed) revokePositions(book, runtime.now(), 'paused');
+    return changed;
+  };
 }
 
 export function batchPositions(account: Account, job: Job, batch: string, binding: string, runtime?: Runtime) {
   const pair = resolvePair(job.plan);
   const scope = digest(JSON.stringify([account.uid, binding, job.id, job.validUntil, batch, pairKey(pair),
     job.plan.action, resolveMakerLeg(job.plan)]));
-  if (runtime?.positionEpoch) epochs.set(runtime.book, {
+  if (runtime?.positionEpoch || runtime?.positionStateEpoch) epochs.set(runtime.book, {
     scope, a: observed(runtime, pair.legA.symbol), b: observed(runtime, pair.legB.symbol),
   });
   return { scope, a: position(account, pair.legA), b: position(account, pair.legB) };
@@ -89,20 +125,13 @@ export function verifyBatchPositions(
   const current = batchPositions(account, job, batch.batch, s.bindingVersion);
   const pair = resolvePair(job.plan);
   const stop = (): never => {
-    book.update(d => {
-      const j = d.job!;
-      delete j.autoResume;
-      j.status = 'review';
-      j.nextAt = null;
-      j.updatedAt = now;
-      j.message = POSITION_REVIEW;
-    });
+    revokePositions(book, now, 'review');
     throw conflict(POSITION_REVIEW);
   };
   if (!saved || saved.scope !== current.scope || !sameBatchScope(s, job, batch) || batch.pair !== pairKey(pair) ||
       (job.autoResume && job.autoResume.until !== batch.until)) return stop();
   const previous = epochs.get(book);
-  const unseen = { epoch: 0, seen: false };
+  const unseen = { epoch: 0, stateEpoch: 0, seen: false };
   const start = previous?.scope === saved.scope ? { ...previous } : { scope: saved.scope, a: unseen, b: unseen };
   const latest = runtime.latestAccount?.();
   const next = { ...saved };
@@ -116,6 +145,11 @@ export function verifyBatchPositions(
     // 初次见仓号不换代。曾有旧仓且本批起点已平，合法新开才允许在空仓基础上换代一次。
     const opening = before === null && job.plan.action === 'open' && !new D(held).isZero() &&
       (phase === 'lag' || (actual !== null && settled && openedHere(settled, leg, batch, held)));
+    const closed = before !== null && actual === null && new D(held).isZero() &&
+      (job.plan.action === 'close' || new D(batch.reduced).gt(0));
+    // 只接受本批已核实的开仓或只减清零。原号相同也不能掩盖仓位在空与非空之间往返。
+    if (seen.stateEpoch !== prior.stateEpoch &&
+        (!(opening || closed) || seen.stateEpoch !== prior.stateEpoch + 1)) return stop();
     if (seen.epoch !== prior.epoch && !(opening && prior.seen && seen.epoch === prior.epoch + 1)) return stop();
     if (before === null && !opening && !prior.seen && seen.seen) return stop();
     if (phase !== 'lag' && latest && latest.uid === account.uid && latest.at >= account.at &&
@@ -124,8 +158,7 @@ export function verifyBatchPositions(
     // 编号缺失时仍保留已知的创建时间反证。
     if (actual !== null && job.plan.action === 'open' && createdAfterFill(s, batch, key, leg, created)) return stop();
     // 只减可以把本组合约清零。仍有同向共享份额时 actual 非空，照常比对全户身份。
-    if (actual === null && new D(held).isZero() &&
-        (before === null || job.plan.action === 'close' || new D(batch.reduced).gt(0))) continue;
+    if (closed || (actual === null && before === null && new D(held).isZero())) continue;
     // 仍是成交前数量的快照只能否决已知仓位，不能用来建立新仓身份。
     if (phase === 'lag') {
       if (before && before !== actual) return stop();

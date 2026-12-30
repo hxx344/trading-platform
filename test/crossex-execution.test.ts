@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { ContractError } from '../src/contracts.ts';
-import { AccountDataError, createClient, OrderEvidence, OrderRejected, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
+import { AccountDataError, adlPositions, createClient, OrderEvidence, OrderRejected, ReadFailure, TerminalOpenOrdersError } from '../src/crossex/client.ts';
 import { readCredentials, saveCredentials } from '../src/crossex/credentials.ts';
 import { digest, emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
-import { legacyKoruPair, pairKey, PAIR_PRESETS } from '../src/crossex/pair.ts';
+import { legacyKoruPair, ownedSymbolMap, pairKey, PAIR_PRESETS } from '../src/crossex/pair.ts';
 import {
   adlReduction, armAdl, evaluateAdlRestart, selectAdlTier, ADL_MAX_BATCHES, ADL_MAX_MERGED_EVENTS,
   ADL_MAX_PARTIAL_FILLS, ADL_MAX_PENDING_RECOVERIES, ADL_MAX_RECOVERIES_PER_PROGRESS,
@@ -31,6 +31,33 @@ const plan: Plan = {
 };
 const credentials = { key: 'fictional-key', secret: 'fictional-secret' };
 const subject = 'fixture-session';
+
+// ADL 场景先用真实解析的 KORU 成交建立原仓，再按各场景注入仓位滞后、换号或缺行。
+function adlTrades(t: TestContext, a: Account, clock: { v: number }) {
+  mockCrossExClock(t, () => clock.v);
+  const positions = koruPositionHistory();
+  const original: AdlSnapshot['positions'] = {};
+  return {
+    original,
+    rows: positions.rows,
+    update: positions.fill,
+    fill(order: Order) {
+      const venue = order.venue;
+      assert.ok(venue === 'GATE' || venue === 'BINANCE');
+      const before = a.positions[venue];
+      a.positions[venue] = String(Number(before) + Number(order.filled) * (order.side === 'BUY' ? 1 : -1));
+      positions.fill(venue, before, a.positions[venue], order.at);
+    },
+    async read(account = structuredClone({ ...a, at: clock.v })) {
+      account.positionsBySymbol = ownedSymbolMap(account.positions);
+      const result = await positions.read(account);
+      if (!Object.keys(original).length && account.positions.GATE !== '0' && account.positions.BINANCE !== '0') {
+        Object.assign(original, adlPositions(result, result.uid, Object.keys(account.positionsBySymbol)));
+      }
+      return result;
+    },
+  };
+}
 
 async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'tp-crossex-'));
@@ -2900,9 +2927,9 @@ test('CrossEx waitOwned 失败路径：首腿与对冲后 deadline 截断、过�
     if (postHedgeReads > 0) {
       if (postHedgeReads === 2) f2.flags.now += 2100;
       postHedgeReads++;
-      return structuredClone({ ...f2.a, positions: { GATE: '15', BINANCE: '0', OKX: '0' }, at: f2.flags.now });
+      return f2.positions.read(structuredClone({ ...f2.a, positions: { GATE: '15', BINANCE: '0', OKX: '0' }, at: f2.flags.now }));
     }
-    return structuredClone({ ...f2.a, at: f2.flags.now });
+    return f2.positions.read(structuredClone({ ...f2.a, at: f2.flags.now }));
   };
   await f2.start({ qty: '15' });
   await f2.tick();
@@ -2943,9 +2970,9 @@ test('CrossEx waitOwned 失败路径：首腿与对冲后 deadline 截断、过�
   let lagPost = false;
   f4.flags.onPause = ms => { pauses4.push(ms); };
   f4.flags.onPlace = async () => { if (f4.orders.length === 2) lagPost = true; };
-  f4.flags.reads.account = async () => structuredClone({
+  f4.flags.reads.account = async () => f4.positions.read(structuredClone({
     ...f4.a, positions: lagPost ? { GATE: '15', BINANCE: '0', OKX: '0' } : f4.a.positions, at: f4.flags.now,
-  });
+  }));
   await f4.start({ qty: '15' });
   await f4.tick();
   assert.deepEqual(pauses4, [250, 500, 750]);
@@ -6095,6 +6122,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
   };
   const nowRef = { v: 1_700_000_000_000 };
+  const trades = adlTrades(t, a2, nowRef);
   const orders2: Order[] = [];
   const events2: AdlOrder[] = [];
   const maxMarketRef = { v: '10', min: '1', step: '0.5', spreadAsk: '10.02', mark: '10', depthQty: '10000', secondPrice: '' };
@@ -6130,18 +6158,18 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     if (lagCount > 0) {
       lagCount--;
       return {
-        account: structuredClone({ ...a2, at: nowRef.v }),
+        account: await trades.read(),
         positions: {
-          [pair.legA.symbol]: { identity: '1', updated: nowRef.v - 10_000 },
-          [pair.legB.symbol]: { identity: '2', updated: nowRef.v },
+          [pair.legA.symbol]: { ...trades.original[pair.legA.symbol], updated: nowRef.v - 10_000 },
+          [pair.legB.symbol]: { ...trades.original[pair.legB.symbol], updated: nowRef.v },
         },
       };
     }
     return {
-      account: structuredClone({ ...a2, at: nowRef.v }),
+      account: await trades.read(),
       positions: {
-        [pair.legA.symbol]: { identity: '1', updated: nowRef.v },
-        [pair.legB.symbol]: { identity: replacePosAtBatch && batchSent >= replacePosAtBatch ? 'replaced' : '2', updated: nowRef.v },
+        [pair.legA.symbol]: { ...trades.original[pair.legA.symbol], updated: nowRef.v },
+        [pair.legB.symbol]: { identity: replacePosAtBatch && batchSent >= replacePosAtBatch ? 'replaced' : trades.original[pair.legB.symbol].identity, updated: nowRef.v },
       },
     };
   };
@@ -6159,7 +6187,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
       adlOrders: async () => events2,
       adlDetail: async () => events2[0]!,
       adlRank: async symbol => ({ symbol, highest: false, exchange: '2', internal: '2' }),
-      async account() { return structuredClone({ ...a2, at: nowRef.v }); },
+      async account() { return trades.read(); },
       async history() { return { orders: orders2, trades: [] }; },
       async place(intent) {
         guard!();
@@ -6183,8 +6211,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
             average: filled === '0' ? null : '10', status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
           };
           orders2.push(order);
-          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          a2.positions[lv] = String(Number(a2.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+          trades.fill(order);
           if (unknownAtBatch === batchSent) throw new Error('timeout');
           return order.id;
         }
@@ -6193,8 +6220,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
           average: intent.price || '10', status: 'FILLED',
         };
         orders2.push(order);
-        const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-        a2.positions[lv] = String(Number(a2.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+        trades.fill(order);
         return order.id;
       },
       async lookup(intent) {
@@ -6214,11 +6240,10 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
   const { previewId } = await svc2.preview({ ...plan, qty: '25', slice: '25' }, subject);
   await send2('start', { previewId });
   await svc2.tick();
-  a2.positionVersion = 'pos-v2';
   await svc2.pollAdl();
   const st0 = await svc2.state('BINANCE');
   await send2('rebalance-config', { bindingVersion: st0.bindingVersion, revision: st0.revision,
-    config: { adl: true, pair: pairKey(pair), positionVersion: 'pos-v2' } });
+    config: { adl: true, pair: pairKey(pair), positionVersion: st0.account!.positionVersion } });
   // 首单准入 58s，拆 3 批：10 / 10 / 5（每批 L054 实仓核对）
   nowRef.v += 1000;
   events2.push({ id: '900', symbol: pair.legA.symbol, side: 'SELL', created: nowRef.v - 10, at: nowRef.v, filled: '25' });
@@ -6262,6 +6287,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
       positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
     };
     const nr = { v: 1_700_000_000_000 };
+    const trades = adlTrades(t, acct, nr);
     const mm = { v: '10', min: '1', step: '0.5', spreadAsk: '10.02', mark: '10', depthQty: '10000', secondPrice: '' };
     const ords: Order[] = [], evs: AdlOrder[] = [];
     let rej: string | null = null, unk = 0, kill = 0, snd = 0, oo = 0, rep = 0, dly = 0, part = 0, sent = 0;
@@ -6307,17 +6333,17 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
           if (postFail && sent >= 1) throw new Error('post read failed');
           const staleLegB = batch2Lag && sent >= 1 && adlReads >= 3;
           return {
-            account: structuredClone({ ...acct, at: nr.v }),
+            account: await trades.read(),
             positions: {
-              [pair.legA.symbol]: { identity: '1', updated: nr.v },
-              [pair.legB.symbol]: { identity: rep && sent >= rep ? 'replaced' : '2', updated: staleLegB ? nr.v - 500 : nr.v },
+              [pair.legA.symbol]: { ...trades.original[pair.legA.symbol], updated: nr.v },
+              [pair.legB.symbol]: { identity: rep && sent >= rep ? 'replaced' : trades.original[pair.legB.symbol].identity, updated: staleLegB ? nr.v - 500 : nr.v },
             },
           };
         },
         adlOrders: async () => evs,
         adlDetail: async () => evs[0]!,
         adlRank: async symbol => ({ symbol, highest: false, exchange: '2', internal: '2' }),
-        async account() { return structuredClone({ ...acct, at: nr.v }); },
+        async account() { return trades.read(); },
         async history() { return { orders: ords, trades: [] }; },
         async place(intent) {
           if (beforeSendSpread && intent.text.startsWith('cx-reb-adl-') && lastShortQuote) {
@@ -6348,8 +6374,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
               ...(asyncRej ? { rejectionCode: asyncRej } : {}),
             };
             ords.push(order);
-            const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-            acct.positions[lv] = String(Number(acct.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+            trades.fill(order);
             if (unk === sent) throw new Error('timeout');
             return order.id;
           }
@@ -6358,8 +6383,7 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
             average: intent.price || '10', status: 'FILLED',
           };
           ords.push(order);
-          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+          trades.fill(order);
           return order.id;
         },
         async lookup(intent) {
@@ -6378,11 +6402,10 @@ test('ADL 超单笔市价限额自动拆批连续减仓，每批 L054 核实实�
     const { previewId: pid } = await svc.preview({ ...plan, qty: '25', slice: '25' }, subject);
     await sndCmd('start', { previewId: pid });
     await svc.tick();
-    acct.positionVersion = 'pv';
     await svc.pollAdl();
     const s0 = await svc.state('BINANCE');
     await sndCmd('rebalance-config', { bindingVersion: s0.bindingVersion, revision: s0.revision,
-      config: { adl: true, pair: pairKey(pair), positionVersion: 'pv' } });
+      config: { adl: true, pair: pairKey(pair), positionVersion: s0.account!.positionVersion } });
     await setupFn({
       nowRef: nr, maxMarketRef: mm, a: acct, events: evs, orders: ords, dir: d,
       setReject: c => { rej = c; }, setUnknown: n => { unk = n; }, setKill: n => { kill = n; },
@@ -6769,6 +6792,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
       positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
     };
     const nr = { v: 1_700_000_000_000 };
+    const trades = adlTrades(t, acct, nr);
     const orders: Order[] = [];
     const events: AdlOrder[] = [];
     const q = { bid: '10', ask: '10.02', mark: '10', markAtDelta: 0, gateMarkAtDelta: 0, depthQty: '10000',
@@ -6844,12 +6868,13 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
           if (hooks.doubleReadFast && hooks.doubleReadFastLeft > 0) {
             hooks.doubleReadFastLeft--;
             return {
-              account: structuredClone({ ...acct, at: hooks.lastSnapAt || nr.v }),
-              positions: { [aSym]: { identity: '1', updated: nr.v }, [bSym]: { identity: '2', updated: nr.v } },
+              account: await trades.read(structuredClone({ ...acct, at: hooks.lastSnapAt || nr.v })),
+              positions: { [aSym]: { identity: trades.original[aSym].identity, updated: nr.v }, [bSym]: { identity: trades.original[bSym].identity, updated: nr.v } },
             };
           }
           const clone = structuredClone({ ...acct, at: nr.v });
-          let legAUpd = hooks.hitUpdated || nr.v, legBUpd = nr.v;
+          let legAUpd = hooks.hitUpdated || trades.rows.GATE?.updated || nr.v;
+          let legBUpd = trades.rows.BINANCE?.updated ?? nr.v;
           if (hooks.staleLegA && hooks.staleLegALeft > 0) {
             hooks.staleLegALeft--;
             const priorEv = events[0];
@@ -6862,7 +6887,10 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
             if (hooks.lagLegBPrevQty !== null) clone.positions.BINANCE = hooks.lagLegBPrevQty;
           }
           hooks.lastSnapAt = nr.v;
-          return { account: clone, positions: { [aSym]: { identity: hooks.replaced ? '3' : '1', updated: legAUpd }, [bSym]: { identity: '2', updated: legBUpd } } };
+          return { account: await trades.read(clone), positions: {
+            [aSym]: { identity: hooks.replaced ? '3' : trades.original[aSym].identity, updated: legAUpd },
+            [bSym]: { identity: trades.original[bSym].identity, updated: legBUpd },
+          } };
         },
         async adlOrders() {
           if (hooks.adlOrdersErr && hooks.adlOrdersErrLeft > 0) {
@@ -6882,7 +6910,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
           return found;
         },
         async adlRank(symbol) { return { symbol, highest: false, exchange: '2', internal: '2' }; },
-        async account() { return structuredClone({ ...acct, at: nr.v }); },
+        async account() { return trades.read(); },
         async history() {
           return {
             orders: hooks.lookupNotReadyLeft > 0
@@ -6916,14 +6944,13 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
             if (hooks.batchSent === 1 && hooks.onBatch1Placed) {
               const fn = hooks.onBatch1Placed; hooks.onBatch1Placed = null; await fn();
             }
-            const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
             if (hooks.lagLegBAt === hooks.batchSent) {
               hooks.lagLegBPrevQty = prevB;
               hooks.lagLegBPrevTime = hooks.lastSnapAt;
               nr.v += 10;
               order.at = nr.v;
             }
-            acct.positions[lv] = String(Number(acct.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+            trades.fill(order);
             if (hooks.unknownOnce || hooks.unknownLeft > 0 || hooks.unknownBatch === hooks.batchSent) {
               hooks.unknownOnce = false;
               if (hooks.unknownLeft > 0) hooks.unknownLeft--;
@@ -6936,8 +6963,7 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
           }
           const order: Order = { ...intent, id: String(orders.length + 1), at: nr.v, terminal: true, filled: intent.qty, average: intent.price || '10', status: 'FILLED' };
           orders.push(order);
-          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+          trades.fill(order);
           return order.id;
         },
         async lookup(intent) {
@@ -6962,16 +6988,17 @@ test('ADL 高韧性改造：瞬时抖动恢复、自适应缩批防碎、全批�
     const { previewId } = await svc.preview({ ...plan, qty: '25', slice: '25' }, subject);
     await cmd('start', { previewId });
     await svc.tick();
-    acct.positionVersion = 'pv';
     await svc.pollAdl();
     const s0 = await svc.state('BINANCE');
     await cmd('rebalance-config', { bindingVersion: s0.bindingVersion, revision: s0.revision,
-      config: { adl: true, pair: pairKey(pair), positionVersion: 'pv' } });
+      config: { adl: true, pair: pairKey(pair), positionVersion: s0.account!.positionVersion } });
     const pushAdl = (id: string, filled: number, legB = false) => {
       nr.v += 1000;
       events.push({ id, symbol: legB ? bSym : aSym, side: legB ? 'BUY' : 'SELL', created: nr.v - 10, at: nr.v, filled: String(filled) });
       const lv = legB ? 'BINANCE' : 'GATE';
-      acct.positions[lv] = String(Number(acct.positions[lv]) + (legB ? filled : -filled));
+      const before = acct.positions[lv];
+      acct.positions[lv] = String(Number(before) + (legB ? filled : -filled));
+      trades.update(lv, before, acct.positions[lv], nr.v);
     };
     const drive = async (maxSteps = 45, stepMs = 500) => {
       for (let i = 0; i < maxSteps; i++) {
@@ -7531,6 +7558,7 @@ test('ADL R3 首审修复回归：异步 fatal 拒单硬停、pending 撤权清�
       positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
     };
     const nr = { v: 1_700_000_000_000 };
+    const trades = adlTrades(t, acct, nr);
     const orders: Order[] = [];
     const events: AdlOrder[] = [];
     const hooks = {
@@ -7576,17 +7604,17 @@ test('ADL R3 首审修复回归：异步 fatal 拒单硬停、pending 撤权清�
             const clone = structuredClone({ ...acct, at: nr.v });
             clone.positions.BINANCE = hooks.lastBatch1BaseB;
             return {
-              account: clone,
+              account: await trades.read(clone),
               positions: {
-                [aSym]: { identity: '1', updated: nr.v },
-                [bSym]: { identity: '2', updated: hooks.lastSnapAt },
+                [aSym]: { ...trades.original[aSym], updated: nr.v },
+                [bSym]: { ...trades.original[bSym], updated: hooks.lastSnapAt },
               },
             };
           }
           hooks.lastSnapAt = nr.v;
           return {
-            account: structuredClone({ ...acct, at: nr.v }),
-            positions: { [aSym]: { identity: '1', updated: nr.v }, [bSym]: { identity: '2', updated: nr.v } },
+            account: await trades.read(),
+            positions: { [aSym]: { ...trades.original[aSym], updated: nr.v }, [bSym]: { ...trades.original[bSym], updated: nr.v } },
           };
         },
         async adlOrders() { return events; },
@@ -7596,7 +7624,7 @@ test('ADL R3 首审修复回归：异步 fatal 拒单硬停、pending 撤权清�
           return ev;
         },
         async adlRank(symbol) { return { symbol, highest: false, exchange: '2', internal: '2' }; },
-        async account() { return structuredClone({ ...acct, at: nr.v }); },
+        async account() { return trades.read(); },
         async history() {
           return {
             orders: hooks.lookupNotReadyLeft > 0
@@ -7632,8 +7660,7 @@ test('ADL R3 首审修复回归：异步 fatal 拒单硬停、pending 撤权清�
             orders.push(o);
             nr.v += 10;
             o.at = nr.v;
-            const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-            acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+            trades.fill(o);
             if (hooks.unknownLeft > 0) {
               hooks.unknownLeft--;
               if (hooks.batchSent === 1 && hooks.onBatch1Pending) {
@@ -7649,8 +7676,7 @@ test('ADL R3 首审修复回归：异步 fatal 拒单硬停、pending 撤权清�
           const o: Order = { ...intent, id: String(orders.length + 1), at: nr.v, terminal: true,
             filled: intent.qty, average: intent.price || '10', status: 'FILLED' };
           orders.push(o);
-          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+          trades.fill(o);
           return o.id;
         },
         async lookup(intent) {
@@ -7673,11 +7699,10 @@ test('ADL R3 首审修复回归：异步 fatal 拒单硬停、pending 撤权清�
     const { previewId } = await svc.preview({ ...plan, qty: startQty, slice: startQty }, subject);
     await cmd('start', { previewId });
     await svc.tick();
-    acct.positionVersion = 'pv';
     await svc.pollAdl();
     const s0 = await svc.state('BINANCE');
     await cmd('rebalance-config', { bindingVersion: s0.bindingVersion, revision: s0.revision,
-      config: { adl: true, pair: pairKey(pair), positionVersion: 'pv' } });
+      config: { adl: true, pair: pairKey(pair), positionVersion: s0.account!.positionVersion } });
     const pushAdl = (id: string, filled: number) => {
       nr.v += 1000;
       events.push({ id, symbol: aSym, side: 'SELL', created: nr.v - 10, at: nr.v, filled: String(filled) });
@@ -7949,6 +7974,7 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
       positions: flat(), openOrders: [], leverage: { GATE: '25', BINANCE: '20', OKX: '20' }, risks: {}, openBlocked: null,
     };
     const nr = { v: baseNow };
+    const trades = adlTrades(t, acct, nr);
     const orders: Order[] = [];
     const events: AdlOrder[] = [];
     const trace: string[] = [];
@@ -7980,6 +8006,8 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
       lastPlacedPrices: [] as string[],
       skipLeverageSeen: [] as boolean[],
     };
+    // L234 的挂单滞留只在 adlAccount 中注入，普通账户与其共享开仓原号及创建时刻。
+    const opened: typeof trades.rows = {};
     const realClient = opts?.useRealClient ? createClient(
       { key: 'test-key', secret: 'test-secret' },
       async input => {
@@ -7996,20 +8024,19 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
         }
         if (url.includes('/positions')) {
           const upd = String(nr.v + hooks.clockSkewMs);
-          const created = String(baseNow - 10_000);
           const rowsOut: Record<string, unknown>[] = [];
           if (!hooks.omitZeroRows || Number(acct.positions.GATE) !== 0) {
             rowsOut.push({
-              user_id: '42', symbol: aSym, position_id: hooks.staleSwapLegA ? '999' : '1',
+              user_id: '42', symbol: aSym, position_id: hooks.staleSwapLegA ? '999' : opened.GATE!.id,
               position_qty: acct.positions.GATE, position_side: 'NONE', margin_mode: 'CROSS', leverage: '25',
-              isolated_margin: '0', create_time: created, update_time: hooks.staleBackdateLegA ? String(baseNow - 5000) : upd,
+              isolated_margin: '0', create_time: String(opened.GATE!.created), update_time: hooks.staleBackdateLegA ? String(opened.GATE!.created) : upd,
             });
           }
           if (!hooks.omitNonZeroLegB && (!hooks.omitZeroRows || Number(acct.positions.BINANCE) !== 0)) {
             rowsOut.push({
-              user_id: '42', symbol: bSym, position_id: '2',
+              user_id: '42', symbol: bSym, position_id: opened.BINANCE!.id,
               position_qty: acct.positions.BINANCE, position_side: 'NONE', margin_mode: 'CROSS', leverage: '20',
-              isolated_margin: '0', create_time: created, update_time: upd,
+              isolated_margin: '0', create_time: String(opened.BINANCE!.created), update_time: upd,
             });
           }
           return Response.json(rowsOut);
@@ -8106,15 +8133,15 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
           const positions: AdlSnapshot['positions'] = {};
           const upd = nr.v + hooks.clockSkewMs;
           if (!hooks.omitZeroRows || Number(clone.positions.GATE) !== 0) {
-            positions[aSym] = { identity: '1', updated: upd };
+            positions[aSym] = { ...trades.original[aSym], updated: upd };
           } else if (hooks.reopenLegAAfterClose && hooks.adlAccountCalls > 3) {
             clone.positions.GATE = '2';
-            positions[aSym] = { identity: hooks.reopenLegAIdentity ? '99' : '1', updated: upd };
+            positions[aSym] = { identity: hooks.reopenLegAIdentity ? '99' : trades.original[aSym].identity, updated: upd };
           }
           if (!hooks.omitNonZeroLegB && (!hooks.omitZeroRows || Number(clone.positions.BINANCE) !== 0)) {
-            positions[bSym] = { identity: '2', updated: upd };
+            positions[bSym] = { ...trades.original[bSym], updated: upd };
           }
-          return { account: clone, positions };
+          return { account: await trades.read(clone), positions };
         },
         async adlOrders() {
           hooks.adlOrdersCalls++;
@@ -8130,7 +8157,7 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
           return ev;
         },
         async adlRank(symbol) { return { symbol, highest: false, exchange: '2', internal: '2' }; },
-        async account() { return structuredClone({ ...acct, at: nr.v }); },
+        async account() { return trades.read(); },
         async history() { return { orders, trades: [] }; },
         async place(intent) {
           guard!();
@@ -8149,8 +8176,7 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
           nr.v += 5;
           opts?.onTimeTick?.(5);
           o.at = nr.v;
-          const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          acct.positions[lv] = String(Number(acct.positions[lv]) + Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1));
+          trades.fill(o);
           if (intent.text.startsWith('cx-reb-adl-')) {
             hooks.onAdlBatchFilled?.(orders.filter(x => x.text.startsWith('cx-reb-adl-')).length);
           }
@@ -8168,10 +8194,11 @@ test('ADL 极速减仓与保护限价 R3 专项：3 档保护限价与零等待�
     const { previewId } = await svc.preview({ ...plan, qty: startQty, slice: startQty }, subject);
     await cmd('start', { previewId });
     await svc.tick();
-    acct.positionVersion = 'pv';
     await svc.pollAdl();
     const s0 = await svc.state('BINANCE');
-    const pv = realClient ? (await realClient.adlAccount!()).account.positionVersion : 'pv';
+    Object.assign(opened, trades.rows);
+    const pv = s0.account!.positionVersion;
+    if (realClient) assert.equal((await realClient.adlAccount!()).account.positionVersion, pv);
     await cmd('rebalance-config', { bindingVersion: s0.bindingVersion, revision: s0.revision,
       config: { adl: true, pair: pairKey(pair), positionVersion: pv } });
     const pushAdl = (id: string, filled: number, atOffset = 0, side: 'SELL' | 'BUY' = 'SELL', sym = aSym) => {

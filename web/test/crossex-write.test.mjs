@@ -179,6 +179,30 @@ test('P1-10: 写前 GET 未被中止且晚于写入返回（含反向完成顺�
   assert.equal(stormCalls, 3);
 });
 
+test('CrossEx 普通写入与急停共用读取代次，重读途中切组或失权不再接收旧现场', async () => {
+  for (const outcome of ['ready', 'switch', 'denied']) {
+    const fence = createWriteReadFence();
+    const controller = new AbortController();
+    const epochs = [];
+    const result = fence.read(async signal => {
+      assert.equal(signal, controller.signal);
+      const epoch = fence.epoch();
+      epochs.push(epoch);
+      if (epoch === 0) fence.bump();
+      if (epoch === 1) {
+        fence.bump();
+        if (outcome === 'switch') controller.abort();
+        if (outcome === 'denied') throw new ApiError('只读限制', 403);
+      }
+      return epoch;
+    }, controller.signal);
+    if (outcome === 'ready') assert.equal(await result, 2);
+    else if (outcome === 'switch') await assert.rejects(result, { name: 'AbortError' });
+    else await assert.rejects(result, { status: 403 });
+    assert.deepEqual(epochs, outcome === 'ready' ? [0, 1, 2] : [0, 1]);
+  }
+});
+
 test('P1-11: Step-Up 弹窗取消经 /api/crossex/seal 原子封存不自锁，透传取消原因且立即可再次提交', async t => {
   const storage = browserStorageFixture(t);
   const scope = 'a'.repeat(64);
@@ -388,7 +412,14 @@ test('P1-11: 不可恢复 403 step_up_required（totp.json fail-closed）透传�
 });
 
 test('P1-10/P2-6/P2-7 源码契约：use-crossex 使用 latest.current.refresh/path 与 serverNow()，DomainTradeRecovery 含 balance', () => {
-  const useCrossExSrc = readFileSync(join(import.meta.dirname, '../src/crossex/use-crossex.ts'), 'utf8');
+  const useCrossExSrc = [
+    'use-crossex', 'use-crossex-read', 'use-crossex-drafts', 'use-crossex-session',
+    'order-commands', 'portfolio-commands', 'risk-commands', 'task-commands',
+  ].map(file => readFileSync(join(import.meta.dirname, '../src/crossex', file + '.ts'), 'utf8')).join('\n');
+  assert.match(useCrossExSrc, /const \{ view, commands \} = useCrossExSession\(/);
+  for (const group of ['order', 'portfolio', 'risk', 'task']) {
+    assert.ok(useCrossExSrc.includes('...' + group + 'Commands(commands)'));
+  }
   assert.match(useCrossExSrc, /const currentView\s*=\s*\{[^}]*rebalancePreview: liveRebalancePreview,[^}]*serverNow,\s*path,\s*refresh\s*\}/);
   assert.match(useCrossExSrc, /const latest = useRef\(currentView\);\s*latest\.current = currentView;/);
   assert.match(useCrossExSrc, /await latest\.current\.refresh\(\)/);

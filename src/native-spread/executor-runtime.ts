@@ -471,8 +471,9 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
       const portfolio = nativePortfolio;
       if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
+      const round = pairExecution.invalidateHandoff();
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
-      await pairExecution.recheckNativeHandoff();
+      if (portfolio.boundPositions().every(s => s.positions.data && !s.positions.error)) await pairExecution.recheckNativeHandoff(round);
       if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
         pruneManualMarks();
         if (adlGuard) {
@@ -623,6 +624,14 @@ export function createNativeExecution({ db, connectors, environment, executor, p
               lastRead = current;
               try {
                 await nativePortfolio.refresh();
+                pairExecution.checkHandoffPosition((binding, symbol, side) => {
+                  const slot = nativePortfolio?.boundPositions().find(s => accountKey(s.binding) === accountKey(binding));
+                  if (!slot || slot.binding.credentialVersion !== binding.credentialVersion || slot.binding.accountMode !== binding.accountMode
+                    || !slot.positions.data || slot.positions.error) return null;
+                  const rows = slot.positions.data.filter(row => row.symbol === symbol);
+                  if (!rows.length) return '0';
+                  return rows.length === 1 && rows[0]!.side === side ? rows[0]!.contracts : null;
+                });
                 if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
                   pruneManualMarks();
                   if (adlGuard) {
@@ -678,7 +687,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       const owner = requireNative().guard(ticket, session);
       checkIncrease(plan, owner);
     },
-    accountChanged() { nativePortfolioDirty = true; },
+    accountChanged() { pairExecution.invalidateHandoff(); nativePortfolioDirty = true; },
     jobFinalized(job: Job) {
       if (job.market !== 'native') return;
       nativePortfolio?.invalidatePositions();

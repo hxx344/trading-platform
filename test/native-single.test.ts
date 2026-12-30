@@ -332,6 +332,61 @@ test('人工交接后出现异主必须重新确认当前提示，旧请求不�
   assert.ok((await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!.single!.baselineId);
 }));
 
+test('人工仓差确认只属于本轮复核，反向仓、刷新中、限频、失败、重启与同量回归均废弃旧标识', () => fixture(async (h, id) => {
+  const plan = await h.ex.nativePreview(request(id, 'add', '0.01'), SESSION);
+  const job = h.ex.confirm(cmd(plan.id), SESSION).job;
+  await h.ex.tickJobs();
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'short', '0.01');
+  await h.ex.tickJobs();
+  h.advance(65_000);
+  await h.ex.tickJobs();
+  h.ex.acknowledge(job.id, randomUUID(), SESSION);
+  const latest = () => h.ex.jobView(job.id).nativeReview;
+  const stale = (key: string) => {
+    assert.throws(() => h.ex.acknowledge(job.id, randomUUID(), SESSION, key), { code: 'native_review_changed' });
+    const op = JSON.parse(String(h.store.db.prepare('SELECT json FROM operations WHERE job_id=?').get(job.id)!.json));
+    assert.equal(op.nativePositionPending, true);
+    assert.equal(op.nativeManualAt, undefined);
+  };
+  const issue = async () => {
+    h.advance(6_000);
+    await h.ex.refreshNativePortfolio();
+    const key = latest();
+    assert.ok(key);
+    return key;
+  };
+  const original = await issue();
+  const pending = h.ex.refreshNativePortfolio();
+  stale(original);
+  await pending;
+  assert.equal(latest(), undefined);
+  const renewed = await issue();
+  assert.notEqual(renewed, original);
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0.01');
+  h.advance(6_000);
+  await h.ex.refreshNativePortfolio();
+  assert.equal(latest(), undefined);
+  stale(renewed);
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0');
+  const back = await issue();
+  assert.notEqual(back, renewed);
+  stale(renewed);
+  h.bybit.inject({ operation: 'account', mode: 'read-fail' });
+  h.advance(6_000);
+  await h.ex.refreshNativePortfolio();
+  stale(back);
+  const previous = await issue();
+  h.ex.close();
+  assert.ok(h.restart().acquire());
+  assert.equal(latest(), undefined);
+  stale(previous);
+  const fresh = await issue();
+  assert.notEqual(fresh, previous);
+  h.ex.acknowledge(job.id, randomUUID(), SESSION, fresh);
+  assert.equal(latest(), undefined);
+  assert.deepEqual([h.bybit.arrived.place, h.binance.arrived.place], [1, 0]);
+}));
+
 test('已成回报早于现场持仓，保留锁等候有界核查，超时交人工', () => fixture(async (h, id) => {
   const plan = await h.ex.nativePreview(request(id), SESSION);
   const job = h.ex.confirm(cmd(plan.id), SESSION).job;

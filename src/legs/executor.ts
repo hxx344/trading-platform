@@ -1558,13 +1558,37 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   /** A person has handled an attention job's exposure outside the executor; only then are its symbols free again. */
   const manualOnly = (op: Operation) => op.identityMismatchAt != null || (!hasClientOrderId(op.venue) && op.remoteId === null);
-  const needsManualReview = (op: Operation) => op.nativeManualAt == null && (
-    (!SETTLED.has(op.state) && manualOnly(op)) || (op.nativePositionPending && op.nativePositionReview != null));
+  // A persisted discrepancy is evidence, not permission. Only a successful manual refresh can grant
+  // a short-lived confirmation, for the single order checked in that round, on this writer.
+  let handoffRound = randomUUID();
+  let positionGrant: { round: string; opId: string; generation: number; at: number; binding: AccountBinding;
+    symbol: string; side: PlannedLeg['side']; actual: string } | undefined;
+  function invalidateHandoff() {
+    positionGrant = undefined;
+    handoffRound = randomUUID();
+    return handoffRound;
+  }
   function nativeReviewOf(job: Job, ops: Operation[]) {
-    if (job.market !== 'native' || job.status !== 'attention' || !ops.some(needsManualReview)) return undefined;
-    return digest({ id: job.id, acknowledgedAt: job.acknowledgedAt, orders: ops.map(op => [
+    if (job.market !== 'native' || job.status !== 'attention') return;
+    const grant = positionGrant, at = now();
+    let round: string | undefined;
+    const eligible = ops.filter(op => {
+      if (op.nativeManualAt != null) return false;
+      if (!SETTLED.has(op.state)) return manualOnly(op);
+      if (!grant || op.id !== grant.opId || !op.nativePositionPending || !op.nativePositionReview
+        || grant.round !== handoffRound || grant.generation !== generation || at < grant.at || at >= grant.at + budgets.previewTtlMs) return false;
+      const row = accountFor(op.venue), leg = legAt(job, op.leg);
+      if (!row || row.account_key !== leg.accountKey || row.account_mode !== leg.accountMode
+        || row.credential_version !== grant.binding.credentialVersion || op.nativePositionReview.actual !== grant.actual
+        || cmp(op.nativePositionReview.expected, expectedPosition(job, op.leg, ops)) !== 0) return false;
+      round = grant.round;
+      return true;
+    });
+    if (!eligible.length) return;
+    const token = digest({ id: job.id, acknowledgedAt: job.acknowledgedAt, round, orders: ops.map(op => [
       op.id, op.remoteId, op.state, op.filledQuantity, op.identityMismatchAt, op.nativePositionReview, op.nativeManualAt,
     ]) });
+    return { token, eligible };
   }
   function pendingBitgetPair(job: Job, ops: Operation[]) {
     return job.market === 'native' && job.legs.some(leg => leg.venue === 'bitget')
@@ -1581,10 +1605,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const ops = opsOf(jobId);
       if (ops.some(isOrphanStrategy)) reject('strategy_unresolved', '追价策略创建结果未知：须先填写策略编号认领、在观察窗后确认未创建或强制释放，才能确认人工处理', 409);
       if (pendingBitgetPair(job, ops)) reject('native_order_pending', '原委托仍待核实，不能释放合约或调平，请先核对成交与余单', 409);
-      if (nativeReview !== nativeReviewOf(job, ops)) reject('native_review_changed', '人工核对内容已变化，请刷新并核实交易所原单后重新确认', 409);
+      const review = nativeReviewOf(job, ops);
+      if (nativeReview !== review?.token || (job.market === 'native' && job.acknowledgedAt != null && !review)) {
+        reject('native_review_changed', '人工核对内容已变化，请刷新并核实交易所原单后重新确认', 409);
+      }
       recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
-      if (job.market === 'native') for (const op of ops) {
-        if (!needsManualReview(op)) continue;
+      for (const op of review?.eligible ?? []) {
         op.nativeManualAt = now();
         delete op.nativePositionPending;
         saveOp(op);
@@ -3529,6 +3555,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   const recheckNativeHandoff = singleFlight(async () => {
     if (!held || closed || retired || draining) return;
     assertWriter();
+    const round = handoffRound;
     const row = nativeRetry.get();
     if (!row) return;
     let op = readOp(String(row.id));
@@ -3540,7 +3567,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const currentAccount = accountFor(leg.venue);
       if (!currentAccount || currentAccount.account_key !== leg.accountKey || currentAccount.account_mode !== leg.accountMode) return;
       const binding = bindingOf(currentAccount);
-      const verifyBinding = () => bindingStillValid({ ...leg, credentialVersion: binding.credentialVersion });
+      const verifyBinding = () => {
+        if (round !== handoffRound || closed || retired || draining) reject('native_review_changed', '持仓复核已失效', 409);
+        return bindingStillValid({ ...leg, credentialVersion: binding.credentialVersion });
+      };
       if (!SETTLED.has(op.state)) {
         await reconcile(job, op, verifyBinding);
         op = readOp(op.id);
@@ -3559,6 +3589,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (cmp(actual.baseline, expected) !== 0) {
           current.nativePositionReview = { expected, actual: actual.baseline };
           saveOp(current);
+          afterCommit(() => {
+            if (round === handoffRound) positionGrant = { round, opId: current.id, generation, at: now(), binding,
+              symbol: leg.symbol, side: leg.side, actual: actual.baseline };
+          });
           return;
         }
         delete current.nativePositionReview;
@@ -3587,6 +3621,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   function jobView(id: string) {
     const job = readJob(id), ops = opsOf(id);
+    const review = nativeReviewOf(job, ops);
     const events = (eventsOfJobStmt.all(id) as { type: string; at: number; json: string }[]).reverse().map(row => ({ type: row.type, at: row.at, ...JSON.parse(row.json) }));
     const groupLegs = isPair(job) && job.group ? fillLegs(job, ops) : null;
     const latePriceReject = job.market === 'native' && job.status === 'attention' && ops.length === 1 && ops[0]!.leg === 0 &&
@@ -3607,7 +3642,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */
       strategyPending: ops.some(isOrphanStrategy),
       ...(job.status === 'attention' && pendingBitgetPair(job, ops) ? { nativeOrderPending: true as const } : {}),
-      ...(job.market === 'native' && job.status === 'attention' && ops.some(needsManualReview) ? { nativeManualOnly: true as const, nativeReview: nativeReviewOf(job, ops) } : {}),
+      ...(review ? { nativeManualOnly: true as const, nativeReview: review.token } : {}),
       /** current: the batch of the latest lead order (0 before the first), 1-based. */
       batches: job.batches ? { count: job.batches.length, current: ops.some(item => item.leg === 0) ? Math.max(...ops.filter(item => item.leg === 0).map(item => item.batch ?? 0)) + 1 : 0, intervalMs: job.batchIntervalMs ?? 0 } : null,
       legs: job.legs.map(leg => {
@@ -3806,7 +3841,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       };
     },
     onNativeDispatch(listener?: (id: string) => void) { dispatch = listener; },
-    recheckNativeHandoff,
+    invalidateHandoff,
+    recheckNativeHandoff: (round: string) => round === handoffRound ? recheckNativeHandoff() : Promise.resolve(),
+    checkHandoffPosition(read: (binding: AccountBinding, symbol: string, side: PlannedLeg['side']) => string | null) {
+      if (positionGrant) {
+        const { binding, symbol, side, actual } = positionGrant;
+        const current = read(binding, symbol, side);
+        if (current === null || cmp(current, actual) !== 0) invalidateHandoff();
+      }
+    },
     advanceNative: (id: string) => runSerialized(async () => {
       if (!held || closed || retired || draining) return;
       assertWriter();

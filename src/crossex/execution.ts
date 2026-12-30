@@ -399,7 +399,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     fence?.check();
     verifyBatchPositions(runtime, account, 'repair');
   }
-  // 仅人工核对已结清的手动原号可沿用本次核仓依据，待查单和自动恢复仍按原批复核。
+  // 已结清的手动单沿用本次原号与核仓依据复核，重启后也只核账，不恢复发单权限。
   if (!giveUp && !job.autoResume && !entry && legacyBalance && job.manualBalance && job.lastOrders[0]) {
     requireManualOrder(book.state, job, bindingVersion, job.lastOrders[0]);
   } else checkKoruResidualIdentity(book, account, now(), giveUp);

@@ -567,6 +567,49 @@ test('CX-KORU-SHORT-RECOVER Maker 和 RPI 首次空腿 IOC 迟到只按同批发
   }
 });
 
+test('CX-KORU-SHORT-REPAIR Maker 和 RPI 核零后自动 FOK 首次建空，仅按原批次和实际成交时间认仓', async t => {
+  for (const mode of ['maker', 'rpi'] as const) for (const scene of ['原仓', '换仓']) {
+    await t.test(mode + ' ' + scene, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      await f.start({ mode, qty: '20', slice: '10' });
+      f.flags.onIoc = o => f.cancel(o);
+      await f.service.tick();
+      assert.equal(f.ledger().owned.BINANCE, '0');
+      f.flags.missing = 'FOK';
+      await f.service.tick();
+      const pending = f.ledger().job!;
+      assert.match(pending.pending?.text ?? '', /^koru-bh-/, pending.message);
+      const order = f.orders.at(-1)!;
+      assert.equal(order.text, pending.autoResume?.koruHedge);
+      assert.equal(order.executed_qty, '10');
+      f.hooks.restPosition = row => {
+        if (row.symbol.startsWith('BINANCE')) {
+          row.position_id = order.order_id;
+          row.create_time = String(Number(order.update_time) + (scene === '换仓' ? 1 : 0));
+        }
+        return row;
+      };
+      f.restart();
+      const count = f.orders.length;
+      await f.service.tick();
+      assert.equal(f.ledger().job!.pending?.text, order.text);
+      f.flags.missing = '';
+      f.restart();
+      for (let i = 0; i < 6 && f.ledger().job!.pending; i++) {
+        t.mock.timers.tick(4000);
+        await f.service.tick();
+      }
+      const { job, owned } = f.ledger();
+      assert.equal(job!.pending, null);
+      assert.equal(job!.done, '10');
+      assert.equal(f.orders.length, count);
+      assert.equal(!!job!.autoResume?.koruBasis?.short, scene === '原仓', job!.message);
+      assert.deepEqual(owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    });
+  }
+});
+
 test('首腿重启仍查无时保留原号，核清后沿用已证实的非空仓号', async t => {
   for (const changed of [false, true]) await t.test(changed ? '更换多腿' : '沿用多腿', async t => {
     const f = await fok(t);

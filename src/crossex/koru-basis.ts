@@ -70,7 +70,10 @@ export function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
     if (batch && iocBatch(intent.text) === batch && basis.firstIoc?.text === intent.text) return basis.firstIoc.sentAt;
     return;
   }
-  const batch = koruFokBatch(source.text);
+  // 挂单任务的自动补齐也是 FOK，批号取自当时成交的 Gate 原单。
+  const maker = makerBatch(source.text, gate.tif);
+  const batch = maker?.prefix === 'koru' && maker.mode === job.plan.mode ? maker.id
+    : isFokMode(job.plan.mode) && (gate.tif === 'FOK' || !gate.tif) ? koruFokBatch(source.text) : undefined;
   if (!batch || job.pendingHedge?.batchId !== batch || intent.tif !== 'FOK' || order.filled !== intent.qty) return;
   const prefix = 'koru-h-' + batch + '-';
   if ((intent.text.startsWith(prefix) && /^[0-9a-f]{16}$/.test(intent.text.slice(prefix.length))) ||

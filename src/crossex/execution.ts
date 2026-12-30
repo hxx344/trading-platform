@@ -401,8 +401,8 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   }
   const short = job.ioc ?? entry;
   const automaticShort = short && short.venue === job.plan.short && job.autoResume && !job.autoResume.generic &&
-    !job.pendingHedge?.manual && (job.ioc || (isFokMode(job.plan.mode) &&
-      (short.text.startsWith('koru-h-') || job.autoResume.koruHedge === short.text)));
+    !job.pendingHedge?.manual && (job.ioc || (isJobFok(job.plan.mode, short) &&
+      (short.text.startsWith('koru-h-') || (koruBalanceKind(short.text) === 'hedge' && job.autoResume.koruHedge === short.text))));
   const resolved = automaticShort
     ? book.state.job?.lastOrders.find(o => o.text === short.text) : undefined;
   if (resolved?.terminal && resolved.venue === job.plan.short && job.plan.action === 'open' && !source?.short &&

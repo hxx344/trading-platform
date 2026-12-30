@@ -641,6 +641,9 @@ test('自动补齐回执丢失时保留原号，只查不重发，达上限后�
 
   // 同一场景若原号稍后可查，则按成交入账并续跑。
   const g = await fixture(t);
+  g.flags.onPlaced = o => {
+    if (o.text.startsWith('koru-bh-')) g.flags.identities[legacyKoruSymbol('BINANCE')] = [o.id, String(o.at)];
+  };
   g.flags.place = i => {
     if (i.text.startsWith('koru-bh-')) g.flags.lost = g.flags.hidden = true;
     return i.text.startsWith('koru-h-') && !g.orders.some(o => o.text.startsWith('koru-bh-')) ? REFUSED : undefined;
@@ -726,6 +729,60 @@ test('RPI 分批任务对冲失败后同样自动补齐并续跑', async t => {
   await f.run(200, status(f, 'completed'));
   assert.equal(texts(f, 'koru-bh-').length, 1);
   assert.deepEqual(f.a.positions, { GATE: '20', BINANCE: '-20', OKX: '0' });
+});
+
+test('CX-KORU-SHORT-REPAIR 首次自动补空 FOK 按原号跨重启核实，RPI 和双 FOK 均不重复入账', async t => {
+  for (const mode of ['rpi', 'fok'] as const) for (const scene of ['同步', '迟到', '缺自动原号', '批次不符', '新仓']) {
+    await t.test(mode + ' ' + scene, async t => {
+      const f = await fixture(t);
+      let first = true;
+      f.flags.place = intent => {
+        if (intent.venue !== 'BINANCE' || !first) return;
+        first = false;
+        return mode === 'rpi' ? '0' : REFUSED;
+      };
+      f.flags.onPlaced = order => {
+        if (!order.text.startsWith('koru-bh-')) return;
+        f.flags.identities[legacyKoruSymbol('BINANCE')] = [order.id, String(order.at + (scene === '新仓' ? 1 : 0))];
+        if (scene !== '同步') f.flags.hidden = f.flags.lost = true;
+      };
+      await f.start({ mode, qty: '20', slice: '10' });
+      await f.run(10, async () => texts(f, 'koru-bh-').length === 1);
+      const [repair] = texts(f, 'koru-bh-');
+      assert.equal(repair.tif, 'FOK');
+      assert.equal(repair.filled, '10');
+      const { sent } = f;
+      if (scene !== '同步') {
+        const prior = f.ledger();
+        assert.equal(prior.job!.pending!.text, repair.text);
+        assert.equal(prior.job!.autoResume!.koruHedge, repair.text);
+        assert.equal(prior.pendingAt, repair.at);
+        assert.equal(prior.owned.BINANCE, '0');
+        f.restart(s => {
+          if (scene === '缺自动原号') delete s.job!.autoResume!.koruHedge;
+          if (scene === '批次不符') s.job!.pendingHedge!.batchId = randomUUID();
+        });
+        await f.run(4);
+        assert.equal(f.ledger().job!.pending?.text, repair.text);
+        assert.equal(f.sent, sent);
+        f.flags.hidden = f.flags.lost = false;
+        f.restart();
+        await f.run(30, async () => !f.ledger().job!.pending);
+      }
+      const recovered = f.ledger().job!;
+      const valid = scene === '同步' || scene === '迟到';
+      assert.equal(recovered.done, '10');
+      assert.equal(!!recovered.autoResume?.koruBasis?.short, valid, recovered.message);
+      f.restart();
+      await f.run(30);
+      const { job, owned } = f.ledger();
+      assert.equal(job!.done, valid ? '20' : '10', job!.message);
+      assert.equal(f.sent, sent + (valid ? 2 : 0));
+      assert.equal(texts(f, 'koru-bh-').length, 1);
+      assert.equal(texts(f, 'koru-br-').length, 0);
+      assert.deepEqual(owned, valid ? { GATE: '20', BINANCE: '-20', OKX: '0' } : { GATE: '10', BINANCE: '-10', OKX: '0' });
+    });
+  }
 });
 
 test('普通 Maker 恢复只有汇总账户、无逐币审计和推送时不能自动补齐', async t => {

@@ -864,6 +864,90 @@ test('KORU 异户同客户号、异合约同受理号和过早的无号记录不
   assert.equal(f.book.state.job!.done, '10');
 });
 
+test('CX-VETO-BOUND-ECHO 已绑定补单的无客户号回声只核对本单且不能掩盖歧义或重复成交', async t => {
+  const clean = ['委托', '重复逐笔', '异户', '异合约', '另有客户号'];
+  const ambiguous = ['待回号', '另一受理号', '缺户', '缺合约', '缺时间', '同号字段冲突'];
+  for (const kind of [...clean, ...ambiguous, '额外逐笔']) await t.test(kind, async t => {
+    const f = fixture(t, 'koru-h-');
+    await f.first();
+    assert.equal(f.book.state.koruRefusals?.[0].id, undefined);
+    f.hooks.reject = false;
+    let bound: string | null | undefined, disputed: boolean | undefined;
+    const inject = () => {
+      bound = f.book.state.pendingId;
+      const current = f.orders.get('3') ?? { ...f.hooks.latest, order_id: '3', executed_avg_price: f.hooks.latest.price };
+      const row: Record<string, unknown> = { ...current, text: '' };
+      if (kind === '异户') row.user_id = '99';
+      if (kind === '异合约') row.symbol = gate;
+      if (kind === '另一受理号' || kind === '另有客户号') row.order_id = '22';
+      if (kind === '另有客户号') row.client_order_id = 'unrelated';
+      if (kind === '缺户') delete row.user_id;
+      if (kind === '缺合约') delete row.symbol;
+      if (kind === '缺时间') delete row.update_time;
+      if (kind === '同号字段冲突') row.last_executed_qty = '1e0';
+      if (kind.endsWith('逐笔')) {
+        const trade = { ...f.trade(''), order_id: '3', price: current.price };
+        capturePush(f.book, [trade, { ...trade, transaction_id: kind === '重复逐笔' ? '333' : '444' }], true);
+      } else capturePush(f.book, row, false);
+      disputed = !!f.book.state.koruRefusals?.[0].disputed;
+    };
+    if (kind === '待回号') f.hooks.afterSend = inject;
+    else f.hooks.beforeLookup = inject;
+    await f.retry();
+    assert.equal(bound, kind === '待回号' ? null : '3');
+    assert.equal(f.sends.length, 3);
+    if (clean.includes(kind)) {
+      assert.equal(disputed, false, f.book.state.job?.message);
+      assert.equal(f.book.state.koruRefusals, undefined);
+      assert.equal(f.book.state.job?.pending, null);
+      assert.equal(f.book.state.job?.status, 'running');
+      assert.equal(f.book.state.inBatch, false);
+      assert.equal(f.book.state.job?.done, '10');
+      assert.equal(f.book.state.owned.BINANCE, '-10');
+      assert.equal(f.book.currentExecutions(10).length, 2);
+      return;
+    }
+    if (ambiguous.includes(kind)) assert.equal(disputed, true);
+    if (kind === '同号字段冲突' || kind === '额外逐笔') {
+      assert.equal(f.book.state.pendingConflict, true);
+      assert.equal(f.book.state.job?.pending?.text, f.sends[2]);
+      assert.equal(f.book.state.job?.done, '0');
+    }
+    f.restart();
+    await f.retry(4000);
+    assert.equal(f.sends.length, 3);
+    assert.equal(f.book.state.job?.status, 'review');
+  });
+});
+
+test('KORU 补单核零前后已绑定的无客户号回声不误伤旧拒单，迟到成交仍须停发', async t => {
+  for (const stage of ['查单前', '核零后', '重启后', '迟到成交']) await t.test(stage, async t => {
+    const f = fixture(t, 'koru-h-');
+    await f.first();
+    f.hooks.zero = true;
+    const echo = () => capturePush(f.book, { ...f.orders.get('3'), text: '' }, false);
+    if (stage === '查单前') f.hooks.beforeLookup = echo;
+    await f.retry();
+    assert.equal(f.sends.length, 3);
+    if (stage === '重启后') f.restart();
+    if (stage === '迟到成交') capturePush(f.book, { ...f.trade(''), order_id: '3' }, true);
+    else if (stage !== '查单前') echo();
+    f.hooks.beforeLookup = () => {};
+    f.hooks.zero = f.hooks.reject = false;
+    if (stage === '迟到成交') {
+      assert.ok(f.book.state.koruRefusals?.find(r => r.id === '3')?.disputed);
+      await f.retry(4000);
+      assert.equal(f.sends.length, 3);
+      assert.equal(f.book.state.job?.status, 'review');
+      return;
+    }
+    assert.equal(f.book.state.koruRefusals?.some(r => r.disputed), false);
+    await f.retry(4000);
+    assert.equal(f.sends.length, 4, f.book.state.job?.message);
+    assert.equal(f.book.state.job?.done, '10');
+  });
+});
+
 test('KORU 拒后重启收到无客户号候选只作反证，已知受理号不接收异号', async t => {
   for (const source of ['近期逐笔', '跨组委托', '推送逐笔', '已核零异号']) await t.test(source, async t => {
     const f = fixture(t, source === '跨组委托' ? 'koru-bh-' : 'koru-h-');

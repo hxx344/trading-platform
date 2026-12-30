@@ -1,5 +1,6 @@
 import {
-  beforeRebalanceWindow, candidateAliases, classify, conflictObservation, isKoruRepairIntent, koruZeroExecution, paramConflict,
+  beforeRebalanceWindow, boundKoruEcho, candidateAliases, classify, conflictObservation,
+  isKoruRepairIntent, koruZeroExecution, paramConflict,
 } from './client.ts';
 import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
@@ -8,7 +9,7 @@ import { logCheck } from './open-retry.ts';
 import { confirmedOtherContract, sameOrderContract } from './order-contract.ts';
 import { koruBalanceKind, koruFokBatch, makerBatch, mentionsOrderText } from './order-identity.ts';
 import { resolveMakerLeg } from './pair.ts';
-import type { EvidenceWatch, Order } from './types.ts';
+import type { EvidenceWatch, Observation, Order } from './types.ts';
 
 // 一轮等价差最多连续拒绝 10 次，单腿恢复同一进度最多 40 轮。还有手工续等和分段成交，
 // 故不按时间或显示尾部淘汰旧原号。用完本批容量先转人工，不能丢掉最早一笔。
@@ -80,17 +81,34 @@ export function checkKoruVeto(
     const { at, positive } = conflictObservation(row, trade);
     return [{ conflict: true, identityConflict: true, at, positive: positive || seen.some(o => o.positive) }];
   };
-  for (const { intent, at, disputed, id, status, restore } of koruRefusals ?? []) {
-    if (priorTexts && !priorTexts.has(intent.text)) continue;
-    if (intent.text === watch?.intent.text) continue;
-    const target = { uid: binding.uid, intent, orderId: id ?? null, rebalanceSentAt: at, record() {} };
+  const current = watch && isKoruRepair(book.state, watch.intent) && matches(watch.intent, watch.orderId)
+    ? factsFor(watch) : undefined;
+  const prior = (koruRefusals ?? []).filter(r => r.intent.text !== watch?.intent.text &&
+    (!priorTexts || priorTexts.has(r.intent.text)));
+  const targetFor = ({ intent, at, id }: typeof prior[number]): EvidenceWatch =>
+    ({ uid: binding.uid, intent, orderId: id ?? null, rebalanceSentAt: at, record() {} });
+  const zeroEcho = ({ id, status }: typeof prior[number], facts: Observation[]) => id && !trade &&
+    row.order_id === id && row.state === status && facts.every(o => !o.conflict && !o.positive) &&
+    koruZeroExecution(row) === 'zero';
+  // 只有同任务在途原号或已核零原号可以排除无客户号候选。精确命中仍逐张核对。
+  const bound = prior.some(r => !r.id) && (
+    (watch && current && !current.some(o => o.conflict) && !book.evidence.pendingConflict &&
+      !book.evidence.pendingIdentityConflict && watch.intent.text === book.state.job?.pending?.text &&
+      watch.uid === binding.uid && watch.orderId === book.evidence.pendingId && boundKoruEcho(watch, row, trade, now)) ||
+    (!trade && prior.some(r => {
+      if (!r.id || r.id !== row.order_id || r.disputed) return false;
+      const target = targetFor(r);
+      return boundKoruEcho(target, row, false, now) && zeroEcho(r, factsFor(target));
+    }))
+  );
+  for (const refusal of prior) {
+    const { intent, disputed, id, restore } = refusal;
+    const target = targetFor(refusal);
     // 同步拒绝没有受理号，仍以原派发时刻和原参数筛选无客户号候选。
     // 只能保留反证，不绑定候选的编号、数量、价格或逐笔。
-    const facts = matches(intent, id) ? factsFor(target) : id ? [] :
+    const facts = matches(intent, id) ? factsFor(target) : (id || bound) ? [] :
       candidateAliases(target, lines).map(o => ({ conflict: true, at: o.at, positive: o.positive }));
-    if (!facts.length) continue;
-    if (id && !trade && row.order_id === id && row.state === status &&
-        facts.every(o => !o.conflict && !o.positive) && koruZeroExecution(row) === 'zero') continue;
+    if (!facts.length || zeroEcho(refusal, facts)) continue;
     const next = mergeObservations(disputed ?? emptyEvidence(), intent, identifyObservations(null, facts), {
       slot: 'pending', readDelta: 0, aliases: [], siblingAliases: [], provisional: false,
       checkingConflict: false, genericRepair: false,
@@ -100,7 +118,7 @@ export function checkKoruVeto(
     } : undefined);
   }
   if (!watch || !isKoruRepair(book.state, watch.intent)) return;
-  if (matches(watch.intent, watch.orderId)) return watch.record(factsFor(watch));
+  if (current) return watch.record(current);
   if (watch.orderId || confirmedOtherContract(row, watch.intent)) return;
   if (paramConflict(row, watch.intent, trade)) {
     // 错客户号、错向等矛盾只在回号吻合后否决。缺时间不能证明属于过早的历史。

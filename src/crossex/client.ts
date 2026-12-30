@@ -1579,6 +1579,20 @@ export function conflictObservation(row: Row, trade: boolean) {
   return { orderId, at, positive, identityConflict: true };
 }
 
+// 仅供排除另一张无受理号拒单的候选。调用方仍须核对本单冲突，不能凭此绑定或入账。
+export function boundKoruEcho(watch: EvidenceWatch, row: Row, trade: boolean, now: number) {
+  const { uid, intent, orderId, rebalanceSentAt } = watch;
+  if (!orderId || !rebalanceSentAt || row.order_id !== orderId || row.user_id !== uid ||
+      row.symbol !== intentSymbol(intent) || !absent(row.text) || !absent(row.client_order_id) ||
+      !absent(row.error) || !absent(row.label) || (!absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
+      (!absent(row.attribute) && row.attribute !== 'COMMON')) return false;
+  const echo = usable(() => trade ? parseTrade(row, intent.venue) : parseOrder({ ...row, text: '' }, intent.venue));
+  if (!echo || echo.at < rebalanceSentAt || echo.at > now + 1000) return false;
+  if (trade) return absent(row.reason);
+  return row.type === 'LIMIT' && row.time_in_force === 'FOK' && row.position_side === 'NONE' &&
+    (absent(row.reason) || row.state === 'REJECT' || row.state === 'FAIL');
+}
+
 export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
   const generic = isGenericBatchOrder(intent.text);

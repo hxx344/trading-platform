@@ -285,7 +285,8 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
             {((index === 0 && job.nativeLead) || leg.orderType === 'local-chase') && leg.operation?.limitPrice ? ' · 委托价 ' + leg.operation.limitPrice : ''}
             {index === 1 && leg.orderType === 'local-chase' && leg.operation?.limitPrice === null ? ' · 剩余已转市价' : ''}
             {' · 账户 '}{leg.accountId}{strategyText(leg)}</small>
-            {job.market === 'native' && leg.operation && <small>本笔委托 {leg.operation.quantity} · 已核实 {leg.operation.filledQuantity}
+            {job.market === 'native' && leg.operation && <small>本笔委托 {leg.operation.quantity} · {['prepared', 'sending', 'open', 'unknown'].includes(leg.operation.state)
+              ? `已记录 ${leg.operation.filledQuantity}，最终成交待核` : `已核实 ${leg.operation.filledQuantity}`}
               {leg.operation.remoteId ? ` · 订单号 ${leg.operation.remoteId}` : ''}
             </small>}
             {leg.operation?.note ? <small>{leg.operation.note}</small> : null}</td>
@@ -304,6 +305,7 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
     </div> : null}
     {actions.acknowledge ? <div className="execution-reconcile" role="group" aria-label="人工处理">
       <strong>需要人工处理</strong>
+      {job.nativeManualOnly && <p>原单归属冲突或没有可安全查询的编号，自动查撤已停止。请在交易所逐笔核实并处理成交、仓位和余单。</p>}
       <p>{job.nativeOrderPending ? '原委托仍待核实，暂不能释放合约或调平。请按原单号核实成交与余单。' : single ? '请按原委托编号核对单腿成交、持仓与挂单，处理完后释放相关合约。' : rebalance ? '请在交易所核对海力士 ADR 与正股的持仓与挂单，处理完后释放合约；释放前这两个合约不能再下单。' : '请在交易所核对两腿敞口与挂单，处理完后释放合约；释放前这两个合约不能再下单。'}</p>
       <div className="execution-actions"><button type="button" className="button secondary" data-oil-ack={job.id} disabled={busy || job.nativeOrderPending} onClick={() => onAction(job, 'acknowledge')}>已人工处理，释放合约</button></div>
     </div> : null}
@@ -348,13 +350,15 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
     if (kind === 'adopt' && !strategyId) { setMessage({ jobId: job.id, tone: 'err', text: `任务 ${job.id.slice(0, 8)}：请先填写交易所显示的策略编号` }); return; }
     if (kind === 'notcreated' && !await dialog.confirm(CONFIRM_NOT_CREATED, { title: '确认未创建', confirmLabel: '确认', tone: 'danger' })) return;
     if (kind === 'release' && !await dialog.confirm(CONFIRM_RELEASE, { title: '强制释放策略', confirmLabel: '强制释放', tone: 'danger' })) return;
-    if (kind === 'acknowledge' && !await dialog.confirm(CONFIRM_ACKNOWLEDGE, { title: '确认已人工处理', confirmLabel: '确认', tone: 'danger' })) return;
+    if (kind === 'acknowledge' && !await dialog.confirm(job.nativeManualOnly
+      ? '系统无法安全查撤原单。确认你已在交易所逐笔核查成交、处理两侧仓位并撤清相关余单？此操作会释放合约，原单仍记为未核实。'
+      : CONFIRM_ACKNOWLEDGE, { title: '确认已人工处理', confirmLabel: '确认', tone: 'danger' })) return;
     if (!dialog.isAlive() || busyRef.current !== null) return;
     const latest = jobsRef.current.find(entry => entry.id === job.id);
     if (!latest) return;
     const latestActions = jobActions(latest);
     if ((kind === 'notcreated' || kind === 'release') && !latestActions.strategy) return;
-    if (kind === 'acknowledge' && !latestActions.acknowledge) return;
+    if (kind === 'acknowledge' && (!latestActions.acknowledge || latest.nativeOrderPending || latest.nativeManualOnly !== job.nativeManualOnly)) return;
     if (kind === 'stop' && !latestActions.stop) return;
     busyRef.current = job.id; setBusy(job.id);
     try {

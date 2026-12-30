@@ -8,7 +8,7 @@ import {
   type AccountBinding, type NotionalLimits, type AccountSnapshot, type Action, type Environment, type FourLegIntent, type Instrument, type LegOrderType, type Market, type OrderSide, type PairIntent, type PositionSide, type Quote, type RebalanceIntent, type Venue,
 } from '../contracts.ts';
 import {
-  STRATEGY_ID, OrderOwnerConflict, VarTerminalConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
+  STRATEGY_ID, OrderFillFloor, OrderOwnerConflict, VarTerminalConflict, VenueError, parseOrderReport, parseStrategyAck, parseStrategyReport, supportsChase,
   mergeCancelEvidence, meetsCancelEvidence, type CancelEvidence,
   type ChaseConnector, type ChaseRequest, type OrderReport, type OrderRequest, type StrategyReport, type StrategyStatus, type VenueConnector,
 } from '../connector.ts';
@@ -272,6 +272,11 @@ export interface Operation {
   varDisputedFill?: string;
   /** Exchange time and disputed volume survive a timeout or writer takeover. */
   cancelEvidence?: CancelEvidence;
+  /** A late receipt must be reflected in the account before another residual ticket can be accepted. */
+  nativePositionPending?: true;
+  nativeRetriedAt?: number;
+  /** Explicit manual hand-off for IDs the executor cannot safely query. Never establishes a fill. */
+  nativeManualAt?: number;
   filledQuantity: string;
   averagePrice: string | null;
   venueStatus: OrderReport['status'] | null;
@@ -1101,6 +1106,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       let ownVarOps: Operation[] | null = null;
       for (const op of own) {
         if (op.venue !== leg.venue || op.request?.symbol !== leg.symbol || op.identityMismatchAt != null) continue;
+        // A supposedly finished Bitget maker still in the live list contradicts the receipt. Never repost over it.
+        if (op.venue === 'bitget' && SETTLED.has(op.state)) continue;
         if (op.venue === 'variational' && op.varOrderIdentity) {
           (ownVarOps ??= []).push(op);
           continue;
@@ -1549,8 +1556,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   /** A person has handled an attention job's exposure outside the executor; only then are its symbols free again. */
+  const manualOnly = (op: Operation) => op.identityMismatchAt != null || (!hasClientOrderId(op.venue) && op.remoteId === null);
   function pendingBitgetPair(job: Job, ops: Operation[]) {
-    return job.market === 'native' && job.legs.some(leg => leg.venue === 'bitget') && ops.some(op => !SETTLED.has(op.state));
+    return job.market === 'native' && job.legs.some(leg => leg.venue === 'bitget')
+      && ops.some(op => !SETTLED.has(op.state) && !manualOnly(op));
   }
   function acknowledge(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
     if (!isExecutionRequestId(requestId)) reject('request_id', '请求编号无效');
@@ -1564,6 +1573,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (ops.some(isOrphanStrategy)) reject('strategy_unresolved', '追价策略创建结果未知：须先填写策略编号认领、在观察窗后确认未创建或强制释放，才能确认人工处理', 409);
       if (pendingBitgetPair(job, ops)) reject('native_order_pending', '原委托仍待核实，不能释放合约或调平，请先核对成交与余单', 409);
       recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
+      if (job.market === 'native') for (const op of ops) {
+        if (SETTLED.has(op.state) || !manualOnly(op)) continue;
+        op.nativeManualAt = now();
+        saveOp(op);
+        event(jobId, 'native-order-manually-handled', { op: op.id, requestId });
+      }
       job.acknowledgedAt = now(); saveJob(job);
       db.prepare('DELETE FROM locks WHERE job_id = ?').run(jobId);
       afterCommit(() => releaseExternalQuota(jobId));
@@ -2257,6 +2272,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       // An id some other operation already holds cannot name this create; the answer is as good as none.
       const answer = strategyId !== null && claimedStrategies().has(strategyId) ? { orphan: `回报的策略编号 ${strategyId} 已被其他委托认领` } : ack;
       if (report) applyReport(current, report);
+      else if (failure instanceof OrderFillFloor && current.venue === 'bitget') keepFillFloor(current, failure);
       else if (answer && 'report' in answer) applyStrategy(current, answer.report);
       else if (answer && 'unread' in answer) Object.assign(current, { state: 'open', remoteId: strategyId, strategyStatus: null, identityVerifiedAt: null, lastCheckedAt: now(), note: answer.unread });
       else if (failure instanceof VenueError && failure.kind === 'not-sent') {
@@ -2320,6 +2336,19 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       childrenWaitSince: lagging ? op.childrenWaitSince ?? now() : null, identityVerifiedAt: now(), lastCheckedAt: now(), absentChecks: 0, absentAt: null });
     noteReportedShortLead(op);
   }
+  function keepFillFloor(op: Operation, error: OrderFillFloor) {
+    if (op.venue !== 'bitget' || (op.remoteId !== null && op.remoteId !== error.remoteId)) return;
+    const prior = op.cancelEvidence;
+    op.cancelEvidence = {
+      updatedAt: Math.max(prior?.updatedAt ?? 0, error.floor.updatedAt),
+      filledQuantity: prior && cmp(prior.filledQuantity, error.floor.filledQuantity) > 0 ? prior.filledQuantity : error.floor.filledQuantity,
+    };
+    op.remoteId = error.remoteId;
+    op.state = 'open';
+    op.absentChecks = 0;
+    op.absentAt = null;
+    op.note = '原单存在成交记录，尚未全部核清';
+  }
   function retainCancelEvidence(op: Operation, report: OrderReport): void {
     op.cancelEvidence = mergeCancelEvidence(op.cancelEvidence, report);
     if (op.cancelEvidence.nonIoc) op.reasonCode = 'non_ioc';
@@ -2335,7 +2364,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   // boundary. A failed operation/event write must not erase an observed fill.
   // Retry only the evidence, never the transport, accounting or callbacks.
   function writeOrderReceipt<T>(op: Operation, report: OrderReport | null, commit: () => T): T {
-    if (!report || (op.venue !== 'binance' && op.venue !== 'aster')) return write(commit);
+    if (!report || (op.venue !== 'binance' && op.venue !== 'aster' && op.venue !== 'bitget')) return write(commit);
     try {
       return write(commit);
     } catch (error) {
@@ -2370,7 +2399,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const working = report.status === 'new' || report.status === 'partially-filled';
     // Track the last verified working state even if it predates the first cancel.
     // A later read may return a stale terminal between the DELETE and a newer NEW.
-    if (working && (op.venue === 'binance' || op.venue === 'aster')) {
+    if (working && (op.venue === 'binance' || op.venue === 'aster' || op.venue === 'bitget')) {
       op.cancelEvidence = mergeCancelEvidence(op.cancelEvidence, report);
     }
     if (working) op.verifiedWorking = true;
@@ -2435,6 +2464,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state)) return;
+        if (error instanceof OrderFillFloor) keepFillFloor(current, error);
         if (error instanceof VarTerminalConflict && current.varOrderIdentity && sameVarOrder(current.varOrderIdentity, error.identity)) {
           current.varOrderIdentity = { ...current.varOrderIdentity, ...error.identity, source: current.varOrderIdentity.source };
           if (current.varDisputedFill === undefined || cmp(error.highestFill, current.varDisputedFill) > 0) {
@@ -2456,6 +2486,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (current.varDisputedFill !== undefined && (!evidence.report.terminal || cmp(evidence.report.filledQuantity, current.varDisputedFill) < 0)) return;
         current.note = null;
         const working = applyReport(current, evidence.report, !!job.fourLegQuantityIssue);
+        if (job.market === 'native' && job.status === 'attention' && SETTLED.has(current.state) && !isZero(current.filledQuantity)) {
+          current.nativePositionPending = true;
+          afterCommit(() => lifecycle.jobFinalized(job));
+        }
         if (evidence.report.terminal) delete current.varDisputedFill;
         saveOp(current); event(job.id, 'operation-reconciled', { op: op.id, state: current.state });
         return working;
@@ -2652,7 +2686,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         writeOrderReceipt(op, report, () => {
           const current = readOp(op.id);
           if (manualStop && current.manualNotSentStops) current.manualNotSentStops = 0;
-          if (!SETTLED.has(current.state)) applyReport(current, report);
+          if (!SETTLED.has(current.state)) {
+            applyReport(current, report);
+            if (job.market === 'native' && job.status === 'attention' && SETTLED.has(current.state) && !isZero(current.filledQuantity)) {
+              current.nativePositionPending = true;
+              afterCommit(() => lifecycle.jobFinalized(job));
+            }
+          }
           saveOp(current);
         });
       }
@@ -2662,6 +2702,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => {
         const current = readOp(op.id);
         if (error instanceof OrderOwnerConflict) return holdOrderOwnerConflict(job, current);
+        if (error instanceof OrderFillFloor) keepFillFloor(current, error);
         if (error instanceof VenueError && error.kind === 'not-sent') {
           current.cancelSent = Math.max(0, current.cancelSent - 1);
           current.cancelNotSentSince = priorNotSentSince ?? now();
@@ -3069,8 +3110,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
           const current = readJob(job.id);
           current.hedgeWaitSince ??= at;
           current.reason = '单腿成交已确认，等待账户持仓与原单一致，不再发单';
-          if (now() >= current.hedgeWaitSince + budgets.unresolvedGraceMs) finish(current, 'attention', '单腿成交后持仓未核清，请人工核对原单与实仓');
-          else saveJob(current);
+          if (now() >= current.hedgeWaitSince + budgets.unresolvedGraceMs) {
+            for (const op of orders) if (!isZero(op.filledQuantity)) { op.nativePositionPending = true; saveOp(op); }
+            finish(current, 'attention', '单腿成交后持仓未核清，请人工核对原单与实仓');
+          } else saveJob(current);
         });
         return;
       }
@@ -3331,8 +3374,10 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   // and need no one's attention is removed; force-released strategies and unacknowledged exposures keep their evidence (plan 6.1).
   const DONE_JOB = `SELECT id FROM jobs j WHERE j.final = 1 AND j.updated_at < ?
     AND NOT (j.status = 'attention' AND json_extract(j.json, '$.acknowledgedAt') IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.job_id = j.id AND o.settled = 0
-      AND (json_extract(o.json, '$.ackSettledAt') IS NULL OR json_extract(o.json, '$.releasedAt') IS NOT NULL))`;
+    AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.job_id = j.id AND
+      (json_extract(o.json, '$.nativePositionPending') = 1 OR (o.settled = 0 AND
+       (json_extract(o.json, '$.ackSettledAt') IS NULL OR json_extract(o.json, '$.releasedAt') IS NOT NULL
+        OR (json_extract(j.json, '$.market') = 'native' AND json_extract(o.json, '$.nativeManualAt') IS NULL)))))`;
   let prunedAt = 0;
   /** Deletes at most pruneBatch rows per table in one short transaction; returns what it removed. */
   function prune() {
@@ -3455,6 +3500,52 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   const tickJobs = singleFlight(() => runSerialized(runJobs));
 
+  // Only a manual portfolio refresh can recheck an exhausted hand-off. Pick at most one,
+  // rotating through the oldest requests. No automatic cancellation or new order is possible here.
+  const nativeRetry = db.prepare(`SELECT o.id FROM jobs j JOIN operations o ON o.job_id=j.id
+    WHERE j.status='attention' AND json_extract(j.json, '$.market')='native'
+      AND json_extract(j.json,'$.acknowledgedAt') IS NOT NULL AND json_extract(o.json,'$.nativeManualAt') IS NULL
+      AND (json_extract(o.json,'$.nativePositionPending')=1 OR (o.settled=0 AND json_extract(o.json,'$.ackSettledAt') IS NOT NULL))
+    ORDER BY json_extract(o.json,'$.nativeRetriedAt'), o.rowid LIMIT 1`);
+  // Only exhausted post-ack reads and settled receipts qualify. Neither can be advanced by the jobs loop.
+  // Do not enqueue a user refresh behind a send whose own pre-send guard waits on that refresh.
+  const recheckNativeHandoff = singleFlight(async () => {
+    if (!held || closed || retired || draining) return;
+    assertWriter();
+    const row = nativeRetry.get();
+    if (!row) return;
+    let op = readOp(String(row.id));
+    const job = readJob(op.jobId), leg = legAt(job, op.leg);
+    if (op.nativeRetriedAt != null && now() - op.nativeRetriedAt < 5_000) return;
+    write(() => { op.nativeRetriedAt = now(); saveOp(op); });
+    if (!originalOrder(job, op) || manualOnly(op) || isStrategy(op) || op.releasedAt != null) return;
+    try {
+      const binding = bindingStillValid(leg);
+      if (!SETTLED.has(op.state)) {
+        await reconcile(job, op);
+        op = readOp(op.id);
+      }
+      if (!op.nativePositionPending || !SETTLED.has(op.state)) return;
+      const at = now(), snapshot = await readPairAccount(binding, leg.symbol, undefined, true);
+      checkAccountFresh(snapshot, now(), budgets.sendQuoteMaxAgeMs);
+      const actual = checkLegAccount({ ...leg, quantity: '0' }, snapshot, job.action);
+      if (snapshot.receivedAt < at || actual.positionMode !== leg.positionMode
+        || !isZero(positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long'))
+        || cmp(actual.baseline, expectedPosition(job, op.leg)) !== 0) return;
+      write(() => {
+        bindingStillValid(leg);
+        const current = readOp(op.id);
+        if (!current.nativePositionPending || current.filledQuantity !== op.filledQuantity || current.identityMismatchAt != null) return;
+        delete current.nativePositionPending;
+        saveOp(current);
+        event(job.id, 'native-handoff-position-verified', { op: op.id });
+      });
+    } catch (error) {
+      if (error instanceof WriterLostError) throw error;
+      // Leave the ledger and the residual block in place. Portfolio refresh still reports the actual positions.
+    }
+  });
+
   const history = createJobHistory(db, id => {
     const job = readJob(id), ops = opsOf(id), final = FINAL_JOB.has(job.status);
     const legs = job.legs.map(leg => {
@@ -3490,6 +3581,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */
       strategyPending: ops.some(isOrphanStrategy),
       ...(job.status === 'attention' && pendingBitgetPair(job, ops) ? { nativeOrderPending: true as const } : {}),
+      ...(job.market === 'native' && job.status === 'attention' && ops.some(op => !SETTLED.has(op.state) && manualOnly(op)) ? { nativeManualOnly: true as const } : {}),
       /** current: the batch of the latest lead order (0 before the first), 1-based. */
       batches: job.batches ? { count: job.batches.length, current: ops.some(item => item.leg === 0) ? Math.max(...ops.filter(item => item.leg === 0).map(item => item.batch ?? 0)) + 1 : 0, intervalMs: job.batchIntervalMs ?? 0 } : null,
       legs: job.legs.map(leg => {
@@ -3683,6 +3775,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       };
     },
     onNativeDispatch(listener?: (id: string) => void) { dispatch = listener; },
+    recheckNativeHandoff,
     advanceNative: (id: string) => runSerialized(async () => {
       if (!held || closed || retired || draining) return;
       assertWriter();

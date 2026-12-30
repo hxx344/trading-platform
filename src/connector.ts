@@ -24,6 +24,16 @@ export class VenueError extends Error {
 }
 /** An order located by its known venue ID is explicitly attributed to a different client order. */
 export class OrderOwnerConflict extends VenueError {}
+/** A verified original ID has a positive claim but no consistent final receipt. Never a booked fill. */
+export class OrderFillFloor extends VenueError {
+  readonly floor: CancelEvidence;
+  readonly remoteId: string;
+  constructor(kind: 'read-failed' | 'uncertain', message: string, remoteId: string, floor: CancelEvidence) {
+    super(kind, message);
+    this.floor = floor;
+    this.remoteId = remoteId;
+  }
+}
 /** Two attributable terminal reports disagree. The ledger keeps their maximum claim pending corroboration. */
 export class VarTerminalConflict extends VenueError {
   readonly identity: VarOrderIdentity;

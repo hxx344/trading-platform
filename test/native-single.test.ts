@@ -273,6 +273,38 @@ test('人工接管释放锁后，未决原单仍拦截同账户同合约手动�
   assert.deepEqual([h.bybit.arrived.place, h.binance.arrived.place], [1, 0]);
 }));
 
+test('人工接管三次失查后重启手动复核，迟到正成交与滞后持仓不能超补', () => fixture(async (h, id) => {
+  const plan = await h.ex.nativePreview(request(id, 'add', '0.01'), SESSION);
+  const job = h.ex.confirm(cmd(plan.id), SESSION).job;
+  h.bybit.inject({ operation: 'place', mode: 'lost-response' });
+  await h.ex.tickJobs();
+  h.bybit.inject({ operation: 'query', mode: 'read-fail', times: 5 });
+  h.advance(200_000);
+  await h.ex.tickJobs();
+  h.ex.acknowledge(job.id, randomUUID(), SESSION);
+  for (let i = 0; i < 4; i++) { h.advance(30_000); await h.ex.tickJobs(); }
+  assert.equal(h.bybit.calls.query, 5);
+  h.ex.close();
+  assert.ok(h.restart().acquire());
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'short', '0.01');
+  const stale = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  assert.equal(h.ex.jobView(job.id).legs[0]!.filledQuantity, '0.01');
+  assert.match(stale.single!.reason!, /复核原单与仓位/);
+  await assert.rejects(h.ex.nativePreview(request(id), SESSION));
+  h.ex.close();
+  assert.ok(h.restart().acquire());
+  h.advance(6_000);
+  assert.equal((await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!.single!.baselineId, '');
+  h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'short', '0.02');
+  h.advance(6_000);
+  const current = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  assert.equal(current.quantity, '0.01');
+  assert.ok(current.single!.baselineId);
+  await assert.rejects(h.ex.nativePreview(request(current.single!.baselineId), SESSION), { code: 'native_single_quantity' });
+  await h.ex.nativePreview(request(current.single!.baselineId, 'add', '0.01'), SESSION);
+  assert.deepEqual([h.bybit.calls.query, h.bybit.arrived.place, h.binance.arrived.place], [6, 1, 0]);
+}));
+
 test('已成回报早于现场持仓，保留锁等候有界核查，超时交人工', () => fixture(async (h, id) => {
   const plan = await h.ex.nativePreview(request(id), SESSION);
   const job = h.ex.confirm(cmd(plan.id), SESSION).job;
@@ -286,6 +318,8 @@ test('已成回报早于现场持仓，保留锁等候有界核查，超时交�
   assert.equal(pending.status, 'attention');
   assert.equal(pending.locked, true);
   assert.equal(h.bybit.arrived.place, 1);
+  h.ex.acknowledge(job.id, randomUUID(), SESSION);
+  assert.match((await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!.single!.reason!, /复核原单与仓位/);
 }));
 
 test('按已有总持仓和保护界限核对 Binance 额度，预览后杠杆变化不调整也不发送', () => fixture(async h => {

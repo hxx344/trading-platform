@@ -736,7 +736,10 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
     return hooks.fence(() => {
       if (!current()) return;
       checkFunding();
-      const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock, plan.quoteEvidence);
+      // Preview follows execution order. Continuous observations always follow long then short.
+      const evidence = plan.quoteEvidence;
+      const sampleAcceptanceTime = observePreviewClock && continuousAcceptanceTime(rule.id, books, timing, observePreviewClock,
+        evidence && nativeMakerLeadIsShort(ticket) ? [evidence[1], evidence[0]] : evidence);
       const jobId = acceptNativeIntent(hooks, { previewId: plan.id, requestId: randomUUID(), confirmLive: true }, session, sampleAcceptanceTime);
       rule.pending = { jobId, action, ...(move || timed ? { quantity: ticket.quantity } : {}) }; rule.lastJob = jobId;
       for (const [i, leg] of plan.legs.entries()) {

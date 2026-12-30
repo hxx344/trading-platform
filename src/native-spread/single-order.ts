@@ -47,7 +47,9 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
   const { budgets } = executor;
   // A previous manual hand-off can release the lock before the venue reports a final outcome.
   const unresolved = db.prepare(`SELECT 1 FROM operations o JOIN jobs j ON j.id=o.job_id
-    WHERE o.settled=0 AND json_extract(j.json,'$.acknowledgedAt') IS NOT NULL
+    WHERE j.status='attention' AND json_extract(j.json,'$.market')='native' AND json_extract(j.json,'$.acknowledgedAt') IS NOT NULL
+      AND json_extract(o.json,'$.nativeManualAt') IS NULL
+      AND (o.settled=0 OR json_extract(o.json,'$.nativePositionPending')=1)
       AND json_extract(j.json,'$.legs[' || o.leg || '].accountKey')=?
       AND json_extract(j.json,'$.legs[' || o.leg || '].symbol')=? LIMIT 1`);
   function supported(venue: Venue) {
@@ -78,7 +80,7 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
       const deny = (reason: string) => { item.single = { baselineId: '', targets: [], reduce: false, reason }; };
       if (item.manual || item.manualStale) { deny('请先核实并取消手动保留标记'); continue; }
       if (item.ruleId || occupied.has(item.symbol)) { deny('同合约由自动规则占用'); continue; }
-      if (bindings.some(b => unresolved.get(accountKey(b), item.symbol))) { deny('原委托尚未核清，请先核对原单'); continue; }
+      if (bindings.some(b => unresolved.get(accountKey(b), item.symbol))) { deny('原委托尚未核清，请手动刷新持仓以复核原单与仓位'); continue; }
       if (!complete) { deny('等待全部执行账户刷新持仓'); continue; }
       const rows = related(portfolio, item);
       const source = rows.find(row => row.venue === item.venue);

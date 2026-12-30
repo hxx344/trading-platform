@@ -68,7 +68,7 @@ async function fixture(run: (h: Harness, controls: Controls) => Promise<void>) {
               const long = quoteReads.get(args[0].longVenue), short = quoteReads.get(args[0].shortVenue);
               assert.ok(long && short);
               controls.afterPreview?.();
-              return { ...plan, quoteEvidence: [long, short] };
+              return { ...plan, quoteEvidence: plan.legs[0].venue === short.venue ? [short, long] : [long, short] };
             } finally { readingPreview = false; }
           },
           checkBooks(books) {
@@ -354,6 +354,24 @@ for (const strategy of [undefined, 'sustained-30s'] as const) {
     assert.deepEqual([ended.phase, ended.held, ended.completed], ['ended', '0', 1]);
   }));
 }
+
+test('持续触发选空腿挂单按多空顺序核实预览，换代拒绝，重新达标仅受理一次', () => fixture(async (h, controls) => {
+  h.binance.setBook(manual.symbol, { bid: '99990', ask: '99991' });
+  h.bybit.setBook(manual.symbol, { bid: '98999', ask: '99000' });
+  const plan = await h.ex.nativePreview({ ...manual, longVenue: 'bybit', shortVenue: 'binance',
+    firstLegMaker: true, makerLeadSide: 'short', automation: { ...oldAutomation, openStrategy: 'sustained-30s' } }, SESSION);
+  h.ex.startNative(confirm(plan.id), SESSION);
+  await sample(h);
+  controls.afterPreview = () => { h.binance.connectionGeneration++; };
+  await hold(h);
+  assert.equal(h.ex.nativeState().jobs.length, 0);
+  controls.afterPreview = undefined;
+  await sample(h, 5_000);
+  await hold(h);
+  const state = h.ex.nativeState();
+  assert.equal(state.jobs.length, 1, state.rules[0]!.note);
+  assert.deepEqual(state.jobs[0]!.legs.map(l => l.venue), ['binance', 'bybit']);
+}));
 
 for (const interruption of ['陈旧报价', '连接换代', '断档', '暂停', '重启'] as const) {
   test(`持续策略遇到${interruption}后从第一个有效样本重新计时`, () => fixture(async (h, controls) => {

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
-import { VenueError, type VenueConnector } from '../src/connector.ts';
+import { OrderFillFloor, OrderOwnerConflict, VenueError, type VenueConnector } from '../src/connector.ts';
 import { createExecutor } from '../src/executor.ts';
 import { SimulatedVenue } from '../src/sim-venue.ts';
 import { nativeIntent, parseNativeTicket } from '../src/native-contracts.ts';
@@ -794,6 +794,61 @@ for (const uncertain of [false, true]) test('原生改价仅在撤单核清后�
     assert.equal(h.ex.jobView(id).status, 'completed');
     assert.deepEqual([...bg.orders.values()].map(o => o.filled), ['0.007', '0.003']);
   } finally { stop.abort(); await loop; }
+}));
+
+test('Bitget 同号异主停止查撤且不对冲，重启后仅允许有记录的人工交接', () => bitgetPair(async (h, bg) => {
+  const plan = await h.ex.nativePreview({ ...bgTicket, makerLeadSide: 'long' }, SESSION);
+  const id = h.ex.confirm(command(plan.id), SESSION).job.id;
+  await h.ex.tickJobs();
+  let reads = 0;
+  bg.query = async () => { reads++; throw new OrderOwnerConflict('read-failed', '另一客户订单号'); };
+  h.ex.requestStop(id, randomUUID(), SESSION);
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(id).nativeManualOnly, true);
+  h.ex.close();
+  h.ex = createExecutor({ store: h.store, now: () => h.clock.now, nativeRules: createNativeRules, connectors: [bg, h.binance] });
+  assert.ok(h.ex.acquire());
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(id).locked, true);
+  const after = h.ex.acknowledge(id, randomUUID(), SESSION);
+  assert.equal(after.locked, false);
+  assert.ok(after.events.some(e => e.type === 'native-order-manually-handled'));
+  assert.equal(after.legs[0]!.operation!.state, 'open');
+  assert.deepEqual([reads, bg.arrived.place, bg.calls.cancel, h.binance.arrived.place], [1, 1, 0, 0]);
+}));
+
+test('Bitget 挂单的活动时标和逐笔正量抵御旧零撤，重启只按所见下限核原单', () => bitgetPair(async (h, bg) => {
+  const plan = await h.ex.nativePreview({ ...bgTicket, makerLeadSide: 'long' }, SESSION);
+  const id = h.ex.confirm(command(plan.id), SESSION).job.id;
+  await h.ex.tickJobs();
+  const first = [...bg.orders.values()][0]!, at = h.clock.now;
+  const read = bg.query.bind(bg);
+  const cancel = bg.cancel.bind(bg);
+  bg.cancel = async (...args) => {
+    args[2].beforeSend();
+    return { ...(await read(...args))!, status: 'canceled', terminal: true, updatedAt: at - 1 };
+  };
+  bg.setBook(symbol, { bid: '98999', ask: '99001' });
+  h.advance(4_000);
+  await h.ex.tickJobs();
+  assert.match(h.ex.jobView(id).legs[0]!.operation!.note!, /时标/);
+  assert.equal(first.status, 'new');
+  bg.query = async () => { throw new OrderFillFloor('read-failed', '明细待核', first.remoteId, { updatedAt: at, filledQuantity: '0.007' }); };
+  await h.ex.tickJobs();
+  bg.query = async (...args) => ({ ...(await read(...args))!, status: 'canceled', terminal: true, updatedAt: h.clock.now });
+  bg.cancel = cancel;
+  h.ex.close();
+  h.ex = createExecutor({ store: h.store, now: () => h.clock.now, nativeRules: createNativeRules, connectors: [bg, h.binance] });
+  assert.ok(h.ex.acquire());
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(id).legs[0]!.operation!.state, 'open');
+  assert.deepEqual([bg.arrived.place, h.binance.arrived.place], [1, 0]);
+  bg.fillResting(first.request.clientOrderId, first.request.quantity);
+  bg.query = read;
+  await h.ex.tickJobs();
+  await h.ex.tickJobs();
+  assert.deepEqual([bg.arrived.place, h.binance.arrived.place], [1, 1]);
+  assert.equal(h.ex.jobView(id).legs[1]!.filledQuantity, '0.01');
 }));
 
 test('Bitget 挂单回执丢失且核单失败时拒绝释放与调平，原号确认后可交接', () => bitgetPair(async (h, bg) => {

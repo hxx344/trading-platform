@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
+import { OrderFillFloor, OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { BITGET_REQUEST_VALIDITY_MS, BITGET_TIMESTAMP_WINDOW_MS, createBitgetConnector, createBitgetSignedGet, fromClientOid, toClientOid } from '../src/live/bitget.ts';
 import { BITGET_ACCOUNT_FILE, BitgetAccountDenied, createBitgetAccount, verifyBitgetAccount, type BitgetAccountTarget, type BitgetKey } from '../src/live/bitget-account.ts';
@@ -1250,6 +1250,29 @@ test('Bitget UTA 仅已知交易所编号并行首屏，查无与成交冲突、
   venue.queue(fills, () => { version++; return venue.ok({ list: [utaFill], cursor: '22' }); });
   await assert.rejects(connector.query(binding(), order(), lookup), kind('read-failed', /账户已更换/));
   assert.equal(venue.count(fills), 4);
+  assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('Bitget UTA 同号逐笔异主优先于详情失败、查无、坏行和续页，明细正量保留待核下限', async () => {
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const lookup = { ...send(), remoteId: '1001' };
+  const other = { ...utaFill, clientOid: 'manual-1' };
+  for (const mode of ['missing', 'failed', 'normal', 'retry', 'cursor']) {
+    venue.queue(detail, () => mode === 'missing' ? venue.fail('25204', 'absent')
+      : mode === 'failed' ? venue.fail('50000', 'down', 500) : venue.ok(utaDetail));
+    if (mode === 'retry') venue.queue(fills, () => venue.ok({}));
+    if (mode === 'cursor') venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, execQty: '0.2' }], cursor: '22' }));
+    venue.queue(fills, () => venue.ok({ list: [{}, other] }));
+    await assert.rejects(connector.query(binding(), order(), lookup), OrderOwnerConflict);
+  }
+  venue.queue(detail, () => venue.fail('25204', 'absent'));
+  venue.queue(fills, () => venue.ok({ list: [utaFill] }));
+  await assert.rejects(connector.query(binding(), order(), lookup),
+    e => e instanceof OrderFillFloor && e.remoteId === '1001' && e.floor.filledQuantity === '0.5');
+  venue.queue(detail, () => venue.ok(utaDetail));
+  venue.queue(fills, () => venue.ok({ list: [{ ...other, orderId: '1002' }] }));
+  await assert.rejects(connector.query(binding(), order(), lookup), e => e instanceof VenueError && !(e instanceof OrderOwnerConflict));
   assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
 });
 

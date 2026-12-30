@@ -76,7 +76,14 @@ test('Bitget 与 Binance 自选挂单方，配对差额在桌面及手机可选�
       assert.equal(h.ex.nativeState().jobs.length, 0);
       await button('确定发送').click();
       await panel.getByText(/已受理/).waitFor();
-      assert.equal((await settle(h, h.ex.nativeState().jobs[0].id)).status, 'completed');
+      const job = h.ex.nativeState().jobs[0], place = bg.place.bind(bg);
+      bg.place = async (...args) => ({ ...await place(...args), status: 'acknowledged', filledQuantity: '0', averagePrice: null, terminal: false });
+      bg.inject({ operation: 'query', mode: 'read-fail' });
+      await h.ex.tickJobs();
+      const card = page.locator('[data-oil-job="' + job.id + '"]');
+      await card.getByText(/已记录 0，最终成交待核/).waitFor();
+      assert.doesNotMatch(await card.innerText(), /已核实 0/);
+      assert.equal((await settle(h, job.id)).status, 'completed');
     }
   }
   assert.equal(bg.position('BG1114', symbol, 'long'), '0.01');

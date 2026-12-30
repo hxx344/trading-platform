@@ -2,7 +2,7 @@
 // 已核对的股票 / ETF 合约。只发 IOC、Post-Only 限价单与市价单（可只减仓），按原号查撤；不做双向持仓和 WS。
 // 应答分类：发送前的任何失败是 not-sent；凭据被拒、时间戳过期与参数类错误码是明确拒绝；限流、超时、断线、5xx、读不懂的应答与
 // 其余错误码一律 uncertain，不重发（L039）。查单只有明确的查无错误码才算查无；成交量由委托详情与成交明细两头核对（L093、L212）。
-import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
+import { OrderFillFloor, OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
 import { parseQuote, type AccountBinding, type AccountSnapshot, type Instrument, type OpenOrder, type Position, type PositionSide, type Quote } from '../contracts.ts';
 import { cmp, fromUnits, isMultiple, isZero, mul, sub, units } from '../decimal.ts';
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
@@ -329,6 +329,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     const clientOid = toClientOid(request.clientOrderId);
     if (!clientOid || !bitgetSymbolOf(request.symbol)) throw new VenueError('read-failed', 'Bitget 查单：合约或客户订单号无效');
     const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
+    let observed = 0n, claimed = 0n, expectedId = byId ? remoteId! : null, observedAt = 0;
     try {
       const spec = await market.spec(request.symbol, signal);
       const lookup: Record<string, string> = byId ? { orderId: remoteId! } : { clientOid };
@@ -337,13 +338,32 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         if (!current.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret
           || current.passphrase !== key.passphrase || signal.aborted) throw new VenueError('read-failed', 'Bitget 核单中账户已更换或请求已取消');
       };
-      const getPage = async (params: Record<string, string>) => (await readReply(key, UTA.fills, params, signal, { beforeRead })).data;
+      const seenFills = new Set<string>();
+      const getPage = async (params: Record<string, string>) => {
+        const page = (await readReply(key, UTA.fills, params, signal, { beforeRead })).data;
+        // A different owner of the exact ID vetoes cancellation even if detail failed or a sibling row is bad.
+        if (isRecord(page) && Array.isArray(page.list) && expectedId) {
+          for (const row of page.list) if (isRecord(row) && row.orderId === expectedId) {
+            checkOrderOwner(expectedId, row.clientOid, expectedId, clientOid, kind, UTA_CLIENT_ID);
+          }
+          for (const row of page.list) {
+            if (!isRecord(row) || row.orderId !== expectedId || row.symbol !== spec.venueSymbol || row.category !== BITGET_PRODUCT_TYPE
+              || row.side !== request.side || row.clientOid !== clientOid) continue;
+            const execId = identifier(row.execId, '成交编号');
+            if (seenFills.has(execId)) continue;
+            seenFills.add(execId);
+            observed += units(bitgetDecimal(row.execQty, '成交数量'));
+          }
+        }
+        return page;
+      };
       const detail = key.uta ? readReply(key, UTA.detail, lookup, signal, { allowNotFound: true, beforeRead }).then(r => r.data)
         : read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...lookup }, signal, true);
       // Overlap one read for an exact exchange ID only. Let ownership conflicts take precedence over page errors.
       let data: unknown, first: PromiseSettledResult<unknown> | undefined;
       if (key.uta && byId) {
         const [info, page] = await Promise.allSettled([detail, getPage({ ...utaPageParams(), ...lookup })]);
+        if (page.status === 'rejected' && page.reason instanceof OrderOwnerConflict) throw page.reason;
         if (info.status === 'rejected') throw info.reason;
         data = info.value;
         first = page;
@@ -358,6 +378,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const raw = record(data, '委托详情');
       const id = checkedOrderId(raw.orderId, byId ? remoteId : null);
       checkOrderOwner(id, raw.clientOid, byId ? remoteId : null, clientOid, kind, key.uta ? UTA_CLIENT_ID : CLIENT_ID);
+      expectedId = id;
       const row = key.uta ? utaOrder(raw) : raw;
       if (row.symbol !== spec.venueSymbol) throw new ShapeError('委托的合约与请求不一致');
       if (row.clientOid !== clientOid || row.side !== request.side) throw new ShapeError('委托的客户订单号或方向与请求不一致');
@@ -378,6 +399,9 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (!Object.hasOwn(ORDER_STATES, state)) throw new ShapeError(`委托状态 ${state.slice(0, 32) || '缺失'} 无法识别`);
       const terminal = TERMINAL_STATES.has(state);
       if (state === 'filled' && cmp(filled, quantity) !== 0) throw new ShapeError('全部成交的委托成交数量不足');
+      const updatedAt = millis(firstTimestamp(row.uTime, row.cTime), '委托更新时间');
+      observedAt = updatedAt;
+      claimed = units(filled);
       const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request.side, signal, filled, getPage, first);
       if (key.uta) beforeRead();
       if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
@@ -389,9 +413,14 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (!terminal) status = isZero(filled) ? 'new' : 'partially-filled';
       return {
         clientOrderId: request.clientOrderId, remoteId: id, symbol: request.symbol, side: request.side, quantity, filledQuantity: filled, averagePrice,
-        status, terminal, updatedAt: millis(firstTimestamp(row.uTime, row.cTime), '委托更新时间'),
+        status, terminal, updatedAt,
       };
     } catch (error) {
+      if (error instanceof OrderOwnerConflict) throw error;
+      const floor = observed > claimed ? observed : claimed;
+      if (key.uta && expectedId && floor > 0n) {
+        throw new OrderFillFloor(kind, `Bitget 委托回报无法使用：${describe(error)}`, expectedId, { updatedAt: observedAt, filledQuantity: fromUnits(floor) });
+      }
       if (error instanceof ShapeError) throw new VenueError(kind, `Bitget 委托回报无法使用：${error.message}`);
       if (error instanceof VenueError && error.kind === 'read-failed' && kind === 'uncertain' && error.constructor === VenueError) throw new VenueError('uncertain', error.message);
       throw error;
@@ -602,6 +631,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       try { report = await findOrder(binding, key, request, signal, 'read-failed', orderId); }
       catch (error) {
         if (error instanceof OrderOwnerConflict) throw new OrderOwnerConflict('uncertain', error.message);
+        if (error instanceof OrderFillFloor && !ack) throw new OrderFillFloor('uncertain', error.message, error.remoteId, error.floor);
         if (error instanceof VenueError && error.kind === 'read-failed') {
           if (ack) return ack;
           throw new VenueError('uncertain', `Bitget 委托已受理但应答没有交易所订单号，查单也失败：${describe(error)}`);
@@ -647,7 +677,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       let report: OrderReport | null;
       try { report = await findOrder(binding, key, request, signal, 'uncertain', remoteId); }
       catch (error) {
-        if (error instanceof OrderOwnerConflict) throw error;
+        if (error instanceof OrderOwnerConflict || error instanceof OrderFillFloor) throw error;
         throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);
       }
       if (report === null) throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，但查不到该委托`);

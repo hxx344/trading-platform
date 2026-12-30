@@ -24,7 +24,7 @@ import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMaker
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
 import { awaitingKoruShort, captureKoruFill, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, recordKoruShortCheck,
   rememberKoruPositions, requireKoruHedge, stopKoruPlan, verifyKoruShort } from './koru-basis.ts';
-import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
+import { koruBalanceKind, koruFokBatch, makerBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
 
@@ -1346,7 +1346,8 @@ export async function executeAcceptedBalance(
 }
 
 // 仅已结清的分批开仓可在下一批开始前暂停。单看两腿等量，不能排除首仓缺证或在途委托。
-function settledKoruOpenBasis(s: Ledger) {
+function settledKoruOpenBasis(book: Book) {
+  const s = book.state;
   const job = s.job!, basis = job.autoResume?.koruBasis ?? job.koruPlanBasis;
   if (!splitOpenPlan(job.plan) || !usesKoruOpenRecovery(job.plan) || job.status !== 'running' ||
       s.inBatch || job.pending || job.ioc || job.pendingHedge || job.hedgeCheck || s.pendingAt != null ||
@@ -1356,12 +1357,36 @@ function settledKoruOpenBasis(s: Ledger) {
       !basis.id || !basis.gateAt || !basis.shortAt || basis.gateRevoked || basis.job !== job.id ||
       basis.binding !== s.bindingVersion || basis.action !== 'open' || basis.pair !== pairKey(resolvePair(job.plan)) ||
       !matched(s.owned, job.plan.short) || !new D(job.done).lt(job.plan.qty)) return;
-  const [gate, ...hedges] = settledMakerGroup(job);
-  if (!gate || gate.text !== basis.text || gate.id !== basis.id || gate.filled !== basis.filled ||
-      !new D(gate.filled).gt(0) || !new D(basis.done).plus(gate.filled).eq(job.done) ||
-      !new D(basis.before).plus(gate.filled).eq(s.owned.GATE) ||
-      hedges.some(o => o.venue !== job.plan.short || o.status !== 'FILLED' || o.orderType !== 'MARKET') ||
-      !hedges.reduce((sum, o) => sum.plus(o.filled), new D(0)).eq(gate.filled)) return;
+  // 只在拒绝时查执行账。IOC 可先于挂单终态入账，后续补齐则按本任务首腿之后的结算顺序核对。
+  const { rows, contiguousFrom } = book.recentExecutions(10_000);
+  const first = rows.find(r => r.jobId === job.id && r.order.text === basis.text);
+  if (!first || first.binding !== basis.binding || first.hedgeConflict || first.rowid < contiguousFrom) return;
+  const gate = first.order, batch = makerBatch(gate.text, gate.tif);
+  if (batch?.mode !== 'maker' || batch.prefix !== 'koru' || gate.venue !== 'GATE' || gate.side !== 'BUY' ||
+      gate.reduceOnly || (gate.symbol && gate.symbol !== legacyKoruSymbol('GATE')) ||
+      !gate.terminal || !['FILLED', 'CANCELLED'].includes(gate.status) || gate.id !== basis.id ||
+      gate.filled !== basis.filled || !new D(gate.filled).gt(0) || !new D(basis.done).plus(gate.filled).eq(job.done) ||
+      !new D(basis.before).plus(gate.filled).eq(s.owned.GATE)) return;
+  const ids = new Set<string>();
+  let filled = new D(0);
+  for (const { rowid, order, jobId, binding, hedgeConflict } of rows) {
+    if (jobId !== job.id || rowid === first.rowid) continue;
+    const ioc = iocBatch(order.text) === batch.id;
+    if (!ioc && rowid < first.rowid) continue;
+    if (rowid < contiguousFrom || binding !== basis.binding || hedgeConflict || !order.terminal ||
+        order.venue !== job.plan.short || order.side !== 'SELL' || order.reduceOnly || !order.id || ids.has(order.id) ||
+        (order.symbol && order.symbol !== legacyKoruSymbol(job.plan.short))) return;
+    const qty = new D(order.filled);
+    if (order.status === 'FILLED' ? !qty.gt(0) || !qty.eq(order.qty)
+      : order.status !== 'CANCELLED' || qty.lt(0) || !qty.lt(order.qty)) return;
+    if (ioc) {
+      if (order.tif !== 'IOC' || order.orderType !== 'MARKET') return;
+    } else if (koruBalanceKind(order.text) !== 'hedge' || (order.tif && order.tif !== 'FOK') ||
+        order.orderType === 'MARKET' || (order.status === 'CANCELLED' && !qty.isZero())) return;
+    ids.add(order.id);
+    filled = filled.plus(qty);
+  }
+  if (!filled.eq(gate.filled)) return;
   return basis;
 }
 
@@ -1373,14 +1398,14 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   }
   const { plan } = job, closing = plan.action === 'close';
   const batchStartDone = job.done;
-  let checkingBasis: Job['koruPlanBasis'];
+  const split = splitOpenPlan(plan);
+  let betweenBatches = split && usesKoruOpenRecovery(plan) && new D(job.done).gt(0);
   const checkPosition = koruDispatchGuard(runtime, reason => {
     // 已配平的批间拒绝由下方 catch 一次提交暂停、撤权和复查结果。
-    if (!checkingBasis) stopKoruPlan(book, reason, now());
+    if (!betweenBatches) stopKoruPlan(book, reason, now());
   });
   const sameJob = () => book.state.job?.id === job.id && book.state.job.status === 'running';
   const fence = runtime.killFence?.();
-  const split = splitOpenPlan(plan);
   let marketMoved = false;
   let firstFok = false;
   let preflightAsset: string | undefined;
@@ -1453,11 +1478,8 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     const base = job.startOwned ?? '0';
     const pendingAsset = checkAssets ? checkAssetFeed(link, account, assetRead, book) : undefined;
     requirePlan(book.state, account, plan, now(), job.done, base);
-    // 仅本段失败按已结批暂停。重启后首读缺号可能没有换仓代次，仍须撤销新授予的自动恢复。
-    checkingBasis = settledKoruOpenBasis(book.state);
     checkPosition(account);
     if (job.autoResume?.koruBasis || job.koruPlanBasis) requireKoruHedge(book.state, account);
-    checkingBasis = undefined;
     if (checkAssets) {
       const meta = makerBase(account);
       const issue = meta?.assetIssue ?? (pendingAsset ? { reason: pendingAsset, retryable: true } : undefined);
@@ -1509,6 +1531,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     }
     if (isMakerMode(plan.mode)) {
       const { label } = MAKER_MODES[plan.mode];
+      betweenBatches = false;
       const outcome = await executeMaker(runtime, price, () => {
         requireWindow();
         requirePlan(book.state, account, plan, now(), job.done, base);
@@ -1626,11 +1649,15 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     for (const detail of [preflightAsset, asset?.reason]) {
       if (detail && !reason.includes(detail)) reason += '，' + detail;
     }
+    if (betweenBatches && sameJob() && !book.state.inBatch && !settledKoruOpenBasis(book)) {
+      stopKoruPlan(book, reason, now());
+      return {};
+    }
     if (book.state.inBatch) book.update(s => transition(s, 'review', reason + '。请核对实际持仓和未决委托', now()));
     else if (sameJob()) book.update(s => {
-      if (checkingBasis) {
-        // 手动继续会重新授权，但不能用数量相同的新仓替换前批身份。
-        s.job!.koruPlanBasis = { ...checkingBasis };
+      if (betweenBatches) {
+        // 重连、账户部分失败和完整读数均可能先报告换仓。批前拒绝统一撤权，保留原仓供手动继续复核。
+        if (s.job!.autoResume?.koruBasis) s.job!.koruPlanBasis = s.job!.autoResume.koruBasis;
         delete s.job!.autoResume;
         reason = reason.replace(/，请人工核对$/, '') + '，已停止自动恢复，请人工核对后继续';
       }

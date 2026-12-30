@@ -801,6 +801,117 @@ for (const kind of ['clears', 'identity', 'hedge', 'pause', 'pagination', 'push'
   });
 }
 
+test('CX-KORU-RECONNECT 批间重连换仓或缺号须撤权，旧号回流重启不续批，同仓正常完成', async t => {
+  for (const scene of ['换仓', '缺号', '账户超时同时换仓', '同仓']) await t.test(scene, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ qty: '20', slice: '10' });
+    await f.service.tick();
+    const first = f.ledger();
+    const basis = first.job!.autoResume?.koruBasis;
+    assert.ok(basis?.gate && basis.short);
+    assert.equal(first.job!.done, '10');
+    assert.equal(first.inBatch, false);
+    assert.equal(f.dispatched.length, 2);
+    const gate = f.ids.GATE;
+    const timeout = scene === '账户超时同时换仓';
+    if (timeout) f.hooks.beforeAccount = async () => { throw new Error('fixture-timeout'); };
+    else f.ws.close(1006);
+    if (scene === '换仓' || timeout) f.ids.GATE = '76543';
+    if (scene === '缺号') f.hooks.omitId = true;
+    t.mock.timers.tick(1200);
+    await f.service.tick();
+    const reconnected = f.ledger();
+    assert.equal(f.flags.login, timeout ? 1 : 2);
+    if (scene === '同仓') {
+      assert.equal(reconnected.job!.status, 'completed', reconnected.job!.message);
+      assert.equal(reconnected.job!.done, '20');
+      assert.equal(f.dispatched.length, 4);
+      assert.deepEqual(reconnected.owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+      return;
+    }
+    assert.match(reconnected.job!.message, timeout ? /同期持仓编号或创建时间不符/ : /重连后 GATE 持仓编号或创建时间/);
+    assert.equal(f.dispatched.length, 2);
+    f.ids.GATE = gate;
+    f.hooks.omitId = false;
+    f.hooks.beforeAccount = async () => {};
+    f.restart();
+    for (let i = 0; i < 2; i++) {
+      t.mock.timers.tick(5000);
+      await f.service.tick();
+    }
+    assert.equal(f.dispatched.length, 2, f.ledger().job!.message);
+    assert.equal(f.orders.length, 2);
+    for (const { job, owned } of [reconnected, f.ledger()]) {
+      assert.equal(job!.status, 'paused', job!.message);
+      assert.equal(job!.done, '10');
+      assert.equal(job!.autoResume, undefined);
+      assert.equal(job!.nextAt, null);
+      assert.deepEqual(job!.koruPlanBasis, basis);
+      assert.deepEqual(job!.lastOrders, first.job!.lastOrders);
+      assert.deepEqual(owned, first.owned);
+    }
+  });
+});
+
+test('CX-KORU-BETWEEN 挂单对冲部分成交撤余再自动补齐，批间换仓或缺号暂停撤权，同仓可续批', async t => {
+  for (const scene of ['换仓', '缺号', '同仓']) await t.test(scene, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    const id = await f.start({ qty: '20', slice: '10' });
+    f.flags.onIoc = o => { f.fill(o, '6'); f.cancel(o); };
+    await f.service.tick();
+    assert.deepEqual(f.ledger().owned, { GATE: '10', BINANCE: '-6', OKX: '0' });
+    f.flags.onIoc = o => f.fill(o, o.qty);
+    f.restart();
+    await f.service.tick();
+    t.mock.timers.tick(5000);
+    await f.service.tick();
+    const settled = f.ledger();
+    const basis = settled.job!.autoResume?.koruBasis;
+    assert.ok(basis?.gate && basis.short, settled.job!.message);
+    assert.equal(settled.job!.status, 'running', settled.job!.message);
+    assert.equal(settled.job!.done, '10');
+    assert.equal(settled.inBatch, false, settled.job!.message);
+    assert.deepEqual(settled.owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(f.orders[2].time_in_force, 'FOK');
+    assert.deepEqual(settled.job!.lastOrders.map(o => [o.venue, o.tif, o.status, o.terminal, o.filled]), [
+      ['BINANCE', undefined, 'FILLED', true, '4'],
+      ['GATE', 'POC', 'FILLED', true, '10'],
+      ['BINANCE', 'IOC', 'CANCELLED', true, '6'],
+    ]);
+    assert.equal(f.orders.length, 3);
+    const gate = f.ids.GATE;
+    if (scene === '换仓') f.ids.GATE = '76543';
+    if (scene === '缺号') f.hooks.omitId = true;
+    t.mock.timers.tick(5000);
+    await f.service.tick();
+    const job = f.ledger().job!;
+    if (scene === '同仓') {
+      assert.equal(job.status, 'completed', job.message);
+      assert.equal(job.done, '20');
+      assert.equal(f.orders.length, 5);
+      return;
+    }
+    assert.equal(job.status, 'paused', job.message);
+    assert.match(job.message, /持仓编号/);
+    assert.equal(job.autoResume, undefined);
+    assert.deepEqual(job.koruPlanBasis, basis);
+    assert.deepEqual(job.lastOrders, settled.job!.lastOrders);
+    assert.equal(f.orders.length, 3);
+    f.ids.GATE = gate;
+    f.hooks.omitId = false;
+    f.restart();
+    t.mock.timers.tick(5000);
+    await f.service.tick();
+    assert.equal(f.orders.length, 3);
+    await f.resume(id, '10');
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
+    assert.equal(f.orders.length, 5);
+  });
+});
+
 test('CX-KORU-BETWEEN 已核完批后换仓暂停并撤权，重启和手动继续不能认领新仓', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);

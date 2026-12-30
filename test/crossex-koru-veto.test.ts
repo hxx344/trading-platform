@@ -306,6 +306,19 @@ test('KORU 本地未发仅消耗一次补齐检查，重启不误判为遗失交
   assert.equal(f.book.state.job?.done, '10');
 });
 
+test('KORU 用户选择继续等价差后重启，恢复读取一次原号挂单仍须停发', async t => {
+  const f = fixture(t, 'koru-h-');
+  await f.first();
+  f.book.update(s => { s.job!.pendingHedge!.manual = true; });
+  f.restart();
+  f.hooks.open = [{ ...f.hooks.latest, state: 'OPEN', executed_qty: '0', executed_avg_price: '' }];
+  await f.retry();
+  f.hooks.open = [];
+  await f.retry(4000);
+  await f.retry(4000);
+  f.held();
+});
+
 test('KORU 已核零的原样回声和其他合约同号成交不妨碍正常补齐', async t => {
   for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {
     const f = fixture(t, route);

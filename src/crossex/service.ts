@@ -839,7 +839,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         if (action === 'resume-hedge') {
           const resume = resumeHedge(control, allowAutoResume, schedule.resetHedge);
-          const receipt = resume(await client().account());
+          const receipt = resume(await client().account(koruVetoWatch(book)));
           automaticCheck = false;
           return receipt;
         }

@@ -11,7 +11,7 @@ import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
 import type { BalanceStrategy, Intent, Trade, Venue } from '../src/crossex/types.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
-async function manual(t: TestContext, action: 'open' | 'close', strategy: BalanceStrategy) {
+async function manual(t: TestContext, action: 'open' | 'close', strategy: BalanceStrategy, wait = false) {
   const dir = mkdtempSync(join(tmpdir(), 'koru-manual-veto-'));
   let at = Date.now(), seq = 0;
   const subject = 'balance-session', sends: Intent[] = [], trades: Trade[] = [];
@@ -74,6 +74,8 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
       s.job = {
         id: 'residual', status: 'review', done: '3', startOwned: '0', batches: 1, pending: null, nextAt: null,
         message: '核对残腿', createdAt: at, updatedAt: at, validUntil: at + 86_400_000, lastOrders: [],
+        ...(wait && { pendingHedge: { batchId: 'batch', gateFilled: '5', gateAvgPrice: '10', hedgedQty: '3',
+          startedAt: at, attempts: 0, consecutiveRejects: 0 } }),
         plan: { action, short: 'BINANCE', qty: '5', slice: '5', intervalSec: 15, spreadBps: '-50',
           slippageBps: '10', capital: '10000', gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0' },
       };
@@ -103,8 +105,27 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
     assert.equal(service.readonlyState().job?.pending?.text, sends[0].text);
   }
   return { hooks, sends, attempt, connect, restart, report, verify, now: () => at,
+    resume: () => service.command('control', { confirm: true, jobId: 'residual', requestId: 'resume-' + ++seq,
+      action: 'resume-hedge', uid: '42', residualQty: '2', revision: service.readonlyState().revision }, subject),
+    state: () => service.readonlyState(),
     history: () => service.history({ view: 'trades', refresh: true }, subject) };
 }
+
+test('KORU 手动继续等价差确认时一次原号挂单须停发，无反证仍可续等', async t => {
+  for (const hit of [true, false]) await t.test(hit ? '原号挂单' : '空页', async t => {
+    const f = await manual(t, 'open', 'hedge', true);
+    await assert.rejects(f.attempt(), /交易所拒绝/);
+    if (hit) {
+      f.hooks.openOnRead = 1;
+      await assert.rejects(f.resume(), /变化|待核|未决/);
+      await f.verify();
+    } else {
+      await f.resume();
+      assert.equal(f.state().job?.status, 'running');
+      assert.equal(f.sends.length, 1);
+    }
+  });
+});
 
 test('CX-VETO-UID 同一 UID 换凭据并重启后仍能按旧拒单号否决重复卖出', async t => {
   const f = await manual(t, 'open', 'hedge');

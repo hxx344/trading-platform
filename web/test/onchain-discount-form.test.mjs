@@ -117,7 +117,7 @@ test('buildCustomTargetPayload 校验 EVM/Solana 地址、精度和规范化输�
     anchorSymbol: 'tao',
     tokenSymbol: 'wtao',
     chainId: '1',
-    tokenAddress: '0x77E06c9eCCf2E797fd462A92B6D7642EF89b0A44',
+    tokenAddress: '0x77E06c9eCCf2E797fd462A92B6D7642EF85b0A44',
     decimals: '9',
     category: 'bridged',
     protocol: 'Tao Bridge',
@@ -125,7 +125,7 @@ test('buildCustomTargetPayload 校验 EVM/Solana 地址、精度和规范化输�
   assert.equal(validEvm.ok, true);
   if (validEvm.ok) {
     assert.equal(validEvm.payload.anchorSymbol, 'TAO');
-    assert.equal(validEvm.payload.tokenAddress, '0x77e06c9eccf2e797fd462a92b6d7642ef89b0a44');
+    assert.equal(validEvm.payload.tokenAddress, '0x77e06c9eccf2e797fd462a92b6d7642ef85b0a44');
     assert.equal(validEvm.payload.decimals, 9);
   }
 

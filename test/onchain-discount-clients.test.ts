@@ -8,6 +8,7 @@ import {
 import {
   aggregateSpotVenues,
   createOnchainDiscountClients,
+  decodeSplMintAccount,
   decodeSplStakePoolRate,
 } from '../src/onchain-discount/clients.ts';
 import {
@@ -114,35 +115,37 @@ test('clients 完整覆盖多所现货、DexScreener 批隔离、EVM Multicall3�
       if (url.includes('gateio.ws') || url.includes('bybit.com')) {
         return jsonRes({ error: 'timeout' }, 503);
       }
-      if (url.includes('api.dexscreener.com/latest/dex/tokens/')) {
-        return jsonRes({
-          pairs: [
-            {
-              chainId: 'ethereum',
-              dexId: 'uniswap',
-              pairAddress: '0xpair1',
-              baseToken: { address: wtao.tokenAddress },
-              quoteToken: { symbol: 'WETH' },
-              priceUsd: '95',
-              liquidity: { usd: 1_200_000 },
-              volume: { m5: 300_000, h1: 2_000_000, h24: 4_000_000 },
-              txns: { m5: { buys: 5, sells: 45 }, h1: { buys: 30, sells: 170 } },
-              priceChange: { m5: -15, h1: -40 },
-            },
-            {
-              chainId: 'solana',
-              dexId: 'orca',
-              pairAddress: 'poolSol1',
-              baseToken: { address: jitoSol.tokenAddress },
-              quoteToken: { symbol: 'SOL' },
-              priceUsd: '212',
-              liquidity: { usd: 8_000_000 },
-              volume: { m5: 50_000, h1: 600_000, h24: 14_000_000 },
-              txns: { m5: { buys: 20, sells: 18 }, h1: { buys: 200, sells: 190 } },
-              priceChange: { m5: -0.1, h1: 0.2 },
-            },
-          ],
-        });
+      if (url.includes('api.dexscreener.com/tokens/v1/ethereum/')) {
+        return jsonRes([
+          {
+            chainId: 'ethereum',
+            dexId: 'uniswap',
+            pairAddress: '0xpair1',
+            baseToken: { address: wtao.tokenAddress },
+            quoteToken: { symbol: 'WETH' },
+            priceUsd: '95',
+            liquidity: { usd: 1_200_000 },
+            volume: { m5: 300_000, h1: 2_000_000, h24: 4_000_000 },
+            txns: { m5: { buys: 5, sells: 45 }, h1: { buys: 30, sells: 170 } },
+            priceChange: { m5: -15, h1: -40 },
+          },
+        ]);
+      }
+      if (url.includes('api.dexscreener.com/tokens/v1/solana/')) {
+        return jsonRes([
+          {
+            chainId: 'solana',
+            dexId: 'orca',
+            pairAddress: 'poolSol1',
+            baseToken: { address: jitoSol.tokenAddress },
+            quoteToken: { symbol: 'SOL' },
+            priceUsd: '212',
+            liquidity: { usd: 8_000_000 },
+            volume: { m5: 50_000, h1: 600_000, h24: 14_000_000 },
+            txns: { m5: { buys: 20, sells: 18 }, h1: { buys: 200, sells: 190 } },
+            priceChange: { m5: -0.1, h1: 0.2 },
+          },
+        ]);
       }
       if (url === 'https://eth.fake.local') {
         const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: unknown[] };
@@ -201,13 +204,24 @@ test('clients 完整覆盖多所现货、DexScreener 批隔离、EVM Multicall3�
         }
       }
       if (url === 'https://sol.fake.local') {
-        const reqs = JSON.parse(String(init?.body ?? '[]')) as Array<{ id: number; method: string }>;
-        return jsonRes(reqs.map(r => {
-          if (r.method === 'getTokenSupply') {
-            return { jsonrpc: '2.0', id: r.id, result: { context: { slot: 310_000_000 }, value: { amount: '12000000000000000', decimals: 9 } } };
-          }
-          return { jsonrpc: '2.0', id: r.id, result: { value: { data: [jitoPoolBuf.toString('base64'), 'base64'] } } };
-        }));
+        const body = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: [string[], unknown] };
+        assert.equal(body.method, 'getMultipleAccounts');
+        const mintBuf = Buffer.alloc(82, 0);
+        mintBuf.writeBigUInt64LE(12_000_000_000_000_000n, 36);
+        mintBuf[44] = 9;
+        mintBuf[45] = 1;
+        return jsonRes({
+          jsonrpc: '2.0',
+          id: 1,
+          result: {
+            context: { slot: 310_000_000 },
+            value: body.params[0].map(addr => (
+              addr === jitoSol.tokenAddress
+                ? { owner: 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA', data: [mintBuf.toString('base64'), 'base64'] }
+                : { data: [jitoPoolBuf.toString('base64'), 'base64'] }
+            )),
+          },
+        });
       }
       throw new Error(`Unexpected URL: ${url}`);
     },
@@ -432,23 +446,24 @@ test('P1-4: CoinGecko 兜底保留真实源时间并在超 30m TTL 后拒绝兜�
       42161: ['https://arb-ok.local'],
     },
     fetchImpl: async url => {
-      if (url.includes('api.dexscreener.com/latest/dex/tokens/')) {
+      if (url.includes('api.dexscreener.com/tokens/v1/ethereum/')) {
         if (url.includes(badTarget.tokenAddress)) {
           return jsonRes({ error: 'bad addr' }, 400);
         }
-        return jsonRes({
-          pairs: [{
-            chainId: 'ethereum',
-            dexId: 'uniswap',
-            pairAddress: '0xpair-good',
-            baseToken: { address: wtao.tokenAddress },
-            quoteToken: { symbol: 'WETH' },
-            priceUsd: '140',
-            liquidity: { usd: 500_000 },
-            volume: { m5: 10_000, h1: 100_000, h24: 1_000_000 },
-            txns: { m5: { buys: 5, sells: 10 }, h1: { buys: 20, sells: 40 } },
-          }],
-        });
+        return jsonRes([{
+          chainId: 'ethereum',
+          dexId: 'uniswap',
+          pairAddress: '0xpair-good',
+          baseToken: { address: wtao.tokenAddress },
+          quoteToken: { symbol: 'WETH' },
+          priceUsd: '140',
+          liquidity: { usd: 500_000 },
+          volume: { m5: 10_000, h1: 100_000, h24: 1_000_000 },
+          txns: { m5: { buys: 5, sells: 10 }, h1: { buys: 20, sells: 40 } },
+        }]);
+      }
+      if (url.includes('api.geckoterminal.com/api/v2/networks/')) {
+        return jsonRes({ data: [], included: [] });
       }
       if (url === 'https://eth-down.local') return jsonRes({ error: 'down' }, 503);
       if (url === 'https://arb-ok.local') {
@@ -563,5 +578,111 @@ test('P1-8: EVM Mint 取证从最新区块倒序分片并在截断时优先覆�
   assert.ok(queriedHopRanges.length >= 1);
   assert.ok(queriedHopRanges.every(([f, t]) => f >= 21_499_995 && t - f + 1 <= 30));
   assert.equal(res.summary.maxRecipientSoldRatio, 0.7);
+  await clients.close();
+});
+
+test('v0.431.1: wTAO 主网地址校验、SPL Mint 82 字节解码、DexScreener v1+GeckoTerminal 回退与 Top100 内置目录容错', async () => {
+  let now = 1_767_200_000_000;
+  const curated = buildCuratedTargets(now);
+  const wtao = curated.find(t => t.id === 'curated:1:wtao')!;
+  const usdt = curated.find(t => t.id === 'curated:1:usdt')!;
+  const bnsol = curated.find(t => t.id === 'curated:solana:bnsol')!;
+  assert.equal(wtao.tokenAddress, '0x77e06c9eccf2e797fd462a92b6d7642ef85b0a44');
+
+  // 1) decodeSplMintAccount 正确解码 82 字节 SPL Token Mint，拒绝未初始化与非法 owner
+  const mintBuf = Buffer.alloc(82, 0);
+  mintBuf.writeBigUInt64LE(7_709_615_299_005_583n, 36);
+  mintBuf[44] = 9;
+  mintBuf[45] = 1;
+  const decoded = decodeSplMintAccount(mintBuf.toString('base64'), 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA');
+  assert.deepEqual(decoded, { supplyRaw: 7_709_615_299_005_583n, decimals: 9 });
+  assert.equal(decodeSplMintAccount(mintBuf.toString('base64'), '11111111111111111111111111111111'), null);
+  mintBuf[45] = 0;
+  assert.equal(decodeSplMintAccount(mintBuf.toString('base64'), 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'), null);
+
+  // 2) DexScreener v1 未命中 USDT/BNSOL 时由 GeckoTerminal 补漏；CoinGecko /coins/list 429 时由内置目录兜底且 3 分钟后重试成功
+  let cgListCalls = 0;
+  const clients = createOnchainDiscountClients({
+    clock: () => now,
+    fetchImpl: async url => {
+      if (url.includes('api.dexscreener.com/tokens/v1/')) {
+        // 模拟 USDT 仅返回低流动性池、BNSOL 返回空，触发 GeckoTerminal 回退
+        if (url.includes('/ethereum/')) {
+          return jsonRes([{
+            chainId: 'ethereum',
+            dexId: 'uniswap',
+            pairAddress: '0xlow',
+            baseToken: { address: usdt.tokenAddress },
+            quoteToken: { symbol: 'USDC' },
+            priceUsd: '0.999',
+            liquidity: { usd: 1_200 },
+          }]);
+        }
+        return jsonRes([]);
+      }
+      if (url.includes('api.geckoterminal.com/api/v2/networks/eth/tokens/multi/')) {
+        return jsonRes({
+          data: [{
+            attributes: { address: usdt.tokenAddress, price_usd: '1.0001', total_reserve_in_usd: '346000000', volume_usd: { h24: '620000000' } },
+            relationships: { top_pools: { data: [{ id: 'eth_p1' }] } },
+          }],
+          included: [{
+            id: 'eth_p1',
+            attributes: {
+              address: '0xpool1',
+              name: 'USDC / USDT',
+              reserve_in_usd: '120000000',
+              volume_usd: { m5: '500000', h1: '10000000', h24: '240000000' },
+              price_change_percentage: { m5: '0', h1: '0.01' },
+              transactions: { m5: { buys: 20, sells: 20 }, h1: { buys: 200, sells: 200 } },
+            },
+          }],
+        });
+      }
+      if (url.includes('api.geckoterminal.com/api/v2/networks/solana/tokens/multi/')) {
+        return jsonRes({
+          data: [{
+            attributes: { address: bnsol.tokenAddress, price_usd: '67.40', total_reserve_in_usd: '170500', volume_usd: { h24: '150000' } },
+            relationships: { top_pools: { data: [] } },
+          }],
+          included: [],
+        });
+      }
+      if (url.includes('api.coingecko.com/api/v3/coins/markets')) {
+        return jsonRes([
+          { id: 'chainlink', symbol: 'link', name: 'Chainlink', market_cap_rank: 17, market_cap: 10_000_000_000, circulating_supply: 600_000_000, current_price: 15 },
+          { id: 'custom-new-coin', symbol: 'newc', name: 'NewCoin', market_cap_rank: 95, market_cap: 500_000_000, circulating_supply: 100_000_000, current_price: 5 },
+        ]);
+      }
+      if (url.includes('api.coingecko.com/api/v3/coins/list')) {
+        cgListCalls++;
+        if (cgListCalls === 1) return jsonRes({ error: 'rate limit' }, 429);
+        return jsonRes([
+          { id: 'chainlink', platforms: { ethereum: '0x514910771af9ca656af840dff83e8264ecf986ca' } },
+          { id: 'custom-new-coin', platforms: { ethereum: '0x4444444444444444444444444444444444444444' } },
+        ]);
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+
+  const dexMap = await clients.fetchDexSnapshots([usdt, bnsol]);
+  assert.equal(dexMap.get(usdt.id)?.onchainPriceUsd, 1.0001);
+  assert.equal(dexMap.get(usdt.id)?.totalLiquidityUsd, 346_000_000);
+  assert.equal(dexMap.get(bnsol.id)?.onchainPriceUsd, 67.4);
+  assert.equal(dexMap.get(bnsol.id)?.totalLiquidityUsd, 170_500);
+
+  // 第 1 次拉 Top150：/coins/list 遇 429 失败，但 BUILTIN_TOP100_PLATFORMS 立刻补齐 chainlink
+  const top1 = await clients.fetchTopMarkets();
+  assert.equal(top1.fresh, true);
+  assert.equal(top1.coins.find(c => c.coinId === 'chainlink')?.platforms[1], '0x514910771af9ca656af840dff83e8264ecf986ca');
+  assert.equal(top1.coins.find(c => c.coinId === 'custom-new-coin')?.platforms[1], undefined);
+
+  // 4 分钟后自动重试 /coins/list（不等 30 分钟缓存过期），补全 custom-new-coin
+  now += 4 * 60_000;
+  const top2 = await clients.fetchTopMarkets();
+  assert.equal(top2.fresh, true);
+  assert.equal(cgListCalls, 2);
+  assert.equal(top2.coins.find(c => c.coinId === 'custom-new-coin')?.platforms[1], '0x4444444444444444444444444444444444444444');
   await clients.close();
 });

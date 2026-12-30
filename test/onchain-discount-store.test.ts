@@ -220,3 +220,19 @@ test('P1-9 / P2-3: 自定义标的拒绝无 rateSpec 的 lst_exchange_rate，支
   assert.equal(toggledCap.fixedCap, !wtaoOrig.fixedCap);
   store.close();
 });
+
+test('v0.431.1: ensureCuratedTargets 在内置合约地址修正后原地更新并清理错址残留快照', () => {
+  const store = openOnchainDiscountStore(':memory:');
+  const now = 1_767_500_000_000;
+  const seedsOld = buildCuratedTargets(now).map(t => (
+    t.id === 'curated:1:wtao' ? { ...t, tokenAddress: '0x77e06c9eccf2e797fd462a92b6d7642ef89b0a44' } : t
+  ));
+  store.ensureCuratedTargets(seedsOld);
+  store.insertSnapshots([makeSnapshot('curated:1:wtao', now - 60_000, '0', 0)]);
+  assert.equal(store.latestSnapshotsMap().has('curated:1:wtao'), true);
+
+  store.ensureCuratedTargets(buildCuratedTargets(now + 10_000));
+  assert.equal(store.getTarget('curated:1:wtao')?.tokenAddress, '0x77e06c9eccf2e797fd462a92b6d7642ef85b0a44');
+  assert.equal(store.latestSnapshotsMap().has('curated:1:wtao'), false, '地址修正后应清除旧错址残留快照');
+  store.close();
+});

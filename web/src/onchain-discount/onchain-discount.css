@@ -94,7 +94,7 @@
   border-radius: var(--radius-md);
 }
 
-.od-filter-field {
+.od-page .od-filter-field {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -103,12 +103,24 @@
   min-width: 120px;
 }
 
-.od-filter-field.od-search {
+.od-page .od-filter-field > span {
+  float: none;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  line-height: 1.3;
+}
+
+.od-page .od-filter-field input:not([type='checkbox']):not([type='radio']) {
+  margin: 0;
+  height: var(--control-height);
+}
+
+.od-page .od-filter-field.od-search {
   flex: 1 1 200px;
   min-width: 180px;
 }
 
-.od-check-inline {
+.od-page .od-check-inline {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -116,6 +128,18 @@
   color: var(--text-secondary);
   height: var(--control-height);
   cursor: pointer;
+}
+
+.od-page .od-check-inline > span {
+  float: none;
+  color: var(--text-secondary);
+  font-size: 0.82rem;
+}
+
+.od-page .od-check-inline input[type='checkbox'] {
+  margin: 0;
+  width: auto;
+  height: auto;
 }
 
 .od-table {

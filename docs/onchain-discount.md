@@ -11,7 +11,7 @@
 ## 2. 标的覆盖与公允锚价口径
 
 1. **内置精选注册表（`src/onchain-discount/registry.ts`）**：显式核对链、合约地址、精度（`decimals`）与锚定现货币，覆盖高频包装币、跨链桥币与 LST：
-   - 跨链/包装：`wTAO`（Ethereum `0x77e06c9eccf2e797fd462a92b6d7642ef89b0a44`，精度 `9`，锚定 `TAO`）、`WBTC`（ETH / ARB）、`cbBTC`（ETH / Base）、`tBTC`、`BTCB`（BSC）、`ETH (BSC)`、`wSOL (Wormhole)`；
+   - 跨链/包装：`wTAO`（Ethereum `0x77e06c9eccf2e797fd462a92b6d7642ef85b0a44`，精度 `9`，锚定 `TAO`）、`WBTC`（ETH / ARB）、`cbBTC`（ETH / Base）、`tBTC`、`BTCB`（BSC）、`ETH (BSC)`、`wSOL (Wormhole)`；
    - 质押币 LST：`stETH`（Rebase 1:1）、`wstETH`（`stEthPerToken()`）、`rETH`（`getExchangeRate()`）、`cbETH`（`exchangeRate()`）、`weETH`（`getRate()`）、`wBETH`（`exchangeRate()`）、`sfrxETH`（`convertToAssets(1e18)`）、`sAVAX`（Avalanche `getPooledAvaxByShares(1e18)`）、`JitoSOL`（Solana SPL Stake Pool 原生二进制解码）、`mSOL` / `BNSOL`（Sanctum SOL 赎回率）；
    - 稳定币：`USDT`、`USDC`、`USDe`（默认主表隐藏，勾选「含稳定币」一键切入，锚价固定 `$1.00`）。
 2. **Top 100 自动发现**：每 30 分钟拉取 CoinGecko Top 150 市值榜与各链合约目录，按精确 `coinId` 匹配自动纳入 Ethereum / Solana / Base / Arbitrum / BSC / Avalanche 主链上的 Top 100 原生代币，并跳过已由精选表管理的包装/质押币。非精选 EVM/Solana 标的在采样时从链上核实真实 `decimals`（不可读则 fail-closed）。支持页面手动新增最多 50 条自定义 EVM/Solana 监控标的（不含需白名单汇率合约规格的汇率型 LST）。
@@ -22,7 +22,7 @@
 
 ## 3. 「砸盘 vs 超发」三层取证与 Fail-Closed 归因机
 
-1. **常驻供给层（每 60 秒）**：EVM 各链经 Multicall3 单次批量读取区块号、区块时间、`totalSupply()`、非精选标的 `decimals()`、LST 汇率及可选 `paused()`（主 RPC 区块头过期时自动切备用 RPC，全部过期则清空汇率/块号 fail-closed）；Solana 经 JSON-RPC 批量读取 `getTokenSupply` 与 SPL Stake Pool 账户。原始总供给以 `BigInt` 整数字符串入库并在有界回看窗口（15m: `[15m,30m]`、1h: `[1h,2h]`、24h: `[24h,30h]`）内缩放计算增幅（L208），避免停机数日后误把旧快照当作急性跳变。
+1. **常驻供给层（每 60 秒）**：EVM 各链经 Multicall3 单次批量读取区块号、区块时间、`totalSupply()`、非精选标的 `decimals()`、LST 汇率及可选 `paused()`（主 RPC 区块头过期时自动切备用 RPC，全部过期则清空汇率/块号 fail-closed）；Solana 经单次非批量 `getMultipleAccounts` 直接解码 82 字节 SPL Token/Token-2022 Mint 账户（总供给 + 精度）与 SPL Stake Pool 账户（兼容免费公共 RPC 无索引接口限制）。链上价格按链分批查询 DexScreener `tokens/v1/{chain}` 并对漏配或低流动性标的补跑 GeckoTerminal `tokens/multi?include=top_pools` 回退。原始总供给以 `BigInt` 整数字符串入库并在有界回看窗口（15m: `[15m,30m]`、1h: `[1h,2h]`、24h: `[24h,30h]`）内缩放计算增幅（L208），避免停机数日后误把旧快照当作急性跳变。
 2. **按需 Mint 与二跳转出日志取证层**：仅当区块新鲜且折价 `>= 1.5%`（且 DEX 池深 `>= $10k`）或供给出现跳变（`15m >= 0.5%` / `1h >= 1.0%` / `24h >= 3.0%`）或人工触发单币复查时，对 EVM 目标从最新区块倒序分片执行 `eth_getLogs` 扫描近 1 小时 `Transfer(0x0 -> to, value)` 与 Burn 日志（单轮上限 8 个标的、每标的分片限 5 片并支持 RPC 限流动态折半，截断时优先覆盖最近突发增发区块），并对 Top 3 铸造接收地址自首次 Mint 块起按分片扫描二跳转出（排除 `to=0x0` 销毁），计算 `mintedSoldRatio`（精准捕获「跨链桥铸入 wTAO 立即转出砸 DEX」链路）。
 3. **6 状态 Fail-Closed 归因（`src/onchain-discount/attribution.ts`）**：
    - `overmint`（疑似超发）：固定上限原生币 `1h >= 1.5%` / `24h >= 2%`，或一般代币 `1h >= 5%`（可配）/ `24h >= 10%` / 极端跳变 `>= 20%`；冷启动时即便无历史 SQLite 基线，若 `eth_getLogs` 已抓到巨额 Mint 也可即刻预警；

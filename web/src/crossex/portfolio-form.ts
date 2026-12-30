@@ -2,7 +2,7 @@ import { accountPosFor, baseCoinOf, isLegacyExecution, pairKey, quoteCoinOf, res
 import type { PairConfig, PortfolioLimits, PortfolioRow, State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { tradeIdentity } from './trade-trend.ts';
-import { verifiedLeverageNotice } from './crossex-display.ts';
+import { RECONCILED_NOTICE, verifiedLeverageNotice } from './crossex-display.ts';
 
 export type PortfolioChange =
   | { action: 'save' | 'remove'; pair: PairConfig }
@@ -59,7 +59,8 @@ export function portfolioItem(row: PortfolioRow, routineRow?: PortfolioRow) {
   const pending = !routine && (row.pending || pendingTask(row.job));
   const issue = [row.pendingLeverage && '杠杆未决', pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');
   // 最近一次成功回执不是本次未决的原因。保留原始行供操作记录和业务校验读取。
-  const reason = verifiedLeverageNotice({ notice: row.notice, activePair: row.pair, pendingLeverage: null }) ? null : row.notice;
+  const reason = row.notice === RECONCILED_NOTICE ||
+    verifiedLeverageNotice({ notice: row.notice, activePair: row.pair, pendingLeverage: null }) ? null : row.notice;
   return { row, job, held: hasPosition(row), issue, routine, reason, attention: !!issue || job?.status === 'review' };
 }
 

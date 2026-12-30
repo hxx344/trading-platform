@@ -14,7 +14,7 @@ import { WorkbenchTrend } from './WorkbenchTrend.tsx';
 import { WorkbenchRecords, type RecordTab } from './WorkbenchRecords.tsx';
 import './workbench.css';
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { currentTaskAccount, TASK_STATUS } from './crossex-display.ts';
+import { currentTaskAccount, RECONCILED_NOTICE, TASK_STATUS } from './crossex-display.ts';
 import { formatDecimal, positionRiskThermometer, VENUE } from './crossex-form.ts';
 import { DeskJump } from './desk-navigation.ts';
 import { portfolioItem, portfolioTitle, type PortfolioItem } from './portfolio-form.ts';
@@ -144,7 +144,7 @@ export function CrossExWorkbench(props: Props) {
     feedback.current = { banner: vm.banner, notice: state.notice, error };
     if (!sheet || sheet === 'create') return;
     if ((vm.banner && vm.banner !== prev.banner) || (error && error !== prev.error)
-      || (state.notice && state.notice !== prev.notice)) {
+      || (state.notice && state.notice !== RECONCILED_NOTICE && state.notice !== prev.notice)) {
       setSheet(null);
       onSettings(false);
       ref.current?.closest('.cx-desk')?.scrollIntoView({ block: 'start' });
@@ -383,6 +383,9 @@ export function CrossExWorkbench(props: Props) {
                 {props.progress}
               </details>
             </>}
+            {ready && state.notice === RECONCILED_NOTICE && <details className="cx-receipt" key={vm.activeKey}>
+              <summary>操作记录</summary><p>{state.notice}</p>
+            </details>}
           </div>
           <div hidden={tool !== 'risk'} className="cxw-risk">
             <div className="cxw-line"><h3>持仓风险</h3><button className="cxw-link" type="button" onClick={() => open('settings')}>{state.configured ? '账户与杠杆' : '连接专户'}</button></div>

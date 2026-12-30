@@ -236,6 +236,18 @@ test('CrossEx 分组 KORU 只平本组已确认数量，拒绝残留的其他合
   }
 });
 
+test('组合未决保留提示，不把先前的核仓成功回执当成原因', () => {
+  const row = { pair: PAIR_PRESETS[0], ownedA: '1', ownedB: '-1', reservedUsd: '0', pending: true };
+  const matched = '实仓与账本一致';
+  for (const notice of [matched, matched + '（存在残腿）', matched + '，仍待核对', '未核实：' + matched]) {
+    const [item] = portfolioLists([{ ...row, notice }]).current;
+    assert.equal(item.attention, true);
+    assert.equal(item.issue, '未决');
+    assert.equal(item.reason, notice === matched ? null : notice);
+    assert.equal(item.row.notice, notice);
+  }
+});
+
 test('组合列表按任务终态和精确归属分组，历史保留原行，不按进度和账户净仓隐藏', () => {
   const idle = { ownedA: '0.000', ownedB: '-0', reservedUsd: '0', job: null, saved: true };
   const active = ['running', 'paused', 'review'].map(status => ({ ...idle, job: { status, done: '1', plan: { qty: '1' } } }));

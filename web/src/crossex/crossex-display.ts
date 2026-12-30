@@ -11,6 +11,9 @@ import { formatDecimal } from './crossex-format.ts';
 
 export const TASK_STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
 
+// 账本保存上次核仓结果。只匹配完整回执，带“（存在残腿）”等后缀的通知仍须告警。
+export const RECONCILED_NOTICE = '实仓与账本一致';
+
 const ProgressDecimal = Decimal.clone({ precision: 64 });
 
 // pair-leverage-command 只在两个目标均已回读时按 A、B 顺序生成此句。带后缀的风险提示不得折叠。

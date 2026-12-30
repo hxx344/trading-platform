@@ -2232,6 +2232,49 @@ test('CrossEx 工作台通知遇连续账本竞争时只补读一次，超时和
   assert.deepEqual(orders, []);
 });
 
+test('CrossEx 核仓一致只留在任务操作记录，刷新不占顶栏，残腿仍告警，1280 / 390', { timeout: 25000 }, async t => {
+  const { page, open, button } = await desk(t);
+  await noticeHost(page);
+  const matched = '实仓与账本一致';
+  const residual = matched + '（存在残腿）';
+  let notice = matched;
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...state, notice } });
+  });
+  const banner = page.locator('.cx-desk > .callout').filter({ hasText: matched });
+  const record = page.locator('.cxw-task .cx-receipt');
+  const drawer = page.locator('.cxw-drawer[data-sheet=settings]');
+  await open();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await page.locator('.cxw-connection[data-ready=true]').waitFor();
+    await cxView(page, '总览');
+    assert.equal(await banner.count(), 0);
+    await noticeShot(page, 'reconciled');
+    await cxView(page, '任务');
+    assert.equal(await record.getAttribute('open'), null);
+    await record.getByText('操作记录').click();
+    await record.getByText(matched, { exact: true }).waitFor();
+    await record.getByText('操作记录').click();
+    await button('设置').click();
+    await drawer.waitFor();
+    // 让轮询送达残腿告警，避免与即将被收起的面板争抢刷新按钮。
+    notice = residual;
+    await drawer.waitFor({ state: 'hidden' });
+    await page.getByRole('alert').getByText(residual, { exact: true }).waitFor();
+    assert.equal(await banner.getByRole('button', { name: '关闭提示' }).count(), 0);
+    assert.equal(await record.count(), 0);
+    await noticeShot(page, 'residual');
+    await button('设置').click();
+    notice = matched;
+    await drawer.getByRole('button', { name: '刷新', exact: true }).click();
+    await record.waitFor();
+    assert.equal(await banner.count(), 0);
+    await drawer.getByRole('button', { name: '关闭面板' }).click();
+  }
+});
+
 test('CrossEx 工作台通知关闭后轮询不重现，再次向替身提交同文回执可见', { timeout: 25000 }, async t => {
   const { page, open, button, confirm, flags, changes } = await desk(t, { GATE: '3', BINANCE: '4', OKX: '12' });
   await noticeHost(page);

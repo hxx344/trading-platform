@@ -20,7 +20,7 @@ import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, shareUnit, spreadTerms, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { useCrossExEntry } from './use-crossex-entry.ts';
-import { pairLeverageReceipt } from './crossex-display.ts';
+import { pairLeverageReceipt, RECONCILED_NOTICE } from './crossex-display.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, StatePanel } from '../StateViews.tsx';
@@ -404,7 +404,8 @@ function DeskNotices({ state, vm }: { state: State; vm: CrossExVM }) {
     {vm.adlWarning && <Callout tone="warning">{vm.adlWarning}</Callout>}
     {pairReceipt && <Callout tone="info" action={{ label: '关闭提示', onClick: vm.dismissReceipt }}>{pairReceipt}</Callout>}
     {verified && !pairReceipt && <details className="cx-receipt" key={vm.activeKey + notice}><summary>操作记录</summary><p>{notice}</p></details>}
-    {notice && !verified && <Callout tone={notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{notice}</Callout>}
+    {notice && notice !== RECONCILED_NOTICE && !verified &&
+      <Callout tone={notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{notice}</Callout>}
     {!vm.switchingPair && !vm.accountUpdating && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
   </>;
 }

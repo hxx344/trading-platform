@@ -182,7 +182,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       priceRisk: (p, m, a) => risk.priceRisk(id, p, m, a),
       reserve: (p, n, take, acquire, single) => risk.reserve(id, p, n, take, acquire, single),
       enter(s) {
-        waiting = !!accountWrite || !risk.enter(id, s);
+        // 监测写入失败也会在内存停发，此时账本未必有未落盘的委托证据。
+        waiting = !!accountWrite || !risk.enter(id, s, engine.dispatchBlocked());
         return !waiting;
       },
       waiting: () => waiting,

@@ -147,7 +147,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
         !new D(first.filled).gt(batch.reduced) || isPairCleanlyMatched(s, pair)) return;
     return { batch, first, lead };
   }
-  function enter(id: string, s: Ledger) {
+  function enter(id: string, s: Ledger, dispatchBlocked = store.blocked.get(id)?.()) {
     const p = currentPair(s);
     if (!p) return true;
     if (running.has(id)) return false;
@@ -157,8 +157,8 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       if (!other || !overlaps(other, p) || unsettled(s)) continue;
       if (unsettled(peer)) return false;
       // 退避中也不能让另一组先挂长单。两个修复者仍按 running 互斥，不互相等待。
-      if (s.job?.status === 'running' && s.job.plan.action === 'open' && !s.job.stopRequested &&
-          !store.blocked.get(id)?.() && currentRepair(peer)) return false;
+      if (!dispatchBlocked && s.job?.status === 'running' && s.job.plan.action === 'open' &&
+          !s.job.stopRequested && currentRepair(peer)) return false;
     }
     running.set(id, p);
     return true;

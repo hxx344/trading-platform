@@ -6,12 +6,14 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { OrderRejected } from '../src/crossex/client.ts';
+import { saveCredentials } from '../src/crossex/credentials.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import type { Runtime } from '../src/crossex/execution.ts';
-import { emptyEvidence, flat, ledgerStore, openLedger, type Ledger } from '../src/crossex/ledger.ts';
+import { digest, emptyEvidence, flat, ledgerStore, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { ownedQtyFor, pairKey } from '../src/crossex/pair.ts';
 import { portfolioRisk, unsettled } from '../src/crossex/portfolio-risk.ts';
+import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Intent, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
 
 const start = 1_800_000_000_000;
@@ -65,6 +67,7 @@ test('核清原号后共享腿新开仓让出自动修复机会，退避期间�
     assert.equal(risk.enter('independent', opening(pair('BTC'))), true);
     assert.equal(risk.enter('primary', owner), true);
     assert.equal(risk.enter('peer', peer), false);
+    assert.equal(risk.enter('peer', peer, true), false, '保护性暂停也要等待当前执行者');
     risk.leave('primary');
     // 已配平后，即使仍在只减后的冷却期，也不再限制另一组。
     owner.ownedBySymbol![eth.legA.symbol] = '0';
@@ -101,6 +104,74 @@ test('两组共享残腿互斥但不互等，已有执行者、核单、ADL 和�
     risk.leave('peer');
   }
   assert.equal(risk.enter('primary', owner), false, '未核清的在途委托优先');
+  assert.equal(risk.enter('primary', owner, true), false, '保护性暂停不越过未决委托');
+});
+
+test('共享腿残腿退避期间 ADL 写入失败的运行组可落盘暂停，重启不续跑', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-halted-repair-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const now = () => start;
+  const credentials = { key: 'fixture-key', secret: 'fixture-secret' };
+  saveCredentials(dir, credentials);
+  const store = ledgerStore(), owner = residual(), peer = opening(shared);
+  owner.binding!.fingerprint = digest(JSON.stringify([credentials.key, credentials.secret]));
+  owner.job!.autoResume!.nextAt = start + 30_000;
+  peer.binding = owner.binding;
+  peer.ownedBySymbol = { [shared.legA.symbol]: '10', [shared.legB.symbol]: '-10' };
+  peer.job!.done = '10';
+  peer.job!.autoResume = { attempts: 0, generic: true, until: peer.job!.validUntil };
+  const root = openLedger(dir, () => {}, undefined, now, undefined, store);
+  try {
+    root.update(s => Object.assign(s, owner), undefined, owner.job!.genericRepair!.first);
+    const child = openLedger(dir, () => {}, undefined, now, undefined, store, digest(pairKey(shared)), shared);
+    try { child.update(s => Object.assign(s, peer)); } finally { child.close(); }
+  } finally { root.close(); }
+
+  let failWrite = false, writesFailed = 0, sent = 0;
+  const options: ServiceOptions = {
+    dir, now, holdLocks: async () => ({ release() {} }),
+    assertWriter() {
+      if (!failWrite) return;
+      failWrite = false;
+      writesFailed++;
+      throw new Error('模拟 ADL 写入失败');
+    },
+    market: { read: async () => assert.fail() },
+    clientFactory: () => ({
+      account: async () => ({ uid: '456', at: start, equity: '10000', available: '9000', initialMargin: '10',
+        positions: flat(), positionsBySymbol: { [shared.legA.symbol]: '20', [shared.legB.symbol]: '-10' },
+        openOrders: [], risks: {}, openBlocked: null, leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
+        leverageBySymbol: { [shared.legA.symbol]: '5', [shared.legB.symbol]: '5' } }),
+      adlRank: async () => null,
+      adlOrders: async (_from, _to, symbols) => {
+        if (!symbols?.includes(shared.legB.symbol)) return [];
+        failWrite = true;
+        return [{ id: '91', symbol: shared.legB.symbol, side: 'BUY', filled: '1', created: start - 10, at: start }];
+      },
+      place: async () => { sent++; return '99'; }, lookup: async () => null,
+      history: async () => ({ orders: [], trades: [] }), proveMissing: async () => assert.fail(), setLeverage: async () => assert.fail(),
+    }),
+  };
+  let svc = openCrossEx(options);
+  const group = () => svc.readonlyStateForPair(pairKey(shared))!;
+  try {
+    await svc.tick();
+    assert.equal(group().job?.status, 'running', group().job?.message);
+    await svc.pollAdl();
+    assert.equal(writesFailed, 1);
+    assert.equal(group().ledgerBlocked, true);
+    assert.equal(group().job?.status, 'running');
+    await svc.tick();
+    const protection = () => ({ blocked: group().ledgerBlocked, status: group().job?.status, authorized: !!group().job?.autoResume });
+    const recovered = protection();
+    assert.equal(svc.readonlyStateForPair(pairKey(eth))!.job?.autoResume?.nextAt, start + 30_000);
+    svc.close();
+    svc = openCrossEx(options);
+    await svc.tick();
+    const paused = { blocked: false, status: 'paused', authorized: false };
+    assert.deepEqual([recovered, protection()], [paused, paused]);
+    assert.equal(sent, 0);
+  } finally { svc.close(); }
 });
 
 test('撤权、过期、批次归属不符或已停的残腿不阻塞共享腿新开仓', () => {

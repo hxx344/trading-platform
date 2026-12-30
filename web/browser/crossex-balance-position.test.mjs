@@ -9,7 +9,10 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
   flags.skipHedge = true;
-  flags.positionVersion = 'original';
+  const original = { GATE_FUTURE_KORU_USDT: ['101', '1700000000000'] };
+  const reopened = { GATE_FUTURE_KORU_USDT: ['102', '1700000000000'] };
+  const missing = { GATE_FUTURE_KORU_USDT: ['', ''] };
+  flags.positionIdentities = original;
   const { previewId } = await service.preview({
     action: 'open', short: 'BINANCE', qty: '100', slice: '100', intervalSec: 60,
     spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
@@ -19,6 +22,13 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   await send('control', { action: 'pause', jobId: (await service.state('BINANCE')).job.id });
   assert.deepEqual(positions, { GATE: '100', BINANCE: '0', OKX: '0' });
   const prior = orders.length;
+  const originalVersion = (await service.state('BINANCE')).account.positionVersion;
+  flags.positionIdentities = reopened;
+  const reopenedVersion = (await service.state('BINANCE')).account.positionVersion;
+  flags.positionIdentities = original;
+  assert.match(originalVersion, /^[a-f0-9]{64}$/);
+  assert.match(reopenedVersion, /^[a-f0-9]{64}$/);
+  assert.notEqual(originalVersion, reopenedVersion);
   const browser = await launchBrowser();
   t.after(() => browser.close());
   const page = await openPage(t, browser, site);
@@ -32,10 +42,13 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   const preview = button('预览一键平衡');
   const confirm = button('确认一键平衡');
   const sendOrder = button('确认发送一键平衡委托');
-  const accountRead = () => page.waitForResponse(async r => r.url().includes('/api/crossex/state?') && r.ok() &&
-    (await r.json()).account?.positionVersion === flags.positionVersion);
-  const refresh = async () => {
-    const read = accountRead();
+  const accountRead = version => page.waitForResponse(async r => {
+    if (!r.url().includes('/api/crossex/state?') || !r.ok()) return false;
+    const { account } = await r.json();
+    return account?.positions.GATE === '100' && account.positionVersion === version;
+  });
+  const refresh = async version => {
+    const read = accountRead(version);
     await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await read;
   };
@@ -43,7 +56,9 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   await page.route('**/api/crossex/balance-preview', async route => {
     const response = await route.fetch();
     const body = await response.json();
-    body.account.positionVersion = 'reopened';
+    assert.equal(response.ok(), true);
+    assert.equal(body.account.positionVersion, originalVersion);
+    body.account.positionVersion = reopenedVersion;
     await route.fulfill({ json: body });
   }, { times: 1 });
   await preview.click();
@@ -58,26 +73,28 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
     if (hedge) await button('补齐缺失腿（新开仓）').click();
     await preview.click();
     await confirm.waitFor();
-    flags.positionVersion = hedge ? undefined : 'reopened';
-    await refresh();
+    flags.positionIdentities = hedge ? missing : reopened;
+    await refresh(hedge ? undefined : reopenedVersion);
     await confirm.waitFor({ state: 'hidden' });
-    flags.positionVersion = 'original';
-    await refresh();
+    flags.positionIdentities = original;
+    await refresh(originalVersion);
     assert.equal(await confirm.count(), 0, '恢复原读数也不能重新使用旧预览');
     await preview.click();
     await confirm.click();
     await sendOrder.waitFor();
+    await page.getByRole('dialog').getByText(hedge ? /Binance 卖出 100 股（开仓）/ : /Gate 卖出 100 股（只减）/).waitFor();
     await layout(page, size.width + '-balance-identity');
-    flags.positionVersion = hedge ? 'reopened' : undefined;
-    await accountRead();
+    flags.positionIdentities = hedge ? reopened : missing;
+    await accountRead(hedge ? reopenedVersion : undefined);
     await confirm.waitFor({ state: 'hidden' });
     await sendOrder.click();
     await page.getByText(/一键平衡预览已失效/).waitFor();
     assert.equal(writes.length, 0);
     assert.equal(orders.length, prior);
+    assert.deepEqual(positions, { GATE: '100', BINANCE: '0', OKX: '0' });
     assert.equal((await service.state('BINANCE')).owned.GATE, '100');
-    flags.positionVersion = 'original';
-    await refresh();
+    flags.positionIdentities = original;
+    await refresh(originalVersion);
   }
   flags.skipHedge = false;
   await preview.click();
@@ -86,6 +103,7 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   await page.getByText(/双腿已一键平衡并核实持仓/).first().waitFor();
   assert.equal(writes.length, 1);
   assert.equal(orders.length, prior + 1);
+  assert.equal(orders.at(-1).reduceOnly, false);
   assert.deepEqual(positions, { GATE: '100', BINANCE: '-100', OKX: '0' });
   assert.deepEqual((await service.state('BINANCE')).owned, positions);
 });

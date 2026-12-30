@@ -8,6 +8,7 @@ import { D } from '../../src/crossex/guards.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { withPositionEvidence } from '../../test/crossex-positions-fixture.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 import { quote, mockBooks, layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -104,7 +105,7 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
 });
 
 test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一键平衡（默认只减/切补齐），1280 / 390', { timeout: 30000 }, async t => {
-  const { site, service, positions, flags } = await tradingSite(t);
+  const { site, service, positions, flags, orders } = await tradingSite(t);
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'pos-bal');
   await send('setup', {
     credentials: { key: 'fixture-key', secret: 'fixture-secret' },
@@ -112,6 +113,7 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   }, 'pos-bal-setup');
 
   // 开仓 100 股但对冲腿首轮未成交 -> 进入待补对冲，暴露多头残腿 100 股
+  flags.positionIdentities = {};
   flags.skipHedge = true;
   flags.initialMargin = '80';
   flags.maintenanceMargin = '20';
@@ -206,14 +208,22 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await posPanel.locator('.cx-preview').getByText(/只减平掉多余腿：Gate 卖 100 股（只减 · 限价 FOK）/).waitFor();
 
   const ordersBeforeBlocked = (await service.state('BINANCE')).orders.length;
+  const prior = orders.length;
+  let writes = 0;
+  page.on('request', req => {
+    if (req.url().endsWith('/write/crossex/balance')) writes++;
+  });
   await button('确认一键平衡').click();
   await page.getByRole('dialog').getByRole('heading', { name: '确认双腿一键平衡' }).waitFor();
   flags.openOrders = [{ id: 'ext-1', text: 'external', venue: 'GATE', side: 'BUY', qty: '1', price: '10', reduceOnly: false, status: 'OPEN', terminal: false, filled: '0', average: null, at: Date.now() }];
-  // 等待 2 秒轮询刷新或触发一次带外部挂单的刷新后再确认 -> 应被 executeBalance 确认后 balanceBarrier 本地拦截
-  await page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+  // 确认框中等到轮询确实读到外部挂单，排除已在途的旧快照。
+  await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') && r.ok() &&
+    (await r.json()).account?.openOrders.some(o => o.id === 'ext-1'));
   await confirm('确认发送一键平衡委托');
   await page.getByText(/KORU 仍有挂单/).first().waitFor();
   assert.equal((await service.state('BINANCE')).orders.length, ordersBeforeBlocked, '确认期出现挂单应本地阻断不派发平衡委托');
+  assert.equal(writes, 0);
+  assert.equal(orders.length, prior);
   flags.openOrders = [];
   await refresh();
 
@@ -229,9 +239,13 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await button('确认一键平衡').click();
   await page.getByRole('dialog').getByRole('heading', { name: '确认双腿一键平衡' }).waitFor();
   await confirm('确认发送一键平衡委托');
+  const receipt = page.locator('.cx-desk > .callout.info').filter({ hasText: '双腿已一键平衡并核实持仓（只减平仓 100 股）' });
+  await receipt.waitFor();
   await refresh();
   assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
-  const receipt = page.locator('.cx-desk > .callout.info').filter({ hasText: '双腿已一键平衡并核实持仓（只减平仓 100 股）' });
+  assert.equal(writes, 1);
+  assert.equal(orders.length, prior + 1);
+  assert.equal(orders.at(-1).reduceOnly, true);
   await receipt.getByRole('button', { name: '关闭提示' }).click();
   await receipt.waitFor({ state: 'hidden' });
   await posPanel.getByText('当前没有持仓').waitFor();
@@ -242,6 +256,7 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
 
 test('CrossEx 分批任务单腿时显示自动恢复中，可暂停退出，放行后自动补齐续跑，1280 / 390', { timeout: 60000 }, async t => {
   const { site, service, positions, orders, flags } = await tradingSite(t);
+  flags.positionIdentities = {};
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'auto');
   await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' } }, 'auto-setup');
@@ -517,15 +532,15 @@ test('CrossEx 通用双腿 MAGMA 1:1 残腿一键平衡（默认只减预览/确
       clientFactory: (_creds, _fetch, guard) => ({
         async account() {
           const at = Date.now();
-          return {
+          return withPositionEvidence({
             uid: '5150', at, equity: '50000', initialMargin: '100', maintenanceMargin: '20',
             available: '49000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
             positions: { GATE: '0', BINANCE: '0', OKX: '0' },
             positionsBySymbol: { ...positions },
             leverageBySymbol: { [bybit]: '5', [binance]: '5' },
             assetPrices: { USDT: '1' }, assetCoins: ['USDT'],
-            openOrders: [], risks: {}, openBlocked: null, positionVersion: 'pv-ui-1',
-          };
+            openOrders: [], risks: {}, openBlocked: null,
+          });
         },
         async history() { return { orders: [], trades: [] }; },
         async place(intent) {

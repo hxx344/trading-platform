@@ -4,6 +4,7 @@ import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts
 import { priceStepMs } from '../../src/crossex/price-window.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { withPositionEvidence } from '../../test/crossex-positions-fixture.ts';
 import { launchBrowser, openPage, serve, viewport } from './fixture.mjs';
 
 function quote(venue, at) {
@@ -137,11 +138,13 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           if (flags.accountOffline) throw new Error('offline');
           const syms = trackedSymbols ? [...trackedSymbols()] : [];
           const leverageBySymbol = Object.fromEntries(syms.map(s => [s, s.includes('GATE') ? leverage.GATE : s.includes('OKX') ? leverage.OKX : leverage.BINANCE]));
-          return { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
+          const account = { at: Date.now(), uid: '31415', available: flags.available, initialMargin: flags.initialMargin,
             maintenanceMargin: flags.maintenanceMargin ?? '0', initialMarginRate: flags.initialMarginRate ?? '0',
             maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: flags.equity ?? '100000',
             assetPrices: flags.assetPrices, positionVersion: flags.positionVersion, positionDetails: flags.positionDetails, positionsBySymbol: flags.positionsBySymbol,
             leverage: { ...leverage }, leverageBySymbol, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
+          // 只有显式提供持仓明细的场景走真实解析，保留其他用例设置的缺失或异常版本。
+          return flags.positionIdentities ? withPositionEvidence(account, flags.positionIdentities) : account;
         },
         async history() {
           flags.historyReads++;

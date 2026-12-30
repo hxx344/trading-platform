@@ -8,7 +8,7 @@ import type { CrossExCommands } from './use-crossex-session.ts';
 export function riskCommands(commands: CrossExCommands) {
   const {
     perform, state, account, unavailable, tradeInvalid, setRebalancePreview, revision, pairScope, latest,
-    liveRebalancePreview, tradeDialog, serverNow, write, marketOnly, canDisarmAdl, dialog, switchingShort, activePair, activeKey,
+    liveRebalancePreview, tradeDialog, serverNow, write, marketOnly, canDisarmAdl, canDisableRebalance, dialog, switchingShort, activePair, activeKey,
   } = commands;
 
   const getRebalancePreview = (pair: PairConfig, repair?: 'reduce' | 'hedge') => perform(async () => {
@@ -53,11 +53,16 @@ export function riskCommands(commands: CrossExCommands) {
   const saveRebalanceConfig = async (config: RebalanceConfig, pair: PairConfig): Promise<boolean> => {
     let saved = false;
     await perform(async () => {
-      if (!state || !account || unavailable || !isTradingPair(pair) || (config.enabled && tradeInvalid())) return;
-      const result = await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision, config: { ...config,
-        maxEwyUsd: config.maxEwyUsd ?? null, maxDailyAddUsd: config.maxDailyAddUsd ?? null,
-        minAvailableUsd: config.minAvailableUsd ?? null, maxCarryBps: config.maxCarryBps ?? null },
-        ...(config.enabled || !state.rebalance?.config.enabled ? { activePair: pair } : {}) });
+      if (!state || !isTradingPair(pair) || (config.enabled && tradeInvalid())) return;
+      // 关闭只沿用本组已保存规则，不能把过期时的编辑一并提交，也不能切换默认组合。
+      const savedConfig = state.rebalance?.config;
+      const disabling = config.enabled === false && savedConfig?.enabled;
+      if (disabling ? !canDisableRebalance || !samePair(pair, activePair) : !account || unavailable) return;
+      const next = disabling ? { ...savedConfig, enabled: false } : config;
+      const result = await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision, config: { ...next,
+        maxEwyUsd: next.maxEwyUsd ?? null, maxDailyAddUsd: next.maxDailyAddUsd ?? null,
+        minAvailableUsd: next.minAvailableUsd ?? null, maxCarryBps: next.maxCarryBps ?? null },
+        ...(!disabling && { activePair: pair }) });
       saved = result === 'submitted';
     });
     return saved;
@@ -65,8 +70,9 @@ export function riskCommands(commands: CrossExCommands) {
 
   const toggleAdl = () => perform(async () => {
     const pair = state?.ownedPair;
-    if (!state?.adl || !pair || unavailable || (marketOnly && !canDisarmAdl)) return;
+    if (!state?.adl || !pair) return;
     const enable = !state.adl.enabled && !state.adl.restoring;
+    if (enable ? unavailable || marketOnly : !canDisarmAdl) return;
     const positionVersion = account?.positionVersion;
     const message = [
       formatPairLabel(pair),
@@ -84,7 +90,7 @@ export function riskCommands(commands: CrossExCommands) {
     if (!await (enable ? tradeDialog : dialog).confirm(message, { title: enable ? '确认开启 ADL 自动只减' : '停用 ADL 自动只减',
       confirmLabel: enable ? '确认开启实盘保护' : '确认停用', tone: 'danger' })) return;
     const current = latest.current;
-    if ((enable && tradeInvalid()) || current.unavailable || current.state?.bindingVersion !== state.bindingVersion ||
+    if ((enable ? tradeInvalid() || current.unavailable : !current.canDisarmAdl) || current.state?.bindingVersion !== state.bindingVersion ||
         current.state.revision !== state.revision || (enable && (!current.state.adl?.canArm || !positionVersion ||
         current.state.account?.positionVersion !== positionVersion))) throw new Error('持仓或任务已变化，请重新确认');
     await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision,

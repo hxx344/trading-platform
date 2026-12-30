@@ -96,7 +96,8 @@ export function useCrossExRead(
   }), [needSecondClock, clock]);
   const serverNow = (at = clock()) => snapshot ? snapshot.state.now + Math.max(0, at - snapshot.startedAt) : Date.now();
   const now = serverNow(localNow);
-  const stale = !snapshot || localNow - snapshot.startedAt > 12000 || (!!state?.account && expired);
+  const stateExpired = !snapshot || localNow - snapshot.startedAt > 12000;
+  const stale = stateExpired || (!!state?.account && expired);
   const switchingPair = !!state && !matchesPortfolio(state, activeKey);
   const portfolioFull = !switchingPair && !!state?.portfolio?.full &&
     !state.portfolio.pairs.some(row => row.key === activeKey && row.revision > 0);
@@ -110,8 +111,6 @@ export function useCrossExRead(
   const asterUnavailable = asterSelected && (conflictKey === activeKey || [activePair.legA, activePair.legB].some((leg, i) =>
     leg.venue === 'ASTER' && !currentAsterQuote(i ? state?.market.short : state?.market.gate, leg.symbol, now)));
   const mainBlocked = asterUnavailable || hyperliquidUnavailable || (!!mainSymbol && conflictKey === activeKey);
-  const canDisarmAdl = asterUnavailable && !!state?.ownedPair && samePair(state.ownedPair, activePair)
-    && !!(state.adl?.enabled || state.adl?.restoring);
   const marketOnly = !isTradingPair(activePair) || mainBlocked || portfolioFull;
   const pairScope = state?.portfolio ? { portfolioKey: activeKey } : {};
   const account = state?.account ?? null;
@@ -132,12 +131,21 @@ export function useCrossExRead(
   const loadingHistory = Boolean(!resource.data && fallback && !switchingShort);
   const switching = switchingShort || loadingHistory;
   const sessionScope = state?.sessionScope;
-  const unavailable = retired || switchingPair || status !== 'ready' || stale || !!timing?.changing ||
-    state?.accountError === '账户现场已过期，请刷新' || !validSessionScope(sessionScope);
+  const scopeUnavailable = retired || switchingPair || status !== 'ready' || stateExpired || !!timing?.changing ||
+    !validSessionScope(sessionScope);
+  const serverExpired = state?.accountError === '账户现场已过期，请刷新';
+  const unavailable = scopeUnavailable || stale || serverExpired;
+  // 只撤本组已有授权。账户到期后服务也可能直接撤下读数，仍须有有效的绑定与组合投影。
+  const canRevoke = !scopeUnavailable && !switching && !resource.error && !!state?.configured && !!state.bindingVersion &&
+    (!marketOnly || asterUnavailable) && (account ? !!account.uid && !state.accountError &&
+      Number.isSafeInteger(account.at) && account.at <= state.now : serverExpired);
+  const canDisarmAdl = canRevoke && !!state.ownedPair && samePair(state.ownedPair, activePair) &&
+    !!(state.adl?.enabled || state.adl?.restoring);
+  const canDisableRebalance = canRevoke && !!state.rebalance?.config.enabled && state.rebalance.authorizedPair === activeKey;
   return {
     activePair, activeKey, isLegacyPair, isLegacyExec, resource, path, refresh, readFence, now, serverNow, stale, state,
     switchingPair, portfolioFull, hyperliquidUnavailable, asterUnavailable, mainSymbol, mainBlocked, mainLeg, asterSelected,
-    canDisarmAdl, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
+    canDisarmAdl, canDisableRebalance, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
     switchingShort, loadingHistory, switching, sessionScope, unavailable, retired, accountUpdating,
     historyChanging: !!timing?.changing && !!state?.historyError,
   };

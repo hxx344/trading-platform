@@ -56,7 +56,7 @@ function AdlProtection({ vm, state }: { vm: CrossExVM; state: State }) {
           (state.autoRecovering ? ' · 请先点「暂停」退出自动恢复' : ' · 请先核清委托和两腿持仓')}
       </small>}
       {(!vm.marketOnly || vm.canDisarmAdl) && state.ownedPair && (a.enabled || a.restoring || a.symbols.length > 0) &&
-        <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable || (!a.enabled && !a.restoring && !canArm)}
+        <button type="button" className="button secondary" disabled={vm.busy || (a.enabled || a.restoring ? !vm.canDisarmAdl : vm.unavailable || !canArm)}
           onClick={() => void vm.toggleAdl()}>{a.enabled || a.restoring ? '停用' : '开启'} ADL 自动只减</button>}
     </div>
     {a.restartNote && <small role="status" className={a.enabled ? 'muted' : 'cx-warn'}>{a.restartNote}</small>}
@@ -363,6 +363,7 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
     calibratedRepairCount, calibrationUnavailableReason, pnlPartial, totalNotional, notionalPartial, imrText, mmrText,
   } = metrics;
   const pair = vm.activePair;
+  const savedConfig = state.rebalance?.config;
   const isLegacyPair = isLegacyKoruPair(pair);
   const { held, unconfirmed } = useMemo(() => positionRows(state), [state]);
   const isDividendPair = Boolean(state.job?.plan.dividendMandate
@@ -503,6 +504,9 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
     <div className="panel-body">
       {state.portfolio && !vm.marketOnly && <small className="muted">本组实仓、可用保证金分别扣除其他组持仓和预留。净值和保证金率按全户计算。</small>}
       {vm.marketOnly && <p className="muted">持仓仅列已跟踪合约，{vm.mainSymbol ? '不根据只读行情推断仓位。' : '未查询只读腿仓位。'}</p>}
+      {!account && vm.canDisableRebalance && savedConfig &&
+        <button type="button" className="button secondary" disabled={vm.busy}
+          onClick={() => void vm.saveRebalanceConfig({ ...savedConfig, enabled: false }, pair)}>关闭自动调仓</button>}
       {unconfirmed.length > 0 && <Callout tone="warning">
         {account ? '实仓中未见以下持仓，请核对本模块记录。' : '实仓待核，以下仅为本模块持仓记录。'}
         {unconfirmed.map(({ symbol, ownedQty }) => <div key={symbol}>
@@ -644,6 +648,8 @@ export const Positions = memo(function Positions({ vm, state, onExpired }: { vm:
   && prev.vm.now === next.vm.now
   && prev.vm.busy === next.vm.busy
   && prev.vm.unavailable === next.vm.unavailable
+  && prev.vm.canDisarmAdl === next.vm.canDisarmAdl
+  && prev.vm.canDisableRebalance === next.vm.canDisableRebalance
   && prev.vm.stale === next.vm.stale
   && prev.vm.marketOnly === next.vm.marketOnly
   && prev.vm.activeKey === next.vm.activeKey

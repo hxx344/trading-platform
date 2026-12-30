@@ -167,7 +167,7 @@ export function CrossExRebalanceCard({
 
   // P2-2 / #85 P2-5 / #103 P2-1：顶部自动调仓开关只切换已保存配置的 enabled，绝不夹带未保存的折叠草稿；开启前强制二次确认并校验弹窗期间零漂移（L091），命中漂移时在折叠区外可见提示并弹窗告警。
   async function toggleEnabled(nextEnabled: boolean) {
-    if (vm.busy || vm.unavailable || (nextEnabled && vm.mainBlocked) || !state.configured) return;
+    if (vm.busy || !state.configured || (nextEnabled ? vm.unavailable || vm.mainBlocked : !vm.canDisableRebalance)) return;
     setToggleError(null);
     const snap = { cfg, cfgSig, enabled: cfg.enabled, pair };
     if (nextEnabled) {
@@ -252,7 +252,7 @@ export function CrossExRebalanceCard({
 
   return <div className="cx-rebalance">
     {vm.asterUnavailable && cfg.enabled && reb?.authorizedPair === pairKey(pair) &&
-      <button type="button" className="button secondary" disabled={vm.busy || vm.unavailable}
+      <button type="button" className="button secondary" disabled={vm.busy || !vm.canDisableRebalance}
         onClick={() => void toggleEnabled(false)}>关闭自动调仓</button>}
     {vm.marketOnly ? <small className="muted">当前组合只读。已保存组合的自动调仓{cfg.enabled ? '已开启' : '已关闭'}。</small>
       : <div className="cx-rebalance-head">
@@ -269,7 +269,7 @@ export function CrossExRebalanceCard({
           <input
             type="checkbox"
             checked={cfg.enabled}
-            disabled={vm.busy || vm.unavailable || !state.configured}
+            disabled={vm.busy || !state.configured || (cfg.enabled ? !vm.canDisableRebalance : vm.unavailable)}
             onChange={e => void toggleEnabled(e.target.checked)}
           />
           <span>{cfg.mode === 'close' ? '收盘自动调仓' : '定时自动调仓'}</span>

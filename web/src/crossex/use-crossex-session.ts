@@ -84,7 +84,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
   const {
     activePair, activeKey, isLegacyPair, isLegacyExec, resource, path, refresh, readFence, now, serverNow, stale, state,
     switchingPair, portfolioFull, hyperliquidUnavailable, asterUnavailable, mainSymbol, mainBlocked, mainLeg, asterSelected,
-    canDisarmAdl, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
+    canDisarmAdl, canDisableRebalance, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
     switchingShort, loadingHistory, switching, sessionScope, unavailable,
   } = read;
   const { scope, reopen, rememberDisarmed, feedback } = useReceipts(read, inputs);
@@ -108,7 +108,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
   } = useCrossExDrafts(inputs, read);
   // 预览在途时曾换仓或失去持仓依据，即使后来恢复原读数也要重新预览。
   const balanceScope = useMemo(() => ({}), [sessionScope, state?.bindingVersion, activeKey, accountId, account?.positionVersion]);
-  const currentView = { state, closeBasis: draft.closeBasis, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balanceScope, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
+  const currentView = { state, closeBasis: draft.closeBasis, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balanceScope, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, canDisarmAdl, canDisableRebalance, unavailable, serverNow, path, refresh };
   const latest = useRef(currentView);
   latest.current = currentView;
   // 冲突后恢复到同一合约也须重新确认，旧闭包不能复用恢复后的盘口。
@@ -145,14 +145,14 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     if (!sessionScope) throw new Error('登录会话已变化，请重新确认');
     const scoped = !!state?.portfolio && operation !== 'setup' && operation !== 'portfolio';
     const authorizationEpoch = operation === 'rebalance-config' ? state?.portfolio?.authorizationEpoch : undefined;
-    // 停发、撤权和原号核对不依赖新鲜账户。无分组快照时仍允许按绑定 UID 申请外部全平交接。
-    const config = body.config as { enabled?: boolean; adl?: boolean } | undefined;
-    const reconcile = body.action === 'reconcile' || body.action === 'reconcile-rebalance';
+    // 只读原号查询走回执 GET。两种 reconcile 会结算账本或撤单，仍需新鲜账户。
+    const config = body.config as { enabled?: boolean; adl?: boolean; pair?: string } | undefined;
+    const revoking = operation === 'rebalance-config' && body.activePair === undefined &&
+      ((config?.adl === false && config.enabled === undefined) || (config?.enabled === false && config.adl === undefined));
     const handoff = body.action === 'handoff' || body.action === 'handoff-conflict';
-    const needsAccount = !stop && operation !== 'setup' &&
-      (operation !== 'rebalance-config' || config?.enabled === true || config?.adl === true) &&
+    const needsAccount = !stop && operation !== 'setup' && !revoking &&
       (operation !== 'portfolio' || (!!account && body.action === 'handoff-flat')) &&
-      (operation !== 'control' || (!reconcile && (!handoff || !!account)));
+      (operation !== 'control' || !handoff || !!account);
     const freshAccount = () => {
       const { state: current, serverNow, unavailable } = latest.current;
       return !!current && !unavailable && !!accountId && currentTaskAccount(current, serverNow())?.uid === accountId;
@@ -167,6 +167,11 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       }
       if (scoped && (!current?.portfolio || selected !== activeKey || current.bindingVersion !== state?.bindingVersion ||
           !matchesPortfolio(current, activeKey))) throw new Error('组合或账户已变化，请重新确认');
+      if (revoking && (selected !== activeKey || current.bindingVersion !== body.bindingVersion ||
+          current.revision !== body.revision || (accountId && current.account && current.account.uid !== accountId) ||
+          (config?.adl === false ? !latest.current.canDisarmAdl || config.pair !== activeKey : !latest.current.canDisableRebalance))) {
+        throw new Error('自动保护授权已变化，请刷新后重新确认');
+      }
       if (needsAccount && !freshAccount()) throw new Error('账户现场已过期或变化，请刷新后重新确认');
     };
     checkScope();
@@ -179,20 +184,26 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
         (!scoped || (!!current.portfolio && matchesPortfolio(current, activeKey))) &&
         (operation !== 'rebalance-config' || current.portfolio?.authorizationEpoch === authorizationEpoch);
     };
+    // 撤权不要求账户仍有读数，但二次验证期间也不能换成另一份绑定或授权。
+    const beforeSend = needsAccount || revoking ? checkScope : undefined;
+    const canReplay = revoking ? () => {
+      if (!dialog.isAlive() || token !== revision.current) return false;
+      try { checkScope(); return true; } catch { return false; }
+    } : needsAccount ? () => currentDraft() && freshAccount() : undefined;
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);
     let sent = '', hint: string | undefined, stepUp: StepUpFailure | undefined;
     const send = async (requestId: string) => {
-      // 依赖现场的操作已在 beforeSend 同步复查。停发沿用原有的目标复核和原号保护。
-      if (!needsAccount) checkScope();
+      // 依赖现场的操作和撤权已在 beforeSend 同步复查。停发沿用原有目标复核和原号保护。
+      if (!beforeSend) checkScope();
       sent = requestId;
       readFence.current.bump();
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, {
           ...body, ...(pauseRow ? { portfolioKey: pauseRow.key } : scoped ? pairScope : {}), ...(authorizationEpoch !== undefined && { authorizationEpoch }),
           requestId, sessionScope, confirm: true,
-        }, { timeoutMs: 30000, canReplay: needsAccount ? () => currentDraft() && freshAccount() : undefined });
+        }, { timeoutMs: 30000, canReplay });
       } catch (error) {
         return await handleCrossExSendError({
           error,
@@ -209,8 +220,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     let result: Awaited<ReturnType<typeof submitDomainTrade<Receipt>>>;
     try {
       result = await submitDomainTrade<Receipt>('crossex', operation, send,
-        { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope,
-          beforeSend: needsAccount ? checkScope : undefined });
+        { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope, beforeSend });
       if (token === revision.current && result.state !== 'cancelled') {
         if (operation === 'start' && draft.addition && result.state === 'submitted' && currentDraft()) {
           updateDraft(current => current === draft ? entryDraft(activePair) : current);
@@ -282,7 +292,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
   const commands = {
     perform, write, latest, revision, tradeInvalid, dialog, tradeDialog, state, job, account, accountId,
     sessionScope, pairScope, activeKey, activePair, activeRow, anyRunning, anyOccupied, switchingPair, switchingShort,
-    unavailable, marketOnly, canDisarmAdl, serverNow, executionGrants, sameRunningRow, deny, draft, estimate,
+    unavailable, marketOnly, canDisarmAdl, canDisableRebalance, serverNow, executionGrants, sameRunningRow, deny, draft, estimate,
     livePreview, setPreview, liveBalancePreview, setBalancePreview, liveRebalancePreview, setRebalancePreview,
   };
   const view = {
@@ -291,7 +301,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     boardExitHost, setBoardExitHost, earningsExitHost, setEarningsExitHost,
     additionRow, additionDisabled, fillAddition, fillClose, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, leverageInput, setLeverageInput,
-    reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, asterUnavailable, canDisarmAdl, mainSymbol,
+    reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, asterUnavailable, canDisarmAdl, canDisableRebalance, mainSymbol,
     onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty,
     preview: livePreview, clearPreview: () => setPreview(null),
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null),

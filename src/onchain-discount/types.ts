@@ -140,6 +140,8 @@ export interface DexMarketSnapshot {
 export interface SupplyChainSnapshot {
   readonly totalSupplyRaw: string | null;
   readonly totalSupplyFormatted: number | null;
+  /** 从链上 ERC-20 decimals() 或 Solana SPL getTokenSupply 核实到的真实精度（null 表示不可读）。 */
+  readonly resolvedDecimals?: number | null;
   readonly blockNumber: number | null;
   readonly blockTimestampMs: number | null;
   readonly fresh: boolean;

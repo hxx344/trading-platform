@@ -359,10 +359,11 @@ export function createOnchainDiscountAlertEngine(options: OnchainDiscountAlertEn
       && (config.alertVerdicts as readonly string[]).includes(snapshot.verdict);
     const supplyEmergency = (snapshot.verdict === 'overmint' || snapshot.verdict === 'rate_anomaly') && verdictAllowed;
 
+    const hasReliableSpot = snapshot.spotQuorum !== 'unavailable' && snapshot.spotQuorum !== 'coingecko_fallback';
     const hasValidPriceData = snapshot.fairPriceUsd !== null
       && snapshot.onchainPriceUsd !== null
       && snapshot.discountPct !== null
-      && snapshot.spotQuorum !== 'unavailable';
+      && hasReliableSpot;
 
     // L228：断源、缺价或快照过期时强制传入 sourceAvailable: false / value: null，绝不误清活跃告警或误发恢复
     if (!hasValidPriceData && !supplyEmergency) {
@@ -422,6 +423,12 @@ export function createOnchainDiscountAlertEngine(options: OnchainDiscountAlertEn
       sourceId: target.id,
     });
 
+    // L228：过期、未来时钟、时钟倒退、重复快照或证据不完整时早退，绝不改写 lastVerdict 或触发越界升级
+    if (evalRes.action === 'stale_ignored') {
+      persistEntry(target.id, entry, observedAt);
+      return { action: 'stale_ignored', accepted: false };
+    }
+
     const prevAlerted = entry.lastAlertedVerdict;
     entry.lastVerdict = snapshot.verdict;
 
@@ -442,7 +449,7 @@ export function createOnchainDiscountAlertEngine(options: OnchainDiscountAlertEn
       return { action: 'recovered', accepted: false };
     }
 
-    // 活跃态下的归因升级突破冷却（如 dump -> mint_and_dump / overmint 立即发红卡）
+    // 活跃态下的归因升级突破冷却（如 dump -> mint_and_dump / overmint 立即发红卡），并刷新冷却基点防紧邻重复提醒
     if (
       evalRes.active
       && verdictAllowed
@@ -450,6 +457,12 @@ export function createOnchainDiscountAlertEngine(options: OnchainDiscountAlertEn
       && VERDICT_SEVERITY_RANK[snapshot.verdict] > VERDICT_SEVERITY_RANK[prevAlerted]
     ) {
       entry.lastAlertedVerdict = snapshot.verdict;
+      const snap = entry.hysteresis.snapshot();
+      entry.hysteresis = buildHysteresis(config, {
+        ...snap,
+        lastNotifiedAt: observedAt,
+        lastTransitionAt: observedAt,
+      });
       persistEntry(target.id, entry, observedAt);
       const accepted = dispatchAlert(target, snapshot, 'upgraded', prevAlerted, observedAt);
       return { action: 'upgraded', accepted };
@@ -463,7 +476,7 @@ export function createOnchainDiscountAlertEngine(options: OnchainDiscountAlertEn
     }
 
     persistEntry(target.id, entry, observedAt);
-    return { action: evalRes.action === 'stale_ignored' ? 'stale_ignored' : 'none', accepted: false };
+    return { action: 'none', accepted: false };
   }
 
   function saveConfig(raw: unknown): OnchainDiscountAlertsView {
@@ -541,11 +554,16 @@ export function createOnchainDiscountAlertEngine(options: OnchainDiscountAlertEn
     return { ...config };
   }
 
+  function removeTarget(targetId: string): void {
+    entries.delete(targetId);
+  }
+
   return {
     getConfig,
     evaluateSnapshot,
     saveConfig,
     sendTestAlert,
+    removeTarget,
     view,
   };
 }

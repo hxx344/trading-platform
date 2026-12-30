@@ -25,10 +25,12 @@ import {
 export function OnchainDiscountAlertsPanel({
   read,
   onSaved,
+  onTested,
   onClose,
 }: {
   read: ResourceSnapshot<OnchainDiscountAlertsView>;
   onSaved: (next: OnchainDiscountAlertsView) => void;
+  onTested?: () => void;
   onClose: () => void;
 }) {
   const [form, setForm] = useState<AlertFormState | null>(null);
@@ -37,6 +39,7 @@ export function OnchainDiscountAlertsPanel({
   const [testing, setTesting] = useState(false);
   const [feedback, setFeedback] = useState<{ tone: 'info' | 'error'; text: string } | null>(null);
   const busyRef = useRef(false);
+  const editSeqRef = useRef(0);
 
   useEffect(() => {
     if (read.data && !dirty) {
@@ -59,12 +62,14 @@ export function OnchainDiscountAlertsPanel({
   const data = read.data;
 
   function patchForm(patch: Partial<AlertFormState>) {
+    editSeqRef.current++;
     setDirty(true);
     setFeedback(null);
     setForm(prev => (prev ? { ...prev, ...patch } : prev));
   }
 
   function toggleVerdict(v: Exclude<AttributionVerdict, 'normal'>) {
+    editSeqRef.current++;
     setDirty(true);
     setFeedback(null);
     setForm(prev => {
@@ -87,6 +92,7 @@ export function OnchainDiscountAlertsPanel({
       setFeedback({ tone: 'error', text: built.error });
       return;
     }
+    const savedSeq = editSeqRef.current;
     busyRef.current = true;
     setSaving(true);
     setFeedback(null);
@@ -94,9 +100,12 @@ export function OnchainDiscountAlertsPanel({
       const updated = await api<OnchainDiscountAlertsView>('/api/onchain-discount/alerts/config', {
         body: built.payload,
       });
-      setForm(alertFormFromConfig(updated.config));
-      setDirty(false);
+      // L089：立即 commit 权威响应作废旧在途 GET；若保存期间用户继续修改表单则保留当前新草稿
       onSaved(updated);
+      if (editSeqRef.current === savedSeq) {
+        setForm(alertFormFromConfig(updated.config));
+        setDirty(false);
+      }
       setFeedback({ tone: 'info', text: '告警配置已保存' });
     } catch (error) {
       setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '保存失败' });
@@ -114,6 +123,7 @@ export function OnchainDiscountAlertsPanel({
     try {
       const res = await api<{ ok: true; robot: string; sentAt: number }>('/api/onchain-discount/alerts/test', { body: {} });
       setFeedback({ tone: 'info', text: `已通过「${res.robot}」发送测试卡片` });
+      onTested?.();
     } catch (error) {
       setFeedback({ tone: 'error', text: error instanceof Error ? error.message : '发送测试失败' });
     } finally {

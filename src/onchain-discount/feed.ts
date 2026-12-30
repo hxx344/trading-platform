@@ -170,13 +170,18 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
   });
 
   let samplingEnabled = store ? store.getSamplingEnabled() : true;
-  let polling = false;
+  let inFlightCount = 0;
   let lastPollAt: number | null = null;
   let nextPollAt: number | null = null;
   let lastPruneAt = 0;
   let inFlightPoll: Promise<void> | null = null;
   let stopped = false;
   const shutdownController = new AbortController();
+  const targetVersions = new Map<string, number>();
+
+  function bumpTargetVersion(id: string): void {
+    targetVersions.set(id, (targetVersions.get(id) ?? 0) + 1);
+  }
 
   // 内存热缓存（最新现货聚合、DEX 池明细、Mint 取证结果）
   const spotCache = new Map<string, SpotReferenceSnapshot>();
@@ -197,15 +202,19 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
     }
 
     const execute = async (): Promise<void> => {
-      polling = true;
+      inFlightCount++;
       const startedAt = clock();
       try {
         // 1. 同步 Top 100 市值榜与链上原生合约（内建 30m 缓存，不重复请求）
         const cgPrices = new Map<string, number>();
         const topRes = await clients.fetchTopMarkets(signal);
-        for (const coin of topRes.coins) {
-          if (coin.currentPriceUsd !== null && !cgPrices.has(coin.symbol)) {
-            cgPrices.set(coin.symbol, coin.currentPriceUsd);
+        // L049/L228：仅当 CoinGecko 数据本身新鲜时才作为兜底参考价并保留其真实 updatedAt
+        const cgUpdatedAt = topRes.fresh ? topRes.updatedAt : null;
+        if (topRes.fresh && topRes.updatedAt !== null) {
+          for (const coin of topRes.coins) {
+            if (coin.currentPriceUsd !== null && !cgPrices.has(coin.symbol)) {
+              cgPrices.set(coin.symbol, coin.currentPriceUsd);
+            }
           }
         }
         if (topRes.coins.length > 0 && (top100UpdatedAt === null || (topRes.updatedAt !== null && topRes.updatedAt > top100UpdatedAt))) {
@@ -224,16 +233,30 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
           return;
         }
 
+        // L089：记录本次采样开始时各标的的写入代次，异步网络返回后复核是否被用户删改或停用
+        const startVersions = new Map<string, number>();
+        for (const t of activeTargets) {
+          startVersions.set(t.id, targetVersions.get(t.id) ?? 0);
+        }
+
+        const isTargetStillValid = (id: string): boolean => {
+          if (stopped || !store) return false;
+          if ((targetVersions.get(id) ?? 0) !== (startVersions.get(id) ?? 0)) return false;
+          const live = store.getTarget(id);
+          if (!live) return false;
+          if (focusTargetId === null && !live.enabled) return false;
+          return true;
+        };
+
         // 2. 并行拉取四所现货参考价、DexScreener 链上价/卖压、各链 RPC 总供给与 LST 汇率
         const anchorSymbols = [...new Set(activeTargets.filter(t => t.category !== 'stablecoin').map(t => t.anchorSymbol))];
         const [spotMap, dexMap, supplyMap] = await Promise.all([
-          clients.fetchSpotReferences(anchorSymbols, cgPrices, signal),
+          clients.fetchSpotReferences(anchorSymbols, cgPrices, signal, cgUpdatedAt),
           clients.fetchDexSnapshots(activeTargets, signal),
           clients.fetchSupplySnapshots(activeTargets, signal),
         ]);
 
         for (const [sym, snap] of spotMap) spotCache.set(sym, snap);
-        for (const [id, snap] of dexMap) dexCache.set(id, snap);
 
         const sampleTs = clock();
         const alertCfg = alertEngine.getConfig();
@@ -249,10 +272,22 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
           needsForensics: boolean;
         }
         const preEvals: PreEval[] = [];
-        for (const target of activeTargets) {
+        for (const origTarget of activeTargets) {
+          if (!isTargetStillValid(origTarget.id)) continue;
+          const supply = supplyMap.get(origTarget.id);
+          let target = origTarget;
+          // P1-1：若链上已核实 auto_top100 真实精度，先同步更新内存与库中 decimals，再用于归因与 Mint 金额换算
+          if (
+            target.origin === 'auto_top100'
+            && supply?.resolvedDecimals !== undefined
+            && supply.resolvedDecimals !== null
+            && supply.resolvedDecimals !== target.decimals
+          ) {
+            store!.updateTargetDecimals(target.id, supply.resolvedDecimals, sampleTs);
+            target = { ...target, decimals: supply.resolvedDecimals };
+          }
           const spot = target.category === 'stablecoin' ? null : (spotMap.get(target.anchorSymbol) ?? spotCache.get(target.anchorSymbol) ?? null);
           const dex = dexMap.get(target.id) ?? null;
-          const supply = supplyMap.get(target.id);
           const baselines = store!.readSupplyBaselines(target.id, sampleTs);
           const initial = evaluateAttribution({
             target,
@@ -263,8 +298,9 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
             mint: null,
             overmintSupplyJumpPct: alertCfg.overmintSupplyJumpPct,
           });
+          // P1-3：仅当链上区块新鲜且块号有效时才触发 EVM Mint 日志取证，杜绝在滞后旧块上标 status: 'ok'
           const needsForensics = target.chainId !== 'solana'
-            && supply?.blockNumber != null
+            && Boolean(supply?.fresh && supply.blockNumber != null)
             && (
               focusTargetId === target.id
               || shouldRunMintForensics({
@@ -287,26 +323,29 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
         const freshForensics = new Map<string, MintForensicsSummary>();
         for (const item of forensicsCandidates) {
           if (signal?.aborted) break;
+          if (!isTargetStillValid(item.target.id)) continue;
           const result = await clients.scanEvmMintForensics({
             target: item.target,
             currentBlock: item.supply!.blockNumber!,
             currentSupplyRaw: item.supply?.totalSupplyRaw ?? null,
             fairPriceUsd: item.initial.fairPriceUsd,
             totalLiquidityUsd: item.dex?.totalLiquidityUsd ?? 0,
+            resolvedDecimals: item.supply?.resolvedDecimals,
             signal,
           });
+          if (!isTargetStillValid(item.target.id)) continue;
           freshForensics.set(item.target.id, result.summary);
-          forensicsCache.set(item.target.id, result.summary);
           if (result.events.length > 0) {
             store!.upsertMintEvents(result.events);
           }
         }
 
-        // 4. 结合 Mint 取证结果做最终归因并批量落盘
+        // 4. 结合 Mint 取证结果做最终归因并批量落盘（落盘前再次按 L089 核对标的仍未被删改）
         const rowsToSave: OnchainDiscountSnapshotRow[] = [];
         const evaluatedPairs: { target: OnchainDiscountTarget; row: OnchainDiscountSnapshotRow }[] = [];
 
         for (const item of preEvals) {
+          if (!isTargetStillValid(item.target.id)) continue;
           const mint = freshForensics.get(item.target.id) ?? null;
           const final = mint
             ? evaluateAttribution({
@@ -325,7 +364,7 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
             ts: sampleTs,
             spotRefPriceUsd: item.spot?.priceUsd ?? (item.target.category === 'stablecoin' ? 1.0 : null),
             spotQuorum: final.evidence.spotQuorum,
-            onchainExchangeRate: item.supply?.onchainExchangeRate ?? null,
+            onchainExchangeRate: item.supply?.fresh ? (item.supply.onchainExchangeRate ?? null) : null,
             fairPriceUsd: final.fairPriceUsd,
             onchainPriceUsd: item.dex?.onchainPriceUsd ?? null,
             discountPct: final.discountPct,
@@ -350,6 +389,11 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
           rowsToSave.push(row);
           evaluatedPairs.push({ target: item.target, row });
           latestSnapshots.set(item.target.id, row);
+          // 同步清理本轮未命中的旧 DEX/取证热缓存，杜绝旧池深或旧取证挂在新空快照上
+          if (item.dex) dexCache.set(item.target.id, item.dex);
+          else dexCache.delete(item.target.id);
+          if (mint) forensicsCache.set(item.target.id, mint);
+          else forensicsCache.delete(item.target.id);
         }
 
         store!.insertSnapshots(rowsToSave);
@@ -357,6 +401,7 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
         // 5. 逐条评估飞书告警迟滞与升级状态机
         const evalNow = clock();
         for (const pair of evaluatedPairs) {
+          if (!isTargetStillValid(pair.target.id)) continue;
           alertEngine.evaluateSnapshot(pair.target, pair.row, evalNow);
         }
 
@@ -373,7 +418,7 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
           log(`[onchain-discount] 采样异常：${sanitizeOnchainDiscountError(error)}`);
         }
       } finally {
-        polling = false;
+        inFlightCount = Math.max(0, inFlightCount - 1);
         const elapsed = clock() - startedAt;
         if (samplingEnabled && !stopped) {
           nextPollAt = clock() + Math.max(2_000, pollIntervalMs - elapsed);
@@ -444,7 +489,7 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
       storageAvailable: store !== null,
       storageError,
       samplingEnabled,
-      polling,
+      polling: inFlightCount > 0,
       lastPollAt,
       nextPollAt,
       top100UpdatedAt,
@@ -502,13 +547,22 @@ export function createOnchainDiscountFeed(options: OnchainDiscountFeedOptions) {
 
   function saveTarget(input: SaveCustomTargetInput): OnchainDiscountStateView {
     if (!store) throw new Error(storageError ?? '存储不可用');
-    store.saveTarget(input, clock());
+    const prev = input.id ? store.getTarget(input.id) : null;
+    const saved = store.saveTarget(input, clock());
+    bumpTargetVersion(saved.id);
+    if (prev && (prev.chainId !== saved.chainId || prev.tokenAddress !== saved.tokenAddress || prev.decimals !== saved.decimals)) {
+      latestSnapshots.delete(saved.id);
+      dexCache.delete(saved.id);
+      forensicsCache.delete(saved.id);
+    }
     return stateView();
   }
 
   function deleteTarget(id: string): OnchainDiscountStateView {
     if (!store) throw new Error(storageError ?? '存储不可用');
+    bumpTargetVersion(id);
     store.deleteTarget(id);
+    alertEngine.removeTarget(id);
     latestSnapshots.delete(id);
     dexCache.delete(id);
     forensicsCache.delete(id);

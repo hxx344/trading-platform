@@ -3,6 +3,7 @@ import {
   ALERTABLE_VERDICTS,
   ASSET_CATEGORIES,
   CHAIN_CONFIGS,
+  CUSTOM_TARGET_CATEGORIES,
   VERDICT_SEVERITY_RANK,
   isSupportedChainId,
   isValidSymbol,
@@ -254,6 +255,9 @@ export function buildCustomTargetPayload(form: CustomTargetFormState): {
   }
   if (!(ASSET_CATEGORIES as readonly string[]).includes(form.category)) {
     return { ok: false, error: '资产类别无效' };
+  }
+  if (!(CUSTOM_TARGET_CATEGORIES as readonly string[]).includes(form.category)) {
+    return { ok: false, error: '自定义标的暂不支持汇率型 LST（缺少链上汇率合约规格），请选择包装/跨链币或 Rebase 质押币' };
   }
   const displayName = form.displayName.trim();
   if (displayName.length > 60) return { ok: false, error: '展示名称最长 60 字符' };

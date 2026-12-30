@@ -5,7 +5,6 @@ import { registerModuleHttp } from '../../src/module-routes.ts';
 import { createOnchainDiscountFeed } from '../../src/onchain-discount/feed.ts';
 import { onchainDiscountHttp } from '../../src/onchain-discount/http.ts';
 import { buildCuratedTargets } from '../../src/onchain-discount/registry.ts';
-import { openOnchainDiscountStore } from '../../src/onchain-discount/store.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
@@ -248,7 +247,82 @@ describe('onchain-discount page browser acceptance', () => {
     assert.equal(layout.inlineStyles, 0, '移动端严禁内联 style 属性');
     assert.ok(layout.overflowX <= 1, `移动端横向溢出: ${layout.overflowX}`);
   });
-});
 
-// 保留导入以确认 store 类型可用
-void openOnchainDiscountStore;
+  test('P1-6: 飞书告警保存通过 commit 作废延迟旧 GET 竞态、保留保存期新草稿并支持测试卡片即时刷新历史、筛选持久化与哈希深链', async t => {
+    const { feed, moduleHttp } = buildSeededModule();
+    t.after(() => feed.close());
+    await feed.refreshNow(null);
+
+    const site = await serve(t, () => ({ moduleHttp }));
+    const page = await openPage(t, browser, site, viewport);
+
+    // 1. 哈希深链 #/onchain-discount/curated:1:wtao 直接展开 wTAO 归因详情面板
+    await page.goto(`${site.origin}/#/onchain-discount/curated:1:wtao`);
+    const detailSection = page.getByRole('region', { name: '单标的取证详情' });
+    await detailSection.waitFor();
+    assert.match(await detailSection.innerText(), /wTAO/);
+
+    // 2. 筛选记忆持久化（tp.filters.onchainDiscount.v1）：输入搜索词刷新后仍保留
+    const searchInput = page.getByLabel('搜索标的 / 协议 / 地址');
+    await searchInput.fill('wTAO');
+    await page.reload();
+    await page.getByRole('heading', { name: '链上折价与超发监控' }).waitFor();
+    assert.equal(await page.getByLabel('搜索标的 / 协议 / 地址').inputValue(), 'wTAO');
+
+    // 3. L089 竞态复现：模拟保存告警时有一条更早发出的慢 GET /api/onchain-discount/alerts（含旧 enabled=false）迟到
+    let getAlertsCount = 0;
+    let releaseSlowGet;
+    const slowGetReady = new Promise(resolve => { releaseSlowGet = resolve; });
+    let resolveSlowGate;
+    const slowGetGate = new Promise(resolve => { resolveSlowGate = resolve; });
+
+    await page.route('**/api/onchain-discount/alerts', async route => {
+      if (route.request().method() !== 'GET') {
+        await route.continue();
+        return;
+      }
+      getAlertsCount++;
+      const res = await route.fetch();
+      const body = await res.json();
+      if (getAlertsCount === 2) {
+        // 第 2 次 GET 刻意延迟，且返回旧态 enabled: false
+        releaseSlowGet();
+        await slowGetGate;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ ...body, config: { ...body.config, enabled: false } }),
+        });
+        return;
+      }
+      await route.fulfill({ response: res });
+    });
+
+    await page.getByRole('button', { name: '飞书告警' }).click();
+    const alertPanel = page.getByRole('region', { name: '链上折价飞书告警设置' });
+    await alertPanel.waitFor();
+
+    // 勾选启用并保存，确认保存成功后 enabled=true；紧接着测试卡片点击后自动刷新历史出现 TEST
+    const enableBox = alertPanel.getByLabel('启用链上折价与超发飞书告警');
+    await enableBox.check();
+    await alertPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertPanel.getByText('告警配置已保存').waitFor();
+    assert.equal(await enableBox.isChecked(), true);
+
+    // 点击「发送测试卡片」触发第 2 次 GET（模拟迟到的旧响应），再再次保存确认 commit 优先于旧 GET
+    await alertPanel.getByRole('button', { name: '发送测试卡片' }).click();
+    await slowGetReady;
+    // 在迟到旧 GET 尚未返回前再提交一次保存，commit 必须作废旧 GET
+    await alertPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertPanel.getByText('告警配置已保存').waitFor();
+    resolveSlowGate();
+    await page.waitForTimeout(250);
+    assert.equal(await enableBox.isChecked(), true, '迟到的旧 GET(enabled: false) 绝不能将已保存配置覆回关闭态');
+
+    // 解除拦截后再次点击测试卡片，确认近期推送记录自动刷新并显示 TEST 记录
+    await page.unroute('**/api/onchain-discount/alerts');
+    await alertPanel.getByRole('button', { name: '发送测试卡片' }).click();
+    await alertPanel.getByText(/已通过「行情告警机器人」发送测试卡片/).waitFor();
+    await alertPanel.locator('table tbody tr', { hasText: 'TEST' }).first().waitFor();
+  });
+});

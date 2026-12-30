@@ -296,3 +296,42 @@ test('shouldRunMintForensics 仅在折价达标或供给跳变时按需触发', 
   assert.equal(shouldRunMintForensics({ discountPct: 2.0, totalLiquidityUsd: 50_000, supplyDelta15mPct: 0, supplyDelta1hPct: 0, supplyDelta24hPct: 0 }), true);
   assert.equal(shouldRunMintForensics({ discountPct: 0.1, totalLiquidityUsd: 50_000, supplyDelta15mPct: 0.6, supplyDelta1hPct: null, supplyDelta24hPct: null }), true);
 });
+
+test('P1-3 / P2-1: 过期 LST 区块快照拒绝计算公允价，且缺少现货基准价时不误报 LST 链上汇率不可读', () => {
+  // 1) supply.fresh === false 即使携带 onchainExchangeRate/paused 也必须被拒绝
+  const staleLst = evaluateAttribution({
+    target: wstEthTarget,
+    spot: makeSpot('ETH', 3000),
+    dex: makeDex({ onchainPriceUsd: 3400 }),
+    supply: makeSupply('3000000000000000000000000', 18, {
+      fresh: false,
+      onchainExchangeRate: 1.2,
+      paused: true,
+      error: '链上区块时间已过期或超前',
+    }),
+    baselines: {
+      supplyRaw15m: '3000000000000000000000000',
+      supplyRaw1h: '3000000000000000000000000',
+      supplyRaw24h: '3000000000000000000000000',
+      exchangeRate24h: 1.3,
+    },
+    mint: null,
+  });
+  assert.equal(staleLst.fairPriceUsd, null);
+  assert.equal(staleLst.evidence.contractPaused, null);
+  assert.equal(staleLst.evidence.exchangeRateDelta24hPct, null);
+  assert.equal(staleLst.verdict, 'inconclusive');
+  assert.match(staleLst.summary, /已过期/);
+
+  // 2) LST 链上汇率正常可读，但现货基准价缺失 -> 不应误报「LST 链上兑换汇率不可读」
+  const noSpotLst = evaluateAttribution({
+    target: wstEthTarget,
+    spot: { anchorSymbol: 'ETH', priceUsd: null, quorum: 'unavailable', venueCount: 0, dispersionPct: null, venues: [], updatedAt: null },
+    dex: makeDex({ onchainPriceUsd: 3500 }),
+    supply: makeSupply('3000000000000000000000000', 18, { fresh: true, onchainExchangeRate: 1.2 }),
+    baselines: { supplyRaw15m: null, supplyRaw1h: null, supplyRaw24h: null, exchangeRate24h: 1.2 },
+    mint: null,
+  });
+  assert.equal(noSpotLst.fairPriceUsd, null);
+  assert.doesNotMatch(noSpotLst.summary, /LST 链上兑换汇率不可读/);
+});

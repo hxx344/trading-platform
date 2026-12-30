@@ -1582,7 +1582,11 @@ function projectOnchainDiscountItem(item: OnchainDiscountItemView) {
       verdict: item.latest.verdict,
       confidence: item.latest.confidence,
       summary: shortenPublicHex(item.latest.summary),
-      evidence: item.latest.evidence,
+      evidence: {
+        ...item.latest.evidence,
+        reasons: item.latest.evidence.reasons.map(shortenPublicHex),
+        missingEvidence: item.latest.evidence.missingEvidence.map(shortenPublicHex),
+      },
     } : null,
     stale: item.stale,
     updatedAt: item.updatedAt,
@@ -1600,7 +1604,10 @@ export function readTokenOnchainDiscountStateView(view: OnchainDiscountStateView
     nextPollAt: view.nextPollAt,
     top100UpdatedAt: view.top100UpdatedAt,
     kpis: view.kpis,
-    sourceHealth: view.sourceHealth,
+    sourceHealth: view.sourceHealth.map(s => ({
+      ...s,
+      error: s.error ? shortenPublicHex(s.error) : null,
+    })),
     items: view.items.map(projectOnchainDiscountItem),
   };
 }

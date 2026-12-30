@@ -158,10 +158,15 @@ export function aggregateSpotVenues(
   candidates: readonly Omit<SpotVenuePrice, 'outlier'>[],
   coingeckoFallbackUsd: number | null,
   nowMs: number,
+  coingeckoUpdatedAt: number | null = nowMs,
 ): SpotReferenceSnapshot {
   const valid = candidates.filter(c => Number.isFinite(c.priceUsd) && c.priceUsd > 0 && c.volume24hUsd >= ONCHAIN_DISCOUNT_MIN_SPOT_VOLUME_24H_USD);
   if (valid.length === 0) {
-    if (coingeckoFallbackUsd !== null && Number.isFinite(coingeckoFallbackUsd) && coingeckoFallbackUsd > 0) {
+    const cgFresh = coingeckoUpdatedAt !== null
+      && Number.isFinite(coingeckoUpdatedAt)
+      && nowMs - coingeckoUpdatedAt <= ONCHAIN_DISCOUNT_TOP100_TTL_MS
+      && coingeckoUpdatedAt - nowMs <= ONCHAIN_DISCOUNT_MAX_FUTURE_SKEW_MS;
+    if (coingeckoFallbackUsd !== null && Number.isFinite(coingeckoFallbackUsd) && coingeckoFallbackUsd > 0 && cgFresh) {
       return {
         anchorSymbol,
         priceUsd: coingeckoFallbackUsd,
@@ -169,7 +174,7 @@ export function aggregateSpotVenues(
         venueCount: 0,
         dispersionPct: null,
         venues: [],
-        updatedAt: nowMs,
+        updatedAt: coingeckoUpdatedAt,
       };
     }
     return {
@@ -449,6 +454,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     anchorSymbols: readonly string[],
     coingeckoPrices: ReadonlyMap<string, number>,
     signal?: AbortSignal,
+    coingeckoUpdatedAt?: number | null,
   ): Promise<Map<string, SpotReferenceSnapshot>> {
     const wanted = new Set(anchorSymbols.map(s => normalizeSymbol(s)).filter(Boolean));
     const perSymbol = new Map<string, Omit<SpotVenuePrice, 'outlier'>[]>();
@@ -548,98 +554,124 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     }
 
     const now = clock();
+    const effectiveCgUpdatedAt = coingeckoUpdatedAt !== undefined ? coingeckoUpdatedAt : now;
     const out = new Map<string, SpotReferenceSnapshot>();
     for (const sym of wanted) {
       const venues = perSymbol.get(sym) ?? [];
       const cgPrice = coingeckoPrices.get(sym) ?? null;
-      out.set(sym, aggregateSpotVenues(sym, venues, cgPrice, now));
+      out.set(sym, aggregateSpotVenues(sym, venues, cgPrice, now, effectiveCgUpdatedAt));
     }
     return out;
   }
 
   /**
-   * 批量读取 DexScreener 链上价格、深度与买卖抛压（最多 30 地址/批，遵守 L235 批次失败隔离）。
+   * 批量读取 DexScreener 链上价格、深度与买卖抛压（最多 30 地址/批，遵守 L235 批次失败隔离与有界折半）。
    */
   async function fetchDexSnapshots(
     targets: readonly OnchainDiscountTarget[],
     signal?: AbortSignal,
   ): Promise<Map<string, DexMarketSnapshot>> {
     const out = new Map<string, DexMarketSnapshot>();
-    if (targets.length === 0 || isCooling('dexscreener')) return out;
+    if (targets.length === 0) return out;
+    if (isCooling('dexscreener')) {
+      setHealth('dexscreener', false, 'DexScreener 处于 429 冷却期');
+      return out;
+    }
 
     // 按唯一代币地址分批（不同链可能同地址，需用 (dexScreenerChain, address) 精确匹配回填）
     const uniqueAddresses = [...new Set(targets.map(t => t.tokenAddress))];
     const byChainAndAddr = new Map<string, DexPoolQuote[]>();
     let batchSuccess = 0;
+    let failedBatches = 0;
+    let rateLimited = false;
     let lastError: string | null = null;
 
-    for (let i = 0; i < uniqueAddresses.length; i += DEXSCREENER_BATCH_SIZE) {
-      if (signal?.aborted) break;
-      const batch = uniqueAddresses.slice(i, i + DEXSCREENER_BATCH_SIZE);
+    function ingestDexPairs(pairs: readonly Record<string, unknown>[]): void {
+      for (const p of pairs) {
+        if (!p || typeof p.chainId !== 'string') continue;
+        const chainKey = p.chainId.trim().toLowerCase();
+        const baseToken = p.baseToken as { address?: unknown } | undefined;
+        const quoteToken = p.quoteToken as { symbol?: unknown } | undefined;
+        if (!baseToken || typeof baseToken.address !== 'string') continue;
+        const rawAddr = baseToken.address.trim();
+        const normAddr = chainKey === 'solana' ? rawAddr : rawAddr.toLowerCase();
+        const priceUsd = positiveFinite(p.priceUsd);
+        const liquidityObj = p.liquidity as { usd?: unknown } | undefined;
+        const liquidityUsd = finiteNumber(liquidityObj?.usd) ?? 0;
+        if (priceUsd === null || liquidityUsd < ONCHAIN_DISCOUNT_MIN_POOL_LIQUIDITY_USD) continue;
+
+        const volObj = p.volume as { m5?: unknown; h1?: unknown; h24?: unknown } | undefined;
+        const txnsObj = p.txns as {
+          m5?: { buys?: unknown; sells?: unknown };
+          h1?: { buys?: unknown; sells?: unknown };
+        } | undefined;
+        const changeObj = p.priceChange as { m5?: unknown; h1?: unknown } | undefined;
+
+        const pool: DexPoolQuote = {
+          dexId: typeof p.dexId === 'string' ? p.dexId : 'dex',
+          pairAddress: typeof p.pairAddress === 'string' ? p.pairAddress : '',
+          quoteSymbol: typeof quoteToken?.symbol === 'string' ? quoteToken.symbol : '',
+          priceUsd,
+          liquidityUsd,
+          volumeM5Usd: finiteNumber(volObj?.m5) ?? 0,
+          volumeH1Usd: finiteNumber(volObj?.h1) ?? 0,
+          volumeH24Usd: finiteNumber(volObj?.h24) ?? 0,
+          buysM5: nonNegInt(txnsObj?.m5?.buys),
+          sellsM5: nonNegInt(txnsObj?.m5?.sells),
+          buysH1: nonNegInt(txnsObj?.h1?.buys),
+          sellsH1: nonNegInt(txnsObj?.h1?.sells),
+          priceChangeM5Pct: finiteNumber(changeObj?.m5),
+          priceChangeH1Pct: finiteNumber(changeObj?.h1),
+        };
+        const mapKey = `${chainKey}:${normAddr}`;
+        let list = byChainAndAddr.get(mapKey);
+        if (!list) {
+          list = [];
+          byChainAndAddr.set(mapKey, list);
+        }
+        list.push(pool);
+      }
+    }
+
+    async function fetchDexBatch(addrs: readonly string[], depth: number): Promise<void> {
+      if (addrs.length === 0 || signal?.aborted || rateLimited) return;
       try {
         const res = await requestJson<{ pairs?: Array<Record<string, unknown>> }>(
-          `https://api.dexscreener.com/latest/dex/tokens/${batch.join(',')}`,
+          `https://api.dexscreener.com/latest/dex/tokens/${addrs.join(',')}`,
           { headers: { Accept: 'application/json' } },
           signal,
           12_000,
         );
         batchSuccess++;
-        const pairs = Array.isArray(res?.pairs) ? res.pairs : [];
-        for (const p of pairs) {
-          if (!p || typeof p.chainId !== 'string') continue;
-          const chainKey = p.chainId.trim().toLowerCase();
-          const baseToken = p.baseToken as { address?: unknown } | undefined;
-          const quoteToken = p.quoteToken as { symbol?: unknown } | undefined;
-          if (!baseToken || typeof baseToken.address !== 'string') continue;
-          const rawAddr = baseToken.address.trim();
-          const normAddr = chainKey === 'solana' ? rawAddr : rawAddr.toLowerCase();
-          const priceUsd = positiveFinite(p.priceUsd);
-          const liquidityObj = p.liquidity as { usd?: unknown } | undefined;
-          const liquidityUsd = finiteNumber(liquidityObj?.usd) ?? 0;
-          if (priceUsd === null || liquidityUsd < ONCHAIN_DISCOUNT_MIN_POOL_LIQUIDITY_USD) continue;
-
-          const volObj = p.volume as { m5?: unknown; h1?: unknown; h24?: unknown } | undefined;
-          const txnsObj = p.txns as {
-            m5?: { buys?: unknown; sells?: unknown };
-            h1?: { buys?: unknown; sells?: unknown };
-          } | undefined;
-          const changeObj = p.priceChange as { m5?: unknown; h1?: unknown } | undefined;
-
-          const pool: DexPoolQuote = {
-            dexId: typeof p.dexId === 'string' ? p.dexId : 'dex',
-            pairAddress: typeof p.pairAddress === 'string' ? p.pairAddress : '',
-            quoteSymbol: typeof quoteToken?.symbol === 'string' ? quoteToken.symbol : '',
-            priceUsd,
-            liquidityUsd,
-            volumeM5Usd: finiteNumber(volObj?.m5) ?? 0,
-            volumeH1Usd: finiteNumber(volObj?.h1) ?? 0,
-            volumeH24Usd: finiteNumber(volObj?.h24) ?? 0,
-            buysM5: nonNegInt(txnsObj?.m5?.buys),
-            sellsM5: nonNegInt(txnsObj?.m5?.sells),
-            buysH1: nonNegInt(txnsObj?.h1?.buys),
-            sellsH1: nonNegInt(txnsObj?.h1?.sells),
-            priceChangeM5Pct: finiteNumber(changeObj?.m5),
-            priceChangeH1Pct: finiteNumber(changeObj?.h1),
-          };
-          const mapKey = `${chainKey}:${normAddr}`;
-          let list = byChainAndAddr.get(mapKey);
-          if (!list) {
-            list = [];
-            byChainAndAddr.set(mapKey, list);
-          }
-          list.push(pool);
-        }
+        if (Array.isArray(res?.pairs)) ingestDexPairs(res.pairs);
       } catch (error) {
+        if (signal?.aborted) return;
         if (error instanceof HttpStatusError && error.status === 429) {
+          rateLimited = true;
+          failedBatches++;
           setCooldown('dexscreener', error.retryAfterMs ?? DEXSCREENER_COOLDOWN_MS);
           lastError = 'DexScreener 触发 429 限流';
-          break;
+          return;
         }
+        // L235：单批 4xx/5xx 在有界深度内折半隔离坏地址，避免单条脏地址拖垮整批 30 个标的
+        if (error instanceof HttpStatusError && error.status >= 400 && addrs.length > 1 && depth < 3) {
+          const mid = Math.ceil(addrs.length / 2);
+          await fetchDexBatch(addrs.slice(0, mid), depth + 1);
+          await fetchDexBatch(addrs.slice(mid), depth + 1);
+          return;
+        }
+        failedBatches++;
         lastError = sanitizeOnchainDiscountError(error, 'DexScreener 请求失败');
       }
     }
 
-    setHealth('dexscreener', batchSuccess > 0, batchSuccess > 0 ? null : lastError);
+    for (let i = 0; i < uniqueAddresses.length; i += DEXSCREENER_BATCH_SIZE) {
+      if (signal?.aborted || rateLimited) break;
+      await fetchDexBatch(uniqueAddresses.slice(i, i + DEXSCREENER_BATCH_SIZE), 0);
+    }
+
+    const dexOk = !rateLimited && failedBatches === 0 && batchSuccess > 0;
+    setHealth('dexscreener', dexOk, dexOk ? null : (lastError ?? 'DexScreener 部分批次失败'));
     const now = clock();
 
     for (const target of targets) {
@@ -702,25 +734,38 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
   }
 
   /**
-   * 按链通过 EVM Multicall3 批量读取区块号、区块时间、totalSupply、LST 汇率及可选 paused() 状态。
+   * 按链通过 EVM Multicall3 批量读取区块号、区块时间、totalSupply、非精选币种 decimals()、LST 汇率及可选 paused() 状态。
+   * 当主 RPC 返回过期/超前区块头时自动尝试备用 RPC；全部过期时严格 fail-closed 清空汇率/暂停态/块号。
    */
   async function fetchEvmSupplyBatch(
     chainId: OnchainDiscountEvmChainId,
     targets: readonly OnchainDiscountTarget[],
     signal?: AbortSignal,
-  ): Promise<Map<string, SupplyChainSnapshot>> {
+  ): Promise<{ snapshots: Map<string, SupplyChainSnapshot>; ok: boolean; error: string | null }> {
     const out = new Map<string, SupplyChainSnapshot>();
-    if (targets.length === 0) return out;
+    if (targets.length === 0) return { snapshots: out, ok: true, error: null };
 
     const calls: Multicall3Call[] = [
       { target: MULTICALL3_ADDRESS, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getBlockNumber) },
       { target: MULTICALL3_ADDRESS, allowFailure: false, callData: encodeCall(ABI_SELECTORS.getCurrentBlockTimestamp) },
     ];
-    const indexMap = new Map<string, { supplyIdx: number; rateIdx: number | null; pausedIdx: number | null; rateDecimals: number }>();
+    const indexMap = new Map<string, {
+      supplyIdx: number;
+      decimalsIdx: number | null;
+      rateIdx: number | null;
+      pausedIdx: number | null;
+      rateDecimals: number;
+    }>();
 
     for (const t of targets) {
       const supplyIdx = calls.length;
       calls.push({ target: t.tokenAddress, allowFailure: true, callData: encodeCall(ABI_SELECTORS.totalSupply) });
+
+      let decimalsIdx: number | null = null;
+      if (t.origin !== 'curated') {
+        decimalsIdx = calls.length;
+        calls.push({ target: t.tokenAddress, allowFailure: true, callData: encodeCall(ONCHAIN_DISCOUNT_SELECTORS.decimals) });
+      }
 
       let rateIdx: number | null = null;
       let rateDecimals = 18;
@@ -740,92 +785,68 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
         calls.push({ target: t.tokenAddress, allowFailure: true, callData: encodeCall(ONCHAIN_DISCOUNT_SELECTORS.paused) });
       }
 
-      indexMap.set(t.id, { supplyIdx, rateIdx, pausedIdx, rateDecimals });
+      indexMap.set(t.id, { supplyIdx, decimalsIdx, rateIdx, pausedIdx, rateDecimals });
     }
 
-    try {
-      const { result: rawHex, rpcLabel } = await evmRpcCall<string>(
-        chainId,
-        'eth_call',
-        [{ to: MULTICALL3_ADDRESS, data: encodeAggregate3(calls) }, 'latest'],
-        signal,
-      );
-      const decoded = decodeAggregate3(rawHex, calls.length);
-      const blockNumber = decoded[0]?.success ? Number(decodeUint256(decoded[0].returnData, 0)) : null;
-      const blockTsSec = decoded[1]?.success ? Number(decodeUint256(decoded[1].returnData, 0)) : null;
-      const blockTimestampMs = blockTsSec !== null && Number.isFinite(blockTsSec) && blockTsSec > 0 ? blockTsSec * 1_000 : null;
-      const now = clock();
-      const headFresh = blockTimestampMs !== null
-        && now - blockTimestampMs <= ONCHAIN_DISCOUNT_SNAPSHOT_STALE_MS
-        && blockTimestampMs - now <= ONCHAIN_DISCOUNT_MAX_FUTURE_SKEW_MS;
+    const callDataHex = encodeAggregate3(calls);
+    const urls = rpcUrls[chainId];
+    let chosen: {
+      decoded: ReturnType<typeof decodeAggregate3>;
+      blockNumber: number | null;
+      blockTimestampMs: number | null;
+      headFresh: boolean;
+      rpcLabel: string;
+    } | null = null;
+    let lastErr: unknown = null;
 
-      for (const t of targets) {
-        const idx = indexMap.get(t.id)!;
-        const supItem = decoded[idx.supplyIdx];
-        let totalSupplyRaw: string | null = null;
-        let totalSupplyFormatted: number | null = null;
-        let itemError: string | null = headFresh ? null : '链上区块时间已过期或超前';
-
-        if (supItem?.success && supItem.returnData.length >= 66) {
-          try {
-            const rawBig = decodeUint256(supItem.returnData, 0);
-            totalSupplyRaw = rawBig.toString();
-            totalSupplyFormatted = scaleBigInt(rawBig, t.decimals);
-          } catch {
-            itemError = 'totalSupply 解码失败';
-          }
-        } else if (!itemError) {
-          itemError = 'totalSupply 调用失败';
+    for (const url of urls) {
+      try {
+        const payload = await requestJson<{ result?: string; error?: { code?: number; message?: string } }>(
+          url,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'eth_call',
+              params: [{ to: MULTICALL3_ADDRESS, data: callDataHex }, 'latest'],
+            }),
+          },
+          signal,
+          12_000,
+        );
+        if (payload?.error) {
+          throw new Error(payload.error.message || `RPC error ${String(payload.error.code ?? '')}`);
         }
-
-        let onchainExchangeRate: number | null = null;
-        if (idx.rateIdx !== null) {
-          const rateItem = decoded[idx.rateIdx];
-          if (rateItem?.success && rateItem.returnData.length >= 66) {
-            try {
-              const rawRate = decodeUint256(rateItem.returnData, 0);
-              const scaledRate = scaleBigInt(rawRate, idx.rateDecimals);
-              if (Number.isFinite(scaledRate) && scaledRate >= 0.5 && scaledRate <= 5.0) {
-                onchainExchangeRate = Math.round(scaledRate * 1_000_000) / 1_000_000;
-              }
-            } catch {
-              onchainExchangeRate = null;
-            }
-          }
+        if (typeof payload?.result !== 'string') {
+          throw new Error('RPC 返回空结果');
         }
-
-        let paused: boolean | null = null;
-        if (idx.pausedIdx !== null) {
-          const pausedItem = decoded[idx.pausedIdx];
-          if (pausedItem?.success && pausedItem.returnData.length >= 66) {
-            try {
-              paused = decodeUint256(pausedItem.returnData, 0) !== 0n;
-            } catch {
-              paused = null;
-            }
-          }
-        }
-
-        out.set(t.id, {
-          totalSupplyRaw,
-          totalSupplyFormatted,
-          blockNumber,
-          blockTimestampMs,
-          fresh: headFresh && totalSupplyRaw !== null,
-          onchainExchangeRate,
-          paused,
-          rpcLabel,
-          error: itemError,
-        });
+        const decoded = decodeAggregate3(payload.result, calls.length);
+        const blockNumber = decoded[0]?.success ? Number(decodeUint256(decoded[0].returnData, 0)) : null;
+        const blockTsSec = decoded[1]?.success ? Number(decodeUint256(decoded[1].returnData, 0)) : null;
+        const blockTimestampMs = blockTsSec !== null && Number.isFinite(blockTsSec) && blockTsSec > 0 ? blockTsSec * 1_000 : null;
+        const now = clock();
+        const headFresh = blockTimestampMs !== null
+          && now - blockTimestampMs <= ONCHAIN_DISCOUNT_SNAPSHOT_STALE_MS
+          && blockTimestampMs - now <= ONCHAIN_DISCOUNT_MAX_FUTURE_SKEW_MS;
+        const candidate = { decoded, blockNumber, blockTimestampMs, headFresh, rpcLabel: rpcEndpointLabel(url) };
+        chosen = candidate;
+        if (headFresh) break;
+        lastErr = new Error('链上区块时间已过期或超前');
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        lastErr = error;
       }
-      setHealth('evm_rpc', true);
-    } catch (error) {
-      const msg = sanitizeOnchainDiscountError(error, `${CHAIN_CONFIGS[chainId].short} RPC 读取失败`);
-      setHealth('evm_rpc', false, msg);
+    }
+
+    if (!chosen) {
+      const msg = sanitizeOnchainDiscountError(lastErr, `${CHAIN_CONFIGS[chainId].short} RPC 读取失败`);
       for (const t of targets) {
         out.set(t.id, {
           totalSupplyRaw: null,
           totalSupplyFormatted: null,
+          resolvedDecimals: null,
           blockNumber: null,
           blockTimestampMs: null,
           fresh: false,
@@ -835,8 +856,111 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
           error: msg,
         });
       }
+      return { snapshots: out, ok: false, error: msg };
     }
-    return out;
+
+    const { decoded, blockNumber, blockTimestampMs, headFresh, rpcLabel } = chosen;
+    if (!headFresh) {
+      const msg = `${CHAIN_CONFIGS[chainId].short} 链上区块时间已过期或超前`;
+      for (const t of targets) {
+        out.set(t.id, {
+          totalSupplyRaw: null,
+          totalSupplyFormatted: null,
+          resolvedDecimals: null,
+          blockNumber: null,
+          blockTimestampMs,
+          fresh: false,
+          onchainExchangeRate: null,
+          paused: null,
+          rpcLabel,
+          error: msg,
+        });
+      }
+      return { snapshots: out, ok: false, error: msg };
+    }
+
+    for (const t of targets) {
+      const idx = indexMap.get(t.id)!;
+      const supItem = decoded[idx.supplyIdx];
+      let resolvedDecimals: number | null = t.origin === 'curated' ? t.decimals : null;
+      if (idx.decimalsIdx !== null) {
+        const decItem = decoded[idx.decimalsIdx];
+        if (decItem?.success && decItem.returnData.length >= 66) {
+          try {
+            const rawDec = Number(decodeUint256(decItem.returnData, 0));
+            if (Number.isInteger(rawDec) && rawDec >= 0 && rawDec <= 36) {
+              resolvedDecimals = rawDec;
+            }
+          } catch {
+            resolvedDecimals = null;
+          }
+        }
+      }
+
+      const effectiveDecimals = resolvedDecimals !== null
+        ? resolvedDecimals
+        : (t.origin === 'auto_top100' ? null : t.decimals);
+
+      let totalSupplyRaw: string | null = null;
+      let totalSupplyFormatted: number | null = null;
+      let itemError: string | null = null;
+
+      if (effectiveDecimals === null) {
+        itemError = 'ERC-20 decimals() 不可读';
+      } else if (supItem?.success && supItem.returnData.length >= 66) {
+        try {
+          const rawBig = decodeUint256(supItem.returnData, 0);
+          totalSupplyRaw = rawBig.toString();
+          totalSupplyFormatted = scaleBigInt(rawBig, effectiveDecimals);
+        } catch {
+          itemError = 'totalSupply 解码失败';
+        }
+      } else {
+        itemError = 'totalSupply 调用失败';
+      }
+
+      let onchainExchangeRate: number | null = null;
+      if (idx.rateIdx !== null) {
+        const rateItem = decoded[idx.rateIdx];
+        if (rateItem?.success && rateItem.returnData.length >= 66) {
+          try {
+            const rawRate = decodeUint256(rateItem.returnData, 0);
+            const scaledRate = scaleBigInt(rawRate, idx.rateDecimals);
+            if (Number.isFinite(scaledRate) && scaledRate >= 0.5 && scaledRate <= 5.0) {
+              onchainExchangeRate = Math.round(scaledRate * 1_000_000) / 1_000_000;
+            }
+          } catch {
+            onchainExchangeRate = null;
+          }
+        }
+      }
+
+      let paused: boolean | null = null;
+      if (idx.pausedIdx !== null) {
+        const pausedItem = decoded[idx.pausedIdx];
+        if (pausedItem?.success && pausedItem.returnData.length >= 66) {
+          try {
+            paused = decodeUint256(pausedItem.returnData, 0) !== 0n;
+          } catch {
+            paused = null;
+          }
+        }
+      }
+
+      out.set(t.id, {
+        totalSupplyRaw,
+        totalSupplyFormatted,
+        resolvedDecimals: effectiveDecimals,
+        blockNumber,
+        blockTimestampMs,
+        fresh: totalSupplyRaw !== null && effectiveDecimals !== null,
+        onchainExchangeRate,
+        paused,
+        rpcLabel,
+        error: itemError,
+      });
+    }
+    return { snapshots: out, ok: true, error: null };
   }
 
   /**
@@ -882,6 +1006,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     // 2. 分批请求 Solana RPC（getTokenSupply + SPL Stake Pool getAccountInfo）
     const now = clock();
     let anySuccess = false;
+    let failedBatches = 0;
     let lastError: string | null = null;
 
     for (let offset = 0; offset < targets.length; offset += SOLANA_BATCH_SIZE) {
@@ -916,7 +1041,10 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
           } | undefined;
           const rawAmount = supRes?.value?.amount;
           const rawBig = typeof rawAmount === 'string' && /^\d+$/.test(rawAmount) ? BigInt(rawAmount) : null;
-          const dec = typeof supRes?.value?.decimals === 'number' ? supRes.value.decimals : t.decimals;
+          const chainDec = typeof supRes?.value?.decimals === 'number' && Number.isInteger(supRes.value.decimals) && supRes.value.decimals >= 0 && supRes.value.decimals <= 36
+            ? supRes.value.decimals
+            : null;
+          const effectiveDec = chainDec !== null ? chainDec : (t.origin === 'auto_top100' ? null : t.decimals);
           const slot = typeof supRes?.context?.slot === 'number' ? supRes.context.slot : null;
 
           let onchainExchangeRate: number | null = null;
@@ -932,24 +1060,28 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
             onchainExchangeRate = sanctumRates.get(t.tokenAddress) ?? null;
           }
 
+          const validSupply = rawBig !== null && effectiveDec !== null;
           out.set(t.id, {
-            totalSupplyRaw: rawBig !== null ? rawBig.toString() : null,
-            totalSupplyFormatted: rawBig !== null ? scaleBigInt(rawBig, dec) : null,
+            totalSupplyRaw: validSupply ? rawBig.toString() : null,
+            totalSupplyFormatted: validSupply ? scaleBigInt(rawBig, effectiveDec) : null,
+            resolvedDecimals: effectiveDec,
             blockNumber: slot,
-            blockTimestampMs: rawBig !== null ? now : null,
-            fresh: rawBig !== null,
+            blockTimestampMs: validSupply ? now : null,
+            fresh: validSupply,
             onchainExchangeRate,
             paused: null,
             rpcLabel,
-            error: rawBig !== null ? null : 'getTokenSupply 返回无效',
+            error: validSupply ? null : (effectiveDec === null ? 'SPL decimals 不可读' : 'getTokenSupply 返回无效'),
           });
         }
       } catch (error) {
+        failedBatches++;
         lastError = sanitizeOnchainDiscountError(error, 'Solana RPC 失败');
         for (const t of batch) {
           out.set(t.id, {
             totalSupplyRaw: null,
             totalSupplyFormatted: null,
+            resolvedDecimals: null,
             blockNumber: null,
             blockTimestampMs: null,
             fresh: false,
@@ -962,12 +1094,13 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
     }
 
-    setHealth('solana_rpc', anySuccess, anySuccess ? null : lastError);
+    const solOk = failedBatches === 0 && anySuccess;
+    setHealth('solana_rpc', solOk, solOk ? null : (lastError ?? 'Solana RPC 部分批次失败'));
     return out;
   }
 
   /**
-   * 统一拉取所有监控目标的链上总供给与 LST 汇率（按链并发）。
+   * 统一拉取所有监控目标的链上总供给与 LST 汇率（按链并发，统一聚合健康状态）。
    */
   async function fetchSupplySnapshots(
     targets: readonly OnchainDiscountTarget[],
@@ -982,22 +1115,37 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
       list.push(t);
     }
-    const jobs: Promise<Map<string, SupplyChainSnapshot>>[] = [];
+    const evmJobs: Promise<{ chainId: OnchainDiscountEvmChainId; res: { snapshots: Map<string, SupplyChainSnapshot>; ok: boolean; error: string | null } }>[] = [];
+    let solJob: Promise<Map<string, SupplyChainSnapshot>> | null = null;
     for (const [chainId, group] of byChain) {
-      if (chainId === 'solana') jobs.push(fetchSolanaSupplyBatch(group, signal));
-      else jobs.push(fetchEvmSupplyBatch(chainId, group, signal));
+      if (chainId === 'solana') {
+        solJob = fetchSolanaSupplyBatch(group, signal);
+      } else {
+        evmJobs.push(fetchEvmSupplyBatch(chainId, group, signal).then(res => ({ chainId, res })));
+      }
     }
-    const maps = await Promise.all(jobs);
+    const [evmResults, solMap] = await Promise.all([
+      Promise.all(evmJobs),
+      solJob ?? Promise.resolve(null),
+    ]);
     const merged = new Map<string, SupplyChainSnapshot>();
-    for (const m of maps) {
-      for (const [k, v] of m) merged.set(k, v);
+    const evmErrors: string[] = [];
+    for (const { chainId, res } of evmResults) {
+      for (const [k, v] of res.snapshots) merged.set(k, v);
+      if (!res.ok) evmErrors.push(res.error ?? `${CHAIN_CONFIGS[chainId].short} 失败`);
+    }
+    if (evmResults.length > 0) {
+      setHealth('evm_rpc', evmErrors.length === 0, evmErrors.length ? evmErrors.join('; ') : null);
+    }
+    if (solMap) {
+      for (const [k, v] of solMap) merged.set(k, v);
     }
     return merged;
   }
 
   /**
    * 按需扫描 EVM ERC-20 最近约 1h 的 Mint 日志（Transfer(0x0 -> to, value)）、Burn 日志与 Top-3 接收地址二跳转出比例。
-   * 严格分片、动态折半限流退避，截断或报错时如实标明 status: 'truncated' | 'error'（fail-closed）。
+   * 从最新块倒序分片并动态折半退避，截断时优先覆盖最近突发增发区块并如实标记 truncated（fail-closed）。
    */
   async function scanEvmMintForensics(params: {
     target: OnchainDiscountTarget;
@@ -1005,9 +1153,10 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     currentSupplyRaw: string | null;
     fairPriceUsd: number | null;
     totalLiquidityUsd: number;
+    resolvedDecimals?: number | null;
     signal?: AbortSignal;
   }): Promise<{ summary: MintForensicsSummary; events: MintEventRecord[] }> {
-    const { target, currentBlock, currentSupplyRaw, fairPriceUsd, totalLiquidityUsd, signal } = params;
+    const { target, currentBlock, currentSupplyRaw, fairPriceUsd, totalLiquidityUsd, resolvedDecimals, signal } = params;
     const now = clock();
     if (target.chainId === 'solana') {
       return {
@@ -1031,6 +1180,8 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       };
     }
 
+    const decimalsVerified = resolvedDecimals !== null;
+    const effectiveDecimals = resolvedDecimals !== undefined && resolvedDecimals !== null ? resolvedDecimals : target.decimals;
     const chainId = target.chainId;
     const cfg = CHAIN_CONFIGS[chainId];
     const fromBlock = Math.max(1, currentBlock - cfg.lookback1hBlocks + 1);
@@ -1047,19 +1198,19 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     const mintLogs: RawLog[] = [];
     const burnLogs: RawLog[] = [];
     let chunkSize = cfg.logChunkBlocks;
-    let cursor = fromBlock;
+    let cursor = toBlock; // 从最新区块倒序回扫，截断时优先覆盖最近几十分钟突发增发
     let chunksUsed = 0;
     let truncated = false;
     let scanError: string | null = null;
 
-    while (cursor <= toBlock) {
+    while (cursor >= fromBlock) {
       if (chunksUsed >= MAX_LOG_CHUNKS_PER_SCAN) {
         truncated = true;
         break;
       }
-      const end = Math.min(toBlock, cursor + chunkSize - 1);
-      const fromHex = `0x${cursor.toString(16)}`;
-      const toHex = `0x${end.toString(16)}`;
+      const start = Math.max(fromBlock, cursor - chunkSize + 1);
+      const fromHex = `0x${start.toString(16)}`;
+      const toHex = `0x${cursor.toString(16)}`;
       try {
         const [mRes, bRes] = await Promise.all([
           evmRpcCall<RawLog[]>(
@@ -1077,7 +1228,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
         ]);
         if (Array.isArray(mRes.result)) mintLogs.push(...mRes.result);
         if (Array.isArray(bRes.result)) burnLogs.push(...bRes.result);
-        cursor = end + 1;
+        cursor = start - 1;
         chunksUsed++;
       } catch (error) {
         if (signal?.aborted) throw error;
@@ -1090,12 +1241,13 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
     }
 
+    const scannedFromBlock = cursor < toBlock ? cursor + 1 : null;
     if (scanError) {
       return {
         summary: {
           status: 'error',
-          scannedFromBlock: fromBlock,
-          scannedToBlock: cursor > fromBlock ? cursor - 1 : null,
+          scannedFromBlock,
+          scannedToBlock: scannedFromBlock !== null ? toBlock : null,
           mintEventCount1h: 0,
           mintAmount1h: 0,
           mintUsd1h: null,
@@ -1115,6 +1267,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     let totalMintRaw = 0n;
     let totalBurnRaw = 0n;
     const recipientTotals = new Map<string, bigint>();
+    const recipientFirstMintBlock = new Map<string, number>();
     const parsedEvents: Omit<MintEventRecord, 'transferredOutRatio'>[] = [];
 
     for (const log of mintLogs) {
@@ -1131,8 +1284,11 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       if (amountRaw <= 0n) continue;
       totalMintRaw += amountRaw;
       recipientTotals.set(recipient, (recipientTotals.get(recipient) ?? 0n) + amountRaw);
-      const amountFormatted = scaleBigInt(amountRaw, target.decimals);
-      const blockNum = typeof log.blockNumber === 'string' ? Number.parseInt(log.blockNumber, 16) : currentBlock;
+      const amountFormatted = decimalsVerified ? scaleBigInt(amountRaw, effectiveDecimals) : 0;
+      const blockNumRaw = typeof log.blockNumber === 'string' ? Number.parseInt(log.blockNumber, 16) : currentBlock;
+      const blockNum = Number.isFinite(blockNumRaw) ? blockNumRaw : currentBlock;
+      const prevFirst = recipientFirstMintBlock.get(recipient);
+      if (prevFirst === undefined || blockNum < prevFirst) recipientFirstMintBlock.set(recipient, blockNum);
       const logIdx = typeof log.logIndex === 'string' ? Number.parseInt(log.logIndex, 16) : 0;
       const txHash = typeof log.transactionHash === 'string' ? log.transactionHash.toLowerCase() : `0x${blockNum.toString(16)}`;
       parsedEvents.push({
@@ -1140,12 +1296,12 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
         chainId,
         txHash,
         logIndex: Number.isFinite(logIdx) ? logIdx : 0,
-        blockNumber: Number.isFinite(blockNum) ? blockNum : currentBlock,
+        blockNumber: blockNum,
         blockTimestampMs: null,
         recipient,
         amountRaw: amountRaw.toString(),
         amountFormatted,
-        amountUsd: fairPriceUsd !== null ? Math.round(amountFormatted * fairPriceUsd * 100) / 100 : null,
+        amountUsd: decimalsVerified && fairPriceUsd !== null ? Math.round(amountFormatted * fairPriceUsd * 100) / 100 : null,
         observedAt: now,
       });
     }
@@ -1160,39 +1316,71 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
     }
 
-    // 二跳砸盘取证：对 Top 3 铸造接收地址，查询同一块窗口内其继续转出的比例
+    // 二跳砸盘取证：对 Top 3 铸造接收地址，从其首次 Mint 块号至最新块按有界分片查询转出量（排除向 0x0 销毁）
     const topRecipientEntries = [...recipientTotals.entries()]
       .sort((a, b) => (b[1] > a[1] ? 1 : b[1] < a[1] ? -1 : 0))
       .slice(0, 3);
     const soldRatioByRecipient = new Map<string, number>();
 
-    if (topRecipientEntries.length > 0 && !truncated) {
-      const fromHex = `0x${fromBlock.toString(16)}`;
-      const toHex = `0x${toBlock.toString(16)}`;
+    if (topRecipientEntries.length > 0 && scannedFromBlock !== null) {
       await Promise.all(topRecipientEntries.map(async ([recipient, mintedRaw]) => {
-        try {
-          const fromTopic = `0x${encodeAddress(recipient)}`;
-          const outRes = await evmRpcCall<RawLog[]>(
-            chainId,
-            'eth_getLogs',
-            [{ address: target.tokenAddress, fromBlock: fromHex, toBlock: toHex, topics: [ERC20_TRANSFER_TOPIC, fromTopic] }],
-            signal,
-          );
-          let outRaw = 0n;
-          for (const outLog of Array.isArray(outRes.result) ? outRes.result : []) {
-            if (!outLog?.data) continue;
-            try {
-              const v = decodeUint256(outLog.data, 0);
-              if (v > 0n) outRaw += v;
-            } catch { /* ignore */ }
+        const fromTopic = `0x${encodeAddress(recipient)}`;
+        const firstMintBlock = recipientFirstMintBlock.get(recipient) ?? scannedFromBlock;
+        const scanStart = Math.max(scannedFromBlock, firstMintBlock);
+        let hopCursor = toBlock;
+        let hopChunkSize = chunkSize;
+        let hopChunks = 0;
+        let outRaw = 0n;
+        let hopComplete = true;
+
+        while (hopCursor >= scanStart) {
+          if (hopChunks >= MAX_LOG_CHUNKS_PER_SCAN) {
+            hopComplete = false;
+            break;
           }
-          if (mintedRaw > 0n) {
-            const ratioScaled = (outRaw * 10_000n) / mintedRaw;
-            const clamped = Math.min(1, Number(ratioScaled) / 10_000);
-            soldRatioByRecipient.set(recipient, Math.round(clamped * 10_000) / 10_000);
+          const start = Math.max(scanStart, hopCursor - hopChunkSize + 1);
+          try {
+            const outRes = await evmRpcCall<RawLog[]>(
+              chainId,
+              'eth_getLogs',
+              [{
+                address: target.tokenAddress,
+                fromBlock: `0x${start.toString(16)}`,
+                toBlock: `0x${hopCursor.toString(16)}`,
+                topics: [ERC20_TRANSFER_TOPIC, fromTopic],
+              }],
+              signal,
+            );
+            for (const outLog of Array.isArray(outRes.result) ? outRes.result : []) {
+              if (!outLog?.data) continue;
+              const destTopic = Array.isArray(outLog.topics) ? outLog.topics[2] : undefined;
+              // 排除销毁转账（to === 0x0），不把销毁错算为砸盘转出
+              if (typeof destTopic === 'string' && destTopic.toLowerCase() === ZERO_TOPIC_ADDRESS) continue;
+              try {
+                const v = decodeUint256(outLog.data, 0);
+                if (v > 0n) outRaw += v;
+              } catch { /* ignore */ }
+            }
+            hopCursor = start - 1;
+            hopChunks++;
+          } catch (error) {
+            if (signal?.aborted) {
+              hopComplete = false;
+              break;
+            }
+            if (hopChunkSize > MIN_LOG_CHUNK_BLOCKS) {
+              hopChunkSize = Math.max(MIN_LOG_CHUNK_BLOCKS, Math.floor(hopChunkSize / 2));
+              continue;
+            }
+            hopComplete = false;
+            break;
           }
-        } catch {
-          /* 二跳查询失败不影响基础 Mint 取证 */
+        }
+
+        if (hopComplete && mintedRaw > 0n) {
+          const ratioScaled = (outRaw * 10_000n) / mintedRaw;
+          const clamped = Math.min(1, Number(ratioScaled) / 10_000);
+          soldRatioByRecipient.set(recipient, Math.round(clamped * 10_000) / 10_000);
         }
       }));
     }
@@ -1202,10 +1390,10 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       transferredOutRatio: soldRatioByRecipient.get(ev.recipient) ?? null,
     }));
 
-    const mintAmount1h = scaleBigInt(totalMintRaw, target.decimals);
-    const burnAmount1h = scaleBigInt(totalBurnRaw, target.decimals);
+    const mintAmount1h = decimalsVerified ? scaleBigInt(totalMintRaw, effectiveDecimals) : 0;
+    const burnAmount1h = decimalsVerified ? scaleBigInt(totalBurnRaw, effectiveDecimals) : 0;
     const netMintAmount1h = mintAmount1h - burnAmount1h;
-    const mintUsd1h = fairPriceUsd !== null ? Math.round(mintAmount1h * fairPriceUsd * 100) / 100 : null;
+    const mintUsd1h = decimalsVerified && fairPriceUsd !== null ? Math.round(mintAmount1h * fairPriceUsd * 100) / 100 : null;
     const mintToLiquidityRatio = mintUsd1h !== null && totalLiquidityUsd > 0
       ? Math.round((mintUsd1h / totalLiquidityUsd) * 1000) / 1000
       : null;
@@ -1222,11 +1410,11 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     }
 
     const topRecipients = topRecipientEntries.map(([address, raw]) => {
-      const formatted = scaleBigInt(raw, target.decimals);
+      const formatted = decimalsVerified ? scaleBigInt(raw, effectiveDecimals) : 0;
       return {
         address,
         amountFormatted: formatted,
-        amountUsd: fairPriceUsd !== null ? Math.round(formatted * fairPriceUsd * 100) / 100 : null,
+        amountUsd: decimalsVerified && fairPriceUsd !== null ? Math.round(formatted * fairPriceUsd * 100) / 100 : null,
         transferredOutRatio: soldRatioByRecipient.get(address) ?? null,
       };
     });
@@ -1238,8 +1426,8 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     return {
       summary: {
         status: truncated ? 'truncated' : 'ok',
-        scannedFromBlock: fromBlock,
-        scannedToBlock: cursor > fromBlock ? cursor - 1 : toBlock,
+        scannedFromBlock: scannedFromBlock ?? fromBlock,
+        scannedToBlock: toBlock,
         mintEventCount1h: events.length,
         mintAmount1h,
         mintUsd1h,

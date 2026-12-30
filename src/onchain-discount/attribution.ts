@@ -88,7 +88,10 @@ export function resolveFairPriceUsd(
     return { fairPriceUsd: null, reason: '缺少有效现货基准价' };
   }
   if (target.category === 'lst_exchange_rate') {
-    const rate = supply?.onchainExchangeRate ?? null;
+    if (!supply?.fresh) {
+      return { fairPriceUsd: null, reason: 'LST 链上区块或供给快照已过期，暂停折价归因（拒绝使用过期汇率或 1:1 假锚价）' };
+    }
+    const rate = supply.onchainExchangeRate ?? null;
     if (rate === null || !Number.isFinite(rate) || rate < VALID_RATE_MIN || rate > VALID_RATE_MAX) {
       return { fairPriceUsd: null, reason: 'LST 链上兑换汇率未核实（拒绝按 1:1 假锚价估算）' };
     }
@@ -142,11 +145,12 @@ export function evaluateAttribution(input: AttributionInput): AttributionOutcome
 
   const supplyFresh = Boolean(supply?.fresh && supply.totalSupplyRaw !== null);
   const currentSupplyRaw = supplyFresh ? supply!.totalSupplyRaw : null;
+  const freshOnchainRate = supply?.fresh ? (supply.onchainExchangeRate ?? null) : null;
   const supplyDelta15mPct = computeSupplyDeltaPct(currentSupplyRaw, baselines.supplyRaw15m);
   const supplyDelta1hPct = computeSupplyDeltaPct(currentSupplyRaw, baselines.supplyRaw1h);
   const supplyDelta24hPct = computeSupplyDeltaPct(currentSupplyRaw, baselines.supplyRaw24h);
   const exchangeRateDelta24hPct = computeRateDeltaPct(
-    supply?.onchainExchangeRate ?? null,
+    freshOnchainRate,
     baselines.exchangeRate24h,
   );
 
@@ -157,7 +161,7 @@ export function evaluateAttribution(input: AttributionInput): AttributionOutcome
   const mintPctOfSupply1h = mint?.mintPctOfSupply1h ?? null;
   const mintToLiquidityRatio = mint?.mintToLiquidityRatio ?? null;
   const mintedSoldRatio = mint?.maxRecipientSoldRatio ?? null;
-  const contractPaused = supply?.paused ?? null;
+  const contractPaused = supply?.fresh ? (supply.paused ?? null) : null;
   const spotQuorum = target.category === 'stablecoin' ? 'fixed_peg' : (spot?.quorum ?? 'unavailable');
 
   const reasons: string[] = [];
@@ -341,10 +345,20 @@ export function evaluateAttribution(input: AttributionInput): AttributionOutcome
       }
       summary = `检测到折价 ${round(discountPct!, 2)}%，但证据不足以确认纯砸盘（${missingEvidence[0] ?? '请人工复核'}）`;
     }
-  } else if (fairPriceUsd === null && onchainPriceUsd !== null && target.category === 'lst_exchange_rate') {
+  } else if (
+    fairPriceUsd === null
+    && onchainPriceUsd !== null
+    && target.category === 'lst_exchange_rate'
+    && spot?.priceUsd !== null
+    && spot?.priceUsd !== undefined
+    && Number.isFinite(spot.priceUsd)
+    && spot.priceUsd > 0
+  ) {
     verdict = 'inconclusive';
     confidence = 'low';
-    summary = 'LST 链上兑换汇率不可读，暂停折价归因（拒绝按 1:1 假锚价估算）';
+    summary = supply?.fresh
+      ? 'LST 链上兑换汇率不可读，暂停折价归因（拒绝按 1:1 假锚价估算）'
+      : 'LST 链上区块或供给快照已过期，暂停折价归因（拒绝使用过期汇率或 1:1 假锚价）';
   } else {
     verdict = 'normal';
     confidence = (supplyFresh && fairPriceUsd !== null && onchainPriceUsd !== null) ? 'high' : 'low';

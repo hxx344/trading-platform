@@ -1,9 +1,9 @@
 // 添加自定义链上折价与超发监控标的表单面板（支持 EVM 与 Solana）。
 import { useRef, useState, type FormEvent } from 'react';
 import {
-  ASSET_CATEGORIES,
   ASSET_CATEGORY_LABELS,
   CHAIN_CONFIGS,
+  CUSTOM_TARGET_CATEGORIES,
   SUPPORTED_CHAINS,
 } from '../../../src/onchain-discount/contracts.ts';
 import type {
@@ -100,7 +100,7 @@ export function OnchainDiscountTargetModal({
           <span>资产类别</span>
           <select data-slot="select-trigger" value={form.category}
             onChange={e => update({ category: e.target.value as OnchainAssetCategory })}>
-            {ASSET_CATEGORIES.map(cat => (
+            {CUSTOM_TARGET_CATEGORIES.map(cat => (
               <option key={cat} value={cat}>{ASSET_CATEGORY_LABELS[cat]}</option>
             ))}
           </select>

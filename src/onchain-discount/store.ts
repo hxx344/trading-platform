@@ -1,6 +1,7 @@
 // Top 100 链上折价与「砸盘 vs 超发」归因监控独立 SQLite 存储（onchain-discount.sqlite，docs/onchain-discount.md）。
 // 复用 Layer 0 托管底座 src/core/sqlite-base.ts，不改动执行器主库；支持 BigInt 原始字符串、24h 降采样与 14d 清理。
 import { join } from 'node:path';
+import { ContractError } from '../contracts.ts';
 import {
   openManagedSqlite,
   queryOne,
@@ -355,6 +356,8 @@ export function openOnchainDiscountStore(dir: string) {
       anchor_symbol = excluded.anchor_symbol,
       token_symbol = excluded.token_symbol,
       display_name = excluded.display_name,
+      chain_id = excluded.chain_id,
+      token_address = excluded.token_address,
       decimals = excluded.decimals,
       category = excluded.category,
       coin_id = excluded.coin_id,
@@ -395,13 +398,13 @@ export function openOnchainDiscountStore(dir: string) {
 
   const stmtBaselineSupplyBefore = db.prepare(`
     SELECT total_supply_raw, onchain_exchange_rate FROM snapshots
-    WHERE target_id = ? AND ts <= ? AND total_supply_raw IS NOT NULL
+    WHERE target_id = ? AND ts <= ? AND ts >= ? AND total_supply_raw IS NOT NULL
     ORDER BY ts DESC LIMIT 1
   `);
 
   const stmtBaselineRateBefore = db.prepare(`
     SELECT onchain_exchange_rate FROM snapshots
-    WHERE target_id = ? AND ts <= ? AND onchain_exchange_rate IS NOT NULL
+    WHERE target_id = ? AND ts <= ? AND ts >= ? AND onchain_exchange_rate IS NOT NULL
     ORDER BY ts DESC LIMIT 1
   `);
 
@@ -548,7 +551,7 @@ export function openOnchainDiscountStore(dir: string) {
           item.displayName,
           String(item.chainId),
           item.tokenAddress,
-          item.decimals,
+          existingByAddr ? existingByAddr.decimals : item.decimals,
           item.category,
           'auto_top100',
           item.coinId,
@@ -605,9 +608,14 @@ export function openOnchainDiscountStore(dir: string) {
       if (existing && existing.origin !== 'custom') {
         const nextEnabled = input.enabled ?? existing.enabled;
         const nextNotes = input.notes !== undefined ? input.notes.trim().slice(0, 200) : existing.notes;
-        db.prepare('UPDATE targets SET enabled = ?, notes = ?, updated_at = ? WHERE id = ?')
-          .run(nextEnabled ? 1 : 0, nextNotes, nowMs, existing.id);
+        const nextFixedCap = input.fixedCap !== undefined ? input.fixedCap : existing.fixedCap;
+        db.prepare('UPDATE targets SET enabled = ?, notes = ?, fixed_cap = ?, updated_at = ? WHERE id = ?')
+          .run(nextEnabled ? 1 : 0, nextNotes, nextFixedCap ? 1 : 0, nowMs, existing.id);
         return queryOne(stmtGetTarget, decodeTarget, existing.id)!;
+      }
+
+      if (input.category === 'lst_exchange_rate' && !input.rateSpec) {
+        throw new ContractError(400, 'invalid_input', '自定义标的暂不支持汇率型 LST（缺少链上汇率合约规格），请选择包装/跨链币或 Rebase 质押币');
       }
 
       const id = existing?.id ?? buildTargetId('custom', chainId, tokenAddress);
@@ -653,15 +661,23 @@ export function openOnchainDiscountStore(dir: string) {
     });
   }
 
+  function updateTargetDecimals(id: string, decimals: number, nowMs: number): void {
+    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) return;
+    db.prepare('UPDATE targets SET decimals = ?, updated_at = ? WHERE id = ? AND decimals != ?')
+      .run(decimals, nowMs, id, decimals);
+  }
+
   function readSupplyBaselines(targetId: string, nowMs: number): SupplyBaselines {
-    const r15 = queryOne(stmtBaselineSupplyBefore, r => String(r.total_supply_raw), targetId, nowMs - 15 * 60_000) ?? null;
-    const r1h = queryOne(stmtBaselineSupplyBefore, r => String(r.total_supply_raw), targetId, nowMs - 60 * 60_000) ?? null;
-    const r24h = queryOne(stmtBaselineSupplyBefore, r => String(r.total_supply_raw), targetId, nowMs - 24 * 60 * 60_000) ?? null;
+    // 为各基线窗口设置最旧下界，防止服务停机/断采样数小时或数天后将陈旧历史当作近期 15m/1h/24h 急性跳变基线
+    const r15 = queryOne(stmtBaselineSupplyBefore, r => String(r.total_supply_raw), targetId, nowMs - 15 * 60_000, nowMs - 30 * 60_000) ?? null;
+    const r1h = queryOne(stmtBaselineSupplyBefore, r => String(r.total_supply_raw), targetId, nowMs - 60 * 60_000, nowMs - 2 * 60 * 60_000) ?? null;
+    const r24h = queryOne(stmtBaselineSupplyBefore, r => String(r.total_supply_raw), targetId, nowMs - 24 * 60 * 60_000, nowMs - 30 * 60 * 60_000) ?? null;
     const rate24h = queryOne(
       stmtBaselineRateBefore,
       r => (typeof r.onchain_exchange_rate === 'number' ? r.onchain_exchange_rate : null),
       targetId,
       nowMs - 24 * 60 * 60_000,
+      nowMs - 30 * 60 * 60_000,
     ) ?? null;
     return {
       supplyRaw15m: r15,
@@ -929,6 +945,7 @@ export function openOnchainDiscountStore(dir: string) {
     ensureCuratedTargets,
     syncDiscoveredTop100,
     saveTarget,
+    updateTargetDecimals,
     deleteTarget,
     readSupplyBaselines,
     insertSnapshots,

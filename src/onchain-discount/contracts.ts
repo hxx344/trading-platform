@@ -172,6 +172,15 @@ export const ASSET_CATEGORIES: readonly OnchainAssetCategory[] = [
   'stablecoin',
 ] as const;
 
+/** 自定义标的允许选择的资产类别（汇率型 LST 需要白名单链上汇率规格，仅内置精选支持）。 */
+export const CUSTOM_TARGET_CATEGORIES: readonly OnchainAssetCategory[] = [
+  'canonical_onchain',
+  'wrapped',
+  'bridged',
+  'lst_rebasing',
+  'stablecoin',
+] as const;
+
 export const ASSET_CATEGORY_LABELS: Readonly<Record<OnchainAssetCategory, string>> = {
   canonical_onchain: '链上原生币',
   wrapped: '包装币 (Wrap)',

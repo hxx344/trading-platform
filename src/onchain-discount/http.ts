@@ -67,7 +67,9 @@ function parseSaveTargetBody(raw: unknown): SaveCustomTargetInput {
   if (!isValidSymbol(body.tokenSymbol)) {
     throw new ContractError(400, 'invalid_input', '链上代币代码须为 1–24 位字母、数字或连字符');
   }
-  const chainIdRaw = body.chainId === 'solana' ? 'solana' : Number(body.chainId);
+  const chainIdRaw = body.chainId === 'solana'
+    ? 'solana'
+    : (typeof body.chainId === 'number' ? body.chainId : NaN);
   if (!isSupportedChainId(chainIdRaw)) {
     throw new ContractError(400, 'invalid_input', '仅支持 Ethereum(1) / Arbitrum(42161) / Base(8453) / BSC(56) / Avalanche(43114) / Solana');
   }
@@ -98,7 +100,7 @@ function parseSaveTargetBody(raw: unknown): SaveCustomTargetInput {
     }
     protocol = body.protocol.trim();
   }
-  let fixedCap = false;
+  let fixedCap: boolean | undefined;
   if (body.fixedCap !== undefined) {
     if (typeof body.fixedCap !== 'boolean') throw new ContractError(400, 'invalid_input', 'fixedCap 须为布尔值');
     fixedCap = body.fixedCap;
@@ -131,7 +133,7 @@ function parseSaveTargetBody(raw: unknown): SaveCustomTargetInput {
     decimals,
     category: body.category,
     protocol,
-    fixedCap,
+    ...(fixedCap !== undefined ? { fixedCap } : {}),
     checkPaused,
     enabled,
     notes,
@@ -256,10 +258,14 @@ export function onchainDiscountHttp(views: OnchainDiscountViews | undefined): Mo
           requireSession(request);
           if (!views) return missing();
           const body = exactKeys(await request.readJson(), ['id'], ['requestId']);
+          if (body.requestId !== undefined && (typeof body.requestId !== 'string' || !TARGET_ID_RE.test(body.requestId))) {
+            throw new ContractError(400, 'invalid_input', 'requestId 无效');
+          }
           if (typeof body.id !== 'string' || !TARGET_ID_RE.test(body.id.trim())) {
             throw new ContractError(400, 'invalid_input', '目标 ID 无效');
           }
-          return handleWrite(() => views.deleteTarget(body.id as string));
+          const targetId = body.id.trim();
+          return handleWrite(() => views.deleteTarget(targetId));
         },
       },
       {
@@ -279,7 +285,10 @@ export function onchainDiscountHttp(views: OnchainDiscountViews | undefined): Mo
         async handle(request) {
           requireSession(request);
           if (!views) return missing();
-          exactKeys(await request.readJson(), [], ['requestId']);
+          const body = exactKeys(await request.readJson(), [], ['requestId']);
+          if (body.requestId !== undefined && (typeof body.requestId !== 'string' || !TARGET_ID_RE.test(body.requestId))) {
+            throw new ContractError(400, 'invalid_input', 'requestId 无效');
+          }
           return { status: 200, body: await views.testAlert() };
         },
       },

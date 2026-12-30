@@ -19,7 +19,7 @@ import { clock } from '../labels.ts';
 import { readFailure } from '../live-resource.ts';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { Callout, StatePanel } from '../StateViews.tsx';
-import { invalidateOnchainDiscountDisplay, useLiveResource } from '../use-live-resource.ts';
+import { useLiveResource } from '../use-live-resource.ts';
 import { OnchainDiscountAlertsPanel } from './OnchainDiscountAlertsPanel.tsx';
 import { OnchainDiscountDetailPanel } from './OnchainDiscountDetailPanel.tsx';
 import {
@@ -51,8 +51,6 @@ export function OnchainDiscountPage({
   const [showAddTarget, setShowAddTarget] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [stateOverride, setStateOverride] = useState<OnchainDiscountStateView | null>(null);
-  const [alertsOverride, setAlertsOverride] = useState<OnchainDiscountAlertsView | null>(null);
   const writeLockRef = useRef(false);
 
   useEffect(() => {
@@ -64,10 +62,6 @@ export function OnchainDiscountPage({
     [],
   );
   const stateRes = useLiveResource(STATE_PATH, { intervalMs: 15_000, read: readState, onExpired });
-
-  useEffect(() => {
-    if (stateRes.data) setStateOverride(null);
-  }, [stateRes.data]);
 
   const detailPath = selectedId
     ? `/api/onchain-discount/detail?id=${encodeURIComponent(selectedId)}&range=${encodeURIComponent(detailRange)}`
@@ -94,12 +88,8 @@ export function OnchainDiscountPage({
     onExpired,
   });
 
-  useEffect(() => {
-    if (alertsRes.data) setAlertsOverride(null);
-  }, [alertsRes.data]);
-
-  const stateData = stateOverride ?? stateRes.data;
-  const alertsData = alertsOverride ?? alertsRes.data;
+  const stateData = stateRes.data;
+  const alertsData = alertsRes.data;
   const alertThresholdPct = alertsData?.config.minDiscountPct ?? 3.0;
 
   const visibleItems = useMemo(
@@ -122,7 +112,6 @@ export function OnchainDiscountPage({
     setActionError(null);
     try {
       await fn();
-      invalidateOnchainDiscountDisplay(null, true);
     } catch (error) {
       setActionError(error instanceof Error ? error.message : '操作失败');
     } finally {
@@ -137,10 +126,11 @@ export function OnchainDiscountPage({
         body: targetId ? { targetId } : {},
         timeoutMs: 30_000,
       });
-      setStateOverride(res.state);
-      if (targetId && detailPath) detailRes.refresh();
+      // L089：用 commit 直接覆盖当前值并作废先前在途 GET，再按需刷新详情
+      stateRes.commit(res.state);
+      if (detailPath) void detailRes.refresh();
     });
-  }, [runAction, detailPath, detailRes]);
+  }, [runAction, stateRes, detailPath, detailRes]);
 
   const handleToggleSampling = useCallback(() => {
     if (!stateData) return;
@@ -148,9 +138,9 @@ export function OnchainDiscountPage({
       const next = await api<OnchainDiscountStateView>('/api/onchain-discount/sampling', {
         body: { enabled: !stateData.samplingEnabled },
       });
-      setStateOverride(next);
+      stateRes.commit(next);
     });
-  }, [runAction, stateData]);
+  }, [runAction, stateData, stateRes]);
 
   const handleToggleTargetEnabled = useCallback((id: string, enabled: boolean) => {
     const item = stateData?.items.find(i => i.target.id === id);
@@ -168,20 +158,20 @@ export function OnchainDiscountPage({
           enabled,
         },
       });
-      setStateOverride(next);
-      detailRes.refresh();
+      stateRes.commit(next);
+      if (detailPath) void detailRes.refresh();
     });
-  }, [runAction, stateData, detailRes]);
+  }, [runAction, stateData, stateRes, detailPath, detailRes]);
 
   const handleDeleteCustom = useCallback((id: string) => {
     void runAction(async () => {
       const next = await api<OnchainDiscountStateView>('/api/onchain-discount/targets/delete', {
         body: { id },
       });
-      setStateOverride(next);
+      stateRes.commit(next);
       if (selectedId === id) selectTarget(null);
     });
-  }, [runAction, selectedId, selectTarget]);
+  }, [runAction, stateRes, selectedId, selectTarget]);
 
   const failure = !stateData ? readFailure(stateRes) : null;
 
@@ -219,8 +209,7 @@ export function OnchainDiscountPage({
     {showAddTarget ? (
       <OnchainDiscountTargetModal
         onSaved={next => {
-          setStateOverride(next);
-          invalidateOnchainDiscountDisplay(null, true);
+          stateRes.commit(next);
         }}
         onClose={() => setShowAddTarget(false)}
       />
@@ -228,8 +217,9 @@ export function OnchainDiscountPage({
 
     {showAlerts ? (
       <OnchainDiscountAlertsPanel
-        read={alertsOverride ? { ...alertsRes, data: alertsOverride } : alertsRes}
-        onSaved={next => setAlertsOverride(next)}
+        read={alertsRes}
+        onSaved={next => alertsRes.commit(next)}
+        onTested={() => { void alertsRes.refresh(); }}
         onClose={() => setShowAlerts(false)}
       />
     ) : null}

@@ -129,7 +129,7 @@ test('buildCustomTargetPayload 校验 EVM/Solana 地址、精度和规范化输�
     assert.equal(validEvm.payload.decimals, 9);
   }
 
-  const validSol = buildCustomTargetPayload({
+  const rejectedCustomLst = buildCustomTargetPayload({
     ...base,
     anchorSymbol: 'SOL',
     tokenSymbol: 'JitoSOL',
@@ -137,6 +137,20 @@ test('buildCustomTargetPayload 校验 EVM/Solana 地址、精度和规范化输�
     tokenAddress: 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn',
     decimals: '9',
     category: 'lst_exchange_rate',
+  });
+  assert.equal(rejectedCustomLst.ok, false);
+  if (!rejectedCustomLst.ok) {
+    assert.match(rejectedCustomLst.error, /暂不支持汇率型 LST/);
+  }
+
+  const validSol = buildCustomTargetPayload({
+    ...base,
+    anchorSymbol: 'SOL',
+    tokenSymbol: 'wSOL',
+    chainId: 'solana',
+    tokenAddress: 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn',
+    decimals: '9',
+    category: 'wrapped',
   });
   assert.equal(validSol.ok, true);
 });

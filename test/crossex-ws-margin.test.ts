@@ -801,6 +801,125 @@ for (const kind of ['clears', 'identity', 'hedge', 'pause', 'pagination', 'push'
   });
 }
 
+test('CX-KORU-BETWEEN 已核完批后换仓暂停并撤权，重启和手动继续不能认领新仓', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const id = await f.start({ qty: '20' });
+  await f.service.tick();
+  const first = f.ledger();
+  const basis = first.job!.autoResume?.koruBasis;
+  assert.ok(basis?.gate && basis.short);
+  assert.equal(first.inBatch, false);
+  assert.deepEqual(first.job!.lastOrders.map(o => [o.venue, o.terminal, o.filled]),
+    [['GATE', true, '10'], ['BINANCE', true, '10']]);
+  const verifyPause = () => {
+    const { job, owned, inBatch } = f.ledger();
+    assert.equal(job!.status, 'paused', job!.message);
+    assert.match(job!.message, /持仓编号/);
+    assert.equal(job!.nextAt, null);
+    assert.equal(job!.autoResume, undefined);
+    assert.deepEqual(job!.koruPlanBasis, basis);
+    assert.equal(inBatch, false);
+    assert.equal(job!.done, '10');
+    assert.deepEqual(job!.lastOrders, first.job!.lastOrders);
+    assert.deepEqual(owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(f.orders.length, 2);
+  };
+  f.ids.GATE = '76543';
+  t.mock.timers.tick(1000);
+  f.publish('GATE'); f.publish('BINANCE');
+  await f.service.tick();
+  verifyPause();
+  assert.match(f.ledger().job!.pushChecks?.[0].result ?? '', /未通过/);
+  f.restart();
+  t.mock.timers.tick(4000);
+  await f.service.tick();
+  verifyPause();
+  await f.resume(id, '10');
+  await f.service.tick();
+  verifyPause();
+});
+
+test('CX-KORU-BETWEEN 批间缺号后原仓证据恢复仍须手动确认，重新核对通过才续批', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const id = await f.start({ qty: '20' });
+  await f.service.tick();
+  const basis = f.ledger().job!.autoResume?.koruBasis;
+  assert.ok(basis?.gate && basis.short);
+  f.hooks.omitId = true;
+  t.mock.timers.tick(1000);
+  f.publish('GATE'); f.publish('BINANCE');
+  await f.service.tick();
+  const paused = f.ledger().job!;
+  assert.equal(paused.status, 'paused', paused.message);
+  assert.equal(paused.autoResume, undefined);
+  assert.deepEqual(paused.koruPlanBasis, basis);
+  f.hooks.omitId = false;
+  // 同一进程已经观察到仓号丢失，读回旧号也不能覆盖这次反证。
+  await f.resume(id, '10');
+  await f.service.tick();
+  assert.equal(f.ledger().job!.status, 'paused');
+  assert.equal(f.ledger().job!.autoResume, undefined);
+  assert.equal(f.orders.length, 2);
+  // 重启后的首次读取就缺号时没有旧观察代次，持久化的两腿依据仍须否决本次继续。
+  f.hooks.omitId = true;
+  f.restart();
+  await f.resume(id, '10');
+  await f.service.tick();
+  const missing = f.ledger().job!;
+  assert.equal(missing.status, 'paused', missing.message);
+  assert.equal(missing.autoResume, undefined);
+  assert.deepEqual(missing.koruPlanBasis, basis);
+  assert.equal(f.orders.length, 2);
+  // 重启后仍需明确授权，首次核仓必须与持久化的两腿原仓相符。
+  f.hooks.omitId = false;
+  f.restart();
+  t.mock.timers.tick(4000);
+  await f.service.tick();
+  assert.equal(f.ledger().job!.status, 'paused');
+  assert.equal(f.orders.length, 2);
+  await f.resume(id, '10');
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.equal(job!.status, 'completed', job!.message);
+  assert.equal(job!.done, '20');
+  assert.equal(f.orders.length, 4);
+  assert.deepEqual(owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+});
+
+test('CX-KORU-BETWEEN 下一批首腿已成交后临发换仓仍须待核，不能按已结批暂停', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '30' });
+  await f.service.tick();
+  assert.equal(f.ledger().job!.done, '10');
+  let changed = false;
+  f.hooks.beforePlace = async intent => {
+    if (intent.tif !== 'IOC') return;
+    const s = f.ledger();
+    assert.equal(s.job!.ioc?.text, intent.text);
+    assert.equal(s.owned.GATE, '20');
+    f.ids.GATE = '76543';
+    await f.state();
+    changed = true;
+  };
+  t.mock.timers.tick(1000);
+  f.publish('GATE'); f.publish('BINANCE');
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.ok(changed, job!.message);
+  assert.equal(job!.status, 'review', job!.message);
+  assert.equal(job!.autoResume, undefined);
+  assert.deepEqual(owned, { GATE: '20', BINANCE: '-10', OKX: '0' });
+  assert.equal(f.orders.length, 3);
+  f.ids.GATE = '10';
+  f.restart();
+  t.mock.timers.tick(4000);
+  await f.service.tick();
+  assert.equal(f.orders.length, 3);
+});
+
 for (const kind of ['open', 'close', 'disconnected', 'unresolved'] as const) test('KORU 原生撤余并行查单失败禁止续挂 ' + kind, { timeout: 12000 }, async t => {
   const f = await exchange(t);
   const close = kind === 'close';

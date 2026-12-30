@@ -6,7 +6,7 @@ import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { isGenericFirstOfBatch, mentionsOrderText } from './order-identity.ts';
 import { confirmedOtherContract, otherOrderContract } from './order-contract.ts';
-import { intentSymbol, isLegacyExecution } from './pair.ts';
+import { intentSymbol, isLegacyKoruPair, resolvePair } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerMode } from './types.ts';
 import type { CrossExClient, EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
@@ -140,7 +140,8 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
 // 挂单原始页可能含已成终态，解析账户时会拒绝整页。先留同户本批原号反证，不给当前委托绑定受理号。
 export function koruVetoWatch(book: Book, scope: 'snapshot' | 'account' = 'snapshot'): ReadBatch | undefined {
   const { binding, job, koruRefusals } = book.state;
-  if (!binding || !job || (scope === 'snapshot' ? !koruRefusals?.length : !isLegacyExecution(job.plan))) return;
+  // 一键平衡按组合路由。即使原任务在 B 腿挂单，补齐和只减也可能使用 KORU 原号。
+  if (!binding || !job || (scope === 'snapshot' ? !koruRefusals?.length : !isLegacyKoruPair(resolvePair(job.plan)))) return;
   // 旧凭据的历史分页和交接只看读起点已有的原号。交易账户读取可能早于首次派发。
   const texts = scope === 'snapshot' ? new Set(koruRefusals?.map(r => r.intent.text)) : undefined;
   return {

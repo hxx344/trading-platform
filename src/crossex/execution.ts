@@ -98,9 +98,12 @@ export function markRestart(book: Book, now: number, autoResume = true) {
     book.update(s => {
       const { pendingHedge, autoResume: recovery } = s.job!;
       // 旧库中仅凭计次或可见的核零记录无法重建全部原号，仓位也不能据以续发。
-      if (s.inBatch && !s.koruRefusals && isLegacyExecution(s.job!.plan) &&
-          ((pendingHedge?.consecutiveRejects ?? 0) > 0 || pendingHedge?.lastKind === 'rejected' ||
-           (recovery?.tries ?? 0) > (isKoruRepair(s) ? 1 : 0) || hasUnindexedKoruZero(s))) s.koruHistoryMissing = true;
+      if (s.inBatch && !s.koruRefusals && isLegacyKoruPair(resolvePair(s.job!.plan))) {
+        // B 腿挂单的自动计次来自通用执行器，仅检查实际采用 KORU 原号的一键平衡。
+        const retry = isLegacyExecution(s.job!.plan) && ((pendingHedge?.consecutiveRejects ?? 0) > 0 ||
+          pendingHedge?.lastKind === 'rejected' || (recovery?.tries ?? 0) > (isKoruRepair(s) ? 1 : 0));
+        if (retry || hasUnindexedKoruZero(s)) s.koruHistoryMissing = true;
+      }
       if (s.koruHistoryMissing || (isKoruRepair(s) && s.pendingConflict)) {
         delete s.job!.autoResume;
         transition(s, 'review', s.koruHistoryMissing ? '本批拒单原号记录缺失，请人工核对并在外部全平后交接'

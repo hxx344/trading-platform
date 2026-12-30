@@ -15,7 +15,8 @@ const subject = 'balance-test';
 const symbol = (venue: string) => venue + '_FUTURE_KORU_USDT';
 
 // 仅替换 HTTP 和行情。凭据核验、挂单原始页、查单、预览代次及临发互斥均走真实路径。
-async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strategy: 'hedge' | 'reduce' = 'hedge', clock = false) {
+async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strategy: 'hedge' | 'reduce' = 'hedge',
+  { clock, makerB }: { clock?: boolean; makerB?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'koru-reads-'));
   const at = Date.now();
   t.mock.timers.enable({ apis: clock ? ['Date', 'setTimeout'] : ['Date'], now: at });
@@ -96,7 +97,8 @@ async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strate
     service = openCrossEx(options);
   }
   await connect();
-  Object.assign(positions, action === 'open' ? { GATE: '5', BINANCE: '-3' } : { GATE: '3', BINANCE: '-5' });
+  const gateExcess = (action === 'open') !== Boolean(makerB);
+  Object.assign(positions, gateExcess ? { GATE: '5', BINANCE: '-3' } : { GATE: '3', BINANCE: '-5' });
   restart(s => {
     s.activePair = legacyKoruPair('BINANCE');
     s.owned = { ...positions };
@@ -105,6 +107,7 @@ async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strate
       id: 'residual', status: 'review', done: '3', startOwned: '0', batches: 1, pending: null, nextAt: null,
       message: '核对残腿', createdAt: at, updatedAt: at, validUntil: at + 86_400_000, lastOrders: [],
       plan: { action, short: 'BINANCE', qty: '5', slice: '5', intervalSec: 15, spreadBps: '-50',
+        ...(makerB && { mode: 'maker' as const, makerLeg: 'B' as const, pair: legacyKoruPair('BINANCE') }),
         slippageBps: '10', capital: '10000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0' },
     };
   });
@@ -188,6 +191,49 @@ test('CX-VETO-PREVIEW-EARLY 首次拒单前启动的旧预览在返回前后都�
   });
 });
 
+test('CX-VETO-PREVIEW-EARLY 挂单腿为 B 的任务走旧式一键平衡时保留早期预览反证', async t => {
+  const f = await fixture(t, 'open', 'hedge', { makerB: true });
+  const release = await earlyPreview(f);
+  await f.refuse();
+  assert.match(String(f.sends[0].text), /^koru-bh-/);
+  assert.equal(f.sends[0].side, 'BUY');
+  await release([f.filled()]);
+  await assert.rejects(f.send(), /待核|未决/);
+  f.held();
+});
+
+test('CX-VETO-LEGACY-MANUAL 挂单腿为 B 的旧库手动补齐核零后缺少索引须停止补发', async t => {
+  for (const kind of ['缺索引', '完整索引', '上一批']) await t.test(kind, async t => {
+    const f = await fixture(t, 'open', 'hedge', { makerB: true });
+    f.hooks.zero = true;
+    await f.send();
+    assert.equal(f.state().job?.lastOrders[0].filled, '0');
+    assert.match(String(f.sends[0].text), /^koru-bh-/);
+    f.restart(s => {
+      if (kind !== '完整索引') delete s.koruRefusals;
+      if (kind === '上一批') s.job!.lastOrders.unshift({
+        venue: 'BINANCE', side: 'SELL', qty: '5', filled: '5', price: '10', average: '10', reduceOnly: false,
+        text: 'cx-m-00000000-0000-4000-8000-000000000001', tif: 'POC', id: '23', at: Date.now(),
+        status: 'FILLED', terminal: true,
+      });
+    });
+    if (kind !== '缺索引') {
+      await f.send();
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.state().job?.pending, null);
+      assert.deepEqual(f.state().owned, { GATE: '5', BINANCE: '-5', OKX: '0' });
+      assert.match(f.state().job!.message, /已一键平衡并核实/);
+      return;
+    }
+    await f.late();
+    const error = await f.send().then(() => null, (e: Error) => e.message);
+    assert.equal(f.sends.length, 1);
+    assert.match(error ?? '', /缺失|未发出|停止补发/);
+    assert.equal(f.state().job?.done, '3');
+    await f.handoff();
+  });
+});
+
 test('KORU 预览先于首次回号，查单核零须等待该次读取而同步拒绝不用等待', async t => {
   const f = await fixture(t);
   const release = await earlyPreview(f);
@@ -207,7 +253,7 @@ test('KORU 预览先于首次回号，查单核零须等待该次读取而同步
 });
 
 test('KORU 旧预览超过六秒仍未返回，核零有界退出并保留原号', async t => {
-  const f = await fixture(t, 'open', 'hedge', true);
+  const f = await fixture(t, 'open', 'hedge', { clock: true });
   const release = await earlyPreview(f, true);
   f.hooks.zero = true;
   let entered!: () => void;

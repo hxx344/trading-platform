@@ -11,7 +11,7 @@ import { BalancePanel } from './HynixBalance.tsx';
 import { readBalance } from './hynix-balance.ts';
 import {
   Choice, DualLegDirectionChoice, DualLegMarketPanel, DualLegOrderFormShell, DualLegPresets, DualLegTradingPage,
-  DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, NotionalSizingRow, PROPORTIONAL_ADVANCED_HELP,
+  DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, NotionalSizingRow, PROPORTIONAL_ADVANCED_HELP, PROPORTIONAL_PREVIEW_HELP,
   TwoLegInputs, TwoLegPreviewCard, useDualLegOrder, venueName, type PositionsKind,
 } from './trading-shared.tsx';
 import { LazyBoundary } from '../LazyBoundary.tsx';
@@ -38,7 +38,7 @@ const name = (symbol: string): string => HYNIX_LABEL[symbol as HynixSymbol] ?? s
 const POSITIONS: PositionsKind = { name: '海力士', symbols: HYNIX_SYMBOLS, contract: name, id: 'hynixPositions' };
 const percent = (value: string | null): string | null => value === null ? null : `${Number(value).toFixed(2)}%`;
 
-const HYNIX_PREVIEW_HELP = '首腿按所选方式下单：市价时以价格保护界限为 IOC 限价；追价时界限是最高追价（卖出时为最低）。对冲腿在首腿成交后按市价或本地追价跟上，数量按两腿计划比例（对冲腿计划 × 首腿成交 ÷ 首腿计划，向下取整到步长）。同一账户请勿同时在工作台下海力士单。';
+const HYNIX_PREVIEW_HELP = PROPORTIONAL_PREVIEW_HELP + '同一账户请勿同时在工作台下海力士单。';
 
 function MarketPanel({ live }: { live: LiveResource<HynixMarket> }) {
   return <DualLegMarketPanel

@@ -100,7 +100,7 @@ export function TokenRegimeHeader({
       ) : null}
       {stateStale ? null : !data.samplingEnabled ? (
         <Callout tone="warning">
-          全市场雷达、观察币采样、外部检索与自动告警已暂停。页面保留历史数据和告警设置，恢复后只续采已启用的币种。
+          雷达、采样、外部检索和自动告警已暂停。历史和告警设置保留，恢复后仅采集已启用的币种。
         </Callout>
       ) : !awaitingPoll && data.perpSourceMode === 'public_rest_fallback' ? (
         <Callout tone="info">

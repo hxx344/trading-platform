@@ -89,7 +89,7 @@ function Holdings({ ledger, native, now, slippage, onExpired, onOpenDetail }: {
   const issues = [...ledger.issues, ...native?.issues ?? []];
   return <>
     <p className="funding-arb-subtitle">资产账本核对 Binance、Bybit、OKX 的 USDT 永续。仅在同标的多空唯一、数量相等且成交变化逐笔配平时合计实收。原生账户单列，可能与账本重复，两处不合计。</p>
-    <p className="funding-arb-subtitle">估算单位为 USDT。按一档盘口、吃单费和双腿往返额外滑点 {slippage} bp 测算，未核实整仓深度。假定价格和当前费率不变，按各腿实际结算时点推算未来 72 小时。换腿只比较同币合约，原腿在两种情景均平一次。</p>
+    <p className="funding-arb-subtitle">按一档、吃单费及双腿往返额外滑点 {slippage} bp 估算（USDT），未核实整仓深度。假设价格、费率不变，按各腿结算时点推算 72 小时。仅比较同币合约，两种方案均平原腿一次。</p>
     {all.slice(at * 4, at * 4 + 4).map(({ h, source }, i) => <div className="funding-arb-cell-stack" key={source + h.base + i}>
       <span className="funding-arb-subtitle">{source}</span>
       <HoldingCard holding={h} now={now} slippage={slippage} onExpired={onExpired} onOpenDetail={onOpenDetail} />
@@ -161,7 +161,7 @@ function Allocation({ data, native, stale, now }: {
       <label className="funding-arb-field">组合上限<input className="funding-arb-input num-sm" type="number" min="1" max="20" value={maxPairs} onChange={e => setMax(e.target.value)} /></label>
       <label className="funding-arb-check-label"><input type="checkbox" checked={estimates} onChange={e => setEstimates(e.target.checked)} />纳入待核深度的一档估算</label>
     </div>
-    <p className="funding-arb-subtitle">原生账户按实时可用余额封顶，排除同账户同合约的持仓、未完成任务和运行中规则。新增账户仅用于本页规划。同所多户不导入原生规则。</p>
+    <p className="funding-arb-subtitle">原生账户以实时可用余额为上限，排除已有持仓、未完成任务或运行中规则的同户合约。新增账户仅用于规划。同所多户不导入原生规则。</p>
     {native?.issues.length ? <div className="funding-arb-warn">{native.issues.join(' · ')}</div> : null}
     {accounts.map((a, i) => <div className="funding-arb-watch-card" key={a.id}>
       <div className="funding-arb-watch-top">

@@ -136,7 +136,7 @@ function CombosPanel({ view, onChanged }: { view: StateView; onChanged: () => Pr
       <span className="muted">{item.enabled ? `${item.pairs} 对` : '未开启'}</span>
       {write.busy === `combo:${item.combo}` ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : null}
     </li>)}</ul>
-    <p className="vl-note">两腿都是行情流（Lighter、Entropy、XYZ）的配对每 5 秒采一次（未启用、没有持仓的每 20 秒一次），基线按约一分钟抽一个样本；有 Var 一腿的配对跟着每分钟一次的 Var 报价。已启用、纳入自适应套利或有持仓、两腿都是行情流的配对，一档一有变化就判断开平仓，不等采样。</p>
+    <p className="vl-note">Lighter、Entropy、XYZ 之间的配对每 5 秒采样，未启用且空仓时每 20 秒采样。基线约每分钟取样。已启用、入选自适应套利或有持仓的配对在一档变化时即判断交易。含 Var 的配对跟随每分钟报价。</p>
   </section>;
 }
 
@@ -239,7 +239,10 @@ function SourcesPanel({ view }: { view: StateView }) {
         {token.status === 'ready' ? null : <small>会话可在 <a href="#/native-accounts/variational">交易账户 → Variational</a>（或「行情监控 → 原油」页的 Var token 表单）里保存；没有可用 token 时开平仓只按公开报价。</small>}</td></tr> : null}
       {venues.map(status => <VenueRow key={status.venue} status={status} now={now} />)}
     </tbody></table></div>
-    <p className="vl-note">Lighter、Entropy 与 XYZ 的行情全部走 WebSocket：Lighter 订阅全部市场的一档价、标记价与资金费，Entropy 与 XYZ 只订阅配对用到的市场（bbo 一档，长时间无变化时用 l2Book 确认；activeAssetCtx 标记价、预言机价与资金费）；已启用、自适应套利选中或有持仓的配对的腿另订阅完整盘口（Lighter order_book、Hyperliquid l2Book），每个场所最多 10 条腿。目录每 10 分钟取一次，只用于规格与手续费。流量按解码后的文本折算（线上有压缩）。有可用的 Var token 时带 Var 腿的同一批配对各询一次价。</p>
+    <p className="vl-note">Lighter 订阅全部市场，Entropy 和 XYZ 只订阅配对市场。启用中、入选自适应套利或有持仓的腿另订阅完整盘口，每所最多 10 条腿。</p>
+    <details className="vl-help"><summary>报价来源与流量</summary>
+      <p>实时流提供一档、标记价和资金费。Entropy 和 XYZ 还提供预言机价，一档久未变化时用完整盘口复核。目录每 10 分钟更新规格和手续费。流量按解压后的文本估算。有可用 Var 令牌时，每批对含 Var 的配对各询价一次。</p>
+    </details>
   </section>;
 }
 

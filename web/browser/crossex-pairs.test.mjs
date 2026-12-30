@@ -84,6 +84,63 @@ async function pepeMakerPage(t, reply) {
   return { page, orders, message, open: () => page.goto(site.origin + '/#/crossex/' + a + '/' + b) };
 }
 
+test('CrossEx PEPE 加仓预览区分主腿和首批挂单，风险常显，展开与返回不发单，1280 / 390', async t => {
+  let account;
+  const { page, orders, open } = await pepeMakerPage(t, async (route, body) => {
+    const { job, portfolio } = body;
+    Object.assign(job, { status: 'stopped', pending: null, message: '已停止' });
+    delete job.autoResume;
+    delete body.pendingId;
+    delete body.pendingFill;
+    Object.assign(job.plan, { qty: '2000000', slice: '50000', intervalSec: 2, spreadBps: '1', hedgeOrderType: 'market' });
+    portfolio.pairs[0].pending = false;
+    account = body.account;
+    account.openOrders = [];
+    await route.fulfill({ json: body });
+  });
+  await page.route('**/api/crossex/preview', async route => {
+    const { plan } = route.request().postDataJSON();
+    await route.fulfill({ json: { plan, account, expiresAt: Date.now() + 30_000, previewId: 'add-pepe',
+      pricing: { errors: [], next: '50000', nextB: '50000000', shortLimit: '0.0000101001',
+        shortEstimate: '0.01', orderIM: '750.47', requiredMargin: '755.56' } } });
+  });
+  const writes = [];
+  page.on('request', req => { if (req.url().includes('/write/crossex/')) writes.push(req.url()); });
+  await open();
+  const ticket = page.locator('.cx-ticket');
+  const preview = ticket.locator('.cx-preview');
+  await ticket.getByText('沿用上次开仓参数加仓').click();
+  await ticket.getByText('预览实盘加仓').click();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await cxView(page, '委托');
+    await preview.getByText(/实盘加仓预览 · 剩余/).waitFor();
+    const text = await preview.innerText();
+    assert.match(text, /主腿 BN 1000PEPE 多 \+ OKX PEPE 空 · 1:1000 数量/);
+    assert.match(text, /主腿持仓 40,000 \+ 2,000,000 = 2,040,000 1000PEPE/);
+    assert.match(text, /每批最多 50,000 1000PEPE，间隔 2 秒/);
+    assert.match(text, /挂单准入价差 1 bp，挂单前对冲滑点上限 10 bp/);
+    assert.match(text, /OKX PEPE 空 50,000,000 PEPE（普通 Maker 挂单价 0\.0000101001 USDT）/);
+    assert.match(text, /BN 1000PEPE 多 市价立即对冲.*0\.01 USDT，无保护限价/);
+    assert.equal(text.match(/无保护限价/g)?.length, 1);
+    assert.match(text, /750\.47 USD[\s\S]*755\.56 USD/);
+    assert.match(text, /单批最多 50,000 1000PEPE 未对冲.*残腿.*可能低于门槛/);
+    assert.match(text, /24 小时授权内持续追价[\s\S]*优先补差/);
+    assert.doesNotMatch(text, /至少 3 次/);
+    await preview.getByText('返回修改').scrollIntoViewIfNeeded();
+    await layout(page, size.width + '-pepe-add');
+    if (size === mobile && process.env.TP_CROSSEX_SCREENSHOTS) await preview.screenshot({ path: 'output/playwright/crossex-preview-' + size.width + '.png', caret: 'initial' });
+    await preview.locator('summary').click();
+    await preview.getByText(/至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/).waitFor();
+    await layout(page, size.width + '-pepe-add-rules');
+    await preview.locator('summary').click();
+  }
+  await preview.getByText('返回修改').click();
+  assert.equal(await preview.count(), 0);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
 test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及账实差异，1280 / 390', async t => {
   let mode = 'normal';
   const { page, orders, message, open } = await pepeMakerPage(t, async (route, body) => {

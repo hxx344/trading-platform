@@ -211,6 +211,12 @@
 .cx-pre{white-space:pre-line}
 .cx-preview{padding:var(--space-md);background:var(--warning-soft);border:1px solid var(--warning-border);border-radius:var(--radius-sm)}
 .cx-preview>b{color:var(--warning)}
+.cx-ticket .cx-preview{gap:var(--space-sm);line-height:1.5;grid-template-columns:minmax(0,1fr)}
+.cx-preview-plan,.cx-preview-margin{display:grid;gap:var(--space-xs);margin:0}
+.cx-preview-margin{border-block:1px solid var(--warning-border);padding-block:var(--space-sm)}
+.cx-preview-margin>div{display:flex;flex-wrap:wrap;justify-content:space-between;column-gap:var(--space-sm)}
+.cx-preview-margin dt{color:var(--text-secondary)}
+.cx-preview-margin dd{margin:0}
 .cx-desk .data td{white-space:nowrap}
 .cx-desk .data td:last-child{white-space:normal;min-width:120px}
 .cx-desk table.data{font-variant-numeric:tabular-nums}

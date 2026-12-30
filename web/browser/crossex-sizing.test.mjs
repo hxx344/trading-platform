@@ -45,8 +45,10 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   assert.match(await risk.locator('.cx-line b').innerText(), / USD$/);
   await cxView(page, '委托');
   await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
-  await ticket.locator('.cx-preview').getByText(/挂单 IM .* USD。/).waitFor();
-  await ticket.locator('.cx-preview').getByText(/含缓冲所需保证金 .* USD。/).waitFor();
+  const previewMargin = ticket.locator('.cx-preview-margin');
+  await previewMargin.waitFor();
+  assert.deepEqual(await previewMargin.locator('dt').allTextContents(), ['可用保证金', '挂单初始保证金', '所需保证金（含缓冲）']);
+  for (const amount of await previewMargin.locator('dd').allTextContents()) assert.match(amount, /^[0-9,.]+ USD$/);
   await ticket.getByRole('button', { name: '返回修改' }).click();
   await ticket.getByText(/当前每批上限折算主腿 500 股 KORU，单批挂单腿 500 股 KORU。/).waitFor();
 

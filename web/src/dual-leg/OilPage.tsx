@@ -9,7 +9,7 @@ import { LazyBoundary } from '../LazyBoundary.tsx';
 import { FourLegFundingLine, FourLegPreviewMetrics } from './FourLegMetrics.tsx';
 import {
   Choice, DualLegAccountStrip, DualLegDirectionChoice, DualLegMarketPanel, DualLegOrderFormShell, DualLegPresets, DualLegTradingPage,
-  DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, OIL_READ_TIMEOUT_MS, TwoLegInputs, TwoLegPreviewCard, short,
+  BATCH_HELP, DualLegVenueRow, ExecutionAdvanced, FourLegInputs, FourLegPreviewCard, OIL_READ_TIMEOUT_MS, TwoLegInputs, TwoLegPreviewCard, short,
   useDualLegOrder, venueName, type PositionsKind,
 } from './trading-shared.tsx';
 import { useLiveResource, type LiveResource } from '../use-live-resource.ts';
@@ -26,8 +26,7 @@ const SYMBOLS: readonly OilSymbol[] = ['BZUSDT', 'CLUSDT'];
 // The gold-oil page trades CL / BZ on the same accounts (docs/goldoil.md 2): the amounts here are the accounts' whole positions.
 const OIL_POSITIONS: PositionsKind = { name: '原油', symbols: SYMBOLS, contract: short, id: 'oilPositions', note: 'CL / BZ 为账户合计，含金油任务的油腿' };
 
-const OIL_PREVIEW_HELP = '首腿按所选方式下单：市价时以价格保护界限为 IOC 限价，超出界限的部分不成交；追价时界限是最高追价（卖出时为最低），本地追价自填界限时以自填为准。对冲腿在首腿成交后跟上：市价时不受界限约束，它的界限只在首腿发出前核对一次；本地追价时只挂单且不越过界限，超过对冲追价时限后剩余按市价补齐。同一账户请勿同时在工作台下原油单或开启原油自动规则。';
-const OIL_ADVANCED_HELP = '到最长执行时间仍未完成时，停止发送并撤销余单，已成交部分保留。分批时每批首腿成交并对冲后，等满间隔再发下一批；批次间隔合计须短于最长执行时间。价格保护按预览盘口计算界限：首腿超出界限的部分不成交；对冲腿市价成交时界限只在首腿发出前核对，本地追价时挂单不越过界限，超过对冲追价时限后剩余按市价补齐。';
+const OIL_PREVIEW_HELP = '首腿市价按保护价发 IOC，追价买不高于上限、卖不低于下限。本地追价如有自填界限，以自填为准。首腿成交后，市价对冲不设限价，只在发首腿前核价。本地追价只挂单、不越界，超时后市价补齐。同账户请勿同时在工作台下原油单或启用原油规则。';
 
 function MarketPanel({ live }: { live: LiveResource<OilMarket> }) {
   return <DualLegMarketPanel
@@ -86,13 +85,13 @@ function OrderForm({ state, onAccepted, onExpired }: { state: OilState; onAccept
     />
     <div className="execution-row execution-sizing">
       <label className="execution-amount">每腿桶数<span className="execution-input-unit"><input id="oilBarrels" type="text" inputMode="decimal" autoComplete="off" maxLength={24} value={form.barrels} placeholder="例如 10" onChange={event => set('barrels', event.target.value)} /><span aria-hidden="true">桶</span></span></label>
-      <p className="execution-help">{four ? '四腿' : '两腿'}桶数相同，按各合约每张桶数换算成合约数量；不足一个数量步长的部分由预览指出，实际各腿数量以预览为准。</p>
+      <p className="execution-help">{four ? '四腿' : '两腿'}桶数相同，按每张桶数换算。各腿数量及不足一步的尾量见预览。</p>
     </div>
     {four && form.fourSpread ? <FourLegFundingLine legs={draftFourLegs(form, form.fourSpread).map(leg => ({ venue: leg.venue, symbol: leg.symbol ?? '', side: leg.side }))} onExpired={onExpired} /> : null}
     {four && !form.fourSpread ? <p className="execution-choose-direction" id="oilChooseDirection">先选择方向，再设置各腿下单方式。</p>
       : four ? <FourLegInputs legs={draftFourLegs(form, form.fourSpread || 'long')} action={form.action} leadTypes={[form.leadOrderType, form.peerLeadOrderType]} onLeadType={(venue, next) => set(venue === 0 ? 'leadOrderType' : 'peerLeadOrderType', next)} legName={short} idPrefix="oil" hedgeNote="本所首腿成交后按市价跟上相同桶数；首腿挂单期间的成交也会随时跟上。" />
       : <TwoLegInputs legs={draftLegs(form)} defaultSymbol={form.symbol} form={form} onUpdate={update} legName={short} idPrefix="oil" hedgeAmountText="按相同桶数" />}
-    <ExecutionAdvanced idPrefix="oil" open={advanced} onToggle={setAdvanced} form={form} onUpdate={update} help={OIL_ADVANCED_HELP} />
+    <ExecutionAdvanced idPrefix="oil" open={advanced} onToggle={setAdvanced} form={form} onUpdate={update} help={BATCH_HELP} />
   </DualLegOrderFormShell>;
 }
 

@@ -106,7 +106,7 @@ function Firewall({ data, firewall: f, now, children }: { data: CrowdSecSnapshot
           <span><small>封禁条目</small>{number(row.active)}</span>
         </div>;
       })}
-      <div className="cs-meta">封禁条目按来源及 IP 类型相加，同一 IP 可能重复。一个连接可产生多个数据包。未上报的指标显示为 —，不计入合计。</div>
+      <div className="cs-meta">按来源和 IP 类型累加，同一 IP 可能重复。一个连接可含多个包。未上报项显示 —，不计入合计。</div>
     </section>}
   </>;
 }
@@ -150,6 +150,6 @@ export function CrowdSecPage({ onExpired }: { onExpired: () => void }) {
         <div className="cs-summary"><SshAlerts data={snapshot} /></div>
         {details}
       </>)}
-    <p className="muted">封禁与告警涵盖此库所有主机，独立于防火墙选择。页面每 30 秒刷新，平台每分钟采集一次。防火墙通常每 15 分钟上报，统计只覆盖已收到的记录。</p>
+    <p className="muted">封禁与告警覆盖库内全部主机，不随防火墙筛选。页面每 30 秒刷新，平台每分钟采集，防火墙通常每 15 分钟上报。仅统计已上报记录。</p>
   </div>;
 }

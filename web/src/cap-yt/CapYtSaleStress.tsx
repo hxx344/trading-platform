@@ -81,8 +81,8 @@ export function CapYtSaleStress({ result }: { result: Stress | string }) {
       </table>
     </div>
     <p className="capyt-footnote">
-      价格和全网合格 YT 从现值线性变到各档到期值。临界点为估算，百分比相对现值。
-      全网 YT 每增加当前规模的 5% 采样一次，测至 10 倍，采样间可能另有转折。
+      价格与全网合格 YT 线性变化至各档到期值，百分比相对现值。
+      按当前 YT 规模的 5% 递增至 10 倍。临界点为估算，采样间可能有其他转折。
       {result.path.tvl === null ? 'Total TVL 暂缺，沿用已知池。'
         : `各档 Total TVL 从 $${fmtCompactNum(result.path.tvl)} 线性变到 $${fmtCompactNum(result.path.endTvl)}。`}
       {expansion !== null && `约 ${expansion.toFixed(2)} 天后 TVL 达 $65M，扩容后的余池按剩余时间分配。`}

@@ -139,7 +139,7 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
     : <StatePanel kind="loading" title="加载中…" />}</div></div>;
   if (!state.data.imported) return <div className="asset-desk"><div className="page">
     <header className="wb-heading"><div><h1>资产账本</h1></div></header>
-    <StatePanel kind="empty" title="尚未导入资产账本" detail="本服务的资产页数据来自工作台资产账本的一次导入。到「设置」页的「从工作台导入」点「读取工作台」，勾选「导入资产账本」并选择工作台用户即可（不重启服务）；导入完成后本页一分钟内显示。也可在服务器上运行下面的命令（参数见 README 的 asset 一节）。">
+    <StatePanel kind="empty" title="尚未导入资产账本" detail="在设置中点「读取工作台」，勾选「导入资产账本」并选择用户。仅导入账本无需重启，1 分钟内可见。也可在服务器运行下方命令，参数见 README 的 asset 一节。">
       <p><a className="button secondary" href="#/settings">打开设置页导入</a></p>
       <code className="import-command">{IMPORT_COMMAND}</code>
     </StatePanel>
@@ -567,7 +567,7 @@ const History = memo(function History({ history, error, onMismatch }: { history:
           <td data-slot="table-cell"><button type="button" className="text-button" aria-pressed={period?.id === p.id} onClick={() => open(p)}>{p.difference ? '合计差异 $ ' + money(p.difference) : '查看明细'}</button></td>
         </tr>)}</tbody>
       </table></div> : <div className="empty-state">导入的账本没有历史记录。</div>}
-      <p className="panel-foot">日快照在编辑资产、汇率或出金时保存（导入前由工作台在刷新或编辑时保存）；页面关闭期间不补造记录。部分估值快照仅汇总已知金额。入金未剔除，资产变化不等于投资收益。交易所同步接入前，交易所行沿用导入时的估值。</p>
+      <p className="panel-foot">编辑资产、汇率或出金时保存日快照，不补缺失日期。部分估值仅计已知金额。交易所同步前沿用导入值。入金未剔除，资产变化不等于投资收益。</p>
     </section>
   </>;
 });
@@ -604,7 +604,7 @@ function Withdrawals({ view, today, error, writer }: { view: AssetWithdrawalsVie
         <tbody data-slot="table-body">{rows.map(row => <tr data-slot="table-row" key={row.id}><td data-slot="table-cell">{row.date}</td><td data-slot="table-cell" className="numeric">{zhMoney(row.amount)}</td><td data-slot="table-cell" className="withdrawal-note">{row.note || '—'}</td>
           <td data-slot="table-cell"><div className="row-actions"><button type="button" className="icon-button" disabled={writer.busy} aria-label={'编辑 ' + row.date + ' 出金 ' + row.amount} onClick={() => open(row)}><Pencil size={16} /></button><button type="button" className="icon-button" disabled={writer.busy} aria-label={'删除 ' + row.date + ' 出金 ' + row.amount} onClick={() => { writer.clear(); setDraft(null); setRemoving(row); }}><Trash2 size={16} /></button></div></td></tr>)}</tbody>
       </table></div> : <div className="empty-state">尚未登记新增出金。原表中的累计出金已自动纳入统计。</div>}
-      <p className="panel-foot">登记不会改动持仓或再次扣减账户余额。交易所余额在同步接入前沿用导入时的值；手动资产需先更新实际剩余金额。补录、修改或删除出金后，对应日期起的调整曲线会重新计算，原始历史总额保持不变。</p>
+      <p className="panel-foot">登记出金不改持仓、不重复扣款。手动资产请先更新余额，未同步的交易所沿用导入值。增删或修改出金只重算当日起的调整曲线，保留原始总额。</p>
     </section>
   </>;
 }

@@ -8,7 +8,7 @@ import {
 import type { CrossRow, OilBook, OilJob, OilPreview, OilState } from './oil-types.ts';
 import {
   Choice, DualLegDirectionChoice, DualLegMarketPanel, DualLegOrderFormShell, DualLegPresets, DualLegTradingPage,
-  DualLegVenueRow, ExecutionAdvanced, NotionalSizingRow, PROPORTIONAL_ADVANCED_HELP, TwoLegInputs, TwoLegPreviewCard,
+  DualLegVenueRow, ExecutionAdvanced, NotionalSizingRow, PROPORTIONAL_ADVANCED_HELP, PROPORTIONAL_PREVIEW_HELP, TwoLegInputs, TwoLegPreviewCard,
   useDualLegOrder, venueName, type PositionsKind,
 } from './trading-shared.tsx';
 import type { LiveResource } from '../use-live-resource.ts';
@@ -35,7 +35,7 @@ const name = (symbol: string): string => GOLDOIL_LABEL[symbol as GoldOilSymbol] 
 const POSITIONS: PositionsKind = { name: '金油', symbols: GOLDOIL_SYMBOLS, contract: name, id: 'goldoilPositions' };
 const ratioText = (value: string | null): string | null => value === null ? null : Number(value).toFixed(3);
 
-const GOLDOIL_PREVIEW_HELP = '首腿按所选方式下单：市价时以价格保护界限为 IOC 限价；追价时界限是最高追价（卖出时为最低）。对冲腿在首腿成交后按市价或本地追价跟上，数量按两腿计划比例（对冲腿计划 × 首腿成交 ÷ 首腿计划，向下取整到步长）。油腿与原油页共用同一合约的持仓与合约锁。';
+const GOLDOIL_PREVIEW_HELP = PROPORTIONAL_PREVIEW_HELP + '油腿与原油页共用同一合约的持仓与合约锁。';
 
 function MarketPanel({ live }: { live: LiveResource<GoldOilMarket> }) {
   return <DualLegMarketPanel

@@ -1275,7 +1275,13 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       />
     </div>
     </>}
-    {view === "rank" ? <p className="scanner-data-note">点行看 K 线，勾选行首暂停列表并查看组合。点击数值列表头切换升降序，成交额、持仓量和报价可分别按多腿 / 空腿排序；排序覆盖全部筛选结果。资金费差统一折算 / 8h；年化按当前费率简单外推。24h、7 天和 30 天实际为已结算资金费净累计，非账户盈亏。成交额与持仓金额保留来源计价币，点击数值查看来源时间；指标以 30 秒为更新目标，完整归档按下次结算更新，其他历史通常每 5 分钟复查。重开时先显示上次匹配快照，实时排行只采用当前有效数据。展开组合可查看双腿累计与成本估算。</p> : null}
+    {view === "rank" && <div className="scanner-data-note">
+      点行看 K 线，勾选行首暂停列表并查看组合。费差按 8 小时折算，年化按当前费率估算。24 小时、7 天和 30 天累计为已结算净资金费，不代表账户盈亏。
+      <details><summary>排序、报价与更新时间</summary>
+        <p>点表头切换全部筛选结果的排序。成交额、持仓量和报价可按多腿或空腿排序。成交额与持仓金额保留原币种，点数值看来源时间。展开组合可看双腿累计与成本。</p>
+        <p>重开先显示上次匹配的快照，实时排名只用有效数据。指标目标每 30 秒更新，完整归档随结算更新，其他历史通常每 5 分钟复查。</p>
+      </details>
+    </div>}
     <details className="scanner-tools" open={toolsOpen} onToggle={event => { const open = event.currentTarget.open; setToolsOpen(open); if (open) setToolsVisited(true); }}><summary>监控工具与设置<ChevronDown size={14}/></summary><div className="scanner-tools-content">
       <PerpetualAdvancedFilters
         filters={filters}

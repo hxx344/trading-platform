@@ -734,7 +734,7 @@ test('CrossEx 切到已有配对加仓，回填原参数、拒绝旧底仓并只
   assert.equal(await ticket.locator('.cx-preview').count(), 0);
   assert.equal(writes.length, 0);
   await preview.click();
-  await ticket.locator('.cx-preview').getByText(/本次加仓 5 股，完成后每腿合计 25 股/).waitFor();
+  await ticket.locator('.cx-preview').getByText('每腿持仓 20 + 5 = 25 股').waitFor();
   await button('确认实盘计划').click();
   await page.getByRole('dialog').getByText(/本次加仓 5 股/).waitFor();
   await confirm('取消');

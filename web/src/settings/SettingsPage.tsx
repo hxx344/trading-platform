@@ -148,7 +148,7 @@ export function SettingsPage({ onChanged, onExpired }: { onChanged: () => void; 
   const jumpTargets = jumpCandidates.filter((item): item is readonly [string, string] => item !== null);
 
   return <div className="feature-stack">
-    <header className="wb-heading"><div><h1>设置</h1><p>工作台导入、模块开关、跨模块 API 复用、飞书定时摘要、只读令牌与登录会话管理</p></div></header>
+    <header className="wb-heading"><h1>设置</h1></header>
     <nav className="tp-jump-bar" aria-label="设置分区快速跳转" data-settings-jump>
       <span className="tp-jump-label">快速跳转</span>
       {jumpTargets.map(([id, label]) => (

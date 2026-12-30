@@ -215,6 +215,16 @@ describe('options AI multi-group UI', { concurrency: 2 }, () => {
     const summary = page.locator('[aria-label="当前持仓"]');
     await visibleText(summary, /1 组待核对/);
     assert.deepEqual(await summary.locator('strong').allTextContents(), ['--', '2', '--', '--']);
+    const note = page.locator('.pp-note');
+    for (const size of [mobile, viewport]) {
+      await page.setViewportSize(size);
+      assert.match(await note.innerText(), /不核对交易所实仓.*整组持有至到期/);
+      const scope = note.locator('summary');
+      await scope.click();
+      await note.getByText(/提前平仓或减仓的整组/).waitFor();
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await scope.click();
+    }
     const group = page.locator('details.performance-group').filter({ hasText: group2Id });
     await group.locator('summary').click();
     await visibleText(group.locator('.pp-warning'), /开仓成交仍待确认/);

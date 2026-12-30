@@ -177,7 +177,7 @@ export function FourLegPreviewCard({ preview, title, size, legName, quantityNote
     legs={preview.parts.flatMap(part => part.legs)} size={size} notional={preview.notional} notionalNote="四腿合计"
     batchDetail={batched.length ? <>间隔 {Math.round((preview.intent.batches?.intervalMs ?? 0) / 1000)} 秒{batched.map(part => <small key={part.legs[0]!.venue}>{venueName(part.legs[0]!.venue)} {part.batches!.length} 批，首腿每批 {part.batches!.join(' / ')}</small>)}</> : null}
     legName={legName} quantityNote={quantityNote}
-    help="每个交易所的两腿是一个同所任务，两个任务一起确认、一起占用四个合约；首腿按所选方式下单，对冲腿在首腿成交后按市价跟上。任一所任务失败、停止或需人工处理时，另一所不再发送新的首腿并撤销首腿挂单，已成交部分照常对冲；不会回平已成交的仓位。"
+    help="两所各执行一组双腿，确认后同时占用四个合约。首腿成交后市价对冲。一所失败、停止或转人工，另一所停发并撤销首腿挂单。已成交部分继续对冲，不自动平仓。"
     notes={preview.notes} busy={busy} unknown={unknown} onConfirm={onConfirm} onEdit={onEdit} extra={extra}
   />;
 }
@@ -637,8 +637,10 @@ export function NotionalSizingRow({
   </div>;
 }
 
-/** Shared proportional-hedge batching and price protection help text (hynix and gold-oil). */
-export const PROPORTIONAL_ADVANCED_HELP = '到最长执行时间仍未完成时，停止发送并撤销余单，已成交部分保留。分批时首腿按数量步长均分，每批对冲腿按两腿计划比例跟上，首腿成交并对冲后等满间隔再发下一批；批次间隔合计须短于最长执行时间，任何一批两腿低于最小数量或最小名义金额时预览拒绝。价格保护按预览盘口计算界限：首腿超出界限的部分不成交；对冲腿市价成交时界限只在首腿发出前核对，本地追价时挂单不越过界限，超过对冲追价时限后剩余按市价补齐。';
+/** Execution limits shared by oil, Hynix and gold-oil. */
+export const BATCH_HELP = '每批对冲后等待指定间隔。总间隔须短于执行时限。超时停发并撤余单，保留成交。按预览盘口算保护价，首腿不越界。市价对冲仅在发首腿前核价。本地对冲追价不越界，追价超时后市价补齐。';
+export const PROPORTIONAL_ADVANCED_HELP = '首腿按步长均分，对冲腿按比例跟进。任一批任一腿低于最小数量或金额，预览即拒绝。' + BATCH_HELP;
+export const PROPORTIONAL_PREVIEW_HELP = '首腿市价按保护价发 IOC，追价买不高于上限、卖不低于下限。对冲腿按首腿成交比例用市价或本地追价，数量按步长向下取整。';
 
 /** Common fields required by useDualLegOrder. */
 export interface DualLegFormBase {

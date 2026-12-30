@@ -280,7 +280,11 @@ export function ImportPanel({ onImported, onOffered }: { onImported: () => void;
   return <section className="panel" id="importBox">
     <div className="section-head"><h2>从工作台导入</h2></div>
     <div className="panel-body">
-      <p className="muted">读取本机旧工作台，勾选要导入的部分，写入本服务配置后自动重启本服务（约半分钟）。原油执行账户（Binance / Bybit）：工作台有实盘启用的原油自动规则时，先在工作台停用。期权账户（工作台期权模块的 Bybit 密钥与风险上限）须先在工作台关闭自动开仓、处理完订单 / 任务 / RFQ 并平掉跟踪中的策略。行情监控（Anthropic 价差，只读公开行情，不需要密钥）与资产账本（工作台某个用户的只读账本，整体替换本项目现有账本）也在这里启用，不用手改配置；只重新导入资产账本时不重启服务。</p>
+      <p className="muted">读取本机工作台后勾选导入项。导入后服务会重启，约需半分钟。仅重新导入资产账本时无需重启。</p>
+      <p className="muted"><b>原油账户</b>　先停用工作台上的 Binance、Bybit 原油实盘规则。</p>
+      <p className="muted"><b>期权账户</b>　导入 Bybit 密钥和风险上限前，先在工作台关闭自动开仓，处理完订单、任务和 RFQ，平掉跟踪中的策略仓位。</p>
+      <p className="muted"><b>资产账本</b>　所选用户的账本将整体替换本站账本。</p>
+      <p className="muted"><b>行情监控</b>　只读公开行情，无需密钥。</p>
       <div className="toolbar">
         <button type="button" id="importPreviewBtn" className="button secondary" disabled={busy} onClick={() => void request({ action: 'preview' }, '正在读取工作台')}>读取工作台</button>
         {message ? <span className={message.tone} role="status">{message.text}</span> : null}

@@ -136,6 +136,14 @@ export function PerformancePane({ onExpired, choice, onChoice, refreshRef }: { o
       <div className="performance-list-head"><h3>每次开仓收益详情</h3><span>{view ? coverageLine(groups, view.unassignedCloses) : '等待同步'}</span></div>
       <div>{!view ? <div className="empty">等待组合记录</div> : groups.length ? groups.map(group => <GroupRow key={group.id} group={group} sampleSeconds={view.sampleSeconds} open={choice.expanded.has(group.id)} onToggle={(id, open) => { const expanded = new Set(choice.expanded); if (open) expanded.add(id); else expanded.delete(id); onChoice({ ...choice, expanded }); }} />) : <div className="empty">暂无该币种的实盘组合记录。</div>}</div>
     </div>
-    <p className="pp-note">当前持仓浮动盈亏按最近一次读到的标记价估值（已实现部分 + 剩余持仓浮盈亏 − 剩余仓位分摊的开仓手续费），读不到持仓或有腿对不上时显示 --。到期最高盈利与最大亏损按剩余持仓持有至到期推算，含已付费用、不含交割手续费；剩余各腿不在同一到期日的组合不推算，多组到期日不同时先把同一到期日的组合合并、再把各到期日的最高与最低分别相加（外沿）。按成交台账推算，不核对交易所持仓：到期后交割记录到达前仍会显示。综合统计仅纳入已核实持有至到期的组合，提前平仓或部分减仓的整组均不纳入。持仓期间定时保存真实盈亏采样；到期后将采样路径与最终净收益纳入综合曲线，包含已知交易费用和最终交割手续费。历史未采样时段不补造数据，断网缺口断开显示。按结算币种分别统计，不含账户充值、提现和无关交易。台账从本服务开始记录成交时起，不导入工作台的历史台账。<a href="https://bybit-exchange.github.io/docs/v5/position/close-position" target="_blank" rel="noopener noreferrer">交易所收益记录 ↗</a></p>
+    <div className="pp-note">
+      按本站成交台账估算，不核对交易所实仓。交割入账前仍显示到期仓位。综合统计只计已核实且整组持有至到期的组合。<a href="https://bybit-exchange.github.io/docs/v5/position/close-position" target="_blank" rel="noopener noreferrer">交易所收益记录 ↗</a>
+      <details>
+        <summary>盈亏与到期统计口径</summary>
+        <p>浮动盈亏 = 已实现盈亏 + 余仓按最新标记价计算的浮盈亏 − 余仓分摊的开仓费。持仓缺失或任一腿不符时显示 --。</p>
+        <p>到期盈亏按余仓持有至到期估算，含已付费用，不含交割费。跨期组合不估算。同日到期的组合先合并，再分别加总各到期日的最高盈利和最大亏损。</p>
+        <p>综合曲线按结算币种分开。到期后计入持仓期采样和最终净收益，含已知交易费与交割费。缺失时段留空。提前平仓或减仓的整组、充提、无关交易及工作台历史均不计入。</p>
+      </details>
+    </div>
   </section>;
 }

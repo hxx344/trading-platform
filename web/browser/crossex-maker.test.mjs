@@ -270,7 +270,8 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     await click(closing ? '预览实盘平仓' : '预览实盘开仓');
     await preview.getByText(/普通 Maker 挂单价.*Binance 市价立即对冲（当前吃单末档 .*无保护限价）/).waitFor();
     assert.match(await preview.innerText(), /每批最多 3 股，间隔 1 秒/);
-    assert.match(await preview.innerText(), /Binance 市价对冲无保护限价/);
+    assert.match(await preview.innerText(), /Binance 市价立即对冲.*无保护限价/);
+    assert.match(await preview.innerText(), /单批最多 3 股 未对冲.*可能留下残腿/);
     if (!closing) {
       await layout(page, '1280-maker');
       await page.setViewportSize(mobile);

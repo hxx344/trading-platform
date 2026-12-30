@@ -181,7 +181,7 @@ export function ExDivDeskTab({
         </div>
         <div className="exdiv-card-body">
           <p className="muted">
-            在美股夜盘切价前的建仓窗口内，若实时净收益达到门槛且负资金费不超限，自动按单批名义金额分批双腿建仓；除息切价后按延迟时间自动双腿平仓。
+            美股夜盘切价前的建仓窗口内，实时净收益达标且负资金费未超限，按单批名义金额自动分批建仓。除息切价后按设定延迟自动平掉双腿。
           </p>
           {selectedRow ? (
             <div className="exdiv-summary-strip">

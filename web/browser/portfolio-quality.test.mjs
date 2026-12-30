@@ -107,6 +107,13 @@ for (const size of [viewport, mobile]) {
     // -notional × annual rate. $1000 long receives $100/year at -10%, pays $20 at +2%. Shorts reverse both.
     assert.match(await positions.nth(0).innerText(), /多 BTC.*收 10\.00%.*多 ETH.*付 2\.00%.*多 SOL.*持平/s);
     assert.match(await positions.nth(1).innerText(), /空 BTC.*付 10\.00%.*空 ETH.*收 2\.00%.*空 SOL.*持平/s);
+    const comparison = page.getByRole('region', { name: '真实持仓对照' });
+    await comparison.getByText(/快照超过 30 秒均显示「未知」.*不能直接下单/).waitFor();
+    const sources = comparison.getByText('账户配对与数据来源');
+    await sources.click();
+    await comparison.getByText(/各有一个真实账户和规划账户.*推定配对/).waitFor();
+    await clean();
+    await sources.click();
     await hash(page, '#/overview');
     const kpi = page.locator('[data-overview-kpis]');
     await kpi.getByText('待估价').waitFor();

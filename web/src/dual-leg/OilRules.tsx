@@ -61,7 +61,11 @@ const RuleFormView = memo(function RuleFormView({ initial, editing, venues, disa
         <label>分批 · 批数<input type="text" inputMode="numeric" autoComplete="off" maxLength={2} value={form.batchCount} onChange={event => set('batchCount', event.target.value)} /></label>
         <label>批次间隔 · 秒<input type="text" inputMode="numeric" autoComplete="off" maxLength={3} value={form.batchIntervalSeconds} disabled={!(Number(form.batchCount) > 1)} onChange={event => set('batchIntervalSeconds', event.target.value)} /></label>
       </div>
-      <p className="execution-help">按可成交价判断：{panel.prices}。每次读到新盘口并满足条件计一次，达到连续次数记录一条信号。新建的规则只观察、不下单；在规则卡片上「转为实盘」后，条件满足才按{text.size}下单{form.market === 'hynix' ? '（两腿等金额折成各自数量）' : ''}，每日最多开仓次数按北京时间计。分批只用市价：首腿按数量步长均分 1–{RULE_BATCH_LIMITS.count} 批，每批对冲后等满间隔再发下一批，任务最长 60 秒加批次间隔合计；任何一批两腿低于最小数量或最小名义金额时预览拒绝、不下单。{lockSides ? ' 规则持仓或待核对时不能改交易所与方向。' : ''}</p>
+      <p className="execution-help">新规则只观察，新盘口连续达标才记信号。「转为实盘」后按{text.size}下单{form.market === 'hynix' ? '（两腿等额折算）' : ''}，每日开仓次数按北京时间计。{lockSides ? '有规则持仓或待核对时，不能改交易所与方向。' : ''}</p>
+      <details className="execution-help"><summary>可成交价与市价分批规则</summary>
+        <p>{panel.prices}。</p>
+        首腿按步长均分 1–{RULE_BATCH_LIMITS.count} 批，每批对冲后等待指定间隔。总时限为 60 秒加全部间隔。任一批任一腿低于最小数量或名义金额，预览拒绝，不下单。
+      </details>
       {!editing ? <div className="auto-rule-confirm"><label className="execution-checkbox"><input type="checkbox" checked={observe} onChange={event => setObserve(event.target.checked)} />保存后开始只观察</label></div> : null}
       {error ? <p className="execution-warning" role="alert">{error}</p> : null}
     </fieldset>
@@ -239,6 +243,11 @@ export function OilRules({ onExpired, market = 'oil' }: { onExpired: () => void;
     {editor && venues.length ? <RuleFormView key={editor.key} initial={editor.rule ? ruleFormOf(editor.rule.config) : emptyRuleForm(venues[0]!, market)} editing={editor.rule} venues={venues} disabled={disabled} onSave={save} onCancel={() => setEditor(null)} /> : null}
     <div className="auto-rules">{view ? rules.length ? rules.map(rule => <RuleCard key={`${rule.id}:${rule.revision}`} rule={rule} disabled={disabled} evidenceValid={evidenceValid} liveAvailable={!!view.available && view.liveAvailable} onAction={act} onEdit={item => setEditor({ rule: item, key: Date.now() })} />)
       : view.available ? <p className="execution-help">尚无自动规则。新建后先只观察条件信号，核对无误再转为实盘。</p> : null : <p className="execution-help">正在读取自动规则…</p>}</div>
-    <p className="execution-help auto-panel-note">规则使用{panel.books}同一份每 3 秒读取的盘口；读取失败、盘口超过 10 秒未更新或服务重启时连续次数清零，等新盘口重新计数。观察规则不下单、不占用额度，也不会发飞书消息。实盘规则只经执行器预览与确认下单（{panel.legs}，均为市价），与手动任务一样受账户核对与价格保护约束，任务出现在上方执行进度，可在那里停止；预览、确认或任务连续 3 次失败时规则停用；任务被手动停止时规则也停用；成交结果对不上时规则停用并转待核对。启用中的实盘规则先停用才能修改，改完重新启用确认。</p>
+    <p className="execution-help auto-panel-note">观察规则不下单、不占额度、不发飞书。实盘规则经预览和确认后市价执行（{panel.legs}），沿用手动任务的账户核对与价格保护。修改前先停用，改后重新确认启用。</p>
+    <details className="execution-help">
+      <summary>信号如何计数，哪些情况会停用规则</summary>
+      <p>每 3 秒读取{panel.books}盘口。读取失败、行情超过 10 秒未更新或服务重启，连续次数清零。</p>
+      <p>预览、确认或任务连续失败 3 次，或在上方手动停止任务，规则停用。成交不符时停用并转待核对。</p>
+    </details>
   </section>;
 }

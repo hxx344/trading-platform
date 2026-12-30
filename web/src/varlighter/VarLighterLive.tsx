@@ -402,7 +402,7 @@ function SwitchPanel({ stateView, view, liveReady, onChanged }: { stateView?: St
       >{write.busy === 'settings' ? <LoaderCircle size={14} className="spin" aria-hidden="true" /> : <Save size={14} aria-hidden="true" />}保存限额与执行参数</button>
       {!parsed.ok ? <Callout tone="warning" role="status">{parsed.error}</Callout> : !parsedExec.ok ? <Callout tone="warning" role="status">{parsedExec.error}</Callout> : null}
     </div>
-    <p className="vl-note">实盘只用专门的账户：这些账户上不要手动开仓，也不要让别的程序交易，否则持仓对不上会自动停止。第二腿在等待时限内重试后仍没补齐时，第一腿多出的部分会反向平掉（记一次单腿）；同一配对连续两次单腿会暂停该配对。</p>
+    <p className="vl-note">实盘须用专户，请勿手动开仓或让其他程序交易。持仓不符会自动停止。第二腿重试超时仍不足时，反向平掉首腿多余量，记一次单腿。同一配对连续两次单腿即暂停。</p>
     </details>
     {write.message ? <div className="vl-actions"><Callout tone={write.message.tone}>{write.message.text}</Callout></div> : null}
   </section>;

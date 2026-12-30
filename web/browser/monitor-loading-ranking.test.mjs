@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mobile } from './fixture.mjs';
+import { mobile, viewport } from './fixture.mjs';
 import { openRanking } from './monitor-loading-fixture.mjs';
 
 test('资金费行情连续反超时卡片、排行和首行预览同批换位，固定期间仍更新和撤销', async t => {
@@ -167,6 +167,28 @@ test('合约同名重上时隐藏旧结算累计和 K 线，只复用未换代�
   assert.equal(await carry.getAttribute('d'), '');
   assert.equal((await prices.first().getAttribute('d')).trim(), '');
   assert.match(await prices.last().getAttribute('d'), /L/);
+});
+
+test('合约排行展开计算说明仍区分估算和结算，不暂停行情或读取组合走势，1280 / 390', async t => {
+  const { page, preview, seriesReads } = await openRanking(t);
+  const method = page.locator('.perp-method');
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    const note = page.locator('.scanner-data-note').filter({ hasText: '排序、报价与更新时间' });
+    await note.getByText('排序、报价与更新时间').click();
+    assert.match(await note.innerText(), /已结算净资金费，不代表账户盈亏[\s\S]*只用有效数据/);
+    await method.getByText('计算口径与数据时间').click();
+    await method.getByText(/两腿较早的报价时间/).waitFor();
+    for (const item of await method.locator('details > summary').all()) await item.click();
+    await method.getByText(/下次结算时间缺失或过期/).waitFor();
+    await method.getByText(/按历史周期发现缺口/).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    for (const item of await method.locator('details > summary').all()) await item.click();
+    await method.getByText('计算口径与数据时间').click();
+    await note.getByText('排序、报价与更新时间').click();
+    assert.match(await preview.innerText(), /本页首行/);
+    assert.equal(seriesReads(), 0);
+  }
 });
 
 test('合约排行首行预览不暂停，选中组合才读取分钟走势，收起后仍可点行查看 K 线', async t => {

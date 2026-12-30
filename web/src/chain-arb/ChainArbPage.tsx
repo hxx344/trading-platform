@@ -40,9 +40,7 @@ function RouteCard({ kind, result, input, gasMissing }: { kind: 'spot' | 'perp';
           {result.netBps != null ? <><dt>预计净收益率</dt><dd>{amounts.format(result.netBps)} bp</dd></> : null}
           <dt>盘口时间</dt><dd>{clock(result.at)}</dd>
         </dl>
-        <p className="muted">{spot
-          ? '按整笔买入预算计成本，尾差按零计。净差额再扣除一次现货卖出手续费和本路线成本。'
-          : '按整笔买入预算计成本，尾差按零计。净差额再扣除一次现货卖出费、永续开仓和平仓费及本路线成本，资金费另计。'}</p>
+        <p className="muted">整笔预算计入成本，尾差按零计。再扣一次现货卖出费和路线成本。{!spot && '永续另扣开平仓费，资金费另计。'}</p>
       </>}
     </div>
   </section>;
@@ -96,7 +94,7 @@ function Quote({ query, onExpired }: { query: Query; onExpired: () => void }) {
         <dt>{venue} 网络状态</dt><dd>充值 {gates(data.deposit)} · 提现 {gates(data.withdraw)}</dd>
         <dt>模拟区块</dt><dd>{execution.blockNumber}</dd>
         <dt>链上报价时间</dt><dd>{clock(data.dex.at)} · 报价有效至 {clock(data.expiresAt)}</dd>
-      </dl><p className="muted">价格冲击按同一区块内，整笔买入相对 1% 预算买入时每 USDT 实收量的降幅计算。充值地址模拟实收取该地址转账前后的代币余额差。实际入账以交易所确认为准。</p></div>
+      </dl><p className="muted">同一区块内，对比整笔与 1% 预算买入时每 USDT 的实收量，降幅即价格冲击。模拟实收取充值地址的代币余额变化，实际入账以交易所确认为准。</p></div>
     </section>
     <div className="chain-arb-routes">
       <RouteCard kind="spot" result={checked(data.spot)} input={input} gasMissing={gasMissing} />

@@ -254,7 +254,7 @@ export function AnalyticsPage({ onExpired }: AnalyticsPageProps) {
             </span>
           </div>
           <p className="an-subtitle">
-            纯本地只读汇总（0 外网阻塞 · 未记录项如实显示 —） · 更新于 {clock(receivedAt ?? data.generatedAt)}
+            本地只读汇总 · 缺失项显示 — · 更新于 {clock(receivedAt ?? data.generatedAt)}
             {status === 'error' || status === 'offline' ? `（刷新失败：${error?.message ?? '网络离线'}，下方为上次快照）` : ''}
           </p>
         </div>

@@ -119,7 +119,7 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
       </div>
       <RankTable key={principal ? 'principal' : 'turnover'} rows={rows} principal={principal} />
       <div className="an-book-copy">{principal
-        ? '按窗口内已平实盘的净额 ÷ 全持有期本金日 × 10,000 排序。平均占用按首开至末平计算，同时持有的本金相加。简单年化按 365 天折算，短期样本波动较大。'
+        ? '按区间内已平实盘净额 ÷ 全持有期本金日 × 10,000 排序。平均占用从首开算到末平，同期本金相加。按 365 天简单年化，短期波动大。'
         : '已平毛额 ÷ 窗口内开平成交额 × 10,000。分母包含尚未平仓的交易，不能用作本金回报。扣交易费后仍未计入资金费和股息。'}
         {principal && <p>目前可核对 Apyx CoW 的入场 USDC 和循环贷的自有资金。对冲手续费按执行库费率估算，投入不含对冲保证金。已实现回撤只计平仓时点。</p>}
         {unranked.length > 0 && <p>缺少{principal ? '本金、时长或完整结算' : '可核成交额或毛额'}，未排名的策略有 {unranked.map(r => r.label).join('、')}。</p>}
@@ -153,11 +153,11 @@ export function CapitalAndAccounts({ report }: { report: AnalyticsOverviewReport
             <td className="num">{h.external ?? '—'}</td><td><span className={'an-pill ' + (h.uncertain || h.external !== '0' ? 'partial' : 'complete')}>
               {h.uncertain ? '待核' : h.external !== '0' ? '有差额' : '相符'}</span></td><td>{when(h.sampledAt)}</td></tr>)}</tbody>
         </table></div>
-        <p className="an-book-copy">未归属量为同账户、合约与方向的实仓减两项策略账面量。采样超过 120 秒、实仓偏少或缺少成交证据时留空。共仓账户的流水合计见 <a href="#/oil">原油页</a>。</p>
+        <p className="an-book-copy">未归属量 = 同账户同合约同方向实仓 − 两项策略账面量。采样超过 120 秒、实仓不足或成交待核时留空。共仓流水见 <a href="#/oil">原油页</a>。</p>
       </>}
       {!!statements.length && <details className="an-book-legs" data-oil-statements="">
         <summary>原油账户流水（USDT，未分配给策略）</summary>
-        <p className="an-book-copy">按账户和合约核对。待分配净额等于已实现加资金费减手续费，包含手工交易等可能的外部流水。缺少策略标识时整笔留在账户，不与上方的策略毛额相加。</p>
+        <p className="an-book-copy">待分配净额 = 已实现盈亏 + 资金费 − 手续费，可能含手工交易。按账户和合约核对，无策略标识的流水留在账户，不计入策略毛额。</p>
         <div className="table-wrap"><table className="data an-book-table"><thead><tr>
           <th>账户别名</th><th>合约</th><th className="num">已实现</th><th className="num">资金费</th>
           <th className="num">手续费</th><th className="num">待分配净额</th><th>账单区间（北京）</th><th>说明</th>

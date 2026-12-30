@@ -183,7 +183,7 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
     {view.error ? <Callout tone="warning">{view.error}</Callout> : null}
     <section className="panel">
       <div className="section-head"><div><h2>有效机会{live.length ? ' · ' + live.length : ''}</h2>
-        <p>正收益路线按整笔预算的预计净收益率从高到低排列，超过 {view.settings.thresholdBps} bp 才达到飞书通知条件。两条路线都须开放充值且现货买盘足额，永续对冲还须有足额合约买盘。</p></div></div>
+        <p>按整笔预算的预计净收益率降序排列，仅列正收益。超过 {view.settings.thresholdBps} bp 才符合飞书通知条件。须开放充值且现货买盘充足，永续对冲还需足额合约买盘。</p></div></div>
       <div className="panel-body">
         {view.settings.enabled ? <ul className="chain-arb-progress" aria-label="各交易所扫描进度">{view.settings.venues.map(venue => {
           const progress = view.results[venue];
@@ -193,7 +193,7 @@ export function ChainArbScan({ assetEnabled, onReview, onExpired }: { assetEnabl
         })}</ul> : null}
         {live.length ? <ScanTable rows={live} review={review} /> : <TableEmpty>
           {view.settings.enabled ? '暂无仍在有效期内、通过整笔模拟的正收益机会。' : '后台扫描已关闭。'}</TableEmpty>}
-        <p className="muted">整笔模拟的价格冲击上限为 {CHAIN_ARB_MAX_IMPACT_BPS / 100}%。净收益按交易所充值地址的模拟实收量估算，扣除链上 Gas、现货卖出费和路线额外成本。永续路线另扣开平仓费，按基差收敛测算，资金费另计。</p>
+        <p className="muted">整笔价格冲击上限 {CHAIN_ARB_MAX_IMPACT_BPS / 100}%。按充值地址模拟实收扣除 Gas、现货卖出费和路线成本。永续假设基差收敛，另扣开平仓费，资金费另计。</p>
       </div>
     </section>
     <section className="panel">

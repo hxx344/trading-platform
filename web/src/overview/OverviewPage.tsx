@@ -242,7 +242,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
         <Callout tone="error">
           <span data-overview-loss-breaker-alert="">
             {lossBreakerStatus === 'tripped'
-              ? '当日亏损熔断已触发：受控策略的新开仓已暂停，平仓、减仓和对冲照常。请在下方「当日亏损熔断」核对后手动解除。'
+              ? '当日亏损熔断已触发。受控策略暂停开仓，平仓、减仓和对冲照常。请在下方核对后手动解除。'
               : '当日亏损熔断状态未知：已暂停受控策略的新开仓。请在下方「当日亏损熔断」查看原因。'}
           </span>
         </Callout>
@@ -545,7 +545,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
               </div>
               {risk.venueMargins.some(m => m.venue === 'gate' || m.venue === 'gate-crossex') ? (
                 <p className="ov-margin-footnote">
-                  Gate 常规账户与 CrossEx 属于独立清算池；其统一/跨所倒数保证金率已统一换算为「保证金 / 权益 %」展示（100% 接近强平线）。
+                  Gate 常规账户与 CrossEx 属于独立清算池。保证金占权益的比例接近 100% 时有强平风险。
                 </p>
               ) : null}
             </>
@@ -623,7 +623,7 @@ export function OverviewPage({ onExpired, onOpenKillSwitch, refreshNonce = 0 }: 
                 )) : (
                   <div className="ov-l205-row">
                     <div className="ov-alert-text">
-                      L205 仲裁已进入 Fail-Closed 保护态（异常提供方 {effectiveL205View.degradedProviderCount}），新增开仓将被拦截。
+                      {effectiveL205View.degradedProviderCount} 个数据源异常，暂不允许新开仓。
                     </div>
                   </div>
                 )}

@@ -138,7 +138,7 @@ function Overview({ view }: { view: StateView }) {
           <td className="wrap">{item.impacts.map(impact => <span key={impact.account}>{impact.account}：{usd(impact.sigmaWithout)} → {usd(impact.sigma)}（{multiple(impact.distanceWithout)} → {multiple(impact.distance)}）<br /></span>)}</td>
         </tr>)}</tbody></table></div>
         : <TableEmpty>{round ? '这一轮没有值得开的仓位：各账户之间的息差扣掉往返成本后不为正' : view.roundError ? '本轮无法估算各标的的作用' : '还没有规划'}</TableEmpty>}
-      <p className="vl-note">边际贡献：不许做这个标的时重新求解，整个组合在持有期内的净收入少多少。自身收入不为正而边际贡献为正的标的是对冲仓：它压低账户的波动金额，腾出的额度由息差仓位用掉。「对账户波动的影响」是去掉这个标的之前 → 之后的 1 日波动金额与安全距离。</p>
+      <p className="vl-note">边际贡献是去掉该标的后，组合持有期净收入减少的金额。对冲仓本身可能亏损，但能降低波动，为其他仓位腾出额度。账户波动列对比移除前后的 1 日波动金额与安全距离。</p>
     </section>
     <div className="vl-columns">
       <section className="panel" aria-label="各腿资金费">

@@ -516,7 +516,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       <div className="section-head">
         <div>
           <h2>AI 每日汇报</h2>
-          <p className="muted">复用服务器无头 agy 聚合全平台只读快照（含资产账本总净值日变动）并推送至独立飞书日报机器人。</p>
+          <p className="muted">汇总全平台只读快照和资产净值日变化，推送到专用飞书机器人。</p>
         </div>
         <div className="dr-actions-row">
           <button
@@ -586,7 +586,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
         ) : !data.robot.configured ? (
           <div className="dr-banner warn">
             <strong>尚未配置独立的飞书日报机器人</strong>
-            <p>日报绝不复用告警机器人或定时摘要机器人。请在下方「独立飞书日报机器人」面板填入专用群 Webhook 并测试连通。</p>
+            <p>请填写并测试日报专用 Webhook，不能与告警或定时摘要共用。</p>
           </div>
         ) : null}
 
@@ -951,7 +951,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           </details>
         </div>
       ) : (
-        <p className="muted">还没有日报归档。配置好独立飞书日报机器人后，可先点「立即生成」查看效果，再开启每日 12:00 UTC+8 自动汇报。</p>
+        <p className="muted">暂无日报。配置专用机器人后，点「立即生成」预览，再按需开启每日 12:00（UTC+8）自动汇报。</p>
       )}
     </section>
 

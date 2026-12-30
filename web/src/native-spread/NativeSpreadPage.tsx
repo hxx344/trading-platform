@@ -1173,7 +1173,7 @@ function Ticket({
                 onChange={event => set('funding', { ...form.funding!, settlementFreeze: event.target.checked })} />
               <span>每小时整点后前 4 分钟暂停主动 Taker 平仓（含第 4 分钟整，急停、强平及 ADL 豁免）</span>
             </label>
-            <p className="muted ns-span-all">支持 Hyperliquid、HL-XYZ、Lighter、Lighter RH、Variational、Aster 六大 DEX 与五大 CEX 的 1:1 加密及已核对股票/ETF 永续。正基差与正净费率共振直接放行，逆向基差加摩擦须在最大回本周期内回本。连续采样确认可减少费率短时波动引起的误平仓。</p>
+            <p className="muted ns-span-all">适用于 6 家 DEX 和 5 家 CEX 的 1:1 加密及已核实股票、ETF 永续。基差和净费率均为正时通过回本检查。逆向基差与交易成本须在设定期限内收回。连续采样可减少误平仓。</p>
           </>}
         </div>
         {timed && <p className="muted">

@@ -310,7 +310,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
     <header className="wb-heading">
       <div>
         <h1>历史回放与多策略模拟</h1>
-        <p>100% 离线确定性事件驱动回放 · 统一 tp-rec-v1 录制格式 · 严禁触碰实盘接口与外网</p>
+        <p>离线模拟，不联网、不发实盘委托。支持 tp-rec-v1 录制文件。</p>
       </div>
       <div className="wb-toolbar">
         <button type="button" className="button secondary" disabled={loading || running} onClick={() => void loadCatalog(true)}>
@@ -745,7 +745,7 @@ export function ReplayPage({ onExpired }: { onExpired: () => void }) {
           </table>
         </div>
       </section>
-    </div> : <StatePanel kind="empty" title="尚未运行离线回放" detail="在上方选择内置基准场景或本地录制文件，配置延迟、费率与策略阈值后点击「运行离线回放」。" />}
+    </div> : <StatePanel kind="empty" title="尚未运行离线回放" detail="选择基准场景或本地录制，设置参数后点「运行离线回放」。" />}
 
     <section className="panel" aria-label="历史回放记录" data-replay-history>
       <div className="panel-heading">

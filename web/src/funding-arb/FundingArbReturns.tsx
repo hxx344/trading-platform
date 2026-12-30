@@ -207,7 +207,7 @@ export function Projection({ detail, row, now, stale, native }: {
       {history && <p className="muted">历史基差 · {history.window} 内 {history.samples} 组同步盘口
         {history.latestAt !== null && ` · 最新 ${fmtDateTime(history.latestAt)}`}
         {!row.basis?.note && view.note && <span className="funding-arb-warn"> · {view.note}</span>}</p>}
-      <p className="muted">基差按空腿中价减多腿中价，除以两腿平均中价。价差收益 ≈ 单腿金额 ×（开仓基差 − 平仓基差）÷ 10,000。合计净收益 = 资金费收益 + 价差收益 − 往返成本，先合计再四舍五入。</p>
+      <p className="muted">基差 =（空腿中价 − 多腿中价）÷ 两腿平均中价。价差收益 ≈ 单腿金额 ×（开仓基差 − 平仓基差）÷ 10,000。净收益 = 资金费 + 价差收益 − 往返成本，先合计再四舍五入。</p>
       <p>按当前费率 {dollars(e.currentFundingUsd)} · 按历史费率 {dollars(e.historyFundingUsd)} · 模拟往返成本 {fmtBps(e.costBps)}</p>
       <p className="muted">按两腿各自结算时间取当前和历史收益较低值，缺历史时仅参考当前费率。{row.cost.execMode === 'maker'
         ? 'Maker 按零摩擦模拟，不保证成交。'

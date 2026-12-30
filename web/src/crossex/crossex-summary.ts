@@ -7,7 +7,8 @@ import { baseCoinOf, canAutoResume, canRepriceContinuously, canRestoreClose, clo
   formatPairLabel, hasContinuousReprice, isLegacyExecution, koreaPair, quoteCoinOf, resolveMakerLeg, resolvePair,
   resolveRoleSpecs, supportsMinSpread, usesAnyMarketHedge, usesGenericMarketHedge, VENUE_NAME as VENUE,
 } from '../../../src/crossex/pair.ts';
-import { quantityLabel, sizeLabel, shareUnit } from './crossex-format.ts';
+import { quantityLabel, sizeLabel } from './crossex-format.ts';
+import { taskQuantity } from './crossex-display.ts';
 
 export function modeLabel(
   mode: Plan['mode'],
@@ -48,7 +49,7 @@ function recoverySummary(plan: Plan, mode: RecoveryMode) {
     : mode === 'restore' && canRestoreClose(plan)
       ? '先只减 Binance 空仓。若合约规则明确拒单且零成交，将尝试在 Gate 按差额重新开多，受滑点上限约束。回补占用保证金，可能产生手续费，不计入已平股数。'
       : '出现单腿时只减仓平掉。';
-  return ['中断后按原号核清并自动继续，服务重启后同样续跑。' + residual];
+  return ['中断或重启后按原号核清，自动继续。' + residual];
 }
 
 export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerLeg' | 'hedgeOrderType' | 'dividendMandate'>) {
@@ -58,8 +59,8 @@ export function spreadTerms(plan: Pick<Plan, 'pair' | 'short' | 'mode' | 'makerL
       label: '挂单准入价差',
       admissionOnly: true,
       hint: usesGenericMarketHedge(plan)
-        ? '价差门槛与挂单前滑点上限仅用于挂单定价。首腿成交后直接市价对冲（无保护限价），实际成交价差可能低于门槛。'
-        : '价差门槛仅用于挂单定价。首腿成交后按最新盘口和滑点上限重算 IOC 限价，实际成交价差可能低于门槛。',
+        ? '价差和滑点只限制挂单。成交后直接市价对冲（无保护限价），实际成交价差可能低于门槛。'
+        : '价差只限制挂单。成交后按最新盘口和滑点上限重算 IOC 限价，实际成交价差可能低于门槛。',
     };
   }
   return { label: '最低价差', admissionOnly: false, hint: '' };
@@ -88,10 +89,14 @@ export function exitSummary(plan: Plan, exitUntil?: number) {
   ];
 }
 
-export function summary(plan: Plan, exitTriggered = false,
-  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior', job, exitUntil }: { portfolio?: State['portfolio']; recovery?: RecoveryMode; job?: Job; exitUntil?: number } = {}) {
+type SummaryOptions = { portfolio?: State['portfolio']; recovery?: RecoveryMode; job?: Job; exitUntil?: number; adding?: boolean };
+
+// 预览分项展示，确认、改参和任务记录仍使用完整文本。共用同一份执行条件和恢复授权。
+export function planSections(plan: Plan, exitTriggered: boolean,
+  { portfolio, recovery = canRestoreClose(plan) ? 'restore' : portfolio ? 'generic' : 'prior', job, exitUntil, adding }: SummaryOptions) {
   const opening = plan.action === 'open';
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
+  const resume = recoverySummary(plan, recovery);
   if (!isLegacyExecution(plan)) {
     const p = resolvePair(plan);
     const spread = spreadTerms(plan);
@@ -99,65 +104,80 @@ export function summary(plan: Plan, exitTriggered = false,
     const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
     const baseA = baseCoinOf(p.legA.symbol) ?? p.legA.symbol;
     const marketHedge = usesGenericMarketHedge(plan);
-    const chase = !plan.dividendMandate && (koreaPair(p) || portfolio)
-      ? `（私有 WS 监测成交，撤余核清后对冲${makerRepriceHint(plan, job)}）` : '（单笔最长 45 秒）';
-    return [
-      `${opening ? '开仓' : '只减平仓'} · ${formatPairLabel(p)}`,
-      maker
+    const tracking = !!maker && !plan.dividendMandate && (koreaPair(p) || !!portfolio);
+    const reprice = tracking ? makerRepriceHint(plan, job) : '';
+    const chase = tracking ? `（私有 WS 监测成交，撤余核清后对冲${reprice}）` : '（单笔最长 45 秒）';
+    return {
+      title: (adding ? '' : opening ? '开仓 · ' : '只减平仓 · ') + formatPairLabel(p),
+      orders: maker
         ? `${formatLegShort(makerSpec)} ${maker} 挂单，${formatLegShort(hedgeSpec)} ${marketHedge ? '按实际成交立即市价对冲（无保护限价）' : '按实际成交限价 IOC 对冲'}${chase}`
         : '双腿限价 FOK',
-      `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
-      ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
-      `配比方式：${p.ratioMode === 'notional' ? `按名义 1:${p.ratio}` : `按${shareUnit(baseA) ? '等股' : '数量'} 1:${p.ratio}`}${spread ? `，${spread.label} ${plan.spreadBps} bp` : '，最低价差不适用'}，${marketHedge ? `挂单前对冲滑点上限 ${plan.slippageBps} bp（市价单不设限价）` : `滑点上限 ${plan.slippageBps} bp`}`,
-      ...exitSummary(plan, exitUntil ?? job?.conditionalExit?.until),
-      ...(spread?.hint ? [spread.hint] : []),
-      ...recoverySummary(plan, recovery),
-    ].join('\n');
+      size: `主腿 ${plan.qty} ${quantityLabel(baseA)}${makerLeg === 'B' ? `（锚定 ${formatLegShort(p.legA)}）` : ''}，每批最多 ${plan.slice} ${sizeLabel(baseA)}，间隔 ${plan.intervalSec} 秒`,
+      terms: `${spread ? `${spread.label} ${plan.spreadBps} bp` : '最低价差不适用'}，${marketHedge ? '挂单前对冲' : ''}滑点上限 ${plan.slippageBps} bp`,
+      conditions: [
+        ...(koreaPair(p) ? ['开仓偏离容限 2%，未对冲时限从挂单起算，超时撤余核单。', ...(exitTriggered ? ['退出条件已触发，恢复后继续只减，不再等待门槛。'] : []), ...Object.entries(plan.korea ?? {}).filter(([key]) => !exitTriggered || key.startsWith('maxNaked')).map(([k, v]) => koreaFields[k as keyof typeof koreaFields] + ' ' + v)] : []),
+        ...exitSummary(plan, exitUntil ?? job?.conditionalExit?.until),
+      ],
+      hint: spread?.hint, resume, reprice, tracking,
+      resumeBrief: resume.length > 0 && recovery === 'generic' && opening
+        ? '中断核清后自动继续，优先补差，必要时只减本批多余量' : undefined,
+    };
   }
   const marketHedge = usesMarketHedge(plan);
-  return [
-    opening ? '开仓 · 买入 Gate，卖出 ' + VENUE[plan.short]
+  return {
+    title: opening ? (adding ? '' : '开仓 · ') + '买入 Gate，卖出 ' + VENUE[plan.short]
       : (canRestoreClose(plan) && recovery !== 'prior' ? '分批平仓' : '只减平仓') + ' · 卖出 Gate，买入 ' + VENUE[plan.short],
-    maker
+    orders: maker
       ? 'Gate ' + maker + ' 挂单，' + VENUE[plan.short] + (marketHedge ? ' 按实际成交增量立即用市价单对冲（无保护限价）' : ' 按实际成交增量用限价 IOC 对冲')
       : '双腿限价 FOK',
-    '每腿 ' + plan.qty + ' 股 KORU，每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒',
-    '最低价差 ' + plan.spreadBps + ' bp，' + (marketHedge
+    size: '每腿 ' + plan.qty + ' 股 KORU，每批最多 ' + plan.slice + ' 股，间隔 ' + plan.intervalSec + ' 秒',
+    terms: '最低价差 ' + plan.spreadBps + ' bp，' + (marketHedge
       ? '挂单前对冲滑点上限 ' + plan.slippageBps + ' bp（市价单不设限价）'
       : (maker ? '对冲' : '单腿') + '滑点上限 ' + plan.slippageBps + ' bp'),
-    ...(usesQueuePricing(plan) ? [
+    conditions: usesQueuePricing(plan) ? [
       `优先在${opening ? '买一上方' : '卖一下方'}一档排队，未成交时 ${makerQueueWaitMs(plan) / 1000} 秒后重估追价。Binance 原生最优价可提前触发保护撤单。`,
-    ] : []),
-    ...recoverySummary(plan, recovery),
-  ].join('\n');
+    ] : [],
+    resume, reprice: '', tracking: false,
+  };
 }
 
-export function previewLimits({ plan, pricing }: Preview) {
+export function summary(plan: Plan, exitTriggered = false, options: SummaryOptions = {}) {
+  const { title, orders, size, terms, conditions, hint, resume } = planSections(plan, exitTriggered, options);
+  return [title, orders, size, terms, ...conditions, hint, ...resume].filter(Boolean).join('\n');
+}
+
+export function previewLegs({ plan, pricing }: Preview): [string, string] {
   const maker = isMakerMode(plan.mode) && MAKER_MODES[plan.mode].label;
-  if (!isLegacyExecution(plan)) {
-    const p = resolvePair(plan);
-    const makerLeg = resolveMakerLeg(plan);
-    const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
-    if (maker) {
-      const qMaker = quoteCoinOf(makerSpec.symbol) ?? 'USD';
-      const qHedge = quoteCoinOf(hedgeSpec.symbol) ?? 'USD';
-      const makerQty = makerLeg === 'A' ? pricing.next : (pricing.nextB ?? '—');
-      const makerPx = makerLeg === 'A' ? (pricing.gateLimit ?? '—') : (pricing.shortLimit ?? '—');
-      if (usesGenericMarketHedge(plan)) {
-        return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} 市价立即对冲（当前吃单末档 ${pricing.shortEstimate ?? '—'} ${qHedge}，无保护限价）。`;
-      }
-      const hedgePx = makerLeg === 'A' ? (pricing.shortLimit ?? '—') : (pricing.gateLimit ?? '—');
-      const limitLabel = spreadTerms(plan)?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价';
-      return `预览首批 ${formatLegShort(makerSpec)} ${makerQty} ${sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol)}（${maker} 挂单价 ${makerPx} ${qMaker}），${formatLegShort(hedgeSpec)} ${limitLabel} ${hedgePx} ${qHedge}。`;
-    }
-    const qa = quoteCoinOf(p.legA.symbol) ?? 'USD';
-    const qb = quoteCoinOf(p.legB.symbol) ?? 'USD';
-    return `预览首批主腿 ${pricing.next} ${sizeLabel(baseCoinOf(p.legA.symbol) ?? p.legA.symbol)}，${formatLegShort(p.legA)} 限价 ${pricing.gateLimit ?? '—'} ${qa}，${formatLegShort(p.legB)} 限价 ${pricing.shortLimit ?? '—'} ${qb}。`;
+  const quantity = (qty?: string) => qty == null ? '—' : taskQuantity(qty);
+  if (isLegacyExecution(plan)) {
+    const first = '预览首批 ' + quantity(pricing.next) + ' 股，Gate ' + (maker ? maker + ' 挂单价 ' : '限价 ') + (pricing.gateLimit ?? '—');
+    return maker && usesMarketHedge(plan)
+      ? [first + ' USDT', VENUE[plan.short] + ' 市价立即对冲（当前吃单末档 ' + (pricing.shortEstimate ?? '—') + ' USDT，无保护限价）']
+      : [first, VENUE[plan.short] + (maker ? ' IOC 保护价 ' : ' 限价 ') + (pricing.shortLimit ?? '—') + ' USDT'];
   }
-  if (maker && usesMarketHedge(plan)) {
-    return '预览首批 ' + pricing.next + ' 股，Gate ' + maker + ' 挂单价 ' + pricing.gateLimit +
-      ' USDT，' + VENUE[plan.short] + ' 市价立即对冲（当前吃单末档 ' + (pricing.shortEstimate ?? '—') + ' USDT，无保护限价）。';
+  const p = resolvePair(plan);
+  const qa = quoteCoinOf(p.legA.symbol) ?? 'USD';
+  const qb = quoteCoinOf(p.legB.symbol) ?? 'USD';
+  if (!maker) return [
+    `预览首批主腿 ${quantity(pricing.next)} ${sizeLabel(baseCoinOf(p.legA.symbol) ?? p.legA.symbol)}，${formatLegShort(p.legA)} 限价 ${pricing.gateLimit ?? '—'} ${qa}`,
+    `${formatLegShort(p.legB)} 限价 ${pricing.shortLimit ?? '—'} ${qb}`,
+  ];
+  const makerLeg = resolveMakerLeg(plan);
+  const { makerSpec, hedgeSpec } = resolveRoleSpecs(p, makerLeg);
+  const onA = makerLeg === 'A';
+  const qty = quantity(onA ? pricing.next : pricing.nextB);
+  const unit = sizeLabel(baseCoinOf(makerSpec.symbol) ?? makerSpec.symbol);
+  const price = (onA ? pricing.gateLimit : pricing.shortLimit) ?? '—';
+  const first = `首批 ${formatLegShort(makerSpec)} ${qty} ${unit}（${maker} 挂单价 ${price} ${onA ? qa : qb}）`;
+  const quote = onA ? qb : qa;
+  if (usesGenericMarketHedge(plan)) {
+    return [first, `${formatLegShort(hedgeSpec)} 市价立即对冲（当前吃单末档 ${pricing.shortEstimate ?? '—'} ${quote}，无保护限价）`];
   }
-  return '预览首批 ' + pricing.next + ' 股，Gate ' + (maker ? maker + ' 挂单价 ' : '限价 ') + pricing.gateLimit +
-    '，' + VENUE[plan.short] + (maker ? ' IOC 保护价 ' : ' 限价 ') + pricing.shortLimit + ' USDT。';
+  const hedgePx = (onA ? pricing.shortLimit : pricing.gateLimit) ?? '—';
+  const limitLabel = spreadTerms(plan)?.admissionOnly ? 'IOC 试算限价' : 'IOC 保护价';
+  return [first, `${formatLegShort(hedgeSpec)} ${limitLabel} ${hedgePx} ${quote}`];
+}
+
+export function previewLimits(preview: Preview) {
+  return previewLegs(preview).join('，') + '。';
 }

@@ -55,7 +55,12 @@ export function FundingBookHoldings({ view, onExpired }: { view: StateView; onEx
             <td className="wrap">{item.reason}</td>
           </tr>)}</tbody></table></div>
       </> : null}
-      <p className="vl-note">真实持仓来自资产账本的只读持仓读取，只读 Binance、Bybit、OKX 三家（其它来源不对应资金费组合的场所，本区块不读也不触发它们刷新），按场所、账户、标的分开列出，不同账户不合并；只有这一场所用到的 USDT 永续读取完整且确实没有持仓时才显示 0，读取失败、部分失败、过期或合约对不上时显示「未知」。快照超过 {Math.round(data.real.staleAfterMs / 1000)} 秒按过期处理。权益、可用保证金、维持保证金与合约规格尚未接入，显示「未知」。差额只在这个场所恰有一个真实账户和一个规划账户时按数量给出，这是推定配对，没有显式绑定，真实账户里可能还有别的策略的仓位；差额不含合约规格，不能直接当作下单数量。本轮规划不含的标的，目标显示「未知」。规划目标与模拟盘是模拟数据，不读真实账户。</p>
+      <p className="vl-note">仅完整读到 USDT 永续空仓才显示 0。读取不全、合约不符或快照超过 {Math.round(data.real.staleAfterMs / 1000)} 秒均显示「未知」。差额可能含其他策略持仓，未计合约规格，不能直接下单。</p>
+      <details className="vl-help">
+        <summary>账户配对与数据来源</summary>
+        <p>只读资产账本中的 Binance、Bybit、OKX，按交易所、账户和标的分列。仅当同一交易所各有一个真实账户和规划账户时，才推定配对并比较数量。</p>
+        <p>规划与模拟盘不读真实账户。本轮未规划的标的、尚未接入的权益、保证金和合约规格均显示「未知」。</p>
+      </details>
     </>}
   </section>;
 }

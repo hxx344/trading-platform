@@ -144,6 +144,26 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await layout(page, '390-insights');
   await cxView(page, '总览');
   await table.getByText('+0.76 USDT').waitFor();
+  await card.getByRole('button', { name: '较新' }).click();
+  await table.getByText('+0.76 USDT').waitFor();
+  assert.equal(calls.at(-1).before, undefined);
+  const records = page.getByRole('region', { name: '持仓与记录' });
+  await cxRecord(page, '资金费账单');
+  await records.getByRole('table').getByText('+0.76 USDT').waitFor();
+  const beforePending = calls.length;
+  pending = true;
+  for (const panel of [card, records]) await panel.getByText(/本次仅列已入账流水/).waitFor();
+  pending = false;
+  await card.getByText('+5.42', { exact: true }).waitFor();
+  for (const panel of [card, records]) {
+    assert.equal(await panel.locator('.cx-funding-total b').innerText(), '—', '待核解除不能让旧小计重新出现');
+    assert.equal(await panel.getByRole('table').getByText('未归属').count(), 2);
+  }
+  assert.equal(calls.length, beforePending);
+  await records.getByRole('button', { name: '刷新账单' }).click();
+  for (const panel of [card, records]) await panel.locator('.cx-funding-total b').getByText('+0.76 USDT').waitFor();
+  assert.equal(calls.length, beforePending + 1);
+  await cxRecord(page, '双腿持仓');
   pending = true;
   await card.getByText(/本次仅列已入账流水/).waitFor();
   await button('历史已实现资金费').click();
@@ -154,7 +174,6 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await table.scrollIntoViewIfNeeded();
   await layout(page, '390-funding-pending');
   await cxRecord(page, '资金费账单');
-  const records = page.getByRole('region', { name: '持仓与记录' });
   await records.getByText(/本次仅列已入账流水/).waitFor();
   await records.getByText('+0.76 USDT').waitFor();
   assert.equal(await records.locator('.cx-funding-total b').innerText(), '—');

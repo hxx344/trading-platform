@@ -249,16 +249,31 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
       return !seen;
     }, symbol, positionFrom);
   }
-  // 先隔离整个相冲的持仓号，避免先到的同号流水进入小计。空编号不能把无关流水串起来。
+  // 补查缺失时，流水本身也可能指向两个合约。只收集与两腿相关的编号，且只用于排除，不补认归属。
+  if (display) {
+    const targets = new Map<string, PairConfig['legA']>();
+    for (const { pid, symbol } of bills.values()) {
+      if (!pid || targets.has(pid)) continue;
+      const expected = positions.get(pid)?.symbol ?? symbol;
+      const leg = legs.find(l => l.symbol === expected);
+      if (leg) targets.set(pid, leg);
+    }
+    for (const { pid, symbol, venue } of bills.values()) {
+      const leg = targets.get(pid);
+      if (leg && ((symbol && symbol !== leg.symbol) || !matchesVenue(leg.venue, venue))) conflicts.add(pid);
+    }
+  }
   const contractError = () => invalid('资金费合约冲突，请核对持仓与流水');
-  const matched = [];
+  const groups = new Map<string, FundingPeriod>();
+  const settled = new Set<string>();
+  if (display && s.ownershipPending?.()) result.ownershipPending = true;
+  const owns = strictOwns ?? (result.ownershipPending ? () => false : ownership(s));
   for (const bill of bills.values()) {
     const position = positions.get(bill.pid);
     const symbol = bill.symbol ?? position?.symbol;
     const leg = legs.find(l => l.symbol === symbol);
-    if ((position && position.symbol !== symbol) || (leg && !matchesVenue(leg.venue, bill.venue))) {
+    if (conflicts.has(bill.pid) || (position && position.symbol !== symbol) || (leg && !matchesVenue(leg.venue, bill.venue))) {
       if (!display) throw contractError();
-      if (bill.pid) conflicts.add(bill.pid);
       result.conflicts = (result.conflicts ?? 0) + 1;
       continue;
     }
@@ -266,17 +281,7 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
       if (legs.some(l => matchesVenue(l.venue, bill.venue))) result.unmapped++;
       continue;
     }
-    if (leg) matched.push({ bill, leg, position });
-  }
-  const groups = new Map<string, FundingPeriod>();
-  const settled = new Set<string>();
-  if (display && s.ownershipPending?.()) result.ownershipPending = true;
-  const owns = strictOwns ?? (result.ownershipPending ? () => false : ownership(s));
-  for (const { bill, leg, position } of matched) {
-    if (conflicts.has(bill.pid)) {
-      result.conflicts = (result.conflicts ?? 0) + 1;
-      continue;
-    }
+    if (!leg) continue;
     if (position && !known.has(bill.pid)) known.set(bill.pid, owns(position));
     const at = bill.settled || bill.created;
     // 旧流水可能只返回持仓号。精确命中独占的持仓周期时可以计入实收，但不能推断结算时点。

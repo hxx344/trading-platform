@@ -1,5 +1,5 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { useCallback, useContext, useState } from 'react';
+import { useCallback, useContext, useLayoutEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ChevronDown, Scale, WalletCards } from 'lucide-react';
 import type Decimal from '../../../src/vendor/decimal.mjs';
@@ -25,6 +25,8 @@ const annualText = (rate?: Decimal | null) => rate ? money(rate.times(100), true
 const amounts = (values: Record<string, string>) => Object.entries(values)
   .map(([coin, value]) => formatDecimal(value, 8, { signed: true }) + ' ' + coin).join(' · ') || '—';
 const discard = () => true;
+// 两个入口订阅同一份响应。待核解除后，只有新取得的账单才能再次确认归属。
+const pendingLedgers = new WeakSet<FundingHistory>();
 
 // 历史账单独立于实时盈亏。仍要求当前会话的账户快照和所选组合一致。
 export function canReadFundingLedger(row: PortfolioRow, state: State, vm: CrossExVM) {
@@ -49,7 +51,11 @@ export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; st
   const { data, error, refresh, status } = useLiveResource(path + '#' + state.sessionScope + '/' + (row.job?.id ?? ''), {
     intervalMs: null, read, onExpired, clearOnError: discard,
   });
-  const pending = row.pending || row.pendingLeverage || row.job?.status === 'review' || data?.ownershipPending;
+  const checking = row.pending || row.pendingLeverage || row.job?.status === 'review';
+  useLayoutEffect(() => {
+    if (checking && data) pendingLedgers.add(data);
+  }, [checking, data]);
+  const pending = checking || data?.ownershipPending || (data && pendingLedgers.has(data));
   const [a, b] = marginLegLabels(row.pair);
   const offset = page * 12;
   return <div className="cx-funding-history">

@@ -98,6 +98,32 @@ test('账户级资金费缺完整合约不认领，补查场所矛盾时只保�
   await assert.rejects(example([account, { ...account, exchange_type: 'GATE' }]).read(), /流水编号冲突/);
 });
 
+test('历史持仓缺失时同号流水之间的合约或具体场所矛盾仍整号排除', async () => {
+  const a = { ...bill('1', 0, '0.8'), exchange_type: 'CROSSEX' };
+  const b = bill('2', 1, '-0.03');
+  for (const extra of [
+    { ...a, id: '3', symbol: pair.legB.symbol },
+    { ...a, id: '3', symbol: 'GATE_FUTURE_ETH_USDT' },
+    { ...a, id: '3', symbol: undefined, exchange_type: 'OKX' },
+  ]) {
+    for (const rows of [[a, b, extra], [extra, b, a]]) {
+      const f = example(rows);
+      f.closed.shift();
+      const result = await f.read();
+      assert.equal(result.conflicts, 2);
+      assert.equal(result.complete, false);
+      assert.equal(result.unassigned, 0);
+      assert.equal(result.unmapped, 0);
+      assert.deepEqual(result.total, { USDT: '-0.03' });
+      assert.deepEqual(result.periods.map(p => p.net), [{ USDT: '-0.03' }]);
+    }
+  }
+  const foreign = { ...a, id: '4', symbol: 'GATE_FUTURE_ETH_USDT', business_id: '303_' + period };
+  const clean = await example([b, foreign, { ...foreign, id: '5', symbol: 'OKX_FUTURE_ETH_USDT' }]).read();
+  assert.equal(clean.complete, true);
+  assert.deepEqual(clean.total, { USDT: '-0.03' });
+});
+
 test('混合账单兼容带场所前缀的原币、字符串流水号、微小金额和秒或毫秒结算时间', async () => {
   const a = bill('cx_100-1', 0, '7.61E-2');
   const b = { ...bill('cx_100-2', 1, '0.0011'), business_id: '102:' + period / 1000 };

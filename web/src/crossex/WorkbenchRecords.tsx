@@ -35,7 +35,7 @@ function Legs({ position, state, vm, onRisk, single }: Props) {
         {entry.available && <small>{entry.costReference ? '成本参考' : '成交加权'}</small>}
       </div>
       <div title="按空腿标记价相对多腿标记价计算">
-        <dt>持仓价差</dt><dd className={tone && 'cx-' + tone}>
+        <dt>当前价差</dt><dd className={tone && 'cx-' + tone}>
           {spreadBps == null ? '—' : formatDecimal(spreadBps, 2, { signed: true }) + ' bp'}</dd>
         <small>{note}</small>
       </div>

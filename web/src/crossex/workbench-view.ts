@@ -31,7 +31,7 @@ export function currentSpread(row: PortfolioRow, now: number, unavailable: boole
   return !unavailable && portfolioQuote(row, now) === 'fresh' ? row.spreadBps : null;
 }
 
-// 表格与持仓价差使用同一对未取整标记价。单腿仍有效时可单独展示，跨时点不拼价差。
+// 表格与当前价差使用同一对未取整标记价。单腿仍有效时可单独展示，跨时点不拼价差。
 export function positionMarks(pair: PairConfig, market: State['market'], now: number, unavailable: boolean,
   position?: ReturnType<typeof workbenchPosition>) {
   const marks = [pair.legA, pair.legB].map((leg, i) => {

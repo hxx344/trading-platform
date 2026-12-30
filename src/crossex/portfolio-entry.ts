@@ -1,8 +1,10 @@
 import Decimal from '../vendor/decimal.mjs';
 import { isPairCleanlyMatched } from './batch-rules.ts';
+import { makerBase } from './client.ts';
 import type { Ledger, RecentExecutions } from './ledger.ts';
 import { accountPosFor, intentSymbol, parseSymbolInfo, signedFactor, supportsMinSpread } from './pair.ts';
 import { pepeHedge } from './pepe.ts';
+import { historyIdentity } from './price-identity.ts';
 import type { Account, EntryBasisUnavailableReason, Order, PairConfig, PortfolioEntryBasis, PortfolioRow } from './types.ts';
 
 const D = Decimal.clone({ precision: 160 });
@@ -90,6 +92,7 @@ function checkRepairContamination(
   events: readonly CycleEvent[],
   spreadComparable: boolean,
   sizes: ReturnType<typeof pepeHedge>,
+  complete: boolean,
 ): boolean {
   if (!spreadComparable) {
     const sawReduce = { A: false, B: false };
@@ -135,8 +138,9 @@ function checkRepairContamination(
       unhedgedOpen[leg] = unhedgedOpen[leg].plus(qty.minus(matched));
     }
   }
-  return unhedgedOpen.A.isZero() && unhedgedOpen.B.isZero() &&
-    unhedgedClose.A.isZero() && unhedgedClose.B.isZero();
+  // 窗口可能从一批的第二腿开始。只放过窗口边缘的缺腿，已读到的修复仍须逐笔核对。
+  return !complete || (unhedgedOpen.A.isZero() && unhedgedOpen.B.isZero() &&
+    unhedgedClose.A.isZero() && unhedgedClose.B.isZero());
 }
 
 function replayLegMwa(events: readonly CycleEvent[], leg: 'A' | 'B', expectedAbsQty: Dec): Dec | null {
@@ -226,29 +230,32 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     return fail('missing-basis');
   }
 
+  // 同向同量也可能已全平再开。只采信当前快照明确给出的毫秒创建时间。
+  const positions = makerBase(account)?.positionsBySymbol;
+  const created = (symbol: string) => {
+    const time = positions?.[symbol]?.[1];
+    return time && /^[1-9]\d{12}$/.test(time) ? Number(time) : 0;
+  };
+  const fromA = created(symA), fromB = created(symB);
+  if (fromA > costAtA || fromB > costAtB) return fail('unverified');
+
   const sizes = pepeHedge(pair);
   const parsedA = parseSymbolInfo(symA);
   const parsedB = parseSymbolInfo(symB);
   const sameBaseOneToOne = parsedA && parsedB && parsedA.base === parsedB.base && safeDec(pair.ratio)?.eq(1);
   const spreadComparable = supportsMinSpread(pair) && !hasDividendQtyRatio(pair, s) && Boolean(sizes || sameBaseOneToOne);
   const absA = qtyA.abs(), absB = qtyB.abs();
-  // 只有归属、方向、实仓、成本与时点都已核对后，才允许单独列出本组成本。
-  // 交易所的整仓均价可能混合多个组合，不可替代本组账本。
-  const truncated = (): PortfolioEntryResult => ({
-    ...fail('history-truncated'),
-    entryCostReference: { ...basis(costValA, costValB), costAt: Math.max(costAtA, costAtB) },
-  });
   const recent = input.recent !== undefined ? input.recent : (input.readRecent?.() ?? null);
-  if (!recent) return truncated();
+  if (!recent) return fail('history-truncated');
 
   const floor = s.bindingExecFloor ?? 0;
   const scoped = recent.groups.get(scope) ?? [];
-  const relevant: { rowid: number; leg: 'A' | 'B'; order: Order }[] = [];
+  const relevant: { rowid: number; leg: 'A' | 'B'; order: Order; hedgeConflict?: true }[] = [];
   for (const rec of scoped) {
     if (rec.binding !== s.bindingVersion || rec.rowid <= floor) continue;
     const sym = safeOrderSymbol(rec.order);
-    if (sym === symA) relevant.push({ rowid: rec.rowid, leg: 'A', order: rec.order });
-    else if (sym === symB) relevant.push({ rowid: rec.rowid, leg: 'B', order: rec.order });
+    if (sym === symA || sym === symB) relevant.push({ rowid: rec.rowid, leg: sym === symA ? 'A' : 'B',
+      order: rec.order, hedgeConflict: rec.hedgeConflict });
   }
 
   let remA = qtyA;
@@ -256,13 +263,14 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
   const events: CycleEvent[] = [];
   for (let i = relevant.length - 1; i >= 0; i--) {
     const rec = relevant[i]!;
-    if (rec.rowid < recent.contiguousFrom) return truncated();
+    if (rec.rowid < recent.contiguousFrom) break;
+    if (rec.hedgeConflict) return fail('unverified');
     const { order, leg } = rec;
     const filled = safeDec(order.filled);
     if (!filled || filled.lt(0)) return fail('missing-basis');
     if (filled.isZero()) continue;
     // L054: a snapshot predating any fill in the active cycle (e.g. ADL reduce keeping older cost.at) cannot verify it.
-    if (Number.isSafeInteger(order.at) && order.at > 0 && account.at < order.at) {
+    if (!Number.isSafeInteger(order.at) || order.at <= 0 || account.at < order.at || order.at < (leg === 'A' ? fromA : fromB)) {
       return fail('unverified');
     }
     if (!order.terminal || (order.side !== 'BUY' && order.side !== 'SELL') || typeof order.reduceOnly !== 'boolean') {
@@ -288,13 +296,16 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     if (remA.isZero() && remB.isZero()) break;
   }
 
-  if (!remA.isZero() || !remB.isZero() || events.length === 0) {
-    return truncated();
-  }
+  const complete = remA.isZero() && remB.isZero() && events.length > 0;
   events.reverse();
 
-  if (!checkRepairContamination(events, spreadComparable, sizes)) {
+  if (!checkRepairContamination(events, spreadComparable, sizes, complete)) {
     return fail('repair-adjusted');
+  }
+  if (!complete) {
+    // 仅在已读窗口无修复或换仓反证后，单独列出本组成本。不能借用交易所的共享整仓均价。
+    return { ...fail('history-truncated'),
+      entryCostReference: { ...basis(costValA, costValB), costAt: Math.max(costAtA, costAtB) } };
   }
 
   const valueA = replayLegMwa(events, 'A', absA);
@@ -313,10 +324,11 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     const rawA = a.div(absA), rawB = b.div(absB);
     const avgPriceA = normalizeZero(rawA.toDecimalPlaces(12));
     const avgPriceB = normalizeZero(rawB.toDecimalPlaces(12));
-    if (!spreadComparable) {
+    const identity = spreadComparable && historyIdentity(pair);
+    if (!identity) {
       return { avgPriceA, avgPriceB, spreadBps: null, spreadUnavailableReason: 'non-spread-pair' };
     }
-    if (!parsedA || !parsedB || parsedA.quote !== parsedB.quote) {
+    if (identity.fxSide || !parsedA || !parsedB || parsedA.quote !== parsedB.quote) {
       return { avgPriceA, avgPriceB, spreadBps: null, spreadUnavailableReason: 'cross-quote' };
     }
     // 等量时直接比较两腿金额，避免先除数量舍入。否则先换成同一基础单位。

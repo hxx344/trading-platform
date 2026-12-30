@@ -1,4 +1,4 @@
-import { priceUnit } from './trade-trend.ts';
+import { priceUnit, tradeIdentity } from './trade-trend.ts';
 import {
   accountDetailFor, accountPosFor, baseCoinOf, closeOrderSide, fxRateForCoin, isLegacyExecution,
   isLegacyKoruPair, openOrderSide, ownedSymbolMap, pairKey, quoteCoinOf, resolvePair, signedFactor,
@@ -110,7 +110,7 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean, positionAt?: n
   const avgPriceB = crossQuote ? `${formattedB} ${quoteB}` : formattedB;
   const avgPairText = `${avgPriceA} / ${avgPriceB}`;
   const spread = amount(basis.spreadBps);
-  if (spread && !crossQuote) {
+  if (spread && !crossQuote && tradeIdentity(row.pair)) {
     const formattedSpread = formatDecimal(spread.toFixed(), 2, { signed: true }) + ' bp';
     const spreadTone: EntryBasisView['spreadTone'] = spread.isZero() ? '' : spread.gt(0) ? 'cx-up' : 'cx-down';
     return {

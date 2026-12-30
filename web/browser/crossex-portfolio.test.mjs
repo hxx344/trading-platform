@@ -1195,7 +1195,7 @@ test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，
   const spreads = positions.locator('.cxw-position-spreads');
   const averages = positions.locator('tbody td:nth-child(4)');
   assert.deepEqual(await averages.allTextContents(), ['3.36', '3.3684']);
-  assert.deepEqual(await spreads.locator('dt').allTextContents(), ['开仓价差', '持仓价差']);
+  assert.deepEqual(await spreads.locator('dt').allTextContents(), ['开仓价差', '当前价差']);
   assert.deepEqual(await spreads.locator('dd').allTextContents(), ['+25 bp', '+17.33 bp']);
   assert.equal(await items.count(), 4);
   assert.doesNotMatch(await board.innerText(), /POWER|已完成|已停止|100%/);

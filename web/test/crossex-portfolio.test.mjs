@@ -561,7 +561,7 @@ test('双腿持仓只使用本组成本参考，切组、快照过期、未决�
   assert.deepEqual(skew(2001).marks, ['3.5987', '3.59401']);
 });
 
-test('持仓价差按真实多空方向与每币标记价比较，跨币、非等量及名义组合不拼价差', () => {
+test('当前价差按真实多空方向与每币标记价比较，跨币、非等量及名义组合不拼价差', () => {
   const pair = { legA: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
     legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' }, ratioMode: 'qty', ratio: '0.001' };
   function spread(p, heldB = '1') {
@@ -578,6 +578,16 @@ test('持仓价差按真实多空方向与每币标记价比较，跨币、非�
   const btc = { ...pair, ratio: '1', legA: { ...pair.legA, symbol: 'OKX_FUTURE_BTC_USDT' } };
   assert.equal(spread(btc, '1000'), undefined);
   assert.equal(spread({ ...btc, legB: { ...pair.legB, symbol: 'BINANCE_FUTURE_BTC_USDC' } }, '1000'), undefined);
+  const edge = { ...pair, ratio: '1', legA: { venue: 'GATE', symbol: 'GATE_FUTURE_EDGE_USDT', side: 'SHORT' },
+    legB: { ...pair.legB, symbol: 'BINANCE_FUTURE_EDGE_USDT' } };
+  assert.equal(spread(edge, '1000'), undefined);
+  const basis = { avgPriceA: '101', avgPriceB: '100', spreadBps: '100' };
+  for (const source of [{ entryBasis: basis },
+    { entryBasisUnavailableReason: 'history-truncated', entryCostReference: { ...basis, costAt: 100 } }]) {
+    const entry = entryBasisView({ pair: edge, ownedA: '-1', ownedB: '1', ...source }, true, 100);
+    assert.equal(entry.avgPairText, '101 / 100');
+    assert.equal(entry.spreadText, '—');
+  }
 });
 
 test('工作台数量配比按实仓精确核对，名义组合偏离、缺少或错组指标不宣称已配平', () => {

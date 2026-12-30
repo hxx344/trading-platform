@@ -20,7 +20,7 @@ import { emptyRebalanceState } from '../src/crossex/rebalance.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import Decimal from '../src/vendor/decimal.mjs';
 import type { Account, Intent, Order, PairConfig } from '../src/crossex/types.ts';
-import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, mockCrossExClock, withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const D = Decimal.clone({ precision: 64 });
 const koruBn = legacyKoruPair('BINANCE');
@@ -386,7 +386,7 @@ test('PEPE 1000PEPE / PEPE 按单位折算价差，跨计价币与名义/除息/
     evalEntry(pepePair, sp, recentOf('primary', [pA, pB].map(order => ({ order })))),
     { entryBasis: { avgPriceA: '0.008', avgPriceB: '0.00000808', spreadBps: '100' } },
   );
-  assert.deepEqual(evalEntry(pepePair, sp, null).entryCostReference,
+  assert.deepEqual(evalEntry(pepePair, sp, recentOf('primary', [{ order: pB }])).entryCostReference,
     { avgPriceA: '0.008', avgPriceB: '0.00000808', spreadBps: '100', costAt: pB.at });
 
   // PEPE reversed (PEPE SHORT @ 0.00000808, 1000PEPE LONG @ 0.008 -> +100 bp)
@@ -410,7 +410,7 @@ test('PEPE 1000PEPE / PEPE 按单位折算价差，跨计价币与名义/除息/
     evalEntry(crossQuotePair, sc, recentOf('primary', [cA, cB].map(order => ({ order })))),
     { entryBasis: { avgPriceA: '3000.5', avgPriceB: '3005.25', spreadBps: null, spreadUnavailableReason: 'cross-quote' } },
   );
-  assert.equal(evalEntry(crossQuotePair, sc, null).entryCostReference?.spreadUnavailableReason, 'cross-quote');
+  assert.equal(evalEntry(crossQuotePair, sc, recentOf('primary', [{ order: cB }])).entryCostReference?.spreadUnavailableReason, 'cross-quote');
 
   // Nominal pair with legitimate cx-reb- add and reduce included in leg MWA
   let sn = makeLedger(koreaNotional);
@@ -547,6 +547,69 @@ test('单腿修复污染严格拦截（含回滚、平仓回补、全减再开�
   );
 });
 
+test('历史截断仍拦截可见的单腿回滚、同腿回补与普通调仓，允许正常尾批和已配对补差', () => {
+  for (const [reduceOnly, text] of [[false, 'koru-br-rollback'], [true, 'cx-bh-restore']] as const) {
+    const first = makeOrder(koruBn, 'A', { qty: '5', average: '110', reduceOnly });
+    const repair = makeOrder(koruBn, 'A', { qty: '5', average: '109', reduceOnly: !reduceOnly, text });
+    let s = makeLedger(koruBn);
+    for (const o of [makeOrder(koruBn, 'A', { qty: '10', average: '100' }),
+      makeOrder(koruBn, 'B', { qty: '10', average: '101' }), first, repair]) s = applyFill(s, o);
+    for (const contiguousFrom of [1, 2]) {
+      const recent = recentOf('primary', [first, repair].map(order => ({ order })), { truncated: true, contiguousFrom });
+      assert.deepEqual(evalEntry(koruBn, s, recent), { entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' });
+    }
+  }
+  const a = makeOrder(koruBn, 'A', { qty: '10', average: '100' });
+  const b = makeOrder(koruBn, 'B', { qty: '10', average: '101' });
+  const open = applyFill(makeLedger(koruBn), a);
+  const reb = { ...b, text: 'cx-reb-ordinary' };
+  assert.deepEqual(evalEntry(koruBn, applyFill(open, reb, { rebalance: true }), recentOf('primary', [{ order: reb }])),
+    { entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' });
+  const held = applyFill(open, b);
+  assert.equal(evalEntry(koruBn, held, recentOf('primary', [{ order: b }])).entryCostReference?.spreadBps, '100');
+  const reduce = makeOrder(koruBn, 'A', { qty: '4', average: '105', reduceOnly: true });
+  const other = makeOrder(koruBn, 'B', { qty: '4', average: '105', reduceOnly: true, text: 'koru-br-close' });
+  const recent = recentOf('primary', [reduce, other].map(order => ({ order })));
+  assert.equal(evalEntry(koruBn, applyFill(applyFill(held, reduce), other), recent).entryCostReference?.spreadBps, '100');
+});
+
+test('同名异物即使两腿有成本也不展示实际或参考开仓价差', () => {
+  for (const base of ['EDGE', 'TQQQ']) {
+    const pair: PairConfig = { id: 'custom', ratioMode: 'qty', ratio: '1',
+      legA: { venue: 'GATE', symbol: 'GATE_FUTURE_' + base + '_USDT', side: 'LONG' },
+      legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_' + base + '_USDT', side: 'SHORT' } };
+    const a = makeOrder(pair, 'A', { qty: '1', average: '100' });
+    const b = makeOrder(pair, 'B', { qty: '1', average: '101' });
+    const s = applyFill(applyFill(makeLedger(pair), a), b);
+    const full = evalEntry(pair, s, recentOf('primary', [{ order: a }, { order: b }]));
+    const partial = evalEntry(pair, s, recentOf('primary', [{ order: b }]));
+    for (const basis of [full.entryBasis, partial.entryCostReference]) {
+      assert.equal(basis?.avgPriceA, '100');
+      assert.equal(basis?.avgPriceB, '101');
+      assert.equal(basis?.spreadBps, null);
+      assert.equal(basis?.spreadUnavailableReason, 'non-spread-pair');
+    }
+  }
+});
+
+test('同向同量换仓时，交易所创建时间晚于本腿末笔成本就撤下原仓均价和价差', async () => {
+  const first = makeOrder(koruBn, 'A', { qty: '10', average: '100', at: NOW - 3600000 });
+  const second = makeOrder(koruBn, 'B', { qty: '10', average: '101', at: NOW - 500 });
+  const s = applyFill(applyFill(makeLedger(koruBn), first), second);
+  const uid = '31415';
+  s.binding!.uid = uid;
+  const positions = { [koruBn.legA.symbol]: '10', [koruBn.legB.symbol]: '-10' };
+  const snapshot = (created: number) => withPositionEvidence(makeAccount(positions, { uid }), {
+    [koruBn.legA.symbol]: ['123', String(created)], [koruBn.legB.symbol]: ['456', String(second.at)] });
+  const before = await snapshot(first.at), reopened = await snapshot(NOW - 60000);
+  const recent = recentOf('primary', [{ order: second }]);
+  assert.equal(evalEntry(koruBn, s, recent, { account: before }).entryCostReference?.spreadBps, '100');
+  for (const window of [recent, recentOf('primary', [{ order: first }, { order: second }])]) {
+    assert.deepEqual(evalEntry(koruBn, s, window, { account: reopened }),
+      { entryBasis: null, entryBasisUnavailableReason: 'unverified' });
+  }
+});
+
 test('MAGMA 加仓后历史不全只给本组成本参考，账实、成本时点或绑定不符不补均价', () => {
   const pair: PairConfig = { id: 'magma', ratioMode: 'qty', ratio: '1',
     legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
@@ -562,6 +625,9 @@ test('MAGMA 加仓后历史不全只给本组成本参考，账实、成本时�
   assert.deepEqual(evalEntry(pair, s, recent), { entryBasis: null, entryBasisUnavailableReason: 'history-truncated',
     entryCostReference: { ...expected, costAt: NOW - 500 } });
   assert.deepEqual(evalEntry(pair, s, recentOf('primary', fills.map(order => ({ order })))), { entryBasis: expected });
+  const conflict = structuredClone(recent);
+  conflict.groups.get('primary')![0]!.hedgeConflict = true;
+  assert.deepEqual(evalEntry(pair, s, conflict), { entryBasis: null, entryBasisUnavailableReason: 'unverified' });
   const held = { [pair.legA.symbol]: '172', [pair.legB.symbol]: '-172' };
   for (const account of [makeAccount(held, { uid: 'other' }), makeAccount(held, { at: NOW - 501 }),
     makeAccount({ ...held, [pair.legB.symbol]: '-173' })]) {
@@ -731,7 +797,7 @@ test('SQLite 重开持久化、共享合约隔离（L205）与 pruneExecs 中间
   for (const r of busyRisk.view().pairs) {
     assert.equal(r.entryBasis, null);
     assert.equal(r.entryBasisUnavailableReason, 'history-truncated');
-    assert.equal(r.entryCostReference?.avgPriceA, r.key === pairKey(koruBn) ? '100' : '104');
+    assert.equal(r.entryCostReference, undefined, '读取失败时不能跳过窗口内的修复检查');
   }
   store.readRecent = origReadRecent;
   risk = portfolioRisk(store, () => NOW);

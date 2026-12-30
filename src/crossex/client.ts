@@ -1538,6 +1538,12 @@ function observation(row: Row, trade: boolean): Observation {
   return out;
 }
 
+// 身份矛盾时仍从完整原文提取成交线索。受理号只供比对，不能采信数量和价格。
+export function conflictObservation(row: Row, trade: boolean) {
+  const { orderId, at, positive } = observation(row, trade);
+  return { orderId, at, positive, identityConflict: true };
+}
+
 export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
   const generic = isGenericBatchOrder(intent.text);

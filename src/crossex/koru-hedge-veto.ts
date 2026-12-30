@@ -1,4 +1,4 @@
-import { candidateAliases, classify, paramConflict } from './client.ts';
+import { beforeRebalanceWindow, candidateAliases, classify, conflictObservation, paramConflict } from './client.ts';
 import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
@@ -60,7 +60,8 @@ export function checkKoruVeto(
     const wrongId = target.orderId && row.order_id != null && row.order_id !== target.orderId;
     if (!invalidUid && !wrongId && !conflict && seen.length) return seen.map(peerVeto);
     // 越价等冲突可证明出现正成交，却不能据此采信数量、价格或受理号。
-    return [{ conflict: true, identityConflict: true, positive: seen.some(o => o.positive) }];
+    const { at, positive } = conflictObservation(row, trade);
+    return [{ conflict: true, identityConflict: true, at, positive: positive || seen.some(o => o.positive) }];
   };
   for (const { intent, disputed, id, status, restore } of koruRefusals ?? []) {
     if (priorTexts && !priorTexts.has(intent.text)) continue;
@@ -86,11 +87,9 @@ export function checkKoruVeto(
   if (matches(watch.intent, watch.orderId)) return watch.record(factsFor(watch));
   if (watch.orderId || confirmedOtherContract(row, watch.intent)) return;
   if (paramConflict(row, watch.intent, trade)) {
-    // 错客户号、错向等矛盾不能用于排除同合约受理号。沿用候选时间窗，只留 ID 供回号时否决。
-    const { order_id, create_time, update_time, state, executed_qty } = row;
-    const aliases = candidateAliases(watch, [{ row: { order_id, create_time, update_time, state, executed_qty }, trade }])
-      .map(o => ({ orderId: o.orderId, identityConflict: true }));
-    if (aliases.length) watch.record([], aliases);
+    // 错客户号、错向等矛盾只在回号吻合后否决。缺时间不能证明属于过早的历史。
+    const alias = conflictObservation(row, trade);
+    if (alias.orderId && !beforeRebalanceWindow(alias.at, watch.rebalanceSentAt)) watch.record([], [alias]);
     return;
   }
   const aliases = candidateAliases(watch, lines).map(o => invalidUid

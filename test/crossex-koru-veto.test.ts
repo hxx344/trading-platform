@@ -212,6 +212,74 @@ test('CX-VETO-BEFOREID 回号前同户同合约错客户号成交须在受理号
   }
 });
 
+const executionFields = ['last_executed_qty', 'executed_amount', 'executed_avg_price',
+  'last_executed_amount', 'last_executed_price', 'fee'];
+
+test('CX-VETO-RAW 回号前错客户号委托的原始成交线索按受理号否决核零', async t => {
+  for (const field of executionFields) await t.test(field, async t => {
+    const f = fixture(t, field === 'last_executed_qty' ? 'koru-h-' : 'koru-bh-');
+    f.hooks.zero = true;
+    let bound: string | null | undefined, fill: string | undefined;
+    f.hooks.afterSend = () => {
+      const row = { user_id: uid, order_id: '2', symbol: short, text: 'other', side: 'SELL', state: 'REJECT',
+        [field]: field === 'fee' ? '-0.01' : '2' };
+      f.reads.routerVeto(row, false, true);
+      bound = f.book.state.pendingId;
+      fill = f.book.state.pendingFill;
+    };
+    await f.first();
+    assert.equal(bound, null);
+    assert.equal(fill, '0');
+    f.hooks.afterSend = () => {};
+    f.hooks.zero = f.hooks.reject = false;
+    await f.retry();
+    assert.equal(f.sends.length, 2);
+    f.restart();
+    await f.retry(4000);
+    f.held();
+    assert.equal(f.book.state.pendingId, '2');
+    assert.equal(f.book.state.pendingIdentityConflict, true);
+    assert.equal(f.book.state.pendingPositive, true);
+    assert.equal(f.book.state.pendingFill, '0');
+  });
+});
+
+test('KORU 错客户号原始委托隔离异号和过早历史，已知同号仍记录正成交', async t => {
+  for (const kind of ['异号', '过早历史', '已回号', '同号近期', '无客户号同步拒绝']) await t.test(kind, async t => {
+    const f = fixture(t, 'koru-h-');
+    const row = { user_id: uid, order_id: kind === '异号' ? '8' : '2', symbol: short, side: 'SELL',
+      text: kind === '无客户号同步拒绝' ? '' : 'other', state: 'REJECT', last_executed_qty: '2',
+      update_time: kind === '过早历史' ? String(f.now() - 600_000) : kind === '同号近期' ? String(f.now() + 5) : undefined };
+    f.hooks.zero = kind !== '无客户号同步拒绝';
+    const inject = () => {
+      const read = f.reads.begin()!;
+      try { read.watch.capture([row], false); } finally { read.finish(); }
+    };
+    if (kind === '已回号') f.hooks.beforeLookup = inject;
+    else f.hooks.afterSend = inject;
+    await f.first();
+    f.hooks.beforeLookup = f.hooks.afterSend = () => {};
+    f.hooks.zero = f.hooks.reject = false;
+    await f.retry();
+    if (kind === '异号' || kind === '过早历史') {
+      assert.equal(f.sends.length, 3, f.book.state.job?.message);
+      assert.equal(f.book.state.job?.done, '10');
+    } else {
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.book.state.pendingConflict, true);
+      f.restart();
+      await f.retry(4000);
+      f.held();
+      if (kind === '无客户号同步拒绝') assert.equal(f.book.state.pendingId, null);
+      else {
+        assert.equal(f.book.state.pendingPositive, true);
+        assert.equal(f.book.state.pendingFill, '0');
+        if (kind === '同号近期') assert.equal(f.book.state.pendingUpdate, Number(row.update_time));
+      }
+    }
+  });
+});
+
 test('KORU 同户异客户号未获受理号印证时不阻止同步拒绝后的合法重试', async t => {
   const f = fixture(t, 'koru-h-');
   f.hooks.afterSend = () => f.recent(f.trade('other'));

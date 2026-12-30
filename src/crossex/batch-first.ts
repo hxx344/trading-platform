@@ -84,7 +84,8 @@ export function firstSubmission(
       } : undefined,
       ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
       cancelBy: conditional ? book.state.job!.validUntil : opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
-      refreshCancelBy, checkAsset, assetPending: () => state.assetUntil !== undefined, assetChecks: state.assetChecks,
+      refreshCancelBy, checkAsset: refreshCancelBy && plan.mode === 'maker' && splitOpenPlan(plan) ? checkAsset : undefined,
+      assetPending: () => state.assetUntil !== undefined, assetChecks: state.assetChecks,
       cancelReason: () => {
         if (notRunning() || now() >= job.validUntil) return 'stop';
         if (state.streamLost) return 'disconnect';

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { createSpecHistory } from '../src/crossex/book-spec.ts';
-import { createClient, ReadFailure } from '../src/crossex/client.ts';
+import { createClient, OrderEvidence, ReadFailure } from '../src/crossex/client.ts';
 import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, unknownIocHandoffAfter, verifyHandoffConflict, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, reconcileGenericAccount } from '../src/crossex/generic-exec.ts';
@@ -860,6 +860,85 @@ test('CX-ASSET-DEADLINE 缺余额打断保活先补读，原号慢查在途仍�
     await batch;
     assert.equal(h.state.cancelCalls, mode === 'terminal' ? 0 : 1, mode);
     assert.equal(h.state.placeCalls, mode === 'terminal' ? 2 : 1, mode);
+  }
+});
+
+test('CX-ASSET-ACK 下单回执前已见原号时保护首撤，丢回执仍同窗核单且不重发', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const mode of ['slow', 'lost', 'conflict'] as const) {
+    const h = queueHarness(t);
+    h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+    delete data.available_balance;
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let sent = 0, cancelled = 0;
+    const cancel = h.state.onCancelOrder;
+    h.state.onCancelOrder = o => { cancelled = Date.now(); cancel(o); };
+    const client = h.runtime.client;
+    h.runtime.client = guard => {
+      const api = client(guard);
+      const place = api.place.bind(api);
+      api.place = async (...args) => {
+        const id = await place(...args);
+        const order = h.orders[0]!;
+        h.pushPrivate('order', { ...order });
+        sent = Date.now();
+        h.pushPrivate('asset', data);
+        if (mode === 'conflict') h.pushPrivate('order', { ...order, order_id: '999999' });
+        await stalled;
+        if (mode === 'lost') throw new Error('receipt lost');
+        return id;
+      };
+      return api;
+    };
+    const batch = executePairBatch(h.runtime);
+    await drainCallbacks();
+    assert.ok(sent);
+    assert.equal(h.book.evidence.pendingId, h.orders[0]!.order_id);
+    t.mock.timers.tick(349);
+    assert.equal(h.state.cancelCalls, 0);
+    t.mock.timers.tick(1);
+    await drainCallbacks();
+    assert.equal(cancelled, mode === 'conflict' ? 0 : sent + 350, mode);
+    t.mock.timers.tick(550);
+    release();
+    await batch;
+    assert.equal(h.state.placeCalls, 1, mode);
+    assert.equal(h.state.cancelCalls, mode === 'conflict' ? 0 : 1, mode);
+    if (mode === 'conflict') assert.equal(h.book.state.job?.status, 'review');
+    else assert.equal(h.orders[0]!.state, 'CANCELLED');
+  }
+});
+
+test('CX-ASSET-UNRELATED 缺余额后查到无关行先撤原号并保留待核，身份冲突不得撤单', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const conflict of [false, true]) {
+    const h = queueHarness(t);
+    h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    const client = h.runtime.client;
+    let reads = 0;
+    h.runtime.client = guard => {
+      const api = client(guard);
+      const lookup = api.lookup.bind(api);
+      api.lookup = async (...args) => {
+        if (++reads !== 2) return lookup(...args);
+        const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+        delete data.available_balance;
+        h.pushPrivate('asset', data);
+        if (conflict) h.pushPrivate('order', { ...h.orders[0]!, order_id: '999999' });
+        t.mock.timers.tick(50);
+        throw new OrderEvidence(true);
+      };
+      return api;
+    };
+    await executePairBatch(h.runtime);
+    t.mock.timers.tick(1000);
+    assert.equal(h.state.placeCalls, 1);
+    assert.equal(h.state.cancelCalls, conflict ? 0 : 1);
+    assert.equal(h.book.state.job?.pending?.text, h.orders[0]!.text);
+    assert.equal(h.book.state.job?.status, 'review');
+    assert.equal(h.book.state.job?.done, '40330');
   }
 });
 

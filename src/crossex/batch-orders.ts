@@ -153,8 +153,40 @@ function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | unde
     if (status === 'fatal') cancelAttempts = MAX_CANCEL_ATTEMPTS;
     return status;
   };
+  const binding = book.state.bindingVersion;
+  let protectAsset: (() => ReturnType<typeof cancel> | undefined) | undefined;
+  // OPEN 推送可能先于写回执。在途的写、原号查询及读取退避共用同一首撤和计次。
+  // 只在已绑定原号时安装时钟。停等之前先保护仍在场的原号，不能另开一次撤查。
+  async function guardAssetWait<T>(client: CrossExClient, wait: () => Promise<T>) {
+    const events = opts?.events;
+    if (!events || !opts?.checkAsset || cancelAttempts) return wait();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelling: ReturnType<typeof cancel> | undefined;
+    protectAsset = undefined;
+    events.armAssetTimeout = (until, expire) => {
+      const id = book.evidence.pendingId;
+      if (!id || protectAsset) return;
+      protectAsset = () => {
+        const terminal = events.terminal;
+        if (cancelAttempts || !opts.assetPending?.() || book.state.bindingVersion !== binding ||
+            book.evidence.pendingId !== id || book.evidence.pendingIdentityConflict ||
+            (terminal?.text === watch.intent.text && terminal.id === id && events.live() &&
+              !book.evidence.pendingConflict && !(client.readBackoff?.() ?? 0))) return;
+        expire();
+        return cancel(id);
+      };
+      timer = setTimeout(() => { cancelling = protectAsset?.(); }, Math.max(0, Math.min(currentDeadline(), until) - now()));
+    };
+    try { return await wait(); }
+    finally {
+      clearTimeout(timer);
+      events.armAssetTimeout = undefined;
+      if (cancelling) await cancelling;
+    }
+  }
   return {
-    tryCancel, cancel, hardDeadline, currentDeadline, stopAt,
+    tryCancel, cancel, hardDeadline, currentDeadline, stopAt, guardAssetWait,
+    get protectAsset() { return protectAsset; },
     get attempts() { return cancelAttempts; },
     get nextAt() { return cancelNextAt; },
     get liveCancelBy() { return liveCancelBy; },
@@ -168,41 +200,16 @@ export function resolvePendingOrder(runtime: Runtime, client: CrossExClient, opt
   return waitMs > 0 ? resolveMaker(runtime, client, waitMs, opts) : resolveImmediate(runtime, client, opts);
 }
 
-async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: number, opts?: PendingOptions): Promise<Order> {
+async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: number, opts?: PendingOptions,
+  placing?: ReturnType<typeof cancellationWindow>): Promise<Order> {
   const { book, now } = runtime;
   const watch = watchEvidence(book)!;
   const jobId = book.state.job?.id;
   const interruptibleSleep = opts?.sleep ?? runtime.pause;
   const polling = terminalPolling(runtime, client, watch, opts);
   const { events, pollSleep, canExpedite, terminalSeen, waitForTerminal } = polling;
-  const window = cancellationWindow(runtime, watch, jobId, waitMs, opts);
+  const window = placing ?? cancellationWindow(runtime, watch, jobId, waitMs, opts);
   const { currentDeadline, hardDeadline, cancel, tryCancel, stopAt } = window;
-  const binding = book.state.bindingVersion;
-
-  // 原号读取和读取失败后的退避不能被普通唤醒打断。余额通知若在此时到达，
-  // 到期按同一撤单窗口保护原号，仍等待在途结果并串行核实，绝不并发重查。
-  async function guardAssetWait<T>(wait: () => Promise<T>) {
-    if (!events || !opts?.checkAsset || window.attempts) return wait();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let cancelling: ReturnType<typeof cancel> | undefined;
-    events.armAssetTimeout = (until, expire) => {
-      const id = book.evidence.pendingId;
-      if (!id || timer) return;
-      timer = setTimeout(() => {
-        if (window.attempts || !opts.assetPending?.() || book.state.bindingVersion !== binding ||
-            book.evidence.pendingId !== id || book.evidence.pendingIdentityConflict ||
-            (terminalSeen() && canExpedite())) return;
-        expire();
-        cancelling = cancel(id);
-      }, Math.max(0, Math.min(currentDeadline(), until) - now()));
-    };
-    try { return await wait(); }
-    finally {
-      clearTimeout(timer);
-      events.armAssetTimeout = undefined;
-      if (cancelling) await cancelling;
-    }
-  }
 
   function checkResting(order: Order, resting: Order | undefined, deferredOpen: boolean) {
     const latest = events?.terminal;
@@ -279,7 +286,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     try {
       try {
         const lookup = () => client.lookup(watch.intent, watch.orderId, watch);
-        order = opts?.checkAsset ? await guardAssetWait(lookup) : await lookup();
+        order = opts?.checkAsset ? await window.guardAssetWait(client, lookup) : await lookup();
       } catch (error) {
         if (error instanceof OrderEvidence) {
           if (!error.unrelated) watch.record([{}]);
@@ -307,6 +314,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     } catch (error) {
       // The fill may have arrived while lookup or settlement was pending.
       // Recheck the current binding and original order before protecting it.
+      if (opts?.assetPending?.() && window.protectAsset) await window.protectAsset();
       const report = events?.terminal;
       if (!window.attempts && report?.status === 'FILLED' && terminalSeen() && (!known || known === report.id) &&
           book.state.job?.id === jobId && book.state.job?.pending?.text === watch.intent.text &&
@@ -340,7 +348,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     const backoff = lookupFailed || !window.attempts ? 500 : 250;
     const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : end) - now()));
     // Stop, network failure and ordinary book noise must not spin the poller (#88).
-    if (lookupFailed && opts?.checkAsset && !stopNow) await guardAssetWait(() => pollSleep(waitStepMs));
+    if (lookupFailed && opts?.checkAsset && !stopNow) await window.guardAssetWait(client, () => pollSleep(waitStepMs));
     else if (lookupFailed) await pollSleep(waitStepMs);
     else await waitForTerminal(waitStepMs, stopNow ? pollSleep : interruptibleSleep);
   }
@@ -422,6 +430,9 @@ export async function submitAndWait(
     if (opts?.firstCheck) s.job!.hedgeCheck = { ...opts.firstCheck, firstAt: s.pendingAt };
   });
   const watch = watchEvidence(book)!;
+  const waitMs = opts?.waitMs ?? 0;
+  const placing = opts?.checkAsset && waitMs > 0 && opts.events
+    ? cancellationWindow(runtime, watch, book.state.job?.id, waitMs, opts) : undefined;
   try {
     const link = runtime.link;
     const ws = link && link.job === book.state.job?.id && link.binding === book.state.bindingVersion && link.ws.alive
@@ -436,7 +447,8 @@ export async function submitAndWait(
             report.at <= now() + 1000 && now() - report.at < 6000) events.terminal = report;
       };
     }
-    const orderId = await placeApi.place(intent, watch, ws, book.state.job?.plan.dividendMandate?.nativeA);
+    const place = () => placeApi.place(intent, watch, ws, book.state.job?.plan.dividendMandate?.nativeA);
+    const orderId = placing ? await placing.guardAssetWait(readApi, place) : await place();
     watch.record([{ orderId }]);
     if (opts?.receipts) {
       opts.receipts.accepted = orderId;
@@ -444,6 +456,7 @@ export async function submitAndWait(
     }
   } catch (error) {
     if (error instanceof OrderRejected) {
+      if (opts?.assetPending?.() && placing?.protectAsset) await placing.protectAsset();
       await runtime.reads.settle(intent.text, () => {
         if (hasSubmissionEvidence(book.evidence) || hasUnboundPendingCandidate(book.evidence, book.state.pendingAt)) {
           if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
@@ -472,7 +485,7 @@ export async function submitAndWait(
     }
     // 结果未知：绝不重发，按原号有界核对
     if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
-    return await resolvePendingOrder(runtime, readApi, opts);
   }
+  if (placing) return await resolveMaker(runtime, readApi, waitMs, opts, placing);
   return await resolvePendingOrder(runtime, readApi, opts);
 }

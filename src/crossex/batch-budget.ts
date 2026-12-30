@@ -5,7 +5,10 @@ import { isPairCleanlyMatched, type GenericRepair } from './batch-rules.ts';
 import { D } from './guards.ts';
 import type { Ledger } from './ledger.ts';
 import { canAutoResume, isLegacyExecution } from './pair.ts';
-import { isGenericChildOrder, isGenericFirstText, isMakerTif, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import {
+  isGenericChildOrder, isGenericFirstOfBatch, isGenericFirstText, isGenericRollbackText, isMakerTif,
+} from './order-identity.ts';
+import type { Intent, Job, Order, PairConfig } from './types.ts';
 
 export const MAX_GENERIC_REPAIR_SLICES = 6;
 export const MAX_ROUTER_FAILURES = 3;
@@ -75,9 +78,9 @@ function countSlice(repair: GenericRepair, refund: boolean) {
 export function settleBatchOrder(s: Ledger, order: Order, now: number, filled: Decimal, routerFailure: boolean) {
   const job = s.job!;
   const repair = job.genericRepair;
-  const first = isGenericFirstText(order.text) && (!repair || order.text.slice(5) === repair.batch);
+  const first = repair ? isGenericFirstOfBatch(order.text, repair.batch) : isGenericFirstText(order.text);
   const child = !!repair && isGenericChildOrder(order.text, repair.batch);
-  const rollback = child && order.text.startsWith('cx-br-');
+  const rollback = child && isGenericRollbackText(order.text);
   const charged = child && repair?.pendingReduction === order.text;
   const partialRepair = child && filled.gt(0) && filled.lt(order.qty);
   if ((child || first) && filled.gt(0)) {

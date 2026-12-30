@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { OrderRejected } from '../src/crossex/client.ts';
 import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executeAcceptedGenericBalance, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
@@ -288,7 +289,7 @@ test('上批首腿迟到回报不串入本批，本批反证撤权，核清在�
   assert.equal(r.sends.length, 4);
 });
 
-test('撤销自动修复后手动只减本组多出的 2，保留共享多腿的另组 9，不复用自动补差授权', async t => {
+async function prepareManualReduce(t: TestContext) {
   const r = replay(t);
   const c = shared.legB.symbol;
   r.peer.ownedBySymbol = { [a]: '9', [c]: '-9' };
@@ -327,6 +328,11 @@ test('撤销自动修复后手动只减本组多出的 2，保留共享多腿的
     s.pendingAt = r.now();
     s.inBatch = true;
   });
+  return { r, c, view, intent, before };
+}
+
+test('撤销自动修复后手动只减本组多出的 2，保留共享多腿的另组 9，不复用自动补差授权', async t => {
+  const { r, c, view, intent, before } = await prepareManualReduce(t);
   const outcome = await executeAcceptedGenericBalance(r.runtime(), view, intent, before, () => {});
   assert.equal(outcome.status, 'done', outcome.message);
   assert.deepEqual(r.progress(), ['paused', '2', 1, '2', '-2'], r.job.message);
@@ -335,4 +341,30 @@ test('撤销自动修复后手动只减本组多出的 2，保留共享多腿的
   assert.equal(r.job.genericRepair, undefined);
   assert.equal(autoResumeAt(r.book.state), null);
   assert.throws(() => requirePairBalanceReady(r.book.state, r.account(), r.now(), 'reduce', pair), /已平衡/);
+});
+
+test('手动只减同步拒绝时，已绑定受理号或窗口内无号候选保留原号，仅过期候选允许按拒绝处理', async t => {
+  for (const source of ['bound', 'candidate', 'old']) {
+    const { r, view, intent, before } = await prepareManualReduce(t);
+    const runtime = r.runtime(), client = runtime.client();
+    let rejected = 0;
+    runtime.client = () => ({
+      ...client,
+      async place(_intent, watch) {
+        const fact = { orderId: '81', at: r.now() - (source === 'old' ? 120_001 : 0) };
+        if (source === 'bound') watch!.record([fact]);
+        else watch!.record([], [fact]);
+        throw new OrderRejected('同步拒绝');
+      },
+    });
+    const outcome = await executeAcceptedGenericBalance(runtime, view, intent, before, () => {}, () => { rejected++; });
+    assert.equal(outcome.status, source === 'old' ? 'rejected' : 'pending', source);
+    assert.equal(rejected, source === 'old' ? 1 : 0, source);
+    if (source !== 'old') {
+      assert.equal(r.job.pending?.text, intent.text);
+      assert.equal(r.job.status, 'review');
+      assert.match(outcome.message, /保留原号/);
+    }
+    assert.deepEqual(r.book.state.ownedBySymbol, before);
+  }
 });

@@ -1,4 +1,4 @@
-import { isGenericHedgeText } from './batch-rules.ts';
+import { isGenericHedgeText } from './order-identity.ts';
 import { ContractError } from '../contracts.ts';
 import { AccountDataError, cleanMakerReport, completeOpenOrderList, projectAccountEvidence, pushedOrder } from './client.ts';
 import { InvalidOpenProtection, type Market } from './market.ts';

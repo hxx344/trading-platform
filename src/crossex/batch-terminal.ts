@@ -1,4 +1,4 @@
-import { isGenericHedgeText, MAX_GENERIC_REPRICES, netProgress } from './batch-rules.ts';
+import { MAX_GENERIC_REPRICES, netProgress } from './batch-rules.ts';
 import { recordRollback, settleBatchOrder } from './batch-budget.ts';
 import { recordFirstLegResult } from './entry-rejects.ts';
 import { confirmedRouterFailure, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE } from './client.ts';
@@ -6,7 +6,8 @@ import { validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { hasContinuousReprice, intentSymbol, ownedQtyFor, resolvePair, setOwnedSymbol } from './pair.ts';
-import { isGenericChildOrder, isGenericFirstText, isMakerTif, type Job, type Order } from './types.ts';
+import { isGenericChildOrder, isGenericFirstText, isGenericHedgeText, isMakerTif } from './order-identity.ts';
+import type { Job, Order } from './types.ts';
 
 export interface MakerReceipts {
   live: () => boolean;

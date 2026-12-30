@@ -1,5 +1,5 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { batchBelongsTo, isGenericHedgeText, repairExposure } from './batch-rules.ts';
+import { batchBelongsTo, repairExposure } from './batch-rules.ts';
 import { hasRepairBudget, MAX_GENERIC_REPAIR_SLICES, MAX_ROUTER_FAILURES } from './batch-budget.ts';
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import { validAsterQuote } from './aster-rules.ts';
@@ -17,7 +17,8 @@ import {
   pairModeIssue, isLegacyExecution, openOrderSide, ownedQtyFor, ownedSymbolMap, quoteCoinOf, resolvePair,
 } from './pair.ts';
 import { computeLegBTargetQty, pickTierForNotional, requiredMarginForGenericLeg } from './pair-pricing.ts';
-import { isMakerMode, type Account, type CrossExClient, type Intent, type Order } from './types.ts';
+import { isGenericHedgeText, isMakerMode } from './order-identity.ts';
+import type { Account, CrossExClient, Intent, Order } from './types.ts';
 import { down, up, pepeSecondLimit, fillableWithinLimit } from './batch-limits.ts';
 import { submitAndWait, watchPendingOrder } from './batch-orders.ts';
 import { readAccountAfterGenericSettled } from './batch-settlement.ts';

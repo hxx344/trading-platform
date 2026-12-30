@@ -2,7 +2,9 @@ import { isPairCleanlyMatched } from './batch-rules.ts';
 import { rejectPause } from './entry-rejects.ts';
 import { ContractError } from '../contracts.ts';
 import { confirmedRuleIssue, OrderEvidence, OrderRejected } from './client.ts';
-import { disputedFirstMessage, hasPrivateRead, hasUnboundPendingCandidate, watchEvidence } from './evidence.ts';
+import {
+  disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, watchEvidence,
+} from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireOwned } from './guards.ts';
 import { conflict, type Book } from './ledger.ts';
@@ -140,9 +142,7 @@ export async function executeAcceptedGenericBalance(
       let rejected = false;
       try {
         await runtime.reads.settle(intent.text, () => {
-          if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
-              hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) ||
-              book.evidence.pendingIdentityConflict || book.evidence.pendingConflict) {
+          if (hasSubmissionEvidence(book.evidence) || hasUnboundPendingCandidate(book.evidence, book.state.pendingAt)) {
             throw conflict('委托拒绝与已见证据不符，保留原号');
           }
           onRejected?.(error.message);

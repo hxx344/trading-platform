@@ -115,6 +115,25 @@ test('只减预扣限本原号退款，首轮与旧平仓补差无预扣标记�
   assert.throws(() => hasRepairBudget({ ...repair, slices: 6 }, false, false, 3), /分片次数已达上限/);
 });
 
+test('单批首腿保留迟到反证索引，缺少修复上下文或只有手动原号时不能认作自动回退', () => {
+  const single = residual();
+  delete single.job!.genericRepair;
+  settleBatchOrder(single, first, at, new D(first.filled), false);
+  assert.deepEqual(single.hedgeVeto, { batch });
+  assert.equal(single.job!.genericRepair, undefined);
+  const rollback = { ...first, text: 'cx-br-' + batch + '-fedcba9876543210', side: 'BUY' as const, reduceOnly: true };
+  assert.equal(settleBatchOrder(single, rollback, at, new D(rollback.filled), false).rollback, false);
+
+  const s = residual(), repair = s.job!.genericRepair!;
+  const manual = { ...rollback, text: 'cx-br-' + batch, filled: '0', status: 'CANCELLED' };
+  assert.equal(settleBatchOrder(s, manual, at, new D(0), false).rollback, false);
+  assert.equal(s.job!.genericRepair, repair);
+  assert.equal(repair.reduced, '0');
+  const legacy = { ...child, text: 'cx-h-' + batch + '-legacy' };
+  assert.equal(settleBatchOrder(s, legacy, at, new D(legacy.filled), false).rollback, false);
+  assert.equal(repair.hedged, '4');
+});
+
 test('旧回减子单部分成交退预扣，净进度超过起点且配平才清熔断，冷却仍保留', () => {
   const s = residual(), job = s.job!, repair = job.genericRepair!, auto = job.autoResume!;
   repair.reductions = 1;

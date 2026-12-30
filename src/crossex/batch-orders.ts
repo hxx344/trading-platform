@@ -1,15 +1,17 @@
-import { isGenericHedgeText } from './batch-rules.ts';
 import { rejectBatchIntent, reserveBatchIntent, type BatchCharge } from './batch-budget.ts';
 import { ContractError } from '../contracts.ts';
 import { CancelReplyError, cleanMakerReport, OrderEvidence, OrderRejected, pushedOrder } from './client.ts';
 import type { Quote } from './market.ts';
 import { logCheck } from './open-retry.ts';
-import { capturePush, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import {
+  capturePush, hasSubmissionEvidence, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence,
+} from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D } from './guards.ts';
 import { conflict, emptyEvidence } from './ledger.ts';
 import { intentSymbol, koreaPair, splitOpenPlan, resolvePair } from './pair.ts';
-import { isGenericFirstText, isMakerMode, isMakerTif, type CrossExClient, type Intent, type Job, type Order } from './types.ts';
+import { isGenericFirstText, isGenericHedgeText, isMakerMode, isMakerTif } from './order-identity.ts';
+import type { CrossExClient, Intent, Job, Order } from './types.ts';
 import {
   confirmedMakerCancel, pauseLighterLimit, settleMakerTerminal, settleImmediateTerminal, type OrderEvents,
   type PendingOptions,
@@ -399,9 +401,7 @@ export async function submitAndWait(
   } catch (error) {
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
-        if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
-            hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) ||
-            book.evidence.pendingIdentityConflict || book.evidence.pendingConflict) {
+        if (hasSubmissionEvidence(book.evidence) || hasUnboundPendingCandidate(book.evidence, book.state.pendingAt)) {
           if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
           throw conflict('委托拒绝与已见证据不符，保留原号');
         }

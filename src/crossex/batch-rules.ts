@@ -6,10 +6,8 @@ import {
   closeOrderSide, intentSymbol, koreaPair, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey,
   resolveMakerLeg, resolveRoleSpecs, signedFactor,
 } from './pair.ts';
-import {
-  isGenericChildOrder, isGenericFirstText, isMakerMode, MAKER_MODES,
-  type Job, type LegSpec, type Order, type PairConfig, type Plan,
-} from './types.ts';
+import { isGenericFirstText, isGenericHedgeText, isMakerMode, MAKER_MODES } from './order-identity.ts';
+import type { Job, LegSpec, Order, PairConfig, Plan } from './types.ts';
 
 // Written with the first intent. The starting positions and confirmed fills
 // are independent of the display tail and survive lost replies and restarts.
@@ -42,8 +40,6 @@ export interface GenericRepair {
 }
 
 export const MAX_GENERIC_REPRICES = 8;
-export const isGenericHedgeText = (text: string, batch?: string) =>
-  isGenericChildOrder(text, batch) && !text.startsWith('cx-br-');
 
 /**
  * 系统停下且仍持有自动续跑授权的任务。冲突仅允许全量入账且配平的分批开仓挂单复核。

@@ -6,12 +6,13 @@ import { calibratedLegView, positionValuation } from './crossex-form.ts';
 import { currentTaskAccount } from './crossex-display.ts';
 import { holdingResult, holdingView } from './desk-insights.ts';
 import { portfolioQuote, type PortfolioItem } from './portfolio-form.ts';
+import { priceUnit } from './trade-trend.ts';
 
 export function pairName(pair: PairConfig) {
   const a = pair.legA.symbol, b = pair.legB.symbol;
-  const common = quoteCoinOf(a) === quoteCoinOf(b);
-  if (common && baseCoinOf(a) === baseCoinOf(b)) return baseCoinOf(a) + '/' + quoteCoinOf(a);
-  const name = (symbol: string) => baseCoinOf(symbol) + (common ? '' : '/' + quoteCoinOf(symbol));
+  const common = priceUnit(a) === priceUnit(b);
+  if (common && baseCoinOf(a) === baseCoinOf(b)) return baseCoinOf(a) + '/' + priceUnit(a);
+  const name = (symbol: string) => baseCoinOf(symbol) + (common ? '' : '/' + priceUnit(symbol));
   return name(a) + ' / ' + name(b);
 }
 

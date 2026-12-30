@@ -1,3 +1,4 @@
+import { clock } from '../labels.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
@@ -82,7 +83,10 @@ export function CrossExHistoryBody({ state, onExpired, selected, onSelect }: {
       </LazyBoundary>
     ) : <>
       {state.historyError && <Callout tone="error">{state.historyError}</Callout>}
-      {tab === 'open' ? state.account ? <OrderRows rows={state.account.openOrders} /> : <TableEmpty>挂单读取失败</TableEmpty>
+      {tab === 'open' ? state.account ? <>
+        <small>{state.portfolio ? '本组视图 · 已排除其他组合已核实挂单 · ' : ''}账户快照 {clock(state.account.at)}</small>
+        <OrderRows rows={state.account.openOrders} />
+      </> : <TableEmpty>挂单快照待刷新</TableEmpty>
         : state.historyError && rowsEmpty ? <TableEmpty>历史记录读取失败，请刷新重试</TableEmpty>
           : !state.historyError && unloaded ? <TableEmpty>正在加载最近 100 条委托与成交…</TableEmpty>
             : tab === 'orders' ? <div className="cx-history-trades">

@@ -1046,7 +1046,7 @@ test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，
     if (key === '成交记录') {
       await button('本组合约').click();
       await board.getByText(/包含共享合约的其他组合/).waitFor();
-      await button('全账户').click();
+      await button('账户记录').click();
     }
     assert.ok(await board.locator('.cxw-title').isVisible());
     assert.ok(await chart.isVisible());
@@ -1181,4 +1181,138 @@ test('CrossEx 手机委托预览和取消不发单，切页保留草稿，切组
   await board.locator('.cxh-legend').getByText(/OKX 空/).waitFor();
   assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);
+});
+
+test('CrossEx 切换详细面板保留撤盘证据，较旧的单腿回退不能恢复同步价差', { timeout: 30000 }, async t => {
+  const { page, openWorkbench, button, books, orders } = await desk(t);
+  await page.setViewportSize(mobile);
+  let streams = 0;
+  page.on('request', r => { if (r.url().includes('/api/crossex/books?')) streams++; });
+  const firstStream = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.ok());
+  let market;
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    market ??= state.market;
+    state.market = market;
+    await route.fulfill({ json: state });
+  });
+  await Promise.all([firstStream, openWorkbench()]);
+  const tape = page.locator('.cxw-tape');
+  const spread = page.locator('.cxw-spread strong').first();
+  const tick = (at, price) => ({ at, bids: [[price, '10']], asks: [[String(Number(price) + 0.01), '10']] });
+  const push = (gate, hedge) => books.push('BINANCE', { gate, hedge, rpi: null });
+  await tape.getByText('同步', { exact: true }).waitFor();
+  const at = Date.now() + 100;
+  push(tick(at, '11'), tick(at, '11.1'));
+  await tape.getByText('11.01', { exact: true }).waitFor();
+  push(null, tick(at + 10, '11.1'));
+  await tape.getByText('待刷新').waitFor();
+  assert.equal(await spread.innerText(), '—');
+  push(tick(at + 20, '11'), tick(at + 20, '11.1'));
+  await tape.getByText('同步', { exact: true }).waitFor();
+  push({ at: at + 30, bids: [], asks: [] }, tick(at + 30, '11.1'));
+  await tape.getByText('待刷新').waitFor();
+  await button('详细面板').click();
+  await page.locator('.cx-depth').getByText('深度无效', { exact: false }).first().waitFor();
+  await button('组合工作台').click();
+  await tape.getByText('待刷新').waitFor();
+  assert.equal(await spread.innerText(), '—');
+  assert.equal(streams, 1);
+  push(tick(at + 40, '11'), tick(at + 40, '11.1'));
+  await tape.getByText('同步', { exact: true }).waitFor();
+  assert.match(await spread.innerText(), /bp/);
+  assert.equal(orders.length, 0);
+});
+
+test('CrossEx 挂单仅展示当前组合的账户投影，过期时同步隐藏角标、挂单和空态', { timeout: 30000 }, async t => {
+  const { page, openWorkbench, button } = await desk(t);
+  let old = false, empty = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    state.account.at = state.now - (old ? 7000 : 200);
+    state.account.openOrders = empty ? [] : [{ at: state.now, id: 'known-gate', text: 'test-open',
+      venue: 'GATE', side: 'BUY', qty: '5', price: '12', filled: '0', status: 'OPEN' }];
+    await route.fulfill({ json: state });
+  });
+  await openWorkbench();
+  const records = page.locator('.cxw-records');
+  const tab = records.getByRole('button', { name: /当前挂单/ });
+  await tab.click();
+  await records.getByText(/本组视图.*已排除其他组合已核实挂单/).waitFor();
+  await records.getByText(/known-gate/).waitFor();
+  assert.doesNotMatch(await records.innerText(), /全账户/);
+  assert.match(await tab.innerText(), /1/);
+  old = true;
+  await button('刷新').click();
+  await records.getByText('挂单快照待刷新').waitFor();
+  assert.doesNotMatch(await records.innerText(), /known-gate|暂无委托记录/);
+  assert.doesNotMatch(await tab.innerText(), /1/);
+  empty = true;
+  await button('详细面板').click();
+  await page.locator('.cx-history > summary').click();
+  const history = page.locator('.cx-history');
+  await history.getByRole('button', { name: /当前挂单/ }).click();
+  await history.getByText('挂单快照待刷新').waitFor();
+  assert.doesNotMatch(await history.innerText(), /known-gate|暂无委托记录/);
+  old = false;
+  await button('刷新').click();
+  await history.getByText('暂无委托记录').waitFor();
+});
+
+test('CrossEx 本组合约保留省略代码的旧 KORU 委托与成交，排除其他腿及显式异标的', { timeout: 30000 }, async t => {
+  const { page, openWorkbench, button } = await desk(t);
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    if (state.historyLoaded) {
+      const rows = ['GATE', 'BINANCE', 'OKX', 'GATE'].map((venue, i) => ({
+        at: state.now, id: 'legacy-row-' + i, text: 't' + i, venue, side: 'BUY', qty: '5', price: '12',
+        filled: '5', status: 'FILLED', fee: '0', ...(i === 3 ? { symbol: 'GATE_FUTURE_ETH_USDT' } : {}),
+      }));
+      state.orders = rows;
+      state.trades = rows.map(o => ({ ...o, orderId: o.id, id: 'fill-' + o.id }));
+    }
+    await route.fulfill({ json: state });
+  });
+  await openWorkbench();
+  const records = page.locator('.cxw-records');
+  for (const label of ['历史委托', '成交记录']) {
+    await records.getByRole('button', { name: label }).click();
+    await button('本组合约').click();
+    const rows = records.locator(label === '历史委托' ? 'table.data' : 'table.cx-trades');
+    await rows.getByText(/legacy-row-0/).first().waitFor();
+    assert.match(await rows.innerText(), /legacy-row-1/);
+    assert.doesNotMatch(await rows.innerText(), /legacy-row-[23]/);
+  }
+});
+test('CrossEx 抽屉内杠杆请求被拒后露出拒绝原因，手机风险页收到新任务仍展示风险', { timeout: 35000 }, async t => {
+  const { page, service, changes, flags, openWorkbench, button, confirm } = await desk(t);
+  await page.setViewportSize(mobile);
+  await openWorkbench();
+  await page.locator('.cxw-title').getByText('Binance').waitFor();
+  const release = Promise.withResolvers(), entered = Promise.withResolvers();
+  flags.beforeChange = () => { entered.resolve(); return release.promise; };
+  await service.state('OKX', 'fixture', { pair: okx });
+  const other = service.command('leverage', { confirm: true, requestId: 'desk-change-okx', portfolioKey: pairKey(okx),
+    uid: '31415', venue: 'OKX', expectedLeverage: '12', leverage: '10' }, 'fixture');
+  try {
+    await Promise.race([entered.promise, other]);
+    await button('设置').click();
+    await page.getByLabel('调整实盘杠杆').selectOption('BINANCE');
+    await page.getByLabel('目标倍数').fill('15');
+    assert.ok(await button('修改杠杆').isEnabled(), await page.locator('dialog.cxw-drawer').innerText());
+    await button('修改杠杆').click();
+    await confirm('确认修改杠杆');
+    await page.getByText(/已被拒绝，未派发.*OKX KORU.*正在提交账户操作/).waitFor();
+    assert.equal(await page.locator('dialog.cxw-drawer[open]').count(), 0);
+  } finally { flags.beforeChange = undefined; release.resolve(); await other; }
+  assert.deepEqual(changes, [['OKX', '10']]);
+  await button('风险').click();
+  const plan = { action: 'open', short: 'BINANCE', qty: '20', slice: '10', intervalSec: 17,
+    spreadBps: '-31', slippageBps: '14', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '3.5', dividend: '0' };
+  const { previewId } = await service.preview(plan, 'fixture');
+  await service.command('start', { confirm: true, requestId: 'risk-start', previewId }, 'fixture');
+  await button('任务').locator('.cxw-dot').waitFor();
+  assert.equal(await button('风险').getAttribute('aria-pressed'), 'true');
+  assert.ok(await page.locator('.cxw-risk').isVisible());
+  assert.ok(await page.locator('.cxw-task').isHidden());
 });

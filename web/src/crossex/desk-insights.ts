@@ -1,3 +1,4 @@
+import { priceUnit } from './trade-trend.ts';
 import {
   accountDetailFor, accountPosFor, baseCoinOf, closeOrderSide, fxRateForCoin, isLegacyExecution,
   isLegacyKoruPair, openOrderSide, ownedSymbolMap, pairKey, quoteCoinOf, resolvePair, signedFactor,
@@ -78,8 +79,8 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
   const qtyA = amount(row.ownedA), qtyB = amount(row.ownedB);
   const hasPosition = Boolean((qtyA && !qtyA.isZero()) || (qtyB && !qtyB.isZero()));
   if (!hasPosition) return null;
-  const quoteA = quoteCoinOf(row.pair.legA.symbol) ?? '';
-  const quoteB = quoteCoinOf(row.pair.legB.symbol) ?? '';
+  const quoteA = priceUnit(row.pair.legA.symbol) ?? '';
+  const quoteB = priceUnit(row.pair.legB.symbol) ?? '';
   const crossQuote = Boolean(quoteA && quoteB && quoteA !== quoteB);
   if (!fresh) {
     return {
@@ -104,7 +105,7 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
   const avgPriceB = crossQuote ? `${formattedB} ${quoteB}` : formattedB;
   const avgPairText = `${avgPriceA} / ${avgPriceB}`;
   const spread = amount(basis.spreadBps);
-  if (spread) {
+  if (spread && !crossQuote) {
     const formattedSpread = formatDecimal(spread.toFixed(), 2, { signed: true }) + ' bp';
     const spreadTone: EntryBasisView['spreadTone'] = spread.isZero() ? '' : spread.gt(0) ? 'cx-up' : 'cx-down';
     return {
@@ -112,8 +113,9 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
       spreadText: formattedSpread, spreadCompact: formattedSpread, spreadTone, note: null,
     };
   }
-  const spreadNote = basis.spreadUnavailableReason === 'cross-quote'
+  const spreadNote = crossQuote
     ? '跨计价币，不直接折算价差'
+    : basis.spreadUnavailableReason === 'cross-quote' ? '结算币不同，暂无已核实开仓价差'
     : basis.spreadUnavailableReason === 'non-spread-pair'
       ? '非等量同标的价差组合'
       : '当前组合不适用价差折算';

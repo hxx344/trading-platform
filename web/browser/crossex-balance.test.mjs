@@ -169,8 +169,19 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
 
   // 3. 切到「补齐缺失腿」预览后再切回默认「只减平掉多余腿」预览，并验证确认窗期间出现外部挂单时本地阻断不发单
   await button('补齐缺失腿（新开仓）').click();
+  await page.getByLabel('平衡滑点上限').fill('37');
   await button('预览一键平衡').click();
   await posPanel.locator('.cx-preview').getByText(/补齐缺失腿：Binance 卖 100 股/).waitFor();
+  // 切换工作台不能让旧的补开确认挂到默认只减表单。
+  await button('组合工作台').click();
+  await button('风险').click();
+  await button('确认一键平衡').waitFor();
+  assert.equal(await button('补齐缺失腿（新开仓）').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByLabel('平衡滑点上限').inputValue(), '37');
+  await button('详细面板').click();
+  await posPanel.locator('.cx-preview').getByText(/滑点上限 37 bp/).waitFor();
+  assert.equal(await button('补齐缺失腿（新开仓）').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.getByLabel('平衡滑点上限').inputValue(), '37');
   await button('只减平掉多余腿（推荐）').click();
   await posPanel.locator('.cx-preview').waitFor({ state: 'hidden' });
   await page.getByLabel('平衡滑点上限').fill('15');

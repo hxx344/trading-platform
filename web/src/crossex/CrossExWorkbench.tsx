@@ -133,12 +133,24 @@ export function CrossExWorkbench(props: Props) {
   const taskDetails = useRef<HTMLDetailsElement>(null);
   const inspector = useRef<HTMLDivElement>(null);
   const previousJob = useRef(state.job?.id);
+  const feedback = useRef({ banner: vm.banner, notice: state.notice, error: state.accountError });
+  useLayoutEffect(() => {
+    const prev = feedback.current;
+    feedback.current = { banner: vm.banner, notice: state.notice, error: state.accountError };
+    if (!sheet || sheet === 'list' || sheet === 'create') return;
+    if ((vm.banner && vm.banner !== prev.banner) || (state.accountError && state.accountError !== prev.error)
+      || (state.notice && state.notice !== prev.notice)) {
+      setSheet(null);
+      onSettings(false);
+      ref.current?.closest('.cx-desk')?.scrollIntoView({ block: 'start' });
+    }
+  }, [vm.banner, state.accountError, state.notice, sheet, onSettings]);
   const ready = !vm.switchingPair && !vm.switchingShort;
   const account = ready && !vm.unavailable ? currentTaskAccount(state, vm.now) : null;
   const row = portfolio.pairs.find(r => r.key === vm.activeKey);
   const item = row && portfolioItem(row);
   const active = ready && item?.job && item.job.id === state.job?.id && item.job.status === state.job.status;
-  const tool = panel ?? (active ? 'task' : item?.attention ? 'risk' : 'trade');
+  const tool = compact && screen !== 'overview' ? screen : panel ?? (active ? 'task' : item?.attention ? 'risk' : 'trade');
   const overview = !compact || screen === 'overview';
   const position = item && workbenchPosition(state, item, vm.now, !account);
   const entry = row && entryBasisView(row, !!position?.confirmed);

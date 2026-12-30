@@ -1,6 +1,6 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { createPortal } from 'react-dom';
-import { memo, useLayoutEffect, useMemo, type ReactNode } from 'react';
+import { createContext, memo, useContext, useLayoutEffect, useMemo, useRef, type ReactNode } from 'react';
 import type { Quote, Market } from '../../../src/crossex/market.ts';
 import { baseCoinOf, formatLegShort, isLegacyKoruPair, legacyKoruPair, legacyKoruSymbol, pairKey, quoteCoinOf, READ_ONLY_MARKET, resolvePair } from '../../../src/crossex/pair.ts';
 import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
@@ -13,7 +13,7 @@ import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex
 import { Callout } from '../StateViews.tsx';
 import { VenueMark } from './VenueMark.tsx';
 import { WorkbenchTrend } from './WorkbenchTrend.tsx';
-import { tradeIdentity } from './trade-trend.ts';
+import { priceLabel, priceUnit, tradeIdentity } from './trade-trend.ts';
 import { MakerBookContext } from './CrossExMakerAdvice.tsx';
 import { topSpread } from './spread-series.ts';
 
@@ -50,26 +50,19 @@ function bookTime(at?: number) {
 
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
-export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children, terminal, liveHost, showTrend }: {
-  terminal?: boolean; liveHost?: HTMLDivElement | null; showTrend?: boolean;
-  children?: ReactNode;
-  onExpired: () => void;
-  emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string; onMainConflict: (blocked: boolean) => void;
-  market: Market; pricing: Pricing | null; now: number; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
-}) {
-  const isLegacy = !pair || isLegacyKoruPair(pair);
-  const legAVenue: Venue = isLegacy || !pair ? 'GATE' : pair.legA.venue;
-  const legBVenue: Venue = isLegacy || !pair ? short : pair.legB.venue;
-  const bookPair = !isLegacy && pair ? { legASymbol: pair.legA.symbol, legBSymbol: pair.legB.symbol } : undefined;
+// 工作台与详细面板共用订阅。切换布局不能丢掉撤盘、规格或已见报价时间。
+function useQuoteSource(short: ShortVenue, now: number, enabled: boolean, market: Market, pair: PairConfig) {
+  const isLegacy = isLegacyKoruPair(pair);
+  const legAVenue: Venue = isLegacy ? 'GATE' : pair.legA.venue;
+  const legBVenue: Venue = isLegacy ? short : pair.legB.venue;
+  const bookPair = !isLegacy ? { legASymbol: pair.legA.symbol, legBSymbol: pair.legB.symbol } : undefined;
   const mismatched = isLegacy
     ? short !== market.short.venue || market.gate.venue !== 'GATE'
       || Boolean(market.gate.symbol && market.gate.symbol !== legacyKoruSymbol('GATE'))
       || Boolean(market.short.symbol && market.short.symbol !== legacyKoruSymbol(short))
-    : Boolean(pair && (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
-      || market.gate.venue !== legAVenue || market.short.venue !== legBVenue));
-  const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, !retired, mismatched ? null : market, bookPair);
-  const [{ displayDepth }, changeDepth] = useListFilters('crossex.depth', { displayDepth: [3, 1, 5] });
-  const levels = marketOnly ? 5 : displayDepth;
+    : (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
+      || market.gate.venue !== legAVenue || market.short.venue !== legBVenue);
+  const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, enabled, mismatched ? null : market, bookPair);
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
   const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[symA], restSpecs[symA], changes[symA]);
@@ -77,14 +70,45 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
   const gateSide = legAVenue === 'GATE' ? gate : hedge;
   const rpi = gateSide.source === '规格待确认' ? gateSide : displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);
+  const latest = useRef(new Map<string, number>());
+  const a = gate.book?.at ?? 0, b = hedge.book?.at ?? 0;
+  const regressedA = a > 0 && a < (latest.current.get(symA) ?? 0);
+  const regressedB = b > 0 && b < (latest.current.get(symB) ?? 0);
+  useLayoutEffect(() => {
+    if (a && !regressedA) latest.current.set(symA, a);
+    if (b && !regressedB) latest.current.set(symB, b);
+  }, [a, b, symA, symB, regressedA, regressedB]);
+  return { isLegacy, legAVenue, legBVenue, symA, symB, gate, hedge, rpi, switching, mismatched, frame, time, status, specs, regressedA, regressedB };
+}
+
+const BookContext = createContext<ReturnType<typeof useQuoteSource> | null>(null);
+
+export function QuoteSource({ short, now, enabled, market, pair, children }: {
+  short: ShortVenue; now: number; enabled: boolean; market: Market; pair: PairConfig; children: ReactNode;
+}) {
+  const value = useQuoteSource(short, now, enabled, market, pair);
+  return <BookContext.Provider value={value}>{children}</BookContext.Provider>;
+}
+
+export const Quotes = memo(function Quotes({ market, pricing, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, onExpired, children, terminal, liveHost, showTrend }: {
+  terminal?: boolean; liveHost?: HTMLDivElement | null; showTrend?: boolean;
+  children?: ReactNode;
+  onExpired: () => void;
+  emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string; onMainConflict: (blocked: boolean) => void;
+  market: Market; pricing: Pricing | null; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
+}) {
+  const { isLegacy, legAVenue, legBVenue, symA, symB, gate, hedge, rpi, switching, mismatched, frame, time, status, specs, regressedA, regressedB } = useContext(BookContext)!;
+  const [{ displayDepth }, changeDepth] = useListFilters('crossex.depth', { displayDepth: [3, 1, 5] });
+  const levels = marketOnly ? 5 : displayDepth;
   const expired = pricing && time >= pricing.expiresAt;
   const previewMatches = Boolean(preview && preview.expiresAt > time && (
     isLegacy || !pair ? preview.plan.short === short : pairKey(resolvePair(preview.plan)) === pairKey(pair)
   ));
   const previewQty = previewMatches ? preview!.pricing.next : null;
   const previewNextB = previewMatches ? (preview!.pricing.nextB ?? null) : null;
-  const next = !switching && !expired && feeBps && pricing ? previewQty ?? pricing.next : '0';
-  const nextB = !switching && !expired && feeBps && pricing ? previewNextB ?? pricing.nextB ?? null : null;
+  const canEstimate = !regressedA && !regressedB && !switching && !expired && feeBps && pricing;
+  const next = canEstimate ? previewQty ?? pricing.next : '0';
+  const nextB = canEstimate ? previewNextB ?? pricing.nextB ?? null : null;
   const showRpiA = isLegacy || (legAVenue === 'GATE' && market.gate.rule?.supportRpi !== false);
   const showRpiB = !isLegacy && legAVenue !== 'GATE' && legBVenue === 'GATE' && market.short.rule?.supportRpi !== false;
   const showRpiCol = showRpiA || showRpiB;
@@ -109,8 +133,8 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   if (conflict) {
     return <Callout tone="warning">暂时无法确认 Hyperliquid 主盘，已隐藏双腿盘口，等待行情刷新。</Callout>;
   }
-  const legATitle = !isLegacy && pair ? `${formatLegShort(pair.legA)} · ${quoteCoinOf(pair.legA.symbol) ?? 'USD'}` : 'Gate 普通';
-  const legBTitle = !isLegacy && pair ? `${formatLegShort(pair.legB)} · ${quoteCoinOf(pair.legB.symbol) ?? 'USD'}` : VENUE[short];
+  const legATitle = !isLegacy && pair ? `${formatLegShort(pair.legA)} · ${priceLabel(pair.legA.symbol)}` : 'Gate 普通';
+  const legBTitle = !isLegacy && pair ? `${formatLegShort(pair.legB)} · ${priceLabel(pair.legB.symbol)}` : VENUE[short];
   const a = { unit: isLegacy ? '股' : baseCoinOf(symA) ?? '', rest: market.gate };
   const b = { unit: isLegacy ? '股' : baseCoinOf(symB) ?? '', rest: market.short };
   const columns = [
@@ -121,8 +145,9 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   ];
   const notionalPair = Boolean(!isLegacy && pair?.ratioMode === 'notional');
   const currency = isLegacy || !pair ? 'USDT' : quoteCoinOf(pair.legA.symbol);
-  const mixed = Boolean(!isLegacy && pair && (!currency || currency !== quoteCoinOf(pair.legB.symbol)));
-  const showSpreadRows = isLegacy || (!marketOnly && !mixed && Boolean(
+  const mixed = !isLegacy && priceUnit(symA) !== priceUnit(symB);
+  const mixedSettlement = !isLegacy && (!currency || currency !== quoteCoinOf(symB));
+  const showSpreadRows = isLegacy || (!marketOnly && !mixed && !mixedSettlement && Boolean(
     pair && pair.ratioMode === 'qty' && (sizes || (entrySymbols(symA + '/' + symB) && Number(pair.ratio) === 1 && a.unit === b.unit))
     && pair.legA.side === 'LONG' && pair.legB.side === 'SHORT',
   ));
@@ -133,7 +158,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
   const spread = (v?: string) => v ? value(v) + ' bp' : '—';
   // 不用一档价格替代深度不足或已过期的批量试算。
   const bbo = emptyAmount && !preview;
-  const topReady = bbo && showSpreadRows && !switching && !regular.skew && gate.book && hedge.book;
+  const topReady = !regressedA && !regressedB && bbo && showSpreadRows && !switching && !regular.skew && gate.book && hedge.book;
   const topOpen = topReady ? topSpread(hedge.book?.bids[0]?.[0], gate.book?.asks[0]?.[0], sizes?.b, sizes?.a) : undefined;
   const topClose = topReady ? topSpread(gate.book?.bids[0]?.[0], hedge.book?.asks[0]?.[0], sizes?.a, sizes?.b) : undefined;
   // 分市场与主盘可能同名，不能用主盘小时线指代带前缀的合约。
@@ -144,7 +169,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
   </div>;
   // 只向委托区的建议组件传递已核实的普通盘。推送不触发整张委托表单重新试算。
-  const books = switching || retired || status === '已暂停' ? null : { a: gate.book, b: hedge.book, time };
+  const books = switching || retired || status === '已暂停' ? null : { a: regressedA ? null : gate.book, b: regressedB ? null : hedge.book, time };
   // 一档独立于输入数量和批量滑点试算。两腿时间、原生标识或规格未核实时不合成价差。
   const valid = mainBooks && identity && books?.a && books.b && Math.abs(books.a.at - books.b.at) <= 2000;
   const long = identity?.reverse ? books?.b : books?.a, shortBook = identity?.reverse ? books?.a : books?.b;
@@ -216,12 +241,14 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
                 </td>)}
               </tr>)}
             {!marketOnly && notionalPair && <tr className="cx-pair"><th scope="row">配比偏差</th>
-              <td colSpan={columns.length}><b>{!switching && !expired && pricing?.worstBps ? `${num(pricing.worstBps, 2)} bp` : '—'}</b> <small className="muted">（异标的按名义比例 1:{pair?.ratio} 核对，非绝对价差）</small></td>
+              <td colSpan={columns.length}><b>{!regressedA && !regressedB && !switching && !expired && pricing?.worstBps ? `${num(pricing.worstBps, 2)} bp` : '—'}</b> <small className="muted">（异标的按名义比例 1:{pair?.ratio} 核对，非绝对价差）</small></td>
             </tr>}
           </tbody>
         </table>
       </div>
       {(skew || gateSkew) && <small className="cx-warn">{skew ? '两腿相差超过 2 秒，已隐藏对应价差。' : ''}{gateSkew ? '两套 Gate 盘口相差超过 2 秒。' : ''}</small>}
+      {(regressedA || regressedB) && <small className="cx-warn">回退快照早于上一笔报价，等待新盘口。</small>}
+      {!mixed && mixedSettlement && <small className="muted">结算币不同，批量试算不合并费用和净额。</small>}
       {mixed && <small className="muted">两腿计价币不同，原生盘口仅显示各腿价格与深度。</small>}
       {expired && <small className="cx-warn">本批试算快照已过期，等待状态刷新。</small>}
       {showRpiCol && <small className="muted">含 RPI 的深度已包含普通盘。实盘只按普通盘复核。</small>}
@@ -243,7 +270,7 @@ export const Quotes = memo(function Quotes({ market, pricing, now, short, feeBps
           const book = i ? books?.b : books?.a, feed = i ? hedge : gate;
           return <section key={leg.symbol}>
             <h3 title={leg.symbol}><VenueMark venue={leg.venue} />{VENUE[leg.venue]} <small>{book ? feed.source : '待刷新'}</small></h3>
-            {(['bids', 'asks'] as const).map(side => <div key={side} title={'价格 ' + quoteCoinOf(leg.symbol) + ' · 数量 ' + baseCoinOf(leg.symbol)} className={side === 'bids' ? 'cx-up' : 'cx-down'}>
+            {(['bids', 'asks'] as const).map(side => <div key={side} title={'价格 ' + priceLabel(leg.symbol) + ' · 数量 ' + baseCoinOf(leg.symbol)} className={side === 'bids' ? 'cx-up' : 'cx-down'}>
               <span>{side === 'bids' ? '买一' : '卖一'}</span>{top(book?.[side][0], '')}
             </div>)}
           </section>;

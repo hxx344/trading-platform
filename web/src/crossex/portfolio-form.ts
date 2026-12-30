@@ -1,7 +1,7 @@
 import { accountPosFor, baseCoinOf, isLegacyExecution, pairKey, quoteCoinOf, resolvePair, VENUE_NAME } from '../../../src/crossex/pair.ts';
 import type { PairConfig, PortfolioLimits, PortfolioRow, State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
-import { spreadPair } from './spread-series.ts';
+import { tradeIdentity } from './trade-trend.ts';
 
 export type PortfolioChange =
   | { action: 'save' | 'remove'; pair: PairConfig }
@@ -106,7 +106,7 @@ export function sameHandoff(before: State, after: State | null) {
 }
 
 export function portfolioQuote(row: PortfolioRow, now: number) {
-  if (row.at == null || !Number.isSafeInteger(row.at) || !spreadPair(row.pair)?.history) return 'missing';
+  if (row.at == null || !Number.isSafeInteger(row.at) || !tradeIdentity(row.pair)) return 'missing';
   if (row.at > now + 1000 || now - row.at >= 6000) return 'stale';
   return row.spreadBps == null ? 'missing' : 'fresh';
 }

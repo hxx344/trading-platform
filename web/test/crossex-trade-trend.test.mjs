@@ -3,7 +3,10 @@ import { test } from 'node:test';
 import { legacyKoruPair } from '../../src/crossex/pair.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../src/crossex/pepe.ts';
 import { PRICE_WINDOWS } from '../../src/crossex/price-window.ts';
-import { tradeHistory, tradeIdentity } from '../src/crossex/trade-trend.ts';
+import { entryBasisView } from '../src/crossex/desk-insights.ts';
+import { portfolioQuote } from '../src/crossex/portfolio-form.ts';
+import { pairName } from '../src/crossex/workbench-view.ts';
+import { priceLabel, tradeHistory, tradeIdentity } from '../src/crossex/trade-trend.ts';
 
 const pair = legacyKoruPair('BINANCE');
 const identity = tradeIdentity(pair);
@@ -95,4 +98,21 @@ test('回包腿错配、重复或越界、未闭合、错误夹带旧点、时�
     chart([point(99), point(101)]), chart([point(99, snapshot.from)]), chart([point(99, to - 1)]),
     chart([point(99, to + minute)]), chart([point('9')]), chart([point(0)]), chart([point(Infinity)]), chart([point(-1)]),
   ]) assert.throws(() => tradeHistory({ ...snapshot, ...invalid }, identity, 60), /成交行情/);
+});
+
+test('Hyperliquid 的合约结算币不决定报价单位，组合列表与历史、开仓价差采用相同口径', () => {
+  for (const [base, quote, unit] of [['ETH', 'USDC', 'USDT'], ['ETH', 'USDT', 'USDT'], ['HYPE', 'USDC', 'USDC']]) {
+    const pair = custom('HYPERLIQUID_FUTURE_' + base + '_USDC', 'BINANCE_FUTURE_' + base + '_' + quote);
+    const row = { pair, at: to, ownedA: '1', ownedB: '-1', spreadBps: '10',
+      entryBasis: { avgPriceA: '100', avgPriceB: '100.1', spreadBps: '10' } };
+    const same = unit === quote;
+    assert.equal(priceLabel(pair.legA.symbol), unit === 'USDT' ? 'USDT（USDC 结算）' : 'USDC');
+    assert.equal(pairName(pair), same ? base + '/' + unit : 'ETH/USDT / ETH/USDC');
+    assert.equal(tradeIdentity(pair)?.unit, same ? unit : undefined);
+    assert.equal(portfolioQuote(row, to), same ? 'fresh' : 'missing');
+    const entry = entryBasisView(row, true);
+    assert.equal(entry.quoteA, unit);
+    assert.equal(entry.crossQuote, !same);
+    assert.equal(entry.spreadCompact != null, same);
+  }
 });

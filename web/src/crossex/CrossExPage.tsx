@@ -10,7 +10,7 @@ import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type PairCon
 import { accountLevFor, baseCoinOf, genericMarketHedgeIssue, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
-import { Dividend, Quotes, Risk } from './CrossExMarket.tsx';
+import { Dividend, Quotes, QuoteSource, Risk } from './CrossExMarket.tsx';
 import { MakerAdvice } from './CrossExMakerAdvice.tsx';
 import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExWorkbench } from './CrossExWorkbench.tsx';
@@ -514,7 +514,7 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
     : <Quotes key={state.sessionScope} terminal={board} liveHost={board && !vm.switchingShort ? liveHost : null}
         showTrend={pane === 'all' || pane === 'trade'} mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict}
         marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()}
-        market={state.market} pricing={pricing} now={now} preview={vm.preview} short={vm.draft.short}
+        market={state.market} pricing={pricing} preview={vm.preview} short={vm.draft.short}
         feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>
         {ticket}
         {/* 与委托区共享已校验的普通盘，在组合收益区展示，不另开盘口连接。 */}
@@ -581,6 +581,8 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
       state.notice.startsWith('两腿杠杆已核实，') ? 'info' : 'warning'}>{state.notice}</Callout>}
     {!vm.switchingPair && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
+    <QuoteSource key={bindingKey} short={vm.draft.short} now={now} enabled={!retired && !vm.switchingPair}
+      market={state.market} pair={vm.activePair}>
     {board && state.portfolio ? <CrossExWorkbench key={bindingKey} state={state} vm={vm} portfolio={state.portfolio}
       current={current} history={history} setLiveHost={setLiveHost} setTaskHost={setTaskHost} setCarryHost={setCarryHost}
       onDetails={() => show('all', '.cx-header')} onExpired={onExpired} onRecords={setRecords}
@@ -601,7 +603,8 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
         {riskPanel}
       </div>
       {positions}
-      {!vm.switchingPair && state.configured && <HistorySection state={state} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
+      {!vm.switchingPair && state.configured && <HistorySection state={{ ...state, account: vm.switchingShort ? null : account }} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
     </div>}
+    </QuoteSource>
   </div></DeskJump.Provider>;
 }

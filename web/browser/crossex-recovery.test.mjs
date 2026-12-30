@@ -287,7 +287,7 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
     assert.equal(await page.locator('.cx-preview').count(), 1);
     await page.locator('.cx-ticket').getByText('正在读取账户记录').waitFor();
     assert.ok(await button('确认实盘计划').isDisabled());
-    await page.locator('.cx-history > summary').getByText('当前挂单 0 · 正在加载近期记录…').waitFor();
+    await page.locator('.cx-history > summary').getByText('当前挂单 — · 正在加载近期记录…').waitFor();
     await click('近期委托');
     await page.locator('.cx-history').getByText('正在加载最近 100 条委托与成交…').waitFor();
     assert.equal(await page.locator('.cx-history').getByText('暂无委托记录').count(), 0);

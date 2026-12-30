@@ -11,6 +11,17 @@ function quoteOf({ venue, base, quote }: ParsedSymbol) {
   return venue === 'HYPERLIQUID' && !['HYPE', 'PURR'].includes(base) ? 'USDT' : quote;
 }
 
+export function priceUnit(symbol: string) {
+  const info = parseSymbolInfo(symbol);
+  return info ? quoteOf(info) : null;
+}
+
+export function priceLabel(symbol: string) {
+  const unit = priceUnit(symbol), settle = parseSymbolInfo(symbol)?.quote;
+  if (!unit) return '—';
+  return unit === settle ? unit : unit + '（' + settle + ' 结算）';
+}
+
 export function tradeIdentity(input: PairConfig) {
   let pair: PairConfig;
   try { pair = parsePairConfig(input); } catch { return null; }

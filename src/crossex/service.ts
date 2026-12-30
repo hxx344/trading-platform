@@ -7,7 +7,7 @@ import { portfolioErrors } from './portfolio-policy.ts';
 import { conflictAccount } from './portfolio-handoff.ts';
 import { applyAdlRestart, armAdl, createAdlMonitor, disarmAdl, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
-import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, runAutoResume } from './auto-resume.ts';
+import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, runAutoResume } from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck, rejectPause, REJECT_REVIEW } from './entry-rejects.ts';
 import { exactSecretKeys } from '../contracts.ts';
@@ -18,18 +18,18 @@ import { createClient, makerBase } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, validateCredentials } from './credentials.ts';
 import {
-  absentAfter, conflictHandoffAfter, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile,
-  transition, unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage,
-  verifyReconcile, verifyResolveConflict, type Runtime,
+  absentAfter, conflictHandoffAfter, executeBatch, executeHedgeTick, markRestart, reconcile, transition,
+  unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile,
+  verifyResolveConflict, type Runtime,
 } from './execution.ts';
 import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
-import { computePairPricing, estimatePairBatchUsd, reconcileGenericPending } from './generic-exec.ts';
+import { computePairPricing, reconcileGenericPending } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
 import {
-  active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps,
-  requireBalanceDirection, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned,
-  requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo,
+  active, D, isFlat, matched, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceDirection,
+  requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePairBalanceReady, requirePlan,
+  requireTradingPair, residualInfo,
 } from './guards.ts';
 import { buildCrossExLocalHistory, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot } from './history.ts';
 import { executionReason } from './open-retry.ts';
@@ -38,11 +38,11 @@ import { requireExitBalance, requireExitOwnership } from './conditional-exit.ts'
 import { conflict, digest, makerCloseReview, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
-  accountLevFor, accountPosFor, continuousRepriceScope, closeOrderSide, collectRequiredSymbols, defaultPair,
-  fxRateForCoin, hasNonLegacyOwned, intentSymbol, koreaPair, isLegacyExecution, canRestoreClose, closeRestoreGrant,
-  isLegacyKoruPair, isLegacyVenue, legacyKoruPair, legacyKoruSymbol, limitOnlyVenue, openOrderSide, ownedQtyFor,
-  ownedSymbolMap, pairKey, parsePairConfig, isTradingPair, quoteCoinOf, residualInfoForPair, resolveMakerLeg,
-  resolvePair, splitKoruOpen, supportsMinSpread, resolveRoleSpecs,
+  accountLevFor, continuousRepriceScope, closeOrderSide, collectRequiredSymbols, defaultPair, fxRateForCoin,
+  hasNonLegacyOwned, intentSymbol, koreaPair, isLegacyExecution, canRestoreClose, closeRestoreGrant, isLegacyKoruPair,
+  isLegacyVenue, legacyKoruPair, legacyKoruSymbol, limitOnlyVenue, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey,
+  parsePairConfig, isTradingPair, quoteCoinOf, residualInfoForPair, resolveMakerLeg, resolvePair, splitKoruOpen,
+  resolveRoleSpecs,
 } from './pair.ts';
 import { priceBalance, pricePlan } from './pricing.ts';
 import {
@@ -53,9 +53,9 @@ import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
-  isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES,
-  usesKoruOpenRecovery, type Account, type BalancePreview, type Intent, type Job, type PairConfig, type Preview,
-  type RebalancePreview, type Receipt, type ShortVenue, type State, type Venue,
+  isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery,
+  type Account, type BalancePreview, type Intent, type Job, type PairConfig, type Preview, type RebalancePreview,
+  type Receipt, type ShortVenue, type State, type Venue,
 } from './types.ts';
 import { fingerprint, reason, sessionScope, normL205Sym } from './service-access.ts';
 import { createServiceHistory } from './service-history.ts';
@@ -67,6 +67,8 @@ import { prepareLeverage } from './service-leverage.ts';
 import { createBindingCommands, prepareRotation } from './service-setup.ts';
 import { prepareBalance } from './service-balance.ts';
 import { automationRules, prepareRebalanceConfig, prepareAdl, prepareManualRebalance } from './service-rebalance.ts';
+import { prepareStart, resumePolicy } from './service-start.ts';
+import { editPausedPlan, pauseRecovery, prepareJobTransition, resumeHedge } from './service-control.ts';
 
 export { sessionScope } from './service-access.ts';
 
@@ -164,36 +166,9 @@ export function openCrossEx(options: ServiceOptions) {
   return createPortfolio(options, openEngine);
 }
 
-// 连续部分平仓只保留同一组的普通开仓参数，不复制执行授权、账户读数或历史任务链。
-function previousOpening(job: Job | null, pair: PairConfig): Job['previousOpen'] {
-  if (!job || job.plan.dividendMandate || pairKey(resolvePair(job.plan)) !== pairKey(pair)) return;
-  if (job.plan.action === 'close') return job.previousOpen;
-  const { mode, makerLeg, hedgeOrderType, qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend, korea } = job.plan;
-  return { qty, slice, intervalSec, spreadBps, slippageBps, feeBps, dividend,
-    ...(mode && { mode }), ...(makerLeg && { makerLeg }), ...(hedgeOrderType === 'market' && { hedgeOrderType }), ...(korea && { korea }) };
-}
 
 function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = createMarket(), clientFactory = createClient, holdLocks = holdAccountLocks, pause, checkL205, notifyOnce, log, autoResume = true }: ServiceOptions, hooks: EngineHooks) {
-  const allowAutoResume = (draft: Ledger, { restoreClose, continuousReprice }: Record<string, unknown> = {}) => {
-    const job = draft.job!;
-    delete job.singleCloseRepriceUntil;
-    grantAutoResume(job, autoResume);
-    if (continuousReprice !== undefined) {
-      const scope = continuousReprice === true && autoResume && continuousRepriceScope(job.plan);
-      if (scope === 'singleClose' && !job.autoResume) job.singleCloseRepriceUntil = job.validUntil;
-      else if (scope === 'split' && job.autoResume?.generic) job.autoResume.continuousRepriceUntil = job.validUntil;
-      else throw conflict('请重新确认持续追价条件');
-    }
-    if (restoreClose === undefined) return;
-    if (restoreClose !== true || !canRestoreClose(job.plan) || !matched(draft.owned, job.plan.short) ||
-        !draft.binding || draft.dividendPosition || job.pending || job.ioc || job.pendingHedge) {
-      throw conflict('请重新确认执行模式');
-    }
-    if (job.autoResume) job.autoResume.restoreClose = {
-      binding: draft.bindingVersion, until: job.validUntil,
-      base: new D(draft.owned.GATE).plus(job.done).toFixed(), done: job.done, sent: 0,
-    };
-  };
+  const allowAutoResume = resumePolicy(autoResume);
   const alerts = new Map<string, number>();
   const warn = (key: string, detail: string) => {
     if (!notifyOnce || (alerts.get(key) ?? 0) > now()) return;
@@ -948,7 +923,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     checkInFlight(commanding, cmd);
     const prior = book.replay(cmd);
     if (prior) return prior;
-    const { confirmMode, confirmMakerLeg, confirmHedgeOrderType } = executionConfirmation(body);
+    const confirmation = executionConfirmation(body);
     assertActive();
     if (commanding || portfolioRefusal !== undefined) {
       const refusal = portfolioRefusal ?? portfolioErrors.busyUndispatched;
@@ -1077,59 +1052,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             throw conflict('账户或任务状态已变化，请刷新后重新确认');
           }
         };
+        const control = {
+          book, now, job, s, body, confirmation, assertNotPreempted, guardL205Open, accept,
+          get working() { return working; },
+        };
         if (action === 'edit-plan') {
-          const requirePaused = () => {
-            const cur = book.state;
-            if (working || cur.inBatch || cur.job?.id !== jobId || cur.job?.status !== 'paused' ||
-                cur.job.stopRequested || cur.job.pending || cur.job.ioc || cur.job.pendingHedge || cur.job.hedgeCheck ||
-                cur.pendingConflict || cur.iocEvidence?.pendingConflict || cur.rebalance?.pending || cur.leverage) {
-              throw conflict('仅可修改已暂停且委托、持仓均已核清的任务');
-            }
-            if (body.revision !== book.revision || body.bindingVersion !== cur.bindingVersion ||
-                body.uid !== cur.binding?.uid || body.remaining !== new D(cur.job.plan.qty).minus(cur.job.done).toFixed()) {
-              throw conflict('暂停后账户或任务已变化，请重新核对');
-            }
-          };
-          requirePaused();
-          confirmMode(job.plan.mode);
-          confirmMakerLeg(job.plan);
-          confirmHedgeOrderType(job.plan);
-          const { qty, slice, intervalSec, spreadBps, slippageBps } = body;
-          // 本金来自账户回报，可能超出表单精度。只采纳本次允许编辑的五个字段。
-          const parsed = parsePlan({ ...job.plan, capital: '0', qty, slice, intervalSec, spreadBps, slippageBps });
-          const plan = { ...job.plan, qty: parsed.qty, slice: parsed.slice, intervalSec: parsed.intervalSec,
-            spreadBps: parsed.spreadBps, slippageBps: parsed.slippageBps };
-          if (!new D(plan.qty).gt(job.done)) throw conflict('新总量须大于已完成数量，如需结束请停止任务');
-          const pair = resolvePair(plan);
-          if (!supportsMinSpread(pair) && !new D(plan.spreadBps).eq(job.plan.spreadBps)) {
-            throw conflict('名义额或同向组合不支持修改最低价差');
-          }
-          const [quotes, account] = await Promise.all([
-            !isLegacyKoruPair(pair) && market.readPair ? market.readPair(pair, true) : market.read(plan.short, true),
-            client(undefined, [pair.legA.symbol, pair.legB.symbol]).account(),
-          ]);
-          assertNotPreempted();
-          requirePaused();
-          connected();
-          const at = now(), base = job.startOwned ?? '0';
-          requirePlan(book.state, account, plan, at, job.done, base);
-          const pricing = isLegacyExecution(plan)
-            ? pricePlan(quotes, plan, at, account, job.done, base)
-            : computePairPricing(quotes, plan, account, ownedSymbolMap(s.owned, s.ownedBySymbol), at, job.done);
-          if (pricing.errors.length && !pricing.waitForSpread) throw conflict(pricing.errors.join('；'));
-          if (plan.action === 'open') {
-            const amount = estimatePairBatchUsd(pair, pricing.next, pricing.gateLimit ?? pricing.shortEstimate,
-              pricing.shortLimit ?? pricing.shortEstimate, fxRateForCoin(quoteCoinOf(pair.legA.symbol), account.assetPrices),
-              fxRateForCoin(quoteCoinOf(pair.legB.symbol), account.assetPrices));
-            guardL205Open(plan.short, amount, false, pair);
-          }
-          const message = '任务参数已保存，仍处于暂停状态。请核对剩余数量后确认继续。';
-          return accept({ message, jobId: job.id }, draft => {
-            draft.job!.plan = plan;
-            delete draft.job!.autoResume;
-            draft.job!.updatedAt = at;
-            draft.job!.message = message;
-          });
+          const edit = editPausedPlan(control, { market, client, connected });
+          const [quotes, account] = await edit.read();
+          return edit.save(quotes, account);
         }
         if (action === 'archive-missing') {
           if (working) throw conflict('等待当前批次完成');
@@ -1178,128 +1108,29 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return receipt;
         }
         if (action === 'resume-hedge') {
-          if (working || job.pending || job.ioc || job.stopRequested || !['paused', 'review'].includes(job.status)) {
-            throw conflict('当前状态不能继续等价差补对冲');
-          }
-          if (!isLegacyExecution(job.plan)) {
-            throw conflict('当前执行模式不支持自动等价差补对冲，请使用一键平衡或核对后处理');
-          }
-          confirmMode(job.plan.mode);
-          confirmHedgeOrderType(job.plan);
-          const account = await client().account();
-          assertNotPreempted();
-          requireOwned(s, account, now());
-          const inferred = inferPendingHedge(s, now());
-          if (!inferred) throw conflict('未找到可续补对冲的残腿或首腿均价记录，请使用一键平衡处理');
-          const unhedged = new D(inferred.gateFilled).minus(inferred.hedgedQty).toFixed();
-          if (body.uid !== account.uid || body.residualQty !== unhedged) {
-            throw conflict('账户或未对冲残腿股数已变化，请重新核对');
-          }
-          if (body.revision !== book.revision) throw conflict('任务状态已变化，请重新确认继续补对冲');
-          if (job.plan.action === 'open') {
-            if (s.leverage) throw conflict('杠杆变更结果待核对');
-            if (account.openBlocked) throw conflict(account.openBlocked);
-            if (!new D(job.plan.shortLeverage).eq(account.leverage[job.plan.short])) {
-              throw conflict('空腿实际杠杆已变化，请先核对杠杆或改用一键平衡');
-            }
-            if (isFokMode(job.plan.mode) && new D(job.done).plus(unhedged).lt(job.plan.qty) &&
-                !new D(job.plan.gateLeverage).eq(account.leverage.GATE)) {
-              throw conflict('Gate 实际杠杆已变化，请先核对杠杆或改用一键平衡');
-            }
-            guardL205Open(job.plan.short, null, false, undefined, undefined, 'hedge');
-          }
-          const at = now();
-          const msg = '已恢复自动等待价差补对冲（待补 ' + unhedged + ' 股，Gate 均价 ' + inferred.gateAvgPrice + '）';
-          schedule.resetHedge();
-          const receipt = accept({ message: msg, jobId: job.id }, draft => {
-            draft.inBatch = true;
-            draft.job!.pendingHedge = { ...inferred, consecutiveRejects: 0, manual: true };
-            draft.job!.status = 'running';
-            draft.job!.message = msg;
-            draft.job!.nextAt = at;
-            draft.job!.validUntil = at + 86_400_000;
-            draft.job!.updatedAt = at;
-            allowAutoResume(draft);
-          });
+          const resume = resumeHedge(control, allowAutoResume, schedule.resetHedge);
+          const receipt = resume(await client().account());
           automaticCheck = false;
           return receipt;
         }
         if (action === 'pause' && job.autoResume && ['paused', 'review'].includes(job.status)) {
-          const message = '已停止自动恢复，请核对委托和两腿后继续';
-          return accept({ message, jobId: job.id }, draft => {
-            disarmAdl(draft, '任务已暂停或停止，请人工核查 ADL');
-            delete draft.job!.autoResume;
-            draft.job!.message = message;
-            draft.job!.updatedAt = now();
-          });
+          return pauseRecovery(control);
         }
-        const resume = action === 'resume';
-        const genericReviewStop = action === 'stop' && job.status === 'review' && !isLegacyExecution(job.plan);
-        if (resume ? (working || s.inBatch || job.status !== 'paused' || job.stopRequested)
-          : action === 'pause' ? job.status !== 'running'
-            : action !== 'stop' || (!['running', 'paused'].includes(job.status) && !genericReviewStop)) throw conflict('当前状态不能执行此操作');
-        if (genericReviewStop) {
-          requireCloseReview();
-          if (working || s.inBatch || job.pending || job.ioc || s.rebalance?.pending) {
-            throw conflict('请先核清在途批次、未决委托和残腿');
-          }
-          const account = await client().account();
-          assertNotPreempted();
-          requireCloseReview();
-          const cur = book.state;
-          if (cur.job?.id !== job.id || cur.job.status !== 'review' || cur.inBatch || cur.job.pending || cur.job.ioc || cur.rebalance?.pending) {
-            throw conflict('任务已变化，请刷新');
-          }
-          requireOwned(cur, account, now());
+        const next = prepareJobTransition(control, action, requireCloseReview, allowAutoResume);
+        if (next.genericReviewStop) {
+          next.checkStopRead();
+          next.verifyStop(await client().account());
         }
-        if (resume) {
-          confirmMode(job.plan.mode);
-          confirmMakerLeg(job.plan);
-          confirmHedgeOrderType(job.plan);
-          const pair = resolvePair(job.plan);
-          const aster = hasAsterLeg(pair);
+        if (next.resume) {
+          const { pair, aster } = next.prepareResume();
           const quotes = aster ? await market.readPair?.(pair, true, false,
             job.conditionalExit ? undefined : executionRead(job.plan)) : undefined;
           const account = await client().account();
-          assertNotPreempted();
-          if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
-            throw conflict('账户或剩余股数已变化，请重新核对');
-          }
-          if (body.revision !== book.revision) throw conflict('暂停后任务已变化，请重新确认继续执行');
-          if (aster) confirmAsterRules(pair, body.revision, quotes);
-          requirePlan(s, account, job.plan, now(), job.done, job.startOwned ?? '0');
-          if (job.plan.action === 'open') guardL205Open(job.plan.short, null, false, resolvePair(job.plan));
+          next.verifyResume(account, () => { if (aster) confirmAsterRules(pair, body.revision, quotes); });
         }
-        const waitingHedge = Boolean(job.pendingHedge);
-        const stopWhilePendingHedge = action === 'stop' && waitingHedge;
-        const status = resume ? 'running' : action === 'pause' ? 'paused' : stopWhilePendingHedge ? 'review' : 'stopped';
-        const message = resume
-          ? '已恢复，将重新检查两腿'
-          : action === 'pause'
-            ? (waitingHedge && !job.pending && !job.ioc ? '已暂停自动补对冲，仍有残腿，可继续等价差补对冲或使用一键平衡' : '已暂停，在途批次仍须核对')
-            : (stopWhilePendingHedge
-              ? '已停止自动补对冲，仍有残腿，请使用一键平衡或核对后处理'
-              : genericReviewStop
-                ? '已核实持仓并停止待核任务，保留已核准归属持仓，可继续调仓、平仓或外部全平交接'
-                : '已停止，在途批次仍须核对');
-        const receipt = accept({ message, jobId: job.id }, draft => {
-          if (!resume) disarmAdl(draft, '任务已暂停或停止，请人工核查 ADL');
-          if (action === 'stop') {
-            if (genericReviewStop && status === 'stopped') delete draft.closeReview;
-            draft.job!.stopRequested = true;
-            if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
-          }
-          transition(draft, status, message, now());
-          delete draft.job!.autoResume;
-          if (resume) {
-            delete draft.job!.openRetry;
-            draft.job!.nextAt = now();
-            draft.job!.validUntil = now() + 86_400_000;
-            allowAutoResume(draft, body);
-          }
-        });
-        if (genericReviewStop) automaticCheck = false;
-        if (!resume) runtime.stopMaker?.();
+        const receipt = next.apply();
+        if (next.genericReviewStop) automaticCheck = false;
+        if (!next.resume) runtime.stopMaker?.();
         return receipt;
       }
       if (working) throw conflict('请先等待当前批次完成');
@@ -1363,35 +1194,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         return accept({ message }, draft => { draft.leverage = null; draft.notice = message; });
       }
       if (operation === 'start') {
-        const item = typeof body.previewId === 'string' && previews.get(body.previewId);
-        if (!item || item.subject !== subject || item.revision !== book.revision || item.view.expiresAt <= now()) {
-          throw conflict('预览失效，请重新核对账户和计划');
-        }
-        if (s.leverage && item.view.plan.action !== 'close') throw conflict('杠杆变更结果待核对，暂不能开仓');
-        const { exitUntil } = item.view;
-        const exit = item.view.plan.exit;
+        const start = prepareStart({
+          runtime, previews, dividendPosition, checkDividend, connected, guardL205Open, allowAutoResume,
+        }, s, body, subject, confirmation);
+        const { item, pair, aster, exit } = start;
         let legIdentities: ReturnType<typeof requireExitOwnership> | undefined;
-        if (exitUntil !== body.exitUntil || (exit && (!exitUntil || exitUntil <= now() || !item.view.account.positionVersion ||
-            body.restoreClose !== undefined || body.continuousReprice !== undefined))) {
-          throw conflict('请重新确认条件退出期限及只减授权');
-        }
-        const mandate = item.view.plan.dividendMandate;
-        const owner = dividendPosition(s)?.dividendMandate;
-        if (owner && item.view.plan.action === 'open' && (!mandate?.token || owner.token !== mandate.token))
-          throw conflict('除息实仓不能与普通任务混合开仓');
-        if (mandate && (s.job?.id ?? null) !== mandate.parentId) throw conflict('除息任务归属已变化');
-        checkDividend(item.view.plan);
-        confirmMode(item.view.plan.mode);
-        confirmMakerLeg(item.view.plan);
-        confirmHedgeOrderType(item.view.plan);
-        connected();
-        const pair = resolvePair(item.view.plan);
-        requireTradingPair(pair);
-        const isLegacy = isLegacyExecution(item.view.plan);
-        const aster = hasAsterLeg(pair);
         const quotes = aster ? await market.readPair?.(pair, true, false, executionRead(item.view.plan)) : undefined;
         // 同量换仓不改变账本版本。确认时重读本组投影，不能以相同的数量代替原持仓身份。
-        if (!mandate && item.view.account.positionVersion && !new D(ownedQtyFor(s, pair.legA.symbol)).isZero()) {
+        if (start.needsPositionRead()) {
           try {
             const current = await client(undefined, [pair.legA.symbol, pair.legB.symbol]).account();
             assertNotPreempted();
@@ -1406,29 +1216,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             previews.delete(item.view.previewId);
           }
         }
-        if (item.view.plan.action === 'open') {
-          if (isLegacy) {
-            if (hasNonLegacyOwned(s) || !matched(s.owned, item.view.plan.short) || !new D(s.owned.GATE).eq(item.view.account.positions.GATE)) {
-              throw conflict('持仓状态已变化，请重新预览');
-            }
-          } else {
-            const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
-            if (!matchedPairPositions(ownedMap, pair) ||
-                !new D(ownedQtyFor(s, pair.legA.symbol)).eq(accountPosFor(item.view.account, pair.legA.symbol))) {
-              throw conflict('持仓状态已变化，请重新预览');
-            }
-          }
-          const fxA = fxRateForCoin(quoteCoinOf(pair.legA.symbol), item.view.account.assetPrices);
-          const fxB = fxRateForCoin(quoteCoinOf(pair.legB.symbol), item.view.account.assetPrices);
-          const est = isLegacy
-            ? (item.view.pricing.gateLimit && fxA
-              ? Number(new D(item.view.plan.slice).times(item.view.pricing.gateLimit).times(fxA).toFixed(2))
-              : null)
-            : estimatePairBatchUsd(pair, item.view.plan.slice,
-              item.view.pricing.gateLimit ?? item.view.pricing.shortEstimate,
-              item.view.pricing.shortLimit ?? item.view.pricing.shortEstimate, fxA, fxB);
-          guardL205Open(item.view.plan.short, est !== null && Number.isFinite(est) && est > 0 ? est : null, false, pair);
-        }
+        start.checkOpening();
         if (aster) {
           try {
             if (item.view.expiresAt <= now()) throw conflict('预览失效，请重新核对账户和计划');
@@ -1437,48 +1225,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             previews.delete(item.view.previewId);
           }
         }
-        const jobId = randomUUID(), at = now();
-        return accept({ message: '已受理，将在每批发送前重新核对', jobId }, draft => {
-          if (draft.rebalance?.config.enabled && draft.rebalance.authorization !== pairKey(pair)) {
-            draft.rebalance.config.enabled = false;
-            draft.notice = '已切换组合，自动调仓需重新确认';
-          }
-          if (item.view.plan.action === 'open') {
-            if (mandate) draft.dividendPosition = structuredClone(item.view.plan);
-            else delete draft.dividendPosition;
-          }
-          if (mandate || draft.job?.plan.dividendMandate || owner) {
-            const reb = draft.rebalance ?? emptyRebalanceState();
-            const continuing = mandate?.token && mandate.token === draft.job?.plan.dividendMandate?.token;
-            if (!continuing || item.view.plan.action === 'close') {
-              const enable = !!mandate?.balance && !!pair.navQtyRatio && item.view.plan.action === 'open';
-              reb.config = { ...emptyRebalanceState().config, enabled: enable, minDriftPct: 0.5,
-                minDeltaUsd: 10, slippageBps: Number(item.view.plan.slippageBps) };
-              reb.authorization = enable ? pairKey(pair) : undefined;
-              if (enable) reb.lastAutoNyDate = null;
-              draft.rebalance = reb;
-            }
-          }
-          draft.activePair = pair;
-          if (!exit) disarmAdl(draft, '任务已更换，请人工核查 ADL');
-          const baseOwned = isLegacy ? draft.owned.GATE : new D(ownedQtyFor(draft, pair.legA.symbol)).abs().toFixed();
-          const startOwned = item.view.plan.action === 'open' && !new D(baseOwned).isZero()
-            ? baseOwned : undefined;
-          const previousOpen = item.view.plan.action === 'close' && !owner && !mandate && previousOpening(draft.job, pair);
-          draft.job = {
-            ...(previousOpen && { previousOpen }),
-            id: jobId, plan: item.view.plan, status: 'running', message: '等待首批检查',
-            done: '0', ...(startOwned ? { startOwned } : {}), batches: 0, nextAt: at, createdAt: at, validUntil: at + 86_400_000, updatedAt: at, pending: null, lastOrders: [],
-          };
-          if (exit && exitUntil) {
-            if (!legIdentities) throw conflict('条件退出需要当前组合独占、身份完整且已核实的双腿持仓');
-            draft.job.validUntil = exitUntil;
-            draft.job.conditionalExit = { binding: draft.bindingVersion, pair: pairKey(pair), until: exitUntil,
-              positionVersion: item.view.account.positionVersion!, legIdentities, baseA: baseOwned,
-              baseB: new D(ownedQtyFor(draft, pair.legB.symbol)).abs().toFixed() };
-            draft.job.message = '等待条件退出，未授权开仓或回补';
-          } else allowAutoResume(draft, body);
-        });
+        return start.commit(accept, legIdentities);
       }
       if (s.leverage) throw conflict('上次杠杆变更结果待核实，暂不能解绑或再次调整');
       if (operation === 'setup') {

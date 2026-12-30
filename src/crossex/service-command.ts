@@ -79,6 +79,8 @@ export function executionConfirmation(body: Record<string, unknown>) {
   return { confirmMode, confirmMakerLeg, confirmHedgeOrderType };
 }
 
+export type ExecutionConfirmation = ReturnType<typeof executionConfirmation>;
+
 export type Accept = (receipt: Receipt, change: (s: Ledger, at: number) => void, order?: Order) => Receipt;
 
 // 受理与账本变更原子写入。已受理后出现异常，除非明确拒单已入账，否则沿用原回执。

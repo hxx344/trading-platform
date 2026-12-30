@@ -230,9 +230,10 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
 type LoadedLedger = AssetLedgerView & { ledger: NonNullable<AssetLedgerView['ledger']>; summary: NonNullable<AssetLedgerView['summary']> };
 
 const SAVED_MS = 4_000;
+const RESTART_BUSY_DELAYS_MS = [350, 700, 1200, 2000, 3000] as const;
 const isLedgerView = (value: unknown): value is AssetLedgerView => !!value && typeof value === 'object' && 'imported' in value && 'ledger' in value;
 
-type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; autoSyncing: boolean; syncError: string; sync: (manual: boolean, options?: { restart?: boolean }) => Promise<void>; stopSync: () => void };
+type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; autoSyncing: boolean; syncError: string; sync: (manual: boolean, options?: { restart?: boolean; busyAttempt?: number }) => Promise<void>; stopSync: () => void };
 
 function useWriter({ generation, onExpired, onLedger, onWritten }: { generation: string; onExpired: () => void; onLedger: (view: AssetLedgerView) => void; onWritten: (committed: boolean) => void }): PageWriter {
   // The error belongs to the form whose path failed, so another open form does not show it too.
@@ -240,18 +241,20 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
   const [syncing, setSyncing] = useState(false), [autoSyncing, setAutoSyncing] = useState(false), [syncError, setSyncError] = useState('');
   const active = useRef(generation);
   useLayoutEffect(() => { active.current = generation; }, [generation]);
-  const running = useRef(false), autoSyncController = useRef<AbortController | null>(null), mounted = useRef(true), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), syncRequest = useRef<AbortController | null>(null);
-  useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); syncRequest.current?.abort(); }; }, []);
+  const running = useRef(false), autoSyncController = useRef<AbortController | null>(null), mounted = useRef(true), timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined), syncRequest = useRef<AbortController | null>(null);
+  const clearRetry = useCallback(() => { clearTimeout(retryTimer.current); retryTimer.current = undefined; }, []);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); clearRetry(); syncRequest.current?.abort(); }; }, [clearRetry]);
   const flash = useCallback((text: string) => { setSaved(text); clearTimeout(timer.current); timer.current = setTimeout(() => { if (mounted.current) setSaved(''); }, SAVED_MS); }, []);
   const clear = useCallback(() => setError(null), []);
   const errorOf = useCallback((...paths: string[]) => error && paths.includes(error.path) ? error.text : '', [error]);
   const abortAutoSync = useCallback(() => {
+    clearRetry();
     if (autoSyncController.current) {
       autoSyncController.current.abort();
       autoSyncController.current = null;
       if (mounted.current) setAutoSyncing(false);
     }
-  }, []);
+  }, [clearRetry]);
   const run = useCallback(async <T,>(path: string, body: object, done: (result: T) => void, options: WriteOptions<T> = {}) => {
     if (running.current) {
       if (options.preview) setError({ path, text: '账本正在保存其他修改，请在保存完成后重新选择文件。' });
@@ -299,11 +302,14 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
    * writes meanwhile. An automatic one skips while a write runs and is dropped when the page is hidden; its 409 (the
    * ledger busy with another sync or an import) waits for the next minute instead of showing an error.
    */
-  const sync = useCallback(async (manual: boolean, options?: { restart?: boolean }) => {
+  const syncSelf = useRef<((manual: boolean, options?: { restart?: boolean; busyAttempt?: number }) => Promise<void>) | null>(null);
+  const sync = useCallback(async (manual: boolean, options?: { restart?: boolean; busyAttempt?: number }) => {
     if (running.current) return;
     if (!manual && autoSyncController.current) {
       if (!options?.restart) return;
       abortAutoSync();
+    } else if (options?.restart) {
+      clearRetry();
     }
     if (manual) {
       abortAutoSync();
@@ -328,6 +334,19 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
       if (reason instanceof ApiError && reason.status === 401) { onExpired(); return; }
       if (generation !== active.current) return;
       if (!generation) { onWritten(false); return; }
+      if (!manual && options?.restart && reason instanceof ApiError && reason.status === 409) {
+        const attempt = options.busyAttempt ?? 0;
+        if (attempt < RESTART_BUSY_DELAYS_MS.length) {
+          clearRetry();
+          retryTimer.current = setTimeout(() => {
+            retryTimer.current = undefined;
+            if (mounted.current && !running.current && generation === active.current) {
+              void syncSelf.current?.(false, { restart: true, busyAttempt: attempt + 1 });
+            }
+          }, RESTART_BUSY_DELAYS_MS[attempt]);
+          return;
+        }
+      }
       if (manual || !(reason instanceof ApiError && reason.status === 409)) setSyncError(reason instanceof Error ? reason.message : '更新失败');
       onWritten(false);
     } finally {
@@ -340,7 +359,8 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
         setAutoSyncing(false);
       }
     }
-  }, [generation, onExpired, onLedger, onWritten, flash, abortAutoSync]);
+  }, [generation, onExpired, onLedger, onWritten, flash, abortAutoSync, clearRetry]);
+  syncSelf.current = sync;
   const stopSync = useCallback(() => { abortAutoSync(); syncRequest.current?.abort(); }, [abortAutoSync]);
   const conflict = errorOf('');
   return useMemo(() => ({ generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, autoSyncing, syncError, sync, stopSync }), [generation, conflict, busy, errorOf, writes, saved, clear, run, syncing, autoSyncing, syncError, sync, stopSync]);

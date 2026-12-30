@@ -57,14 +57,14 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
   const reads = {
     state: 'state', ledger: 'ledger', history: 'history', 'daily-changes': 'dailyChanges', withdrawals: 'withdrawals', 'cash-flows': 'cashFlows',
   } as const;
-  const writes: Record<string, (asset: AssetHttpViews, body: unknown, generation: string) => unknown> = {
+  const writes: Record<string, (asset: AssetHttpViews, body: unknown, generation: string, signal?: AbortSignal) => unknown> = {
     'assets/edit': (ledger, body, generation) => ledger.editAsset(body, generation),
     fx: (ledger, body, generation) => ledger.editFx(body, generation),
     'withdrawals/add': (ledger, body, generation) => ledger.saveWithdrawal(body, false, generation),
     'withdrawals/edit': (ledger, body, generation) => ledger.saveWithdrawal(body, true, generation),
     'withdrawals/delete': (ledger, body, generation) => ledger.deleteWithdrawal(body, generation),
     'cash-flows': (ledger, body, generation) => ledger.saveCashFlow(body, generation),
-    sync: (ledger, body) => ledger.sync(body),
+    sync: (ledger, body, _generation, signal) => ledger.sync(body, signal ? { signal } : undefined),
     connections: (ledger, body, generation) => ledger.connect(body, generation),
     'connections/delete': (ledger, body, generation) => ledger.disconnect(body, generation),
     'aster-accounts/add': (ledger, body, generation) => ledger.saveAsterAccount(body, false, generation),
@@ -87,14 +87,22 @@ export function assetHttp(asset: AssetHttpViews | undefined): ModuleHttp {
       method: 'POST', path: `/api/asset/${path}`,
       async handle(request) {
         if (!asset) return notConfigured();
+        if (path === 'sync' && request.signal.aborted) return { kind: 'disconnect' };
         const body = await request.readJson(path === 'import' ? { maxBytes: IMPORT_MAX_BYTES, tooLarge: '导入文件不能超过 5 MB' } : undefined);
         // Background sync has no draft. All form paths require the version from the page, even
         // for old clients: an absent/malformed generation can never match the stored digest.
         const form = body && typeof body === 'object' && !Array.isArray(body) ? body as Record<string, unknown> : null;
         const { generation, ...input } = form ?? {};
         const payload = form ? input : body;
-        try { return { status: 200, body: await run(asset, payload, typeof generation === 'string' ? generation : '') }; }
-        catch (error) { throw writeError(error); }
+        try {
+          const result = await run(asset, payload, typeof generation === 'string' ? generation : '', request.signal);
+          if (path === 'sync' && request.signal.aborted) return { kind: 'disconnect' };
+          return { status: 200, body: result };
+        }
+        catch (error) {
+          if (path === 'sync' && request.signal.aborted) return { kind: 'disconnect' };
+          throw writeError(error);
+        }
       },
     })),
     {

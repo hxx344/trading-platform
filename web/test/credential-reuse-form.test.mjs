@@ -4,6 +4,7 @@ import { test } from 'node:test';
 import {
   buildCredentialReusePatch,
   canQuickReuseBitget,
+  canReplayCredentialReuseSave,
   canSaveCredentialReuse,
   consumerStatusSummary,
   effectiveChoiceOf,
@@ -193,6 +194,80 @@ test('credential-reuse-form：草稿变更检测、交易密钥二次确认判�
     effectiveProviderId: null,
     effectiveProviderLabel: null,
   }), { tone: 'warn', text: '待源模块配置' });
+});
+
+test('canReplayCredentialReuseSave：Step-Up 重放窗口内拦截账号轮换、模式切换、下线、独立连接抢占与载荷漂移', () => {
+  const view = sampleView();
+  const draft = { 'asset:bitget': 'native-spread:bitget' };
+  const patch = buildCredentialReusePatch(view, draft, true);
+  assert.ok(patch);
+  assert.equal(canReplayCredentialReuseSave(view, patch, view, draft), true);
+
+  // 账号轮换（maskedIdentity 变化）必须阻断重放
+  const rotatedUid = {
+    ...view,
+    providers: view.providers.map(p => (p.id === 'native-spread:bitget' ? { ...p, maskedIdentity: '9999…1111' } : p)),
+  };
+  assert.equal(canReplayCredentialReuseSave(view, patch, rotatedUid, draft), false);
+
+  // 账户模式切换（UTA -> Classic）必须阻断重放
+  const switchedMode = {
+    ...view,
+    providers: view.providers.map(p => (p.id === 'native-spread:bitget' ? { ...p, accountModeHint: '经典账户' } : p)),
+  };
+  assert.equal(canReplayCredentialReuseSave(view, patch, switchedMode, draft), false);
+
+  // 源模块下线（available: false）必须阻断重放
+  const offline = {
+    ...view,
+    providers: view.providers.map(p => (p.id === 'native-spread:bitget' ? { ...p, available: false } : p)),
+  };
+  assert.equal(canReplayCredentialReuseSave(view, patch, offline, draft), false);
+
+  // 消费端切为独立连接优先（ownConfigured: true）必须阻断重放
+  const ownAdded = {
+    ...view,
+    consumers: view.consumers.map(c => (c.id === 'asset:bitget' ? { ...c, ownConfigured: true } : c)),
+  };
+  assert.equal(canReplayCredentialReuseSave(view, patch, ownAdded, draft), false);
+
+  // 配置文件降级状态切换必须阻断重放
+  const broken = { ...view, configError: '配置文件损坏' };
+  assert.equal(canReplayCredentialReuseSave(view, patch, broken, draft), false);
+
+  // 等待期间另一标签页已写入或草稿新增绑定导致载荷漂移必须阻断重放
+  assert.equal(canReplayCredentialReuseSave(view, patch, view, { ...draft, 'overview:gate': 'off' }), false);
+  const alreadySaved = {
+    ...view,
+    consumers: view.consumers.map(c => (c.id === 'asset:bitget' ? { ...c, selectedChoice: 'native-spread:bitget' } : c)),
+  };
+  assert.equal(canReplayCredentialReuseSave(view, patch, alreadySaved, draft), false);
+
+  // configError 恢复保存：无漂移时放行，auto 生效来源漂移时阻断
+  const brokenWithHl = {
+    ...broken,
+    providers: [
+      ...view.providers,
+      {
+        id: 'native-spread:hyperliquid',
+        label: '原生跨所 · Hyperliquid 钱包地址',
+        exchange: 'hyperliquid',
+        keyKind: 'public_address',
+        available: false,
+        maskedIdentity: null,
+        accountModeHint: null,
+        scopeNote: '',
+      },
+    ],
+  };
+  const recoveryPatch = buildCredentialReusePatch(brokenWithHl, {}, false);
+  assert.ok(recoveryPatch);
+  assert.equal(canReplayCredentialReuseSave(brokenWithHl, recoveryPatch, brokenWithHl, {}), true);
+  const autoShifted = {
+    ...brokenWithHl,
+    consumers: brokenWithHl.consumers.map(c => (c.id === 'overview:gate' ? { ...c, effectiveProviderId: 'asset:gate' } : c)),
+  };
+  assert.equal(canReplayCredentialReuseSave(brokenWithHl, recoveryPatch, autoShifted, {}), false);
 });
 
 test('read-view-client：/api/credential-reuse 写失效中止在途资产读且不波及无关模块', async () => {

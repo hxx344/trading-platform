@@ -9,6 +9,7 @@ import { invalidateOverviewDisplay, useLiveResource } from '../use-live-resource
 import {
   BOUNDARY_LABELS,
   buildCredentialReusePatch,
+  canReplayCredentialReuseSave,
   canSaveCredentialReuse,
   consumerStatusSummary,
   CREDENTIAL_REUSE_PATH,
@@ -100,16 +101,16 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
 
   const save = async () => {
     if (busyRef.current || !canSave) return;
-    const needsConfirm = requiresTradeKeyConfirmation(view, draft);
-    const initialPatch = buildCredentialReusePatch(view, draft, needsConfirm);
-    if (!initialPatch) return;
+    const expectedView = view;
+    const needsConfirm = requiresTradeKeyConfirmation(expectedView, draft);
+    const patch = buildCredentialReusePatch(expectedView, draft, needsConfirm);
+    if (!patch) return;
     busyRef.current = true;
     setBusy(true);
     setMessage(null);
     try {
-      let patch = initialPatch;
       if (needsConfirm) {
-        const confirmSpec = tradeKeyConfirmDialog(view, draft);
+        const confirmSpec = tradeKeyConfirmDialog(expectedView, draft);
         const ok = await dialog.confirm(
           confirmSpec?.message ?? '启用后，资产账本将在未配置独立只读连接时借用所选交易模块 API 仅发送只读 GET 查询（绝不下单、划转或持久化密钥副本）。是否仍要启用此复用？',
           {
@@ -119,25 +120,18 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
           },
         );
         if (!ok || !dialog.isAlive()) return;
-        const currentView = viewRef.current;
-        if (!currentView || !canSaveCredentialReuse(currentView, draftRef.current)) return;
-        const freshPatch = buildCredentialReusePatch(currentView, draftRef.current, true);
-        if (!freshPatch) return;
-        patch = freshPatch;
+        if (!canReplayCredentialReuseSave(expectedView, patch, viewRef.current, draftRef.current)) {
+          setMessage({ tone: 'err', text: '等待确认期间复用来源或配置状态已变化，请核对最新界面后重新保存。' });
+          return;
+        }
       }
-      const recoveringAtStart = Boolean(viewRef.current?.configError);
       const controller = new AbortController();
       saveControllerRef.current = controller;
       const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
         body: patch,
         signal: controller.signal,
-        canReplay: () => {
-          const latest = viewRef.current;
-          return dialog.isAlive()
-            && Boolean(latest)
-            && Boolean(latest?.configError) === recoveringAtStart
-            && canSaveCredentialReuse(latest, draftRef.current);
-        },
+        canReplay: () => dialog.isAlive()
+          && canReplayCredentialReuseSave(expectedView, patch, viewRef.current, draftRef.current),
       });
       if (!dialog.isAlive()) return;
       resource.commit(updated);

@@ -358,3 +358,137 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
     });
   }
 });
+
+test('Bitget 一键复用撞上在途挂载自动同步：遇到 409 busy 自动重试并即时入账', async t => {
+  const now = Date.UTC(2026, 11, 18, 16, 0, 0);
+  let clock = now;
+  let syncCalls = 0;
+  let busyResponses = 0;
+  let markFirstSyncStarted;
+  const firstSyncStarted = new Promise(resolve => { markFirstSyncStarted = resolve; });
+  let releaseFirstSync;
+  const holdFirstSync = new Promise(resolve => { releaseFirstSync = resolve; });
+  t.after(() => releaseFirstSync?.());
+
+  const site = await serve(t, h => {
+    let assetRef = null;
+    const reuse = createCredentialReuseManager({
+      dir: h.dir,
+      now: () => clock,
+      providers: {
+        nativeBitget: () => ({
+          apiKey: 'bg-race-key-8899',
+          apiSecret: 'bg-race-sec-7766',
+          passphrase: 'bg-race-pass-5544',
+          accountMode: 'uta',
+          uid: '6677889900',
+          revision: 'hash-race:1',
+          accountModeHint: '统一账户（UTA）',
+        }),
+        assetOwnConfigured: () => assetRef?.ownConnectionFlags?.() ?? { gate: false, hyperliquid: false, bitget: false },
+      },
+      onChange: () => { assetRef?.onCredentialReuseChange?.(); },
+    });
+    const from = join(h.dir, 'workbench-ledger.sqlite');
+    writeWorkbenchLedger(from, { now: clock });
+    importLedger({ from, owner: OWNER, dataDir: h.dir, now: () => clock });
+    writeFileSync(join(h.dir, CREDENTIAL_KEY_FILE), '1'.repeat(64), { flag: 'wx', mode: 0o600 });
+    const asset = createAssetStore(join(h.dir, ASSET_DB_FILE), {
+      now: () => clock,
+      credentialFallback: reuse.assetFallback(),
+      sources: {
+        quotes: async () => {
+          if (syncCalls === 1) {
+            markFirstSyncStarted?.();
+            await holdFirstSync;
+          }
+          const at = new Date(clock).toISOString();
+          return { VIRTUAL: { price: 1, at, source: 'fixture' }, USDT: { price: 1, at, source: 'fixture' }, USDC: { price: 1, at, source: 'fixture' } };
+        },
+        yuanQuote: async () => ({ rate: 7.2, status: { source: 'Coinbase', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }),
+        syncBitget: async () => ({
+          total: 10_011.74,
+          details: [{ coin: 'USDT', account: '统一账户（净权益）', quantity: 10_011.74, price: 1, value: 10_011.74 }],
+          updatedAt: new Date(clock).toISOString(),
+          verifiedAt: clock,
+        }),
+      },
+    });
+    assetRef = asset;
+    t.after(() => asset.close());
+
+    return {
+      views: {
+        asset: {
+          state: asset.state,
+          ledger: asset.ledger,
+          history: asset.history,
+          dailyChanges: asset.dailyChanges,
+          withdrawals: asset.withdrawals,
+          cashFlows: asset.cashFlows,
+          period: asset.period,
+          positions: asset.positions,
+          fills: asset.fills,
+          spotShield: asset.spotShield,
+          editAsset: asset.editAsset,
+          editFx: asset.editFx,
+          saveWithdrawal: asset.saveWithdrawal,
+          deleteWithdrawal: asset.deleteWithdrawal,
+          saveCashFlow: asset.saveCashFlow,
+          importSource: asset.importSource,
+          sync: async (body, opts) => {
+            syncCalls += 1;
+            clock += 1_000;
+            try {
+              return await asset.sync(body, opts);
+            } catch (error) {
+              if (error && typeof error === 'object' && 'code' in error && error.code === 'busy') {
+                busyResponses += 1;
+                releaseFirstSync?.();
+              }
+              throw error;
+            }
+          },
+          connect: asset.connect,
+          disconnect: asset.disconnect,
+          saveAsterAccount: asset.saveAsterAccount,
+          deleteAsterAccount: asset.deleteAsterAccount,
+          saveEvmKey: asset.saveEvmKey,
+          deleteEvmKey: asset.deleteEvmKey,
+          addEvmWallet: asset.addEvmWallet,
+          editEvmWallet: asset.editEvmWallet,
+          deleteEvmWallet: asset.deleteEvmWallet,
+          refreshEvmWallets: asset.refreshEvmWallets,
+        },
+      },
+      moduleHttp: registerModuleHttp([cockpitHttp({
+        overview: async () => ({ generatedAt: new Date(clock).toISOString(), killSwitch: { active: false, recent: [] }, margins: { items: [], warnings: [] } }),
+        credentialReuseView: () => reuse.view(),
+        credentialReuseUpdate: body => reuse.update(body),
+      })]),
+    };
+  });
+
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/asset/connections');
+  await firstSyncStarted;
+
+  const bitgetCard = page.locator('[data-connection-card="bitget"]');
+  const quickBtn = bitgetCard.locator('[data-bitget-quick-reuse]');
+  await quickBtn.waitFor();
+  await quickBtn.click();
+  const bgDialog = page.getByRole('dialog');
+  await bgDialog.waitFor();
+  await bgDialog.getByRole('button', { name: '确认只读复用' }).click();
+  await bitgetCard.getByText('已互通').waitFor();
+
+  // 切回总览：即便首轮复用同步撞上在途挂载同步返回 409 busy，有界重试自动接管锁并跳过 30 秒节流即时入账
+  await page.getByRole('button', { name: '资产总览' }).click();
+  const holdings = page.locator('.holdings');
+  await holdings.waitFor();
+  const bitgetRow = holdings.locator('tr', { hasText: 'Bitget' });
+  await bitgetRow.waitFor();
+  await bitgetRow.getByText(/10,011\.74/).waitFor();
+  assert.ok(busyResponses >= 1, `应真实触发并恢复至少 1 次 409 busy（实际 ${busyResponses}）`);
+  assert.ok(syncCalls >= 3, `应经历挂载同步、409 撞锁与有界重试（实际 ${syncCalls}）`);
+});

@@ -129,7 +129,8 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
     if (reuseNotice.tone === 'ok') {
       if (!bg.reusedFrom && bg.configured) { setReuseNotice(null); return; }
       if (bg.reusedFrom && (bg.error || bg.lastSync !== reuseNotice.sinceSync)) { setReuseNotice(null); return; }
-      if (!bg.configured && reuseResource.data?.consumers.find(c => c.id === 'asset:bitget')?.selectedChoice === 'off') {
+      const bgConsumer = reuseResource.data?.consumers.find(c => c.id === 'asset:bitget');
+      if (!bg.configured && bgConsumer && (bgConsumer.selectedChoice === 'off' || !bgConsumer.active)) {
         setReuseNotice(null);
       }
     } else if (bg.configured) {

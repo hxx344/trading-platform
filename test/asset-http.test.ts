@@ -126,6 +126,34 @@ test('资产接口：Bitget 连接权限拒权映射为 400、429 限流映射�
     () => Promise.resolve(route.handle(fakeReq as never)),
     (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 429 && (err as { code?: string }).code === 'rate_limited' && /受限/.test(err.message),
   );
+
+  // /api/asset/sync 须透传 request.signal，并在客户端断连中止时返回 disconnect
+  let receivedSignal: AbortSignal | undefined;
+  const syncMod = assetHttp({
+    ...base,
+    sync: async (_body, opts) => {
+      receivedSignal = opts?.signal;
+      return { imported: false, importedAt: null, generation: null, today: '2026-11-10', ledger: null, summary: null, rows: [], total: 0, held: 0, withdrawn: 0, fx: 7.2, evmWallets: null } as never;
+    },
+  });
+  const syncRoute = syncMod.routes.find(r => r.method === 'POST' && r.path === '/api/asset/sync')!;
+  const syncCtrl = new AbortController();
+  const syncRes = await syncRoute.handle({
+    ...fakeReq,
+    url: new URL('http://127.0.0.1/api/asset/sync'),
+    signal: syncCtrl.signal,
+    readJson: async () => ({}),
+  } as never);
+  assert.equal(receivedSignal, syncCtrl.signal);
+  assert.equal((syncRes as { status?: number }).status, 200);
+  syncCtrl.abort();
+  const abortedRes = await syncRoute.handle({
+    ...fakeReq,
+    url: new URL('http://127.0.0.1/api/asset/sync'),
+    signal: syncCtrl.signal,
+    readJson: async () => ({}),
+  } as never);
+  assert.deepEqual(abortedRes, { kind: 'disconnect' });
 });
 
 // The service holds per-account process locks that exist on Linux only (live/setup.ts).

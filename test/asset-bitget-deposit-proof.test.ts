@@ -453,6 +453,70 @@ test('Bitget 存量库升级兼容：已有独立连接但无 mode=bitget 行或
   assert.equal(recreated.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
 });
 
+test('Bitget 独立连接同步失败路径：重复行拒覆、密文损坏不回退复用源、拒权即时撤销充值证明并拒收旧缓存', async t => {
+  const reused: AssetReusedBitgetCredential = {
+    apiKey: 'native-bg-fallback-1111',
+    apiSecret: 'native-bg-fallback-2222',
+    passphrase: 'native-bg-fallback-3333',
+    accountMode: 'uta',
+    uid: userId,
+    sourceId: 'native-spread:bitget',
+    sourceLabel: '原生跨所 · Bitget 交易 API',
+    revision: 'native-spread:bitget:uta:hash002:1',
+  };
+  const fallback: AssetCredentialFallback = {
+    gate: () => null,
+    hyperliquid: () => null,
+    bitget: () => reused,
+    revision: () => reused.revision,
+  };
+  const { store, db, w, read } = await setup(t, { credentialFallback: fallback });
+  await store.connect(key);
+  w.at += 1_000;
+  const proof1 = await read();
+  assert.equal(store.bitgetDepositCurrent(proof1), true);
+
+  // 1. 存在重复 Bitget 行时拒绝覆盖并保留旧估值
+  db.prepare('INSERT INTO assets(id,data) VALUES(?,?)').bind(
+    'row-dup-bg',
+    JSON.stringify({ id: 'row-dup-bg', project: 'Bitget', kind: '资产', quantity: 10, price: 1, value: 10, cell: 'B88', mode: 'manual', updatedAt: '2026-11-01T00:00:00+08:00', status: '手动估值' }),
+  ).run();
+  w.at += 35_000;
+  const dupRes = (await store.sync({})).ledger!;
+  assert.equal(dupRes.connections.bitget.error, '已有多条交易所资产，请先合并重复记录');
+  assert.equal(dupRes.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
+  assert.equal(dupRes.assets.find(a => a.mode === 'bitget')?.status, '同步失败 · 保留旧值');
+  db.prepare("DELETE FROM assets WHERE id='row-dup-bg'").run();
+
+  // 2. 独立连接同步收到 PositionsPermissionError（变为 read-and-write）时立即撤销已发充值证明，且拒收 <= deniedAt 旧缓存
+  w.at += 35_000;
+  w.handle = (url, at) => success(url.pathname === info3 ? tradeRights : fixtures.get(url.pathname), at);
+  const deniedRes = (await store.sync({})).ledger!;
+  assert.equal(store.bitgetDepositCurrent(proof1), false, '独立连接同步拒权须联动撤销已发充值证明');
+  assert.match(deniedRes.connections.bitget.error ?? '', /只读|Bitget/);
+  const deniedAt = w.at;
+
+  w.at += 35_000;
+  w.handle = (url, at) => success(fixtures.get(url.pathname), url.pathname === info3 ? deniedAt : at);
+  const staleRes = (await store.sync({})).ledger!;
+  assert.match(staleRes.connections.bitget.error ?? '', /Bitget/, '独立连接同步不得接受早于或等于 deniedAt 的旧缓存');
+
+  w.at += 35_000;
+  w.handle = null;
+  const recoveredRes = (await store.sync({})).ledger!;
+  assert.equal(recoveredRes.connections.bitget.error, null);
+  assert.equal(recoveredRes.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
+
+  // 3. 独立密文损坏时只报 Bitget 错误并保留旧值，绝不降级回退到可用复用源
+  db.prepare("UPDATE connections SET encrypted='corrupted-cipher' WHERE exchange='bitget'").run();
+  w.at += 35_000;
+  const corruptRes = (await store.sync({})).ledger!;
+  assert.equal(corruptRes.connections.bitget.reusedFrom, undefined);
+  assert.match(corruptRes.connections.bitget.error ?? '', /Bitget/);
+  assert.equal(corruptRes.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
+  assert.equal(corruptRes.assets.find(a => a.mode === 'bitget')?.status, '同步失败 · 保留旧值');
+});
+
 test('Bitget L207/L209 并发交错：onCredentialReuseChange 立即中止在途复用同步且拒绝 off->on 回写与重置前旧缓存', async t => {
   const baseReused: AssetReusedBitgetCredential = {
     apiKey: 'native-bg-race-1111',

@@ -181,6 +181,61 @@ export function buildCredentialReusePatch(
   };
 }
 
+export type CredentialReusePatch = NonNullable<ReturnType<typeof buildCredentialReusePatch>>;
+
+/** Step-Up / 2FA 重放与二次确认后的目标一致性校验：任一拟启用来源身份/模式/可用性变化、降级态切换或待提交载荷漂移均阻断重放。 */
+export function canReplayCredentialReuseSave(
+  expectedView: CredentialReuseView | null | undefined,
+  expectedPatch: CredentialReusePatch | null | undefined,
+  latestView: CredentialReuseView | null | undefined,
+  draft: CredentialReuseDraft,
+): boolean {
+  if (!expectedView || !expectedPatch || !latestView) return false;
+  if (Boolean(latestView.configError) !== Boolean(expectedView.configError)) return false;
+  if (!canSaveCredentialReuse(latestView, draft)) return false;
+  const expectedConfirm = Boolean(expectedPatch.confirmTradeKeyRead);
+  if (requiresTradeKeyConfirmation(latestView, draft) && !expectedConfirm) return false;
+  const latestPatch = buildCredentialReusePatch(latestView, draft, expectedConfirm);
+  if (!latestPatch) return false;
+  const expEntries = Object.entries(expectedPatch.bindings) as [CredentialReuseConsumerId, CredentialReuseChoice][];
+  const latEntries = Object.entries(latestPatch.bindings) as [CredentialReuseConsumerId, CredentialReuseChoice][];
+  if (expEntries.length !== latEntries.length) return false;
+  for (const [consumerId, choice] of expEntries) {
+    if (latestPatch.bindings[consumerId] !== choice) return false;
+    const expConsumer = expectedView.consumers.find(item => item.id === consumerId);
+    const latConsumer = latestView.consumers.find(item => item.id === consumerId);
+    if (!expConsumer || !latConsumer || Boolean(expConsumer.ownConfigured) !== Boolean(latConsumer.ownConfigured)) {
+      return false;
+    }
+    if (choice === 'auto') {
+      if (expConsumer.effectiveProviderId !== latConsumer.effectiveProviderId) return false;
+      continue;
+    }
+    if (choice !== 'off') {
+      const expProvider = expectedView.providers.find(item => item.id === choice);
+      const latProvider = latestView.providers.find(item => item.id === choice);
+      if (
+        !expProvider
+        || !latProvider
+        || expProvider.available !== latProvider.available
+        || expProvider.label !== latProvider.label
+        || expProvider.accountModeHint !== latProvider.accountModeHint
+        || expProvider.maskedIdentity !== latProvider.maskedIdentity
+      ) {
+        return false;
+      }
+      if (
+        expConsumer.boundary === 'readonly_over_trade_key'
+        && choice !== expConsumer.selectedChoice
+        && !latProvider.available
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 export function consumerStatusSummary(consumer: CredentialReuseConsumerView): {
   tone: 'ok' | 'info' | 'warn' | 'muted';
   text: string;

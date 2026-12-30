@@ -3455,18 +3455,24 @@ test('通用修复预算 · 已配平末批不足最小量时暂停保留实际�
   }
 });
 
-async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002' | '100005' | 'conflict' | 'limited' | 'settled',
-  { cancelMs = 0, limitedMs = 0, renew = false, slowLookup = false } = {}) {
+function pendingMaker(t: TestContext, bound: boolean) {
   const f = repairReplay(t, true);
   f.seed(0, 0);
-  const start = f.now(), attempts: number[] = [], lookups: number[] = [];
+  const start = f.now();
   const intent: Intent = { text: 'cx-m-12345678-1234-4123-8123-123456789ab0', venue: 'OKX', symbol: f.b, side: 'SELL',
     qty: '50000000', price: '0.0000038468', tif: 'POC', reduceOnly: false, orderType: 'LIMIT' };
   const live: Order = { ...intent, id: '811', at: start, filled: '0', average: null, terminal: false, status: 'OPEN' };
   f.orders.set(intent.text, live);
   f.book.update(s => {
-    s.job!.status = 'review'; s.job!.pending = intent; s.inBatch = true; s.pendingAt = start; s.pendingId = live.id;
+    s.job!.status = 'review'; s.job!.pending = intent; s.inBatch = true; s.pendingAt = start; s.pendingId = bound ? live.id : null;
   });
+  return { f, start, intent, live };
+}
+
+async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002' | '100005' | 'conflict' | 'limited' | 'settled',
+  { cancelMs = 0, limitedMs = 0, renew = false, slowLookup = false } = {}) {
+  const { f, start, intent, live } = pendingMaker(t, true);
+  const attempts: number[] = [], lookups: number[] = [];
   const runtime = f.runtime(), client = runtime.client;
   let limitedUntil = 0;
   runtime.client = guard => {
@@ -3533,4 +3539,39 @@ test('通用撤余窗口 · 限频跨窗保留原号，窗内解限才可查单�
   const boundary = await cancelReplay(t, '100004', { limitedMs: 3000 });
   assert.deepEqual(boundary.lookups, [0]);
   assert.deepEqual(boundary.attempts, [0]);
+});
+
+test('通用撤余窗口 · 无受理号也按时停查，窗内在途终态可核，迟到活单只保护性首撤', async t => {
+  for (const mode of ['boundary', 'late-terminal', 'late-open', 'late-id', 'late-conflict'] as const) {
+    const { f, start, intent, live } = pendingMaker(t, false);
+    const runtime = f.runtime(), client = runtime.client, pause = runtime.pause;
+    const lookups: number[] = [], cancels: [number, string, string][] = [];
+    // 恢复查撤 5 秒，未取得受理号也不能超过另加的 3 秒撤余窗口。
+    runtime.client = guard => ({
+      ...client(guard),
+      async lookup() {
+        const at = f.now() - start;
+        lookups.push(at);
+        if (at < 7500 || (mode === 'boundary' && at < 8000) || mode === 'late-id' || mode === 'late-conflict') return null;
+        if (at === 7500) await pause(750);
+        return mode === 'late-open' ? live : { ...live, terminal: true, status: 'CANCELLED', at: f.now() };
+      },
+    });
+    runtime.pause = async ms => {
+      await pause(ms);
+      if ((mode === 'late-id' || mode === 'late-conflict') && f.now() - start === 8000) {
+        const watch = watchEvidence(f.book)!;
+        watch.record([{ orderId: live.id }]);
+        if (mode === 'late-conflict') watch.record([{ identityConflict: true, conflict: true }]);
+      }
+    };
+    runtime.cancelMaker = async (i, id) => { cancels.push([f.now() - start, i.text, id]); };
+    const result = await reconcileGenericPending(runtime).then(() => 'settled', () => 'pending');
+    assert.deepEqual(lookups, Array.from({ length: 16 }, (_, i) => i * 500), mode);
+    assert.equal(result, mode === 'late-terminal' ? 'settled' : 'pending', mode);
+    assert.equal(f.job.pending?.text, mode === 'late-terminal' ? undefined : intent.text);
+    assert.deepEqual(cancels, mode === 'late-open' || mode === 'late-id'
+      ? [[mode === 'late-id' ? 8000 : 8250, intent.text, live.id]] : [], mode);
+    assert.equal(f.attempts.length, 0);
+  }
 });

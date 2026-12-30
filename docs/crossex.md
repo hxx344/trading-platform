@@ -34,6 +34,8 @@
 
 **影响与验证**　后端位于 `src/crossex/{execution,evidence,client,ledger,types,generic-exec,pair-pricing,auto-resume,adl,rebalance,portfolio,portfolio-policy,portfolio-risk,service}.ts`，交接页面位于 `web/src/crossex/{crossex-form.ts,CrossExProgressPanel.tsx,use-crossex.ts}`。用 `test/crossex-{original-orders,client,generic-recovery-speed,multi-pair,book-r3-audit,portfolio,portfolio-adl,portfolio-repair}.test.ts` 的隔离账本、替身和虚拟时钟覆盖原号冲突、迟到证据、重启、部分成交、限频、预算耗尽、急停及并发写入。用 `web/test/crossex-form.test.mjs` 和 `web/browser/crossex-portfolio.test.mjs` 核对桌面和手机的提示与确认。
 
+**复核补充**　普通收盘续调在签名前并发获取盘口和账户。任一读取失败，`rebalance.ts` 即放弃当前余量，账户晚到、原持仓版本重新出现也不能恢复。没有余量的首发按原规则检查。通用挂单即使尚未取得受理号，`generic-exec.ts` 也须遵守当前挂单截止后的 3 秒上限。到期不新查、不重撤，窗口内已发起的查询仍可核实终态。最后一次等待或慢查期间才取得受理号，且尚未尝试撤单时，只允许在原号和身份核对通过后保护性首撤一次，未核清保留原号。
+
 **交接权限**　`handoff-conflict` 沿用[独立二次校验](security-audit.md#24-小时持久交易模式覆盖调杠杆与策略参数及顶栏锁定2026-12-30r3)范围 `standard`，24 小时交易模式不能代替。请求号、原号、账户绑定和确认内容须一致。校验未通过不交接。页面仅展示已登记的拒绝提示。
 
 **失败与回滚**　发单前仍须将意图与进度一并落盘。写入失败、授权失效、归属不清或证据矛盾时拦截新增，保留已记成交、未决原号与人工核对路径。回滚前停发，核清全部在途原单、杠杆、调仓与 ADL 保护单，逐组核实持仓和残腿，完成人工交接并备份账本与配置，再退到 [v0.430.0](https://github.com/hxx344/trading-platform/releases/tag/v0.430.0)。已交接任务不得在旧版恢复执行。

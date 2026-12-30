@@ -34,8 +34,8 @@ export interface PendingEvidence {
   /** 含缺少累计量的委托推送。旧账本无法分辨来源时按已有最大时间保护。 */
   pendingNonTradeUpdate?: number;
   pendingPartialUnsafe?: boolean;
-  /** 按本单累计量记住已见金额（含均价折算），空均价不能抹掉同量反证。 */
-  pendingPartialAmounts?: Record<string, string>;
+  /** 按累计量保留金额及回报时间范围。旧字符串无法证明先后，仅禁用部分撤单 1 毫秒特例。 */
+  pendingPartialAmounts?: Record<string, string | { amount: string; firstAt: number; lastAt: number }>;
   pendingOrderUpdate?: number;
   pendingOrderFill?: string;
   pendingOrderAvg?: string | null;

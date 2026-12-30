@@ -797,11 +797,12 @@ async function resolvePendingOrder(
     const currentDeadline = () => Math.min(hardDeadline, liveCancelBy, authorizedUntil);
     let cancelAttempts = 0;
     let cancelNextAt = 0;
-    let cancelDeadline = Infinity;
+    let firstCancelAt = Infinity;
+    const stopAt = () => Math.min(currentDeadline(), firstCancelAt) + 3000;
     // 查单与重撤共享首撤起算的三秒，慢响应和后续重撤均不能延长窗口。
     const cancel = async (id: string) => {
       const at = now();
-      if (!cancelAttempts) cancelDeadline = Math.min(currentDeadline(), at) + 3000;
+      if (!cancelAttempts) firstCancelAt = at;
       cancelAttempts++;
       cancelNextAt = at + 1000;
       const status = await tryCancel(id);
@@ -839,14 +840,13 @@ async function resolvePendingOrder(
             (resting?.id === known && opts?.shouldStop?.() && (checkedRefresh || canExpedite())))))) {
         await cancel(known);
       }
-      if (cancelAttempts) {
-        const limited = client.readBackoff?.() ?? 0;
-        if (now() + limited >= cancelDeadline) break;
-        if (limited > 0) {
-          // 私有推送不能提前解除限频。等待后再次核实截止和最新退避。
-          await pollSleep(limited);
-          continue;
-        }
+      // 丢回执时可能一直没有受理号。未能首撤也要在每次新查原号之前核对截止。
+      const limited = cancelAttempts ? client.readBackoff?.() ?? 0 : 0;
+      if (now() + limited >= stopAt()) break;
+      if (limited > 0) {
+        // 私有推送不能提前解除限频。等待后再次核实截止和最新退避。
+        await pollSleep(limited);
+        continue;
       }
       let order: Order | null = null;
       let lookupFailed = false, staleCopy = false;
@@ -919,10 +919,10 @@ async function resolvePendingOrder(
         || now() >= deadline;
       const knownId = order?.id ?? book.evidence.pendingId;
       if (stopNow && !staleCopy && knownId && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
-          (!cancelAttempts || (!(client.readBackoff?.() ?? 0) && now() < cancelDeadline)) &&
+          (!cancelAttempts || (!(client.readBackoff?.() ?? 0) && now() < stopAt())) &&
           book.evidence.pendingId === knownId && !book.evidence.pendingIdentityConflict) {
         const cancelRes = await cancel(knownId);
-        if (cancelRes === 'sent' && cancelAttempts === 1 && order && now() < Math.min(deadline, cancelDeadline) &&
+        if (cancelRes === 'sent' && cancelAttempts === 1 && order && now() < Math.min(deadline, stopAt()) &&
             (canExpedite() || (opts?.cancelNow && !runtime.stopping() && !book.state.job?.stopRequested &&
               !(client.readBackoff?.() ?? 0)))) {
           // One immediate REST confirmation after cancelling a verified live
@@ -930,22 +930,17 @@ async function resolvePendingOrder(
           continue;
         }
       }
-      const stopAt = Math.min(deadline + 3000, cancelDeadline);
-      if (now() >= stopAt) {
-        // 超时前若已知挂单号且尚未尝试撤单，必补一次撤单避免留裸挂单
-        const finalId = book.evidence.pendingId;
-        if (finalId && cancelAttempts === 0 && !book.evidence.pendingIdentityConflict) {
-          cancelAttempts++;
-          await tryCancel(finalId);
-        }
-        break;
-      }
+      const end = stopAt();
+      if (now() >= end) break;
       const backoff = lookupFailed || !cancelAttempts ? 500 : 250;
-      const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : stopAt) - now()));
+      const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : end) - now()));
       // Stop, network failure and ordinary book noise must not spin the poller (#88).
       if (lookupFailed) await pollSleep(waitStepMs);
       else await waitForTerminal(waitStepMs, stopNow ? pollSleep : interruptibleSleep);
     }
+    // 最后一轮等待或慢查期间才取得受理号时，仍按当前身份保护性首撤一次。
+    const finalId = book.evidence.pendingId;
+    if (finalId && !cancelAttempts) await tryCancel(finalId);
     throw conflict('委托结果未确认，请按原编号核对，未重发');
   }
   let lookupFailed = false;

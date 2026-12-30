@@ -34,6 +34,31 @@ const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plu
 export const FULL_FILL_TIME_SKEW_MS = 10_000;
 const Exact = D.clone({ precision: 144 });
 
+type PartialReport = NonNullable<PendingEvidence['pendingPartialAmounts']>[string];
+function timedReport(value: PartialReport): value is Exclude<PartialReport, string> {
+  return !!value && typeof value === 'object' && typeof value.amount === 'string' &&
+    Number.isSafeInteger(value.firstAt) && Number.isSafeInteger(value.lastAt) && value.firstAt <= value.lastAt;
+}
+
+// 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
+function mergePartialReport(reports: Record<string, PartialReport>, row: Observation) {
+  const { filled, at, orderAvg, orderAmount } = row;
+  if (filled === undefined && !row.positive && !at) return;
+  if (!filled || !at || !Number.isSafeInteger(at) || (filled === '0' ? row.positive : !orderAvg)) return 'unsafe';
+  const amount = new Exact(filled).times(orderAvg ?? 0).toFixed();
+  if (orderAmount && amount !== orderAmount) return 'unsafe';
+  if (!Object.hasOwn(reports, filled)) {
+    if (Object.keys(reports).length >= MAX_ALIASES) return 'unsafe';
+    reports[filled] = { amount, firstAt: at, lastAt: at };
+  } else {
+    const prior = reports[filled];
+    if (!timedReport(prior) || prior.amount !== amount) return 'unsafe';
+    if (at >= prior.firstAt && at <= prior.lastAt) return;
+    reports[filled] = { amount, firstAt: Math.min(prior.firstAt, at), lastAt: Math.max(prior.lastAt, at) };
+  }
+  return 'updated';
+}
+
 type HedgeTerminal = NonNullable<Observation['hedgeTerminal']>;
 function inconsistentTerminal(a: HedgeTerminal, b: { status: string; filled?: string; average?: string | null }) {
   return a.status !== b.status || (a.filled != null && b.filled != null && !new D(a.filled).eq(b.filled)) ||
@@ -42,7 +67,7 @@ function inconsistentTerminal(a: HedgeTerminal, b: { status: string; filled?: st
 
 // One intent owns this set. New information may only raise either bound or veto settlement.
 // Never add the cumulative order report to the per-trade total.
-function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: readonly Observation[] = []) {
+function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: readonly Observation[] = [], provisional = false) {
   if (!rows.length && !readDelta && !aliases.length) return;
   const old = evidence(book, slot)!;
   const intent = intentFor(book, slot)!;
@@ -71,6 +96,9 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   let nonTrade = old.pendingNonTradeUpdate ?? old.pendingUpdate, partialUnsafe = !!old.pendingPartialUnsafe;
   const partialAmounts = { ...old.pendingPartialAmounts };
   const trackPartial = slot === 'pending' && (isGenericFirstText(intent.text) || isGenericChildOrder(intent.text));
+  let partialChanged = false;
+  if (trackPartial && ((old.pendingNonTradeUpdate === undefined && old.orderEvidence) ||
+      (old.pendingOrderUpdate && !Object.hasOwn(partialAmounts, old.pendingOrderFill ?? '0')))) partialUnsafe = true;
   let latestOrder = old.pendingOrderUpdate ?? 0, latestOrderFill = old.pendingOrderFill ?? '0';
   let latestOrderAvg = old.pendingOrderAvg ?? null, orderRegressed = Boolean(old.pendingOrderRegressed);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
@@ -119,19 +147,15 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     if (!row.tradeId) {
       if (row.at && Number.isSafeInteger(row.at)) nonTrade = Math.max(nonTrade, row.at);
       if (row.filled) floor = D.max(floor, row.filled);
+      // 并行读取的临时占位没有回报字段，收齐原始行后再逐行核实。
+      if (trackPartial && !partialUnsafe && !provisional) {
+        const result = mergePartialReport(partialAmounts, row);
+        partialUnsafe = result === 'unsafe';
+        partialChanged ||= result === 'updated';
+      }
       if (row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
         const fill = new D(row.filled);
         const rowAvg = row.orderAvg;
-        if (trackPartial && !partialUnsafe && fill.gt(0) && (row.orderAmount || rowAvg)) {
-          const key = fill.toFixed();
-          const amount = rowAvg ? new Exact(key).times(rowAvg).toFixed() : row.orderAmount!;
-          if ((row.orderAmount && amount !== row.orderAmount) || (partialAmounts[key] && partialAmounts[key] !== amount)) {
-            partialUnsafe = true;
-          } else if (!partialAmounts[key]) {
-            if (Object.keys(partialAmounts).length >= MAX_ALIASES) partialUnsafe = true;
-            else { partialAmounts[key] = amount; changed = true; }
-          }
-        }
         const avgMismatch = (row.at === latestOrder || fill.eq(latestOrderFill)) && latestOrderAvg !== null &&
           rowAvg !== undefined && !new D(rowAvg).eq(latestOrderAvg);
         if (avgMismatch) partialUnsafe = true;
@@ -185,7 +209,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed ||
+  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged ||
       routerOutcome !== old.pendingRouterOutcome || terminal !== old.pendingHedgeTerminal ||
       next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||
@@ -497,7 +521,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
         const add = !marked && seen.some(row => row.orderId || row.positive || row.at);
         marked ||= add;
         merge(book, slot, [{ positive: seen.some(row => row.positive), conflict: seen.some(row => row.conflict),
-          identityConflict: idConflict || seen.some(row => row.identityConflict) }], add ? 1 : 0, aliases);
+          identityConflict: idConflict || seen.some(row => row.identityConflict) }], add ? 1 : 0, aliases, true);
       },
     };
     function finish() {
@@ -637,18 +661,40 @@ function partialCancelMatchesTrades(book: Book, order: Order, current: PendingEv
       current.pendingOrderFill !== order.filled || current.pendingFill !== order.filled ||
       current.pendingConflict || current.pendingIdentityConflict || current.pendingPartialUnsafe ||
       current.pendingReads || hasPrivateRead(book)) return false;
+  const reports = current.pendingPartialAmounts ?? {};
+  if (!Object.hasOwn(reports, order.filled)) return false;
+  const earliest = pendingAt - 1000;
   let latest = 0, qty = new Exact(0), amount = new Exact(0);
-  for (const [id, trade] of Object.entries(current.pendingTrades)) {
-    if (!trade.verifiedTrade || !trade.tradeId || id !== 'trade-' + trade.tradeId ||
-        trade.orderId !== order.id || !trade.at || trade.at < pendingAt - 1000 ||
-        !trade.filled || !trade.tradePrice || trade.conflict || trade.identityConflict) return false;
+  let checked = 0, previousAt = 0;
+  // 一组同毫秒逐笔没有可靠先后，只有整组之前和之后的累计量可验证。不可按到达顺序拆组。
+  function checkPrefix(nextAt: number) {
+    const key = qty.toFixed();
+    if (!Object.hasOwn(reports, key)) return true;
+    const report = reports[key];
+    const earliestReport = key === order.filled ? latest - 1 : latest;
+    if (!timedReport(report) || report.amount !== amount.toFixed() || report.firstAt < earliest ||
+        report.firstAt < earliestReport || report.lastAt > nextAt || report.lastAt > order.at ||
+        report.firstAt <= previousAt) return false;
+    previousAt = report.lastAt;
+    checked++;
+    return true;
+  }
+  const trades = Object.entries(current.pendingTrades).sort(([, a], [, b]) => (a.at ?? 0) - (b.at ?? 0));
+  for (const [id, trade] of trades) {
+    if (trade.verifiedTrade !== true || typeof trade.tradeId !== 'string' || !/^[1-9]\d{0,39}$/.test(trade.tradeId) || id !== 'trade-' + trade.tradeId ||
+        trade.orderId !== order.id || !trade.at || !Number.isSafeInteger(trade.at) || trade.at < earliest ||
+        typeof trade.filled !== 'string' || typeof trade.tradePrice !== 'string' ||
+        !/^\d{1,30}(?:\.\d{1,36})?$/.test(trade.filled) || !/^\d{1,30}(?:\.\d{1,36})?$/.test(trade.tradePrice) ||
+        trade.partialUnsafe || trade.conflict || trade.identityConflict) return false;
+    if (trade.at !== latest && !checkPrefix(trade.at)) return false;
     const size = new Exact(trade.filled), price = new Exact(trade.tradePrice);
     if (!size.gt(0) || !price.gt(0) || (order.side === 'BUY' ? price.gt(order.price) : price.lt(order.price))) return false;
-    latest = Math.max(latest, trade.at);
+    latest = trade.at;
     qty = qty.plus(size);
     amount = amount.plus(size.times(price));
   }
-  return latest === current.pendingUpdate && qty.eq(order.filled) && amount.eq(qty.times(order.average)) &&
+  return latest === current.pendingUpdate && checkPrefix(latest) && checked === Object.keys(reports).length &&
+    qty.eq(order.filled) && amount.eq(qty.times(order.average)) &&
     (order.executedAmount === undefined || amount.eq(order.executedAmount));
 }
 

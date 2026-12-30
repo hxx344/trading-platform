@@ -1324,7 +1324,14 @@ export async function executeRebalance(
     if (auto && !currentReb.config.enabled) break;
     if (previewRemainingQty && previewRemainingQty.lte(0)) break;
 
-    const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
+    let freshMarket: Market, account: Account;
+    try {
+      [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
+    } catch (error) {
+      // 行情先失败时账户可能仍在途，后失败也可能遮掉已返回的换仓证据。仅撤销本次续片额度。
+      if (rest && closeRemainders.get(book) === rest) closeRemainders.delete(book);
+      throw error;
+    }
     if (rest) observeClosePositions(book, account);
     requireCurrent(account, now());
     requireOwned(book.state, account, now());

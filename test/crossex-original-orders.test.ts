@@ -408,6 +408,85 @@ test('部分撤单仅差 1 毫秒也拒绝早前累计金额、坏值及同量�
   }
 });
 
+function partialRow(qty: number, avg: number, offset: number) {
+  return { ...terminal, state: 'PARTIALLY_FILLED', update_time: String(start + offset),
+    executed_qty: String(qty), executed_avg_price: String(avg), executed_amount: String(qty * avg) };
+}
+
+async function replayPartial(t: TestContext, fills: [number, number, number][], reports: object[], options?: {
+  mutate?: (s: Ledger) => void; ordinary?: boolean;
+}) {
+  const f = isolated(t, maker);
+  const trades = fills.map(([qty, price, offset], index) => ({ ...trade, transaction_id: String(index + 30),
+    qty: String(qty), price: String(price), create_time: String(start + offset) }));
+  // 到达顺序与成交时间相反，重复同一笔不改变核对结果。
+  trades.reverse();
+  capturePush(f.book, [...trades, ...trades], true);
+  for (const row of reports) capturePush(f.book, row, false);
+  if (options?.mutate) f.book.update(options.mutate);
+  const book = f.reopen();
+  const api = createClient(credentials, async () => Response.json({ ...terminal,
+    update_time: String(start + (options?.ordinary ? 1 : 0)) }), undefined, uid);
+  const order = (await api.lookup(maker, first.id, watchEvidence(book)))!;
+  return () => validateReport(book, order);
+}
+
+for (const [size, price] of [[2900, 11], [1500, 9]]) {
+  test(`部分撤单早末笔 1 毫秒，重启后拒绝较早 ${size}@${price} 与同号逐笔金额矛盾`, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: start + 1000 });
+    const validate = await replayPartial(t, [[size, 10, -6], [3000 - size, 10, 1]], [partialRow(size, price, -3)]);
+    assert.throws(validate, /回执时间/);
+  });
+}
+
+test('部分撤单逐段比对金额，1500@10 与多段递增均可核清，终态先到也不能遗漏更早回报', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 1000 });
+  const two: [number, number, number][] = [[1500, 10, -6], [1500, 10, 1]];
+  assert.doesNotThrow(await replayPartial(t, two, [partialRow(1500, 10, -3)]));
+  const three: [number, number, number][] = [[1000, 9, -9], [1000, 11, -6], [1000, 10, 1]];
+  const middle = partialRow(2000, 10, -3);
+  const early = partialRow(1000, 9, -8);
+  assert.doesNotThrow(await replayPartial(t, three, [terminal, middle, early, early]));
+  assert.throws(await replayPartial(t, three, [terminal, middle, partialRow(1000, 10, -8)]), /回执时间/);
+  // 常规核实时序不借用、也不受 1 毫秒特例的逐段检验影响。
+  assert.doesNotThrow(await replayPartial(t, two, [partialRow(1500, 9, -3)], { ordinary: true }));
+});
+
+test('部分撤单不拆同毫秒逐笔组、不猜中间量，不接受回报时间倒退及较早缺量缺价', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 1000 });
+  const tied: [number, number, number][] = [[750, 10, -6], [750, 10, -6], [1500, 10, 1]];
+  assert.doesNotThrow(await replayPartial(t, tied, [partialRow(1500, 10, -3)]));
+  assert.throws(await replayPartial(t, tied, [partialRow(750, 10, -3)]), /回执时间/);
+  const fills: [number, number, number][] = [[1000, 10, -9], [1000, 10, -6], [1000, 10, 1]];
+  const row = partialRow(1000, 10, -8);
+  for (const [name, reports] of Object.entries({
+    split: [partialRow(1500, 10, -3)],
+    reverse: [partialRow(2000, 10, -4), row, partialRow(1000, 10, -3)],
+    zero: [row, { ...partialRow(0, 0, -7), state: 'OPEN' }],
+    simultaneous: [partialRow(1000, 10, -6), partialRow(2000, 10, -6)],
+    premature: [partialRow(1000, 10, -10), row],
+    quantity: [{ ...row, executed_qty: undefined, executed_amount: undefined, executed_avg_price: undefined }],
+    price: [{ ...row, executed_amount: undefined, executed_avg_price: undefined }],
+    time: [{ ...row, update_time: undefined }],
+  })) assert.throws(await replayPartial(t, fills, [terminal, ...reports]), /回执时间/, name);
+});
+
+test('部分撤单跨重启拒绝旧版无时间记录、丢失的中间量和损坏的逐笔或金额', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 1000 });
+  for (const mode of ['old', 'missing', 'amount', 'time', 'trade']) {
+    const validate = await replayPartial(t, [[1500, 10, -6], [1500, 10, 1]], [partialRow(1500, 10, -3)], {
+      mutate(s) {
+        if (mode === 'old') s.pendingPartialAmounts = { 1500: '15000' };
+        if (mode === 'missing') delete s.pendingPartialAmounts;
+        if (mode === 'amount') s.pendingPartialAmounts![1500] = { amount: '15000.0001', firstAt: start - 3, lastAt: start - 3 };
+        if (mode === 'time') s.pendingPartialAmounts![1500] = { amount: '15000', firstAt: start - 3, lastAt: start - 4 };
+        if (mode === 'trade') s.pendingTrades['trade-30']!.at = start - 5.5;
+      },
+    });
+    assert.throws(validate, /回执时间/, mode);
+  }
+});
+
 test('部分撤单原号与去重逐笔的价量金额精确相符，重启后仍仅可信查单可使用 1 毫秒差', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: start + 1000 });
   for (const mode of ['valid', 'old-ledger', 'open', 'amount', 'error', 'avg', 'limit']) {

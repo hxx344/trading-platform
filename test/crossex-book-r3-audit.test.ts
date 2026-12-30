@@ -368,12 +368,24 @@ async function closeRemainderCases(modes: string[]) {
     saveCredentials(dir, creds);
     const clock = Date.parse('2026-12-24T17:50:00Z'); // 美东半日市
     let now = clock, anchor = '100', missing = mode === 'pending' || mode === 'background', nextReads = 0;
+    let nextQuotes = 0;
+    const completed: string[] = [];
     const pair: PairConfig = { ...genericEthPair, ratioMode: 'notional' };
     const positions = { [pair.legA.symbol]: '10', [pair.legB.symbol]: '-6' };
     const mkt = () => ({
       gate: quoteOf('GATE', pair.legA.symbol, anchor, anchor, anchor, now),
       short: quoteOf('BINANCE', pair.legB.symbol, now > clock ? '99.9' : '100', '100.1', '100', now),
     });
+    const market = async () => {
+      if (mode === 'first-read' && now < clock && ++nextQuotes === 2) throw new Error('first market unavailable');
+      if (mode === 'cooldown-market' && now === clock + 10_000) throw new Error('state market unavailable');
+      if (mode.startsWith('market-') && now === clock + 60_000 && ++nextQuotes === 2) {
+        if (mode.includes('last')) await delay(0);
+        completed.push('market');
+        throw new Error('continuation market unavailable');
+      }
+      return mkt();
+    };
     const book = openLedger(dir, () => {}, undefined, () => now);
     book.update(s => {
       s.binding = { uid: '1001', fingerprint: digest(JSON.stringify([creds.key, creds.secret])) };
@@ -409,14 +421,20 @@ async function closeRemainderCases(modes: string[]) {
         if (mode === 'no-post-id') change = 'missing-created';
         if (mode === 'lost-unread') throw new Error('account unavailable');
       }
-      if (mode === 'cooldown' && now === clock + 10_000) change = 'replace';
+      if (mode.startsWith('cooldown') && now === clock + 10_000) change = 'replace';
       if (now === clock + 60_000) {
         nextReads++;
         change = mode;
         if (mode === 'preflight' && nextReads === 1) change = 'replace';
         if (mode === 'dispatch' && nextReads === 2) change = 'missing-created';
+        if (mode.startsWith('market-') && nextReads === 2) change = mode.endsWith('missing') ? 'missing-id' : 'replace';
+        if (mode === 'account-error' && nextReads === 2) throw new Error('continuation account unavailable');
       }
       const account = await source.account();
+      if (mode.startsWith('market-') && nextReads === 2 && now === clock + 60_000) {
+        if (mode.includes('first')) await delay(0);
+        completed.push('account');
+      }
       account.at = now;
       if (change === 'version') account.positionVersion = 'other';
       if (change === 'no-version') delete account.positionVersion;
@@ -425,7 +443,7 @@ async function closeRemainderCases(modes: string[]) {
     };
     const create = () => openCrossEx({
       dir, now: () => now, assertWriter() {}, pause: async ms => { now += ms; }, holdLocks: async () => ({ release() {} }),
-      market: { read: async () => mkt(), readPair: async () => mkt() },
+      market: { read: market, readPair: market },
       clientFactory: (_c, _f, guard) => ({
         account: readAccount,
         history: async () => ({ orders: [], trades: [] }), adlOrders: async () => [], adlRank: async () => null,
@@ -448,6 +466,12 @@ async function closeRemainderCases(modes: string[]) {
     });
     let svc = create();
     try {
+      if (mode === 'first-read') {
+        now = clock - 30_000;
+        await svc.tick();
+        assert.equal(sent.length, 0);
+        now = clock;
+      }
       await svc.tick();
       assert.deepEqual(sent.map(o => o.qty), ['4'], mode + ' ' + JSON.stringify(svc.readonlyState().rebalance));
       if (mode === 'pending' || mode === 'restart') {
@@ -465,8 +489,11 @@ async function closeRemainderCases(modes: string[]) {
       if (mode === 'aligned') anchor = '70';
       if (mode === 'more') anchor = '160';
       await svc.pollAdl();
-      if (mode === 'cooldown') now = clock + 10_000;
-      await svc.state('BINANCE');
+      if (mode.startsWith('cooldown')) now = clock + 10_000;
+      if (mode === 'cooldown-market') {
+        await assert.rejects(svc.state('BINANCE'), /state market unavailable/);
+        await delay(0);
+      } else await svc.state('BINANCE');
       if (mode === 'background') missing = false;
       now = clock + 30_000;
       await svc.tick();
@@ -478,9 +505,13 @@ async function closeRemainderCases(modes: string[]) {
       for (let i = 1; i <= 6; i++) {
         now = clock + i * 60_000;
         await svc.tick();
+        if (i === 1 && mode.startsWith('market-')) {
+          await delay(5);
+          assert.deepEqual(completed, mode.includes('first') ? ['market', 'account'] : ['account', 'market']);
+        }
         if (mode === 'reverse' || mode === 'aligned') anchor = '100';
       }
-      const shouldContinue = ['more', 'lost', 'cached'].includes(mode);
+      const shouldContinue = ['more', 'lost', 'cached', 'first-read'].includes(mode);
       assert.deepEqual(sent.map(o => o.qty), shouldContinue ? ['4', '3'] :
         mode === 'max' ? ['4', '3.9', '3.8', '3.7', '3.6'] : ['4'], mode);
       if (shouldContinue) {
@@ -512,6 +543,11 @@ test('收盘续调须绑定首发、成交后与续片时两腿持仓身份和�
 
 test('收盘续调回执丢失后仅当场按原号和实仓核清部分成交才保留余量，后台核清不能续调', async () => {
   await closeRemainderCases(['lost', 'lost-replaced', 'lost-unread', 'lost-conflict', 'background']);
+});
+
+test('收盘续调盘口和账户联读失败即放弃余量，任一返回顺序中换号或缺号后恢复均不得重发', async () => {
+  await closeRemainderCases(['market-last-replace', 'market-first-replace', 'market-last-missing', 'market-first-missing',
+    'account-error', 'cooldown-market', 'first-read']);
 });
 
 test('手动调仓终态零成交不累计自动调仓零成熔断，也不清除已有退避', async t => {

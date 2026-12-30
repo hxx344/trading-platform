@@ -737,6 +737,8 @@ export interface Job {
       firstIoc?: { text: string; sentAt: number };
       /** 原号已结算，首次建空仍待核仓。未证实发送资格时只能人工处理。 */
       shortCheck?: { text: string; id: string; gate: string; sentAt: number | null };
+      /** 本批首份非空回报只能否决认仓。null 表示身份缺失、变化或再度归零。 */
+      firstShort?: { text: string; identity: string | null };
       id?: string; filled?: string; gateAt?: number; shortAt?: number; reduced?: string;
       /** 在途标记结算后仍须能核验本批只减冷却和补齐核零计次。 */
       bookedReduction?: BookedKoruReduction;

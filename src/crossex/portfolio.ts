@@ -7,6 +7,7 @@ import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
+import { observeKoruShort } from './koru-basis.ts';
 import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
 import { conflictSummary, leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
 import { createMarket, type Market } from './market.ts';
@@ -158,7 +159,13 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
         const client = portfolioClient(raw, {
           self: () => book.state,
           peers: () => risk.peers(id).map(([,row]) => row.state),
-          observe(a) { if (root().bindingVersion === binding) risk.observe(id, a); },
+          observe(a) {
+            if (root().bindingVersion !== binding) return;
+            risk.observe(id, a);
+            // 全户回报先于分仓和数量断言；同户其他组合的读取也可能先见到反证。
+            const at = now();
+            for (const owner of engines.values()) observeKoruShort(owner.book, a, at);
+          },
           watchBalance() {
             const watches: ((account: Account) => void)[] = [];
             for (const [key, target] of engines) {

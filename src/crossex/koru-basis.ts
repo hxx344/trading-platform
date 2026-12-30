@@ -50,6 +50,43 @@ export function recordKoruBasis(s: Ledger, intent: Intent, account: Account) {
 }
 
 type Basis = NonNullable<Job['koruPlanBasis']>;
+
+// 观察与归属分开。原号查无时仍须保留先见的反证，但不能据此结算或认领全户份额。
+function openingShort(job: Job, basis: Basis) {
+  if (basis.shortCheck?.gate === basis.text) return basis.shortCheck.text;
+  const intent = job.ioc ?? job.pending;
+  if (basis.shortAt || !intent || intent.venue !== job.plan.short || intent.reduceOnly || intent.side !== 'SELL') return;
+  if (job.ioc) return basis.firstIoc?.text === intent.text ? intent.text : undefined;
+  if (isJobFok(job.plan.mode, intent) && (intent.text.startsWith('koru-h-') ||
+      job.autoResume?.koruHedge === intent.text)) return intent.text;
+}
+
+export function observeKoruShort(book: Book, raw: Account, now: number) {
+  const s = book.state, job = s.job, basis = job?.autoResume?.koruBasis;
+  if (!job || !basis?.flatShort || basis.short || basis.action !== 'open' || job.pendingHedge?.manual ||
+      basis.job !== job.id || basis.binding !== s.bindingVersion || raw.uid !== s.binding?.uid ||
+      !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan)) ||
+      !Number.isSafeInteger(raw.at) || raw.at > now || now - raw.at >= 6000) return;
+  const text = openingShort(job, basis);
+  if (!text) return;
+  const prior = basis.firstShort?.text === text ? basis.firstShort.identity : undefined;
+  const venue = job.plan.short, symbol = legacyKoruSymbol(venue);
+  const qty = new D(accountPosFor(raw, symbol));
+  if (prior === null || (prior === undefined && qty.isZero())) return;
+  const row = positionIdentityFor(raw, symbol);
+  const id = qty.lt(0) && row && /^[1-9]\d{0,39}$/.test(row[0]) && /^[1-9]\d{12}$/.test(row[1]) &&
+    Number(row[1]) <= raw.at + 1000 ? digest(JSON.stringify([raw.uid, venue, row])) : null;
+  if (prior === id) return;
+  book.update(next => {
+    next.job!.autoResume!.koruBasis!.firstShort = { text, identity: prior === undefined ? id : null };
+  });
+}
+
+function matchesFirstShort(source: Basis, id: string) {
+  const first = source.firstShort;
+  return !first || (first.text === source.shortCheck?.text && first.identity === id);
+}
+
 // 用查单前的意图和核清后的实成共同证明首次建空。核清后 pendingHedge 或 IOC 意图已清除。
 function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
   const job = prior.job!, basis = job.autoResume?.koruBasis, source = s.job?.autoResume?.koruBasis;
@@ -125,7 +162,7 @@ function captureInitial(s: Ledger, source: Basis, a: Account, v: LegacyVenue, se
     if (v === 'GATE' ? !source.flatGate : !source.flatShort || koruPositionStatus(s, a, 'GATE') !== 'same') return;
   }
   const id = closePositionId(a, v);
-  if (id) {
+  if (id && (key !== 'short' || matchesFirstShort(source, id))) {
     source[key] = id;
     if (key === 'short') delete source.shortCheck;
   }
@@ -158,7 +195,8 @@ export function captureMakerGate(book: Book, link: MakerLink) {
     const at = v === 'GATE' ? source.gateAt : source.shortAt;
     if (!at || source[key] || new D(owned[v]).isZero() || seen.quantities?.[v] !== owned[v] ||
         !id || !/^[1-9]\d{0,39}$/.test(id[0]) || !/^\d{13}$/.test(id[1]) || Number(id[1]) > at) continue;
-    fresh[key] = digest(JSON.stringify([binding.uid, v, id]));
+    const identity = digest(JSON.stringify([binding.uid, v, id]));
+    if (key !== 'short' || matchesFirstShort(source, identity)) fresh[key] = identity;
   }
   if (fresh.gate || fresh.short) book.update(s => {
     const basis = basisOf(s.job)!;

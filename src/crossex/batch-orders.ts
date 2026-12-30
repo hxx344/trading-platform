@@ -161,18 +161,20 @@ function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | unde
   // 只有对应补读完成、同窗撤单或退出原单时才释放。
   let cancelling: ReturnType<typeof cancel> | undefined;
   const events = opts?.events;
-  function protectAsset() {
-    if (!notice || cancelAttempts || !bound(notice.id)) return;
+  function protectAsset(id = notice?.id) {
+    if (!id || cancelAttempts || !bound(id)) return;
     const terminal = events?.terminal;
-    if (terminal?.text === watch.intent.text && terminal.id === notice.id && events?.live() &&
+    if (terminal?.text === watch.intent.text && terminal.id === id && events?.live() &&
         !book.evidence.pendingConflict && !(assetClient?.readBackoff?.() ?? 0)) return;
-    cancelling = cancel(notice.id).finally(() => { cancelling = undefined; });
+    cancelling = cancel(id).finally(() => { cancelling = undefined; });
   }
   if (assetClient && events) {
     events.armAssetTimeout = (until, expire) => {
       const id = book.evidence.pendingId;
       if (!id || !bound(id) || notice || cancelAttempts) return;
-      const timer = setTimeout(protectAsset, Math.max(0, Math.min(currentDeadline(), until) - now()));
+      // 成功补读只释放时钟。冷却期内再次缺项仍能按刚核过的原号保护，不能等在途读取返回。
+      events.rejectAsset = () => protectAsset(id);
+      const timer = setTimeout(() => protectAsset(id), Math.max(0, Math.min(currentDeadline(), until) - now()));
       notice = { id, timer, expire };
       return () => {
         if (notice?.timer !== timer) return;
@@ -184,7 +186,10 @@ function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | unde
   // 已读取同号终态，等待私有读取排空时不再启动撤单。若结算失败，
   // finally 仍会按保留的原号和最新身份作保护性核对。
   function stopAssetTimer() {
-    if (events) events.armAssetTimeout = undefined;
+    if (events) {
+      events.armAssetTimeout = undefined;
+      events.rejectAsset = undefined;
+    }
     if (notice) clearTimeout(notice.timer);
   }
   function closeAssets() {

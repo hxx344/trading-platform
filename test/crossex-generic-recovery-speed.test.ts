@@ -1047,6 +1047,72 @@ test('CX-ASSET-TIMER 补读与截止竞争只记一次，成功释放后可再�
   }
 });
 
+test('CX-ASSET-COOLDOWN 补读成功后一秒内再次缺项立即保护原号，在途慢查或无关行均不重撤', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const mode of ['slow', 'unrelated', 'identity', 'terminal', 'writing'] as const) {
+    const h = queueHarness(t);
+    h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+    delete data.available_balance;
+    let sent = 0, revoked = 0, cancelled = 0, lookups = 0;
+    const cancel = h.state.onCancelOrder;
+    h.state.onCancelOrder = o => { cancelled = Date.now(); cancel(o); };
+    h.runtime.pause = async ms => {
+      t.mock.timers.tick(ms);
+      if (sent) return;
+      sent = Date.now();
+      h.pushPrivate('asset', data);
+    };
+    const second = () => {
+      t.mock.timers.tick(50);
+      revoked = Date.now();
+      h.pushPrivate('asset', data);
+      t.mock.timers.tick(900);
+    };
+    const client = h.runtime.client;
+    h.runtime.client = guard => {
+      const api = client(guard);
+      const place = api.place.bind(api), lookup = api.lookup.bind(api);
+      api.place = async (...args) => {
+        const id = await place(...args);
+        if (mode === 'writing') {
+          h.pushPrivate('order', { ...h.orders[0]! });
+          sent = Date.now();
+          h.pushPrivate('asset', data);
+          second();
+        }
+        return id;
+      };
+      api.lookup = async (...args) => {
+        if (++lookups === 2 && mode !== 'writing') {
+          const order = h.orders[0]!;
+          if (mode === 'identity') h.pushPrivate('order', { ...order, order_id: '999999' });
+          if (mode === 'terminal') {
+            h.fillOrder(order, order.qty);
+            h.pushPrivate('order', { ...order });
+          }
+          second();
+          if (mode === 'unrelated' || mode === 'identity') throw new OrderEvidence(true);
+        }
+        return lookup(...args);
+      };
+      return api;
+    };
+    await executePairBatch(h.runtime);
+    t.mock.timers.tick(1100);
+    const job = h.book.state.job!;
+    const skip = mode === 'identity' || mode === 'terminal';
+    assert.equal(revoked - sent, 50, mode);
+    assert.equal(cancelled, skip ? 0 : revoked, mode);
+    assert.equal(h.state.cancelCalls, skip ? 0 : 1, mode);
+    assert.equal(h.state.placeCalls, mode === 'terminal' ? 2 : 1, mode);
+    if (mode === 'identity' || mode === 'unrelated') {
+      assert.equal(job.status, 'review');
+      assert.equal(job.pending?.text, h.orders[0]!.text);
+    } else if (mode === 'slow') assert.equal(job.makerStats?.assetChecks?.refreshed, 1);
+  }
+});
+
 test('CX-ASSET-QUEUE 已挂原号核对完整多币抵押回声与缺可用余额通知，显式风险和复核失败仍撤查', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   for (const mode of ['pool', 'aux', 'missing', 'debt', 'equity', 'balance', 'other-coin', 'new-coin', 'missing-low',

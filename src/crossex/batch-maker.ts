@@ -129,7 +129,12 @@ export function observeFirstOrder(
   if (link) {
     link.prices.track(market, job.plan, freshMarket);
     link.notify = privateListener(runtime, link, api, control, first, state, positionHint, events, live);
-    link.lost = () => { state.streamLost = true; state.accountChanges++; control.wakePending(); };
+    link.lost = () => {
+      state.streamLost = true;
+      state.accountChanges++;
+      if (state.asset) events?.rejectAsset?.();
+      control.wakePending();
+    };
     const unsubscribe = observeMakerPrices(runtime, link, job, control, first, state, ruleRevoked, live, api);
     reads.replaceDetach(() => { unsubscribe(); link.notify = undefined; link.lost = undefined; });
   }
@@ -241,6 +246,7 @@ function privateListener(
               data.coin === 'USDT' ? 'usdt' : 'other');
           }
           state.reprice ??= channel;
+          if (channel === 'asset') events?.rejectAsset?.();
           wakePending();
         }
       }

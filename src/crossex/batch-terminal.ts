@@ -24,6 +24,7 @@ export interface OrderEvents {
   terminal?: Order;
   wake?: () => void;
   armAssetTimeout?: (until: number, expire: () => void) => (() => void) | undefined;
+  rejectAsset?: () => void;
 }
 
 export interface PendingOptions {

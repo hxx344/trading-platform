@@ -374,8 +374,13 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const draft = structuredClone(state);
     change(draft);
     if (draft.hedgeReference && draft.hedgeReference.text !== draft.job?.pending?.text) delete draft.hedgeReference;
-    if (draft.hedgeVeto && (draft.hedgeVeto.batch !== draft.job?.genericRepair?.batch ||
-        draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion)) delete draft.hedgeVeto;
+    if (draft.hedgeVeto) {
+      const { batch } = draft.hedgeVeto;
+      // 无自动授权时只保留本批首腿结清至本批关账的逐笔反证，不得带到下一次意图。
+      const current = draft.job?.genericRepair ? draft.job.genericRepair.batch === batch
+        : draft.inBatch && (!draft.job?.pending || isGenericChildOrder(draft.job.pending.text, batch));
+      if (!current || draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.hedgeVeto;
+    }
     if (draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.closeZeros;
     if (!draft.inBatch && !makerCloseReview(draft.closeReview)) delete draft.closeReview;
     const idleOrders = !draft.job?.pending && !draft.job?.ioc && !draft.rebalance?.pending;

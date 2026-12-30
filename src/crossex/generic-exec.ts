@@ -63,7 +63,7 @@ import {
 } from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
 import { readAccountAfterSettled, type SettledOrder } from './rpi.ts';
-import { isGenericChildOrder, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import { isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
@@ -78,7 +78,6 @@ function pepeSecondLimit(sizes: NonNullable<ReturnType<typeof pepeHedge>>, aFirs
   return buy ? D.min(limit, down(anchor.div(ratio), tick)) : D.max(limit, up(anchor.times(ratio), tick));
 }
 const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
-const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
 const GENERIC_REPOST_MS = 500;
 export const MAX_GENERIC_REPRICES = 8;
@@ -472,7 +471,8 @@ export async function readAccountAfterGenericSettled(
   const deadline = now() + deadlineMs;
   let account = await readAccountAfterSettled(runtime, api, settled);
   const expectedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-  let deferred = 0, expedited = false;
+  let expedited = false;
+  let nextAfterWake: { due: number; saved: number } | undefined;
   const canWake = () => hint?.live() && !runtime.stopping() && !(api.readBackoff?.() ?? 0);
   for (const [i, delay] of delays.entries()) {
     const current = now();
@@ -483,12 +483,13 @@ export async function readAccountAfterGenericSettled(
       || sameSymbolPositions(account, expectedMap)) {
       break;
     }
-    // 只提前一次 REST 补读，若仍滞后，省下的等待加回下一轮。
-    // 末次复核既不提前，也不会因重复推送多读或缩短观察窗口。
-    const due = current + delay + deferred;
+    // 仅在下一次原定补读也能放进剩余窗口时抢读。若抢读本身过慢，
+    // 不能把耗时再叠加到原定时点上，导致最后一次可行复查被跳过。
+    const scheduled = current + delay + (nextAfterWake?.saved ?? 0);
+    const due = nextAfterWake && scheduled > deadline ? Math.max(current, nextAfterWake.due) : scheduled;
     if (due > deadline || runtime.stopping()) break;
-    deferred = 0;
-    if (hint && !expedited && i + 1 < delays.length && canWake()) {
+    nextAfterWake = undefined;
+    if (hint && !expedited && i + 1 < delays.length && due + delays[i + 1] <= deadline && canWake()) {
       if (!hint.ready) {
         await new Promise<void>((resolve, reject) => {
           hint.wake = () => { if (canWake()) resolve(); };
@@ -497,9 +498,16 @@ export async function readAccountAfterGenericSettled(
       }
       if (hint.ready && canWake()) {
         expedited = true;
-        deferred = Math.max(0, due - now());
+        nextAfterWake = { due: due + delays[i + 1], saved: Math.max(0, due - now()) };
       } else if (hint.ready && now() < due) await pause(due - now());
-    } else await pause(due - current);
+    } else if (due > current) await pause(due - current);
+    if (hint) {
+      // 并行读取可能刚触发限频，重读不能用掉窗口外的时间。
+      const backoff = api.readBackoff?.() ?? 0;
+      if (runtime.stopping() || now() + backoff > deadline) break;
+      if (backoff > 0) await pause(backoff);
+      if (now() > deadline || (api.readBackoff?.() ?? 0) > 0) break;
+    }
     if (runtime.stopping()) break;
     account = await readAccountAfterSettled(runtime, api, settled);
   }
@@ -572,19 +580,22 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     }
   }
   const repair = job.genericRepair;
+  const first = isGenericFirstText(order.text) && (!repair || order.text.slice(5) === repair.batch);
   const child = !!repair && isGenericChildOrder(order.text, repair.batch);
   const rollback = child && order.text.startsWith('cx-br-');
   const partialRepair = child && filled.gt(0) && filled.lt(order.qty);
-  if (repair) {
-    if (child && filled.gt(0)) {
-      const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
-        filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
-      if (trades.length) {
-        const veto = s.hedgeVeto ??= { batch: repair.batch };
-        (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
-      }
+  if ((child || first) && filled.gt(0)) {
+    // 单批也用本次已结首腿的批号核对迟到逐笔，不建立任何恢复授权。
+    if (first) s.hedgeVeto = { batch: order.text.slice(5) };
+    const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
+      filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
+    if (trades.length) {
+      const veto = s.hedgeVeto ??= { batch: repair!.batch };
+      (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
     }
-    if (isGenericFirstText(order.text) && order.text.endsWith('-' + repair.batch)) {
+  }
+  if (repair) {
+    if (first) {
       if (filled.gt(0)) repair.first = order;
       else delete job.genericRepair;
     } else if (rollback) {
@@ -702,7 +713,7 @@ async function resolvePendingOrder(
   opts?: {
     waitMs?: number;
     cancelBy?: number;
-    refreshCancelBy?: (deadline: number) => Promise<number | null>;
+    refreshCancelBy?: (deadline: number, canWake: () => boolean) => Promise<number | null>;
     cancelNow?: boolean;
     repricing?: () => boolean;
     shouldStop?: () => boolean;
@@ -776,7 +787,7 @@ async function resolvePendingOrder(
           book.state.job?.status === 'running' && canExpedite() && now() >= liveCancelBy - 2000 && now() >= nextRefreshAt) {
         nextRefreshAt = now() + 1000;
         checkedRefresh = true;
-        const extended = await opts.refreshCancelBy(currentDeadline());
+        const extended = await opts.refreshCancelBy(currentDeadline(), () => terminalSeen() && !!canExpedite());
         const maxUntil = book.state.job?.validUntil ?? Infinity;
         if (now() < currentDeadline() && extended !== null && extended > liveCancelBy) {
           liveCancelBy = Math.min(extended, hardDeadline, maxUntil);
@@ -952,7 +963,7 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: (deadline: number) => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
+  opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: (deadline: number, canWake: () => boolean) => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
     firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
     reduction?: boolean; repricing?: () => boolean; hedgeQuote?: Quote;
     onBeforeSettle?: (pendingTrades: Record<string, { tradeId?: string; orderId?: string; filled?: string; tradePrice?: string; at?: number }>, terminal: Order) => void },
@@ -1562,7 +1573,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       detach = () => { unsubscribe(); link.notify = undefined; link.lost = undefined; };
     }
     const refreshCancelBy = opening && !korea && link && market.protectionPair && !plan.dividendMandate
-      ? async (deadline: number): Promise<number | null> => {
+      ? async (deadline: number, canWake: () => boolean): Promise<number | null> => {
         if (!live() || reprice || notRunning() || ruleRevoked() ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
             book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0) {
@@ -1580,8 +1591,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         const interrupted = new Promise<null>(resolve => {
           interrupt = () => { active = false; resolve(null); };
         });
+        // 仅终态提示要再查一次限频。正成交、风险和停止仍直接中断保活。
+        const wakeTerminal = () => { if (canWake()) interrupt(); };
         wakeWait = interrupt;
-        if (events) events.wake = interrupt;
+        if (events) events.wake = wakeTerminal;
         const timer = setTimeout(interrupt, Math.max(0, deadline - now()));
         try {
           const refreshed = await Promise.race([
@@ -1603,7 +1616,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           active = false;
           clearTimeout(timer);
           if (wakeWait === interrupt) wakeWait = undefined;
-          if (events?.wake === interrupt) events.wake = undefined;
+          if (events?.wake === wakeTerminal) events.wake = undefined;
         }
         if (!ok || !live() || reprice || notRunning() || ruleRevoked() ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
@@ -2291,9 +2304,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         if (refreshedIssue) return failHedge(refreshedIssue, qtySecond);
       }
     }
+    // 首腿按原号结算后，其他组合已返回的反证必须在临发和关账前生效。
+    const requireUndisputedFirst = () => {
+      if (book.blocked || book.hedgeDisputed(orderFirst.text)) throw conflict('首腿原号与已见证据冲突，请人工核对原单及持仓');
+    };
     const orderSecond = await submitAndWait(runtime, intentSecond, () => {
       if (conditional) requireRemainingIdentity(book.state, pair, account, hedgeAcc);
       if (book.state.job?.id !== jobId || (opening && plan.dividendMandate && wantStopped()) || (korea && (preempted() || runtime.stopping()))) throw conflict('任务已变化，拒绝发对冲单');
+      requireUndisputedFirst();
       const abortReason = accountChanges !== verifiedChanges ? '对冲前收到未预期账户或委托推送'
         : (opening && foreignAccountChanges !== verifiedForeign) ? '对冲前收到无关合约推送且复核未完成'
         : (observed && !observing()) ? '私有 WS 流已中断'
@@ -2331,6 +2349,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       : isPairCleanlyMatched(book.state, pair, orderSecond);
     const hedgeOk = new D(orderSecond.filled).eq(intentSecond.qty) && fullyMatched && !cappedByRemaining;
     fence?.check();
+    requireUndisputedFirst();
     book.update(s => {
       s.inBatch = false;
       s.job!.updatedAt = now();
@@ -2402,6 +2421,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.iocEvidence?.pendingIdentityConflict ||
       s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') return;
   const { plan } = job, pair = resolvePair(plan);
+  if (book.hedgeDisputed(first.text)) return;
   requireTradingPair(pair);
   if (pairModeIssue(pair, plan.mode, plan.makerLeg)) return;
   const opening = plan.action === 'open', maker = resolveMakerLeg(plan), aFirst = maker === 'A';

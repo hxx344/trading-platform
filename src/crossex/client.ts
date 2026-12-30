@@ -14,7 +14,7 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { canRestoreClose, intentSymbol, limitOnlyVenue, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
-import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isGenericChildOrder, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
+import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isGenericChildOrder, isGenericFirstText, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -1530,14 +1530,14 @@ function observation(row: Row, trade: boolean): Observation {
 
 export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
-  const child = isGenericChildOrder(intent.text);
+  const generic = isGenericChildOrder(intent.text) || isGenericFirstText(intent.text);
   const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
       (row.symbol != null && row.symbol !== intentSymbol(intent)) || (row.side != null && row.side !== intent.side) ||
       (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
-      ((inc || child) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
-      (child && !absent(row.attribute) && row.attribute !== 'COMMON') ||
+      ((inc || generic) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
+      (generic && !absent(row.attribute) && row.attribute !== 'COMMON') ||
       (row.position_side != null && row.position_side !== 'NONE' && !(inc && trade && row.position_side === '')) ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
   if (trade) return false;
@@ -1572,25 +1572,33 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
   const sameUid = (row: Row) => row.user_id == null || row.user_id === uid;
   const candidates = new Set<string>();
   if (!orderId) for (const { row, trade } of lines) {
-    if (!sameUid(row) || !byText(row) || paramConflict(row, intent, trade)) continue;
+    if (!sameUid(row) || !byText(row) || (kind === 'detail' && row.user_id == null) ||
+        paramConflict(row, intent, trade)) continue;
     const candidate = usable(() => id(row.order_id));
     if (candidate) candidates.add(candidate);
   }
   const known = orderId ?? (candidates.size === 1 ? [...candidates][0] : candidates.size ? null : fallbackId);
   const child = isGenericChildOrder(intent.text);
+  const first = isGenericFirstText(intent.text);
+  const strict = isIncrementalOrder(intent) || child || first;
   for (const { row, trade } of lines) {
     if (!sameUid(row)) { other = true; continue; }
     if (!byText(row) && (!known || row.order_id !== known)) {
       if (kind && (row.text || row.client_order_id || row.order_id)) other = true;
       continue;
     }
-    const inc = isIncrementalOrder(intent);
     // Exchange IDs are scoped to a contract. An exact text, unlike a bare
     // matching ID from another contract, must retain parameter conflicts.
     if (child && !byText(row) && !kind && ((row.symbol != null && row.symbol !== intentSymbol(intent)) ||
         (row.exchange_type != null && row.exchange_type !== intent.venue))) continue;
+    if (first && !kind && !byText(row)) {
+      const otherContract = parseSymbolInfo(row.symbol);
+      if (otherContract && otherContract.symbol !== intentSymbol(intent) &&
+          (row.exchange_type == null || row.exchange_type === otherContract.venue) &&
+          (row.business_type == null || row.business_type === 'FUTURE')) continue;
+    }
     if ((kind === 'detail' && row.user_id == null) || paramConflict(row, intent, trade)) {
-      seen.push(inc || child ? { conflict: true, identityConflict: true } : {});
+      seen.push(strict ? { conflict: true, identityConflict: true } : {});
       conflict = true;
       continue;
     }
@@ -1598,10 +1606,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     if (trade && child && (!fact.tradeId || !fact.filled || fact.filled === '0')) {
       fact.conflict = conflict = true;
     }
-    // 首腿的 FILLED 也只能作为否决较小成交的下限，不能按末笔量核销或直接入账。
-    if (!trade && row.state === 'FILLED' && /^cx-[mrf]-/.test(intent.text) &&
-        (!fact.filled || cmp(fact.filled, intent.qty) < 0)) fact.filled = intent.qty;
-    if (!trade && child) {
+    if (!trade && (child || first)) {
       const cumulative = usable(() => amount(row.executed_qty, 'nonnegative'));
       const last = usable(() => amount(row.last_executed_qty, 'nonnegative'));
       if (cumulative && last && cmp(last, cumulative) > 0) fact.conflict = conflict = true;
@@ -1616,8 +1621,10 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
         const filled = row.state === 'FILLED' ? intent.qty : cumulative;
         const average = usable(() => amount(row.executed_avg_price, 'positive'));
         fact.hedgeTerminal = { status: row.state, ...(filled && { filled }), ...(average && { average }) };
-        if (!intent.text.startsWith('cx-br-')) fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
+        if (child && !intent.text.startsWith('cx-br-')) fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
       }
+    }
+    if (!trade && child) {
       // A malformed quantity in an OPEN, partial or stateless frame can
       // contradict a later router zero just as much as one in a FAIL frame.
       const rejected = row.state === 'FAIL' || row.state === 'REJECT';
@@ -1636,9 +1643,9 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     }
     // A malformed explicit ID on the matching text is not a missing ID. Reject
     // it before binding too, when there may be no later copy of this row.
-    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : (inc || child) && !fact.orderId);
+    const idConflict = !absent(row.order_id) && (known ? row.order_id !== known : strict && !fact.orderId);
     if (idConflict) {
-      seen.push({ conflict: true, ...(inc ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
+      seen.push({ conflict: true, ...(strict ? { identityConflict: true } : {}), ...(fact.positive ? { positive: true } : {}) });
       conflict = true;
       continue;
     }
@@ -1663,7 +1670,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 // parameters match the intent. Neither claims a fill until the ID binds.
 export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
   const aliases: Observation[] = [];
-  const inc = isIncrementalOrder(watch.intent) || watch.intent.text.startsWith('cx-h-');
+  const inc = isIncrementalOrder(watch.intent) || watch.intent.text.startsWith('cx-h-') || isGenericFirstText(watch.intent.text);
   for (const line of lines) {
     const { row, trade } = line;
     if ((row.user_id != null && row.user_id !== watch.uid) ||

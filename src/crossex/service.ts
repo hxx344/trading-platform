@@ -101,7 +101,7 @@ import {
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
-import { ALL_VENUES, isTradingVenue, isFokMode, isGenericChildOrder, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery } from './types.ts';
+import { ALL_VENUES, isTradingVenue, isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery } from './types.ts';
 import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
 
 const HISTORY_PAGE_SIZE = 100;
@@ -543,12 +543,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           catch { /* 接收反证的组合已独立停发，仍须检查当前组合。 */ }
         }
         if ((channel === 'order' || channel === 'usertrades') && book.state.bindingVersion === bindingVersion &&
-            book.state.job?.id === job!.id && book.state.job.genericRepair) {
+            book.state.job?.id === job!.id && (book.state.job.genericRepair || book.state.inBatch)) {
           try {
             const trade = channel === 'usertrades';
             checkLateRouterEvidence(book, row, trade, now());
-            // 未安装专属监听时，空闲等待中的本批补差和只减回退仍须采集反证。
-            if (!runtime.link?.notify && isGenericChildOrder(book.state.job.pending?.text ?? '')) capturePush(book, row, trade);
+            // 未安装专属监听时，空闲等待中的本批首腿、补差和只减回退仍须采集反证。
+            const pending = book.state.job.pending?.text;
+            if (!runtime.link?.notify && pending && (isGenericFirstText(pending) || isGenericChildOrder(pending))) {
+              capturePush(book, row, trade);
+            }
           } catch { holdRouterReview(); }
         }
         if (makerClose && (channel === 'order' || channel === 'usertrades') &&

@@ -3,7 +3,7 @@ import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { intentSymbol } from './pair.ts';
-import { isGenericChildOrder, isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
+import { isGenericChildOrder, isGenericFirstText, isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 type ActiveRead = { uid: string; jobId?: string; slot: Slot; aliases(orderId: string): Observation[] };
@@ -225,10 +225,26 @@ function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: Evidence
   } catch { /* Incomplete frames do not supply display text. */ }
 }
 
+// 未授权自动恢复时没有修复对象。只看在途批次刚结清的首腿，
+// 或紧接它的同批第二腿，不能拿上批、手动平衡或其他任务作依据。
+function settledFirst({ job, inBatch, bindingVersion, hedgeVeto }: Book['state']) {
+  if (!job) return;
+  const batch = job.genericRepair;
+  if (batch) return batch.binding === bindingVersion ? batch.first : undefined;
+  if (!inBatch || !hedgeVeto || job.ioc || job.pendingHedge) return;
+  const [last, prior] = job.lastOrders;
+  const first = last && isGenericFirstText(last.text) ? last : prior;
+  if (!first?.terminal || !isGenericFirstText(first.text) || first.text.slice(5) !== hedgeVeto.batch || first.filled === '0') return;
+  const child = job.pending ?? (first !== last ? last : undefined);
+  if (child && !isGenericChildOrder(child.text, first.text.slice(5))) return;
+  return first;
+}
+
 // 一笔普通撤单或部分成交也会决定下一单的数量。只验证反证，绝不据此改写原账。
 function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>, trade: boolean) {
   const { binding, job, hedgeVeto } = book.state;
-  const batch = job!.genericRepair!;
+  const batch = job!.genericRepair;
+  const first = isGenericFirstText(order.text);
   const watch = { uid: binding!.uid, intent: order, orderId: order.id, record() {} };
   const { seen, conflict } = classify(watch, [{ row, trade }]);
   const fact = seen[0];
@@ -236,14 +252,16 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   const filled = new D(order.filled);
   if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
   if (!trade) {
-    if (fact.routerOutcome === 'other' && batch.routerRejects?.some(r => r.text === order.text)) return true;
+    if (fact.routerOutcome === 'other' && batch?.routerRejects?.some(r => r.text === order.text)) return true;
     if (fact.hedgeTerminal && inconsistentTerminal(fact.hedgeTerminal, order)) return true;
+    if (first && !row.state) return false; // 仅回显受理号或更新时间，不能据此改判终态。
     return !!(fact.at && fact.at > order.at && row.state !== order.status);
   }
   // 结算前后使用相同的成交时间上限。对账晚到不等于成交发生在撤单之后。
   const skew = order.status === 'FILLED' && filled.eq(order.qty) ? FULL_FILL_TIME_SKEW_MS : 0;
   if (fact.at && fact.at > order.at + skew) return true;
-  if (!fact.tradeId || !fact.filled || !new D(fact.filled).gt(0)) return true;
+  const batchId = batch?.batch ?? hedgeVeto?.batch;
+  if (!batchId || !fact.tradeId || !fact.filled || !new D(fact.filled).gt(0)) return !first;
   const key = 'trade-' + fact.tradeId;
   const prior = hedgeVeto?.trades?.[order.text] ?? {};
   const old = prior[key];
@@ -257,33 +275,35 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   }
   const next = { filled: fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
   book.update(s => {
-    const veto = s.hedgeVeto ??= { batch: batch.batch };
+    const veto = s.hedgeVeto ??= { batch: batchId };
     ((veto.trades ??= {})[order.text] ??= {})[key] = next;
   });
   return false;
 }
 
 export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
-  const { binding, bindingVersion, job, hedgeVeto } = book.state;
+  const { binding, job, hedgeVeto } = book.state;
   const batch = job?.genericRepair;
-  if (!binding || !job || !batch?.first || batch.binding !== bindingVersion ||
-      (row.user_id != null && row.user_id !== binding.uid)) return;
+  const first = settledFirst(book.state);
+  if (!binding || !job || !first || (row.user_id != null && row.user_id !== binding.uid)) return;
   const matches = (text: string) => row.text === text || row.client_order_id === text;
-  const refused = hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
+  const refused = batch && hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
+  const firstConflict = (matches(first.text) || row.order_id === first.id) &&
+    contradictsHedge(book, first, row, trade);
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
-  const prior = refused ? batch.first : book.batchHedges(batch.batch).find(o =>
+  const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
     (matches(o.text) || (row.order_id === o.id && (row.symbol == null || row.symbol === intentSymbol(o)) &&
       (row.exchange_type == null || row.exchange_type === o.venue))) && contradictsHedge(book, o, row, trade));
   if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text))) return;
   book.update(s => {
     const j = s.job!;
     markDisputedHedge(s, prior);
-    if (!j.autoResume?.generic) return;
+    if (!j.autoResume?.generic && !(firstConflict && j.status === 'running')) return;
     delete j.autoResume;
     j.status = 'review';
     j.nextAt = null;
     j.updatedAt = now;
-    j.message = '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+    j.message = (firstConflict ? '首腿' : '对冲') + '原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
   });
 }
 
@@ -372,13 +392,14 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   // 另一个组合看到的账户行只能否决。不能为本组绑定受理号、确认拒单或入账成交。
   function veto(data: unknown, trade: boolean) {
     const job = book.state.job;
-    if (!job?.genericRepair) return;
+    if (!job || (!job.genericRepair && !book.state.inBatch)) return;
     try {
       const rows = evidenceRows(data, trade);
-      if (job.genericRepair.first) {
+      if (settledFirst(book.state)) {
         for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
       }
-      if (!job.pending || !isGenericChildOrder(job.pending.text, job.genericRepair.batch)) return;
+      if (!job.pending || (!isGenericFirstText(job.pending.text) &&
+          !(job.genericRepair && isGenericChildOrder(job.pending.text, job.genericRepair.batch)))) return;
       const target = watchEvidence(book);
       if (!target) return;
       // 下限只否决少报，不能绑定 ID 或确认拒单。逐笔与订单累计取较大值。
@@ -438,7 +459,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
         // with a different one. Check prior IDs before filtering on current().
         const live = book.state;
         if (slot === 'pending' && live.job?.id === jobId && live.binding?.uid === uid &&
-            live.bindingVersion === bindingVersion && live.job?.genericRepair?.first) {
+            live.bindingVersion === bindingVersion && settledFirst(live)) {
           try {
             for (const { row } of evidenceRows(data, trade)) checkLateRouterEvidence(book, row, trade, now());
           } catch (error) { onRouterError?.(); throw error; }
@@ -526,7 +547,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     return peers().flatMap(peer => {
       const s = peer.state;
       if (peer === book || s.binding?.uid !== binding.uid || s.bindingVersion !== bindingVersion ||
-          !s.job?.genericRepair) return [];
+          (!s.job?.genericRepair && !s.inBatch)) return [];
       const observer = routerObservers.get(peer);
       return observer ? [observer] : [];
     });

@@ -281,6 +281,8 @@ export function makerBatch(text: string, tif: unknown) {
 export const iocBatch = (text: string) =>
   text.match(/^(?:koru|cx)-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
 
+export const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
+
 // 手动平衡也用 cx-br-，但没有自动回退的子单后缀。旧对冲原号保留既有识别范围。
 export function isGenericChildOrder(text: string, batch?: string) {
   if (/^cx-[ih]-/.test(text)) return batch === undefined || text.slice(5).startsWith(batch + '-');

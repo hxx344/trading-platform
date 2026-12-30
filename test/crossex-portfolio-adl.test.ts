@@ -2204,6 +2204,246 @@ test('只减回退单仅见满成推送时不记账，重启后按原号查到�
   assert.equal(f.orders.length, 3);
 });
 
+test('同户别组先见首腿满成只可否决少报，回号前和回号后都保留原单，异户或异号不串单', async t => {
+  for (const mode of ['text', 'alias', 'ack', 'anonymous', 'other', 'uid', 'binding', 'echo'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    const { runtime, book } = f.a;
+    const observe = (o: Order) => {
+      const row = { ...orderFrame(o), state: 'FILLED', executed_qty: undefined, last_executed_qty: '2' };
+      if (mode === 'alias' || mode === 'anonymous' || mode === 'other') row.text = '';
+      if (mode === 'other') row.order_id = '999';
+      if (mode === 'uid') row.user_id = '777';
+      if (mode === 'echo') row.state = o.status;
+      if (mode === 'binding') {
+        const retired = { ...f.b.book, state: { ...f.b.book.state, bindingVersion: 'other' } };
+        privateReads(retired, runtime.now, undefined, () => [book]).routerVeto(row, false);
+      } else if (mode === 'ack') f.b.runtime.reads.routerVeto(row, false);
+      else {
+        const read = f.b.runtime.reads.begin()!;
+        read.watch.capture([row], false);
+        read.finish();
+      }
+    };
+    f.flags.fill = o => f.orders.length ? o.qty : '2';
+    const after = mode === 'ack' || mode === 'anonymous';
+    f.flags.onPlace = o => {
+      if (f.orders.length === 1 && !after) {
+        observe(o);
+        assert.equal(book.state.pendingId, null);
+      }
+    };
+    f.flags.detail = o => {
+      if (after && f.orders.length === 1) observe(o);
+      return orderFrame(o);
+    };
+    await executePairBatch(runtime);
+    if (['other', 'uid', 'binding', 'echo'].includes(mode)) {
+      assert.equal(book.state.job!.pending, null, mode);
+      assert.equal(book.currentExecutions(10)[0]?.filled, '2', mode);
+      continue;
+    }
+    assert.equal(book.state.job!.pending?.text, f.orders[0]!.text, mode);
+    assert.equal(book.state.pendingFill, '10', mode);
+    assert.equal(book.currentExecutions(10).length, 0);
+    f.flags.detail = orderFrame;
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    await f.recover();
+    assert.equal(f.a.book.state.job!.pending?.text, f.orders[0]!.text);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('首腿已结后收到满成反证，临发前拦住对冲，已发则保留未决，重启不再续发', async t => {
+  for (const mode of ['own', 'peer', 'before', 'pending', 'late', 'echo'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    const { book, runtime } = f.a;
+    const send = () => {
+      const o = f.orders[0]!;
+      const row = mode === 'echo' ? orderFrame(o) : { ...orderFrame(o), state: 'FILLED',
+        executed_qty: mode === 'peer' ? '10' : undefined, last_executed_qty: '2' };
+      if (mode === 'before') f.b.runtime.reads.routerVeto(row, false);
+      else {
+        const read = (mode === 'own' ? f.a : f.b).runtime.reads.begin()!;
+        read.watch.capture([row], false);
+        read.finish();
+      }
+    };
+    f.flags.fill = () => !f.orders.length ? '2' : '1';
+    f.flags.changeAccount = () => {
+      if (f.orders.length === 1 && (mode === 'own' || mode === 'peer' || mode === 'echo')) send();
+    };
+    f.flags.beforeSend = async () => { if (f.orders.length && mode === 'before') send(); };
+    f.flags.onPlace = () => { if (f.orders.length === 2 && mode === 'pending') f.flags.hidden = true; };
+    await executePairBatch(runtime);
+    if (mode === 'late' || mode === 'pending') {
+      f.restart();
+      send();
+    }
+    const first = f.orders[0]!;
+    if (mode === 'echo') {
+      assert.equal(f.orders.length, 2);
+      assert.ok(f.a.book.state.job!.autoResume);
+      continue;
+    }
+    assert.equal(f.a.book.hedgeDisputed(first.text), true, mode);
+    assert.equal(f.a.book.currentMakerExecution('text', first.text)?.filled, '2');
+    assert.equal(f.a.book.state.job!.autoResume, undefined, mode);
+    assert.equal(f.a.book.state.job!.status, 'review');
+    const expected = mode === 'pending' || mode === 'late' ? 2 : 1;
+    assert.equal(f.orders.length, expected, mode);
+    if (mode === 'pending') assert.equal(f.a.book.state.job!.pending?.text, f.orders[1]!.text);
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    assert.equal(autoResumeAt(f.a.book.state), null);
+    assert.equal(f.orders.length, expected);
+  }
+});
+
+test('双 FOK 首腿定向回报缺账户或同号错向纳入持久冲突，后到较少成交的终态不能结清', async t => {
+  for (const mode of ['missing', 'side', 'unknown', 'other-uid'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    f.a.book.update(s => { s.job!.plan.mode = 'fok'; });
+    f.flags.fill = () => '2';
+    f.flags.onPlace = () => { if (mode === 'unknown') throw new Error('lost'); };
+    f.flags.detail = o => ({ ...orderFrame(o), state: 'FILLED', executed_qty: undefined, last_executed_qty: '2',
+      user_id: mode === 'side' ? uid : mode === 'other-uid' ? '888' : undefined,
+      side: mode === 'side' ? 'SELL' : o.side });
+    await executePairBatch(f.a.runtime);
+    const first = f.orders[0]!;
+    assert.equal(f.a.book.state.job!.pending?.text, first.text);
+    assert.equal(f.a.book.state.pendingId, mode === 'unknown' ? null : first.id);
+    assert.equal(f.a.book.state.pendingIdentityConflict, mode !== 'other-uid', mode);
+    f.flags.detail = orderFrame;
+    f.restart();
+    if (mode === 'other-uid') {
+      await reconcileGenericPending(f.a.runtime);
+      assert.equal(f.a.book.currentMakerExecution('text', first.text)?.filled, '2');
+    } else {
+      await assert.rejects(reconcileGenericPending(f.a.runtime));
+      assert.equal(f.a.book.state.job!.pending?.text, first.text);
+      assert.equal(f.a.book.currentExecutions(10).length, 0);
+    }
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+test('通用挂单回号前后遇同号异合约仍可按原号撤余，同客户号及身份不明继续阻断', async t => {
+  for (const mode of ['before', 'after', 'rpi', 'same-text', 'unknown', 'same', 'mismatch', 'detail'] as const) {
+    const setup = await repricingFixture(t, 1);
+    const { f, runtime, book } = setup;
+    if (mode === 'rpi') book.update(s => { s.job!.plan.mode = 'rpi'; });
+    const row = (o: Order) => ({ ...orderFrame(o), text: mode === 'same-text' ? o.text : 'other',
+      symbol: mode === 'unknown' ? '' : mode === 'same' ? hit : 'GATE_FUTURE_BTC_USDT',
+      exchange_type: mode === 'mismatch' ? 'BYBIT' : 'GATE' });
+    const onPlace = f.flags.onPlace;
+    f.flags.onPlace = o => {
+      onPlace(o);
+      if (f.orders.length === 1 && mode !== 'after' && mode !== 'detail') {
+        capturePush(book, row(o), false);
+      }
+    };
+    f.flags.detail = o => {
+      if (mode === 'after') capturePush(book, row(o), false);
+      if (mode === 'detail') return row(o);
+    };
+    await executePairBatch(runtime);
+    const allowed = ['before', 'after', 'rpi'].includes(mode);
+    if (allowed) {
+      assert.equal(setup.cancelled, 1, mode);
+      assert.equal(book.currentExecutions(10)[0]?.status, 'CANCELLED', mode);
+    } else {
+      assert.equal(setup.cancelled, 0, mode);
+      assert.equal(book.state.job!.pending?.text, f.orders[0]!.text, mode);
+      assert.equal(book.evidence.pendingIdentityConflict, true, mode);
+    }
+  }
+});
+
+test('单批首腿未授权自动恢复也核对本组与同户迟到满成，关账后不追溯', async t => {
+  for (const mode of ['pending', 'own', 'peer', 'closed'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    const { book, runtime } = f.a;
+    book.update(s => { s.job!.plan.qty = '10'; delete s.job!.autoResume; });
+    const send = (first: Order) => {
+      const read = (mode === 'own' ? f.a : f.b).runtime.reads.begin()!;
+      read.watch.capture([{ ...orderFrame(first), state: 'FILLED', executed_qty: undefined, last_executed_qty: '2' }], false);
+      read.finish();
+    };
+    f.flags.fill = o => f.orders.length ? o.qty : '2';
+    f.flags.onPlace = o => { if (mode === 'pending' && f.orders.length === 1) send(o); };
+    f.flags.changeAccount = () => {
+      if ((mode === 'own' || mode === 'peer') && f.orders.length === 1) send(f.orders[0]!);
+    };
+    await executePairBatch(runtime);
+    const first = f.orders[0]!;
+    if (mode === 'closed') {
+      send(first);
+      assert.equal(book.hedgeDisputed(first.text), false);
+      assert.equal(f.orders.length, 2);
+      continue;
+    }
+    assert.equal(f.orders.length, 1, mode);
+    assert.equal(book.state.job!.status, 'review');
+    if (mode === 'pending') assert.equal(book.state.job!.pending?.text, first.text);
+    else assert.equal(book.hedgeDisputed(first.text), true);
+  }
+});
+
+test('首腿正常回声与重复逐笔不会撤权，同批跨组累计超量阻止首轮对冲，关账清理', async t => {
+  for (const auto of [true, false]) for (const extra of [true, false]) {
+    const f = fixture(t);
+    f.generic('A');
+    const { book, runtime } = f.a;
+    if (!auto) book.update(s => { s.job!.plan.qty = '10'; delete s.job!.autoResume; });
+    const trade = (o: Order, id: string) => ({ order_id: o.id, transaction_id: id, symbol: o.symbol,
+      price: o.price, qty: '1', create_time: String(o.at), user_id: uid, side: o.side });
+    f.flags.fill = o => f.orders.length ? o.qty : '2';
+    f.flags.onPlace = o => { if (f.orders.length === 1) capturePush(book, trade(o, '100'), true); };
+    f.flags.changeAccount = () => {
+      if (f.orders.length !== 1) return;
+      const first = f.orders[0]!;
+      f.b.runtime.reads.routerVeto([trade(first, '100'), trade(first, '101'), trade(first, '101')], true);
+      const read = runtime.reads.begin()!;
+      read.watch.capture([orderFrame(first), { order_id: first.id, symbol: first.symbol, update_time: String(first.at + 1) }], false);
+      if (extra) read.watch.capture([trade(first, '102')], true);
+      read.finish();
+    };
+    await executePairBatch(runtime);
+    const first = f.orders[0]!;
+    assert.equal(book.currentMakerExecution('text', first.text)?.filled, '2');
+    assert.equal(book.hedgeDisputed(first.text), extra, 'auto=' + auto);
+    assert.equal(f.orders.length, extra ? 1 : 2, 'auto=' + auto);
+    if (!extra) assert.equal(book.state.hedgeVeto, undefined);
+  }
+});
+
+test('单批首腿跨批隔离，下一批在途或首腿已结时收到上一批异量终态不影响当批', async t => {
+  for (const auto of [true, false]) {
+    const f = fixture(t);
+    f.generic('A');
+    const { book, runtime } = f.a;
+    if (!auto) book.update(s => { delete s.job!.autoResume; });
+    await executePairBatch(runtime);
+    assert.equal(f.orders.length, 2);
+    assert.equal(book.state.hedgeVeto, undefined);
+    const prior = f.orders[0]!;
+    const send = () => f.b.runtime.reads.routerVeto([{ ...orderFrame(prior), state: 'CANCELLED', executed_qty: '2' }], false);
+    f.flags.onPlace = send;
+    f.flags.changeAccount = () => { if (f.orders.length === 3) send(); };
+    await runtime.pause(1000);
+    await executePairBatch(runtime);
+    assert.equal(f.orders.length, 4, 'auto=' + auto);
+    assert.equal(book.hedgeDisputed(prior.text), false);
+    assert.equal(book.hedgeDisputed(f.orders[2]!.text), false);
+    assert.equal(book.state.hedgeVeto, undefined);
+  }
+});
+
 test('通用六所双向挂单，IOC 终态在查单途中先到，按原号提前核实且每腿仅记一次', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
   const pairs: PairConfig[] = [

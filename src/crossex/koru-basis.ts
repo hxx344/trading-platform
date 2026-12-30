@@ -18,7 +18,15 @@ const missing = (v: LegacyVenue) => conflict(v + ' 持仓编号或创建时间�
 export function revokeJobResume(s: Ledger) {
   const job = s.job;
   if (!job) return;
-  if (s.inBatch && job.autoResume?.koruBasis) job.koruPlanBasis = job.autoResume.koruBasis;
+  if (s.inBatch && job.autoResume?.koruBasis) {
+    const { koruBasis: basis, koruHedge } = job.autoResume;
+    job.koruPlanBasis = basis;
+    if (koruHedge && job.pending?.text === koruHedge && koruBalanceKind(koruHedge) === 'hedge' &&
+        !job.manualBalance && !job.pendingHedge?.manual && job.plan.action === 'open' &&
+        job.autoResume.until === job.validUntil && s.pendingAt && Number.isSafeInteger(s.pendingAt)) {
+      job.koruPlanBasis.pausedHedge = { text: koruHedge, gate: basis.text, sentAt: s.pendingAt };
+    }
+  }
   delete job.autoResume;
 }
 
@@ -92,6 +100,13 @@ export function confirmKoruHedge(s: Ledger, account: Account) {
   };
 }
 
+// 仅供核对。撤权后只认在原批转存的在途原号，不能从平衡单前缀推断来源。
+function hedgeToCheck(job: Job) {
+  if (job.autoResume) return job.autoResume.koruHedge;
+  const basis = job.koruPlanBasis, saved = basis?.pausedHedge;
+  if (saved && saved.gate === basis.text && !job.manualBalance && !job.pendingHedge?.manual) return saved.text;
+}
+
 // 观察与归属分开。原号查无时仍须保留先见的反证，但不能据此结算或认领全户份额。
 function openingShort(job: Job, basis: Basis) {
   if (basis.shortCheck?.gate === basis.text) return basis.shortCheck.text;
@@ -99,7 +114,7 @@ function openingShort(job: Job, basis: Basis) {
   if (basis.shortAt || !intent || intent.venue !== job.plan.short || intent.reduceOnly || intent.side !== 'SELL') return;
   if (job.ioc) return basis.firstIoc?.text === intent.text ? intent.text : undefined;
   if (isJobFok(job.plan.mode, intent) && (intent.text.startsWith('koru-h-') ||
-      job.autoResume?.koruHedge === intent.text)) return intent.text;
+      hedgeToCheck(job) === intent.text)) return intent.text;
 }
 
 export function observeKoruShort(book: Book, raw: Account, now: number) {
@@ -113,8 +128,13 @@ export function observeKoruShort(book: Book, raw: Account, now: number) {
       basis.gate && !basis.gateRevoked && koruPositionStatus(s, raw, 'GATE') === 'changed') {
     book.update(next => { basisOf(next.job)!.gateRevoked = true; });
   }
-  if (!basis.flatShort || basis.short) return;
   const text = openingShort(job, basis);
+  // 空腿在途或已入账待核时，完整回报与截断列表对原 Gate 仓号使用同一否决规则。
+  if (s.inBatch && text && basis.gate) {
+    const symbol = legacyKoruSymbol('GATE'), identity = positionIdentityFor(raw, symbol);
+    if (identity) watchKoruVeto(book, () => now)?.({ uid: raw.uid, at: raw.at, symbol, identity });
+  }
+  if (!basis.flatShort || basis.short) return;
   if (!text) return;
   const prior = basis.firstShort?.text === text ? basis.firstShort.identity : undefined;
   const venue = job.plan.short, symbol = legacyKoruSymbol(venue);
@@ -165,7 +185,8 @@ function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
   if (!batch || job.pendingHedge?.batchId !== batch || intent.tif !== 'FOK' || order.filled !== intent.qty) return;
   const prefix = 'koru-h-' + batch + '-';
   if ((intent.text.startsWith(prefix) && /^[0-9a-f]{16}$/.test(intent.text.slice(prefix.length))) ||
-      (!manual && intent.text.startsWith('koru-bh-') && job.autoResume?.koruHedge === intent.text)) return prior.pendingAt;
+      (!manual && intent.text.startsWith('koru-bh-') && hedgeToCheck(job) === intent.text &&
+        (job.autoResume || job.koruPlanBasis?.pausedHedge?.sentAt === prior.pendingAt))) return prior.pendingAt;
 }
 
 // 此处与原号入账同事务。未决标记已清，不能只靠首次核仓前进程内的意图判断能否恢复。
@@ -175,7 +196,7 @@ export function recordKoruShortCheck(prior: Ledger, s: Ledger, order: Order) {
       !order.terminal || order.filled === '0' || job.plan.action !== 'open' ||
       job.autoResume?.generic || !new D(prior.owned[job.plan.short]).isZero()) return;
   if (!job.ioc && !(isJobFok(job.plan.mode, intent) && (intent.text.startsWith('koru-h-') ||
-      (koruBalanceKind(intent.text) === 'hedge' && job.autoResume?.koruHedge === intent.text)))) return;
+      (koruBalanceKind(intent.text) === 'hedge' && hedgeToCheck(job) === intent.text)))) return;
   basis.shortCheck = { text: order.text, id: order.id, gate: basis.text, sentAt: null };
   try { basis.shortCheck.sentAt = firstKoruShortAt(prior, s, order) ?? null; }
   catch { /* 旧账本缺证也须结算真实成交，保留待核，不授予补单权限。 */ }

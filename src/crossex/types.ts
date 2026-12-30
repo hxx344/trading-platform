@@ -696,7 +696,10 @@ export interface Job {
   /** 自动平仓修复原号摘要，全成入账后绑定交易所单号。仅用于核仓，不授予续跑或回补权限。 */
   autoCloseSource?: string;
   /** 无自动续跑授权的计划内原仓依据。不能作为重启后追加委托的授权。 */
-  koruPlanBasis?: NonNullable<Job['autoResume']>['koruBasis'];
+  koruPlanBasis?: NonNullable<Job['autoResume']>['koruBasis'] & {
+    /** 撤权时仍待核的自动补空。只供识别该原单，不授予后续交易权限。 */
+    pausedHedge?: { text: string; gate: string; sentAt: number };
+  };
   /** 人工全平交接留痕。原号无终态，不能作为已确认成交、拒绝或零成交。 */
   unknownIocHandoff?: { intent: Intent; sentAt: number; first: number; second: number };
   /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */

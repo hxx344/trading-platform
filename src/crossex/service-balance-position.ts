@@ -291,6 +291,14 @@ export function verifyManualBalance(runtime: SettlementRuntime, account: Account
     if (settling?.id === job.id && !job.pending && job.autoCloseSource && order?.terminal && order.id &&
         new D(order.filled).gt(0) && new D(order.filled).eq(order.qty) &&
         job.autoCloseSource === autoCloseSource(s, order, order.id)) return;
+    // 仅识别撤权前的首次自动补空。原号入账时已核实 Gate 批号，随后仍须核验首仓和成交时间。
+    const basis = job.koruPlanBasis, pending = basis?.pausedHedge, proof = basis?.shortCheck;
+    if (settling?.id === job.id && !job.autoResume && !job.pending && !job.ioc && job.plan.action === 'open' &&
+        pending && proof?.sentAt && basis.job === job.id && basis.binding === s.bindingVersion &&
+        basis.text === pending.gate && proof.gate === pending.gate && proof.sentAt === pending.sentAt &&
+        order?.terminal && order.id && order.id === proof.id && order.text === proof.text && order.text === pending.text &&
+        koruBalanceKind(order.text) === 'hedge' && order.venue === job.plan.short && order.side === 'SELL' &&
+        !order.reduceOnly && new D(order.filled).gt(0) && new D(order.filled).eq(order.qty)) return;
     if (s.inBatch && (!job.autoResume || job.autoResume.generic) && order &&
         koruBalanceKind(order.text) && new D(order.filled).gt(0) && !stoppedAutoReduction(settling, job)) throw review();
     return;

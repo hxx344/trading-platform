@@ -3,26 +3,29 @@ import { test } from 'node:test';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
+import { withPositionEvidence } from '../../test/crossex-positions-fixture.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 import { cxDepth, cxDismiss, cxPick, cxRecord, cxTask, cxView, quote, mockBooks, layout } from './crossex-fixture.mjs';
 
 test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立确认', async t => {
   const browser = await launchBrowser();
-  let now = Date.now(), service, sent = 0, changed = 0, partial = false, gatePosition = '0';
+  // 两次推进核对等待期后，持仓更新时间仍须落在真实客户端的当前时间以内。
+  let now = Date.now() - 5 * 60_000, service, sent = 0, changed = 0, partial = false, gatePosition = '0';
   const site = await serve(t, h => {
     service = openCrossEx({
       dir: h.dir, assertWriter() {}, holdLocks: async () => ({ release() {} }),
       now: () => now, pause: async ms => { now += ms; },
       market: { read: async short => ({ gate: quote('GATE', now), short: quote(short, now) }) },
-      clientFactory: () => ({
+      clientFactory: (_credentials, _fetch, guard) => ({
         async account() {
-          return { at: now, uid: '123', available: '100000', initialMargin: '0', equity: '100000',
+          return withPositionEvidence({ at: now, uid: '123', available: '100000', initialMargin: '0', equity: '100000',
             leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, positions: { GATE: gatePosition, BINANCE: '0', OKX: '0' },
-            risks: {}, openOrders: [], openBlocked: null };
+            risks: {}, openOrders: [], openBlocked: null });
         },
         async history() { return { orders: [], trades: [] }; },
         async setLeverage() { changed++; throw new Error('lost reply'); },
         async place(intent) {
+          guard();
           sent++;
           if (!partial) throw new Error('lost reply');
           if (intent.venue === 'GATE') gatePosition = intent.qty;
@@ -31,7 +34,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
         async lookup(intent, id) {
           if (!partial) return null;
           return { ...intent, id, filled: intent.venue === 'GATE' ? intent.qty : '120',
-            average: intent.price, terminal: intent.venue === 'GATE', status: 'OPEN', at: now };
+            average: intent.price, terminal: intent.venue === 'GATE', status: intent.venue === 'GATE' ? 'FILLED' : 'PARTIALLY_FILLED', at: now };
         },
         async proveMissing() {},
       }),
@@ -208,6 +211,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
   await refresh();
+  assert.equal(sent, 3);
   await page.getByText(/已知成交下限 120 股.*净敞口待核/).waitFor();
   await page.getByText(/订单号 3/).waitFor();
   assert.equal(await page.getByText(/头残腿/).count(), 0);

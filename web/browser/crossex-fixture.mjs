@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
-import { OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
+import { createClient, OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
+import { intentSymbol } from '../../src/crossex/pair.ts';
 import { priceStepMs } from '../../src/crossex/price-window.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
@@ -65,6 +66,25 @@ async function layout(page, label) {
   if (process.env.TP_CROSSEX_SCREENSHOTS) {
     await page.screenshot({ path: 'output/playwright/crossex-' + label + '.png', fullPage: true, caret: 'initial' });
   }
+}
+
+// 已核零的原号再次出现在历史中时，让真实客户端读取原始终态，避免用展示字段推断撤单。
+function readOrderHistory(orders, watch) {
+  const common = o => ({ user_id: '31415', symbol: intentSymbol(o), exchange_type: o.venue, side: o.side,
+    text: o.text, order_id: o.id, position_side: 'NONE', business_type: 'FUTURE', attribute: 'COMMON' });
+  const api = createClient({ key: 'fixture', secret: 'fixture' }, async url => {
+    const path = new URL(url).pathname;
+    if (path.endsWith('/history_orders')) return Response.json(orders.map(o => ({
+      ...common(o), type: o.orderType ?? 'LIMIT', time_in_force: o.tif, reduce_only: String(o.reduceOnly),
+      state: o.status, price: o.price, qty: o.qty, executed_qty: o.filled, executed_avg_price: o.average,
+      update_time: String(o.at),
+    })));
+    assert.ok(path.endsWith('/history_trades'));
+    return Response.json(orders.filter(o => o.filled !== '0').map(o => ({
+      ...common(o), transaction_id: o.id, qty: o.filled, price: o.average, create_time: String(o.at),
+    })));
+  }, undefined, '31415', undefined, () => orders.map(intentSymbol));
+  return api.history(watch);
 }
 
 async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }, security) {
@@ -144,10 +164,13 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
             assetPrices: flags.assetPrices, positionVersion: flags.positionVersion, positionDetails: flags.positionDetails, positionsBySymbol: flags.positionsBySymbol,
             leverage: { ...leverage }, leverageBySymbol, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
           // 只有显式提供持仓明细的场景走真实解析，保留其他用例设置的缺失或异常版本。
-          return flags.positionIdentities ? withPositionEvidence(account, flags.positionIdentities) : account;
+          if (!flags.positionIdentities) return account;
+          if (account.positionsBySymbol) account.positionsBySymbol = { ...account.positionsBySymbol };
+          return withPositionEvidence(account, flags.positionIdentities);
         },
-        async history() {
+        async history(watch) {
           flags.historyReads++;
+          if (flags.rawHistory) return readOrderHistory(orders, watch);
           return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled, price: o.average ?? o.price })) };
         },
         ...(flags.historyPage ? { historyPage: flags.historyPage } : {}),
@@ -212,8 +235,9 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
   return { site, service, positions, orders, changes, flags, books };
 }
 
-async function adlSite(t, qty = '1000') {
+async function adlSite(t, qty = '1000', positionIdentities) {
   const { site, service, orders, flags, positions } = await tradingSite(t);
+  flags.positionIdentities = positionIdentities;
   flags.adlSymbols = true;
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
   await send('setup', {
@@ -226,7 +250,7 @@ async function adlSite(t, qty = '1000') {
   }, 'adl');
   await send('start', { previewId }, 'adl-start');
   await service.tick();
-  flags.positionVersion = 'test-identity';
+  if (!positionIdentities) flags.positionVersion = 'test-identity';
   await service.pollAdl();
   const browser = await launchBrowser();
   t.after(async () => browser.close());

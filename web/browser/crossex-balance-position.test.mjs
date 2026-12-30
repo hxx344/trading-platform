@@ -9,6 +9,7 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
   flags.skipHedge = true;
+  flags.rawHistory = true;
   const original = { GATE_FUTURE_KORU_USDT: ['101', '1700000000000'] };
   const reopened = { GATE_FUTURE_KORU_USDT: ['102', '1700000000000'] };
   const missing = { GATE_FUTURE_KORU_USDT: ['', ''] };
@@ -19,7 +20,13 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   }, 'fixture');
   await send('start', { previewId });
   await service.tick();
-  await send('control', { action: 'pause', jobId: (await service.state('BINANCE')).job.id });
+  const state = await service.state('BINANCE');
+  assert.equal(state.historyLoaded, true);
+  assert.equal(state.historyError, null);
+  assert.ok(state.orders.some(o => o.text === orders.at(-1).text && o.status === 'CANCELLED' && o.filled === '0'));
+  assert.deepEqual(state.trades.map(t => [t.orderId, t.qty]), [[orders[0].id, '100']]);
+  assert.equal(state.job.status, 'running');
+  await send('control', { action: 'pause', jobId: state.job.id });
   assert.deepEqual(positions, { GATE: '100', BINANCE: '0', OKX: '0' });
   const prior = orders.length;
   const originalVersion = (await service.state('BINANCE')).account.positionVersion;

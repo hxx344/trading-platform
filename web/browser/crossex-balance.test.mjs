@@ -114,6 +114,7 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
 
   // 开仓 100 股但对冲腿首轮未成交 -> 进入待补对冲，暴露多头残腿 100 股
   flags.positionIdentities = {};
+  flags.rawHistory = true;
   flags.skipHedge = true;
   flags.initialMargin = '80';
   flags.maintenanceMargin = '20';

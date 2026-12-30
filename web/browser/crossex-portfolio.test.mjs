@@ -1667,7 +1667,8 @@ test('CrossEx 单组账户换绑或重登后撤下旧金额和数量，保留当
 });
 
 test('CrossEx 单组在途持仓不标为空仓或新组合，桌面和手机均能进入风险核对实仓', async t => {
-  const { page, service, openWorkbench, button, orders } = await desk(t);
+  const { page, service, openWorkbench, button, orders, flags } = await desk(t);
+  flags.positionIdentities = {};
   const { previewId } = await service.preview({ action: 'open', short: 'BINANCE', pair: binance, qty: '20', slice: '10',
     intervalSec: 17, spreadBps: '-31', slippageBps: '14', capital: '100000', gateLeverage: '25',
     shortLeverage: '20', feeBps: '3.5', dividend: '0' }, 'fixture');
@@ -1982,6 +1983,7 @@ async function expireOnClick(button, afterSave = false) {
 
 test('CX-FRESH-CONFIRM 开仓确认或新号保存时账户过期均不提交，刷新后可正常启动，1280 / 390', { timeout: 30000 }, async t => {
   const fixture = await desk(t);
+  fixture.flags.positionIdentities = {};
   const { page, service, orders } = fixture;
   const writes = [];
   page.on('request', req => { if (req.url().includes('/write/crossex/start')) writes.push(req.postDataJSON()); });

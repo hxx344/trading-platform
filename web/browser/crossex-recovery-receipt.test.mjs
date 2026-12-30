@@ -13,6 +13,7 @@ test('CX-REBALANCE-RECEIPT 一键调仓仅完整核仓后允许关闭，零成�
   const pair = { id: 'spread', legA: { venue: 'GATE', symbol: a, side: 'LONG' },
     legB: { venue: 'BINANCE', symbol: b, side: 'SHORT' }, ratioMode: 'notional', ratio: '1' };
   flags.positionsBySymbol = { [a]: '0', [b]: '0' };
+  flags.positionIdentities = {};
   flags.wideSpread = false;
   const { previewId } = await service.preview({
     mode: 'fok', action: 'open', pair, short: 'BINANCE', qty: '100', slice: '100', intervalSec: 60,
@@ -23,7 +24,6 @@ test('CX-REBALANCE-RECEIPT 一键调仓仅完整核仓后允许关闭，零成�
   assert.equal(service.readonlyState().job.status, 'completed');
   assert.equal(orders.length, 2);
   // 调高主腿标记价，按名义配比产生真实调仓预览，三次都走命令账和终态核仓。
-  flags.positionVersion = 'held';
   flags.readPair = async () => ({
     gate: { ...quote('GATE', Date.now()), symbol: a, mark: '12' },
     short: { ...quote('BINANCE', Date.now()), symbol: b },

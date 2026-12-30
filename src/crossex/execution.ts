@@ -17,7 +17,7 @@ import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openRead
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
-import { advanceKoruFok, applyKoruFill, inferPendingHedge } from './koru-settlement.ts';
+import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
 import { recordKoruBasis } from './koru-basis.ts';
 import { koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
@@ -327,6 +327,7 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     requireKoruVetoClear(book);
     s.inBatch = false;
     if (s.job) s.job.pendingHedge = null;
+    clearMatchedKoruRepair(s);
     if (s.job!.status === 'review') {
       transition(s, postMatchedStatus(s.job!, s.owned), rejectPause(s.job!) ?? '两腿与委托已核实，未追加委托', now());
     }
@@ -1165,6 +1166,7 @@ export async function executeAcceptedBalance(
     book.update(s => {
       s.inBatch = false;
       s.job!.pendingHedge = null;
+      clearMatchedKoruRepair(s);
       transition(s, postMatchedStatus(s.job!, s.owned), msg, now());
     });
     return { status: 'done', matched: true, message: msg };

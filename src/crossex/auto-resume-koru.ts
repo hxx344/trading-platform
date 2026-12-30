@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { hedgeAudit, readKoruAccount, requireCloseRestore, verifyRestorePositions } from './auto-resume-koru-audit.ts';
 import type { CloseAttempt } from './auto-resume-policy.ts';
-import { REOPEN_WAIT_MS, TRIES_PER_STRATEGY } from './batch-budget.ts';
+import { MAX_REDUCES, TRIES_PER_STRATEGY } from './batch-budget.ts';
 import { makerBase } from './client.ts';
 import { executeAcceptedBalance, type Runtime } from './execution.ts';
-import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
+import { D, requireBalanceReady, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, type Ledger } from './ledger.ts';
 import { requireKoruReduction } from './koru-basis.ts';
+import { settleKoruReduction } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import type { Quote } from './market.ts';
 import { logCheck } from './open-retry.ts';
@@ -54,7 +55,7 @@ function priceKoruRepair(quote: Quote, account: Account, now: () => number, plan
 }
 
 function recordKoruIntent(
-  s: Ledger, now: () => number, intent: Intent, opening: boolean, repair: KoruRepair, ruleIssue?: string,
+  s: Ledger, now: () => number, intent: Intent, exhausted: boolean, repair: KoruRepair, ruleIssue?: string,
 ) {
   const { strategy, restoreQty } = repair;
   if (restoreQty) {
@@ -71,11 +72,17 @@ function recordKoruIntent(
     : strategy === 'hedge' ? '自动补齐缺失腿，核对委托' : '自动减掉多出的一腿，核对委托';
   s.job!.updatedAt = now();
   // 先计次再发送。回执丢失后由原号核对补记成交时，也不能漏掉减仓次数。
-  if (opening && strategy === 'reduce') s.job!.autoResume!.reduces = (s.job!.autoResume!.reduces ?? 0) + 1;
+  if (s.job!.plan.action === 'open' && strategy === 'reduce') {
+    const auto = s.job!.autoResume!;
+    auto.reduces = (auto.reduces ?? 0) + 1;
+    auto.koruReduction = { text: intent.text, batch: auto.koruBasis!.text, reason: exhausted ? 'exhausted' : 'dust' };
+  }
 }
 
-function recordKoruRejection(s: Ledger, now: () => number, message: string) {
+function recordKoruRejection(s: Ledger, now: () => number, message: string, intent: Intent) {
+  if (s.job?.pending?.text !== intent.text) throw conflict('自动修复原号已变化，请核对');
   rememberCloseZero(s);
+  settleKoruReduction(s.job, intent, false, now());
   s.job!.pending = null;
   s.pendingAt = null;
   Object.assign(s, emptyEvidence());
@@ -83,14 +90,12 @@ function recordKoruRejection(s: Ledger, now: () => number, message: string) {
   s.job!.updatedAt = now();
 }
 
-function recordKoruFill(s: Ledger, now: () => number, plan: Plan, exhausted: boolean, restoreQty?: string) {
+function recordKoruFill(s: Ledger, now: () => number, restoreQty?: string) {
   const a = s.job!.autoResume!;
   if (restoreQty) logCheck(s.job!, now(), '只减被拒后买开 Gate 回补 ' + restoreQty + ' 股',
     '已核实成交，平仓进度保持 ' + s.job!.done + ' 股');
-  a.tries = 0;
-  delete a.residual;
-  delete a.residualAt;
-  a.nextAt = now() + (exhausted && matched(s.owned, plan.short) ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
+  // 核清的只减回退已在核仓事务写入等待时间，剩余敞口和零头仍立即处理。
+  a.nextAt ??= now();
 }
 
 interface KoruGuards {
@@ -177,6 +182,9 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
       quote = reducing;
     }
     requireOwned(book.state, account, now());
+    if (opening && strategy === 'reduce' && (auto.reduces ?? 0) >= MAX_REDUCES) {
+      return giveUp('同一进度已达自动减仓次数上限');
+    }
     let release: (() => void) | void = undefined;
     const before = { ...book.state.owned };
     const repair = { local, strategy, target, restoreQty };
@@ -215,7 +223,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
     }
     let sent = false;
     try {
-      book.update(s => recordKoruIntent(s, now, intent, opening, repair, close.ruleIssue));
+      book.update(s => recordKoruIntent(s, now, intent, exhausted, repair, close.ruleIssue));
       sent = true;
       const revision = book.revision;
       if (closeGrant && runtime.link?.closeFeed) watchCloseEcho(runtime.link, intent);
@@ -234,13 +242,12 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
             current.limitPrice !== intent.price) throw conflict('单腿处理条件已变化');
       }, message => {
         if (runtime.link?.closeEcho?.text === intent.text) delete runtime.link.closeEcho;
-        book.update(s => recordKoruRejection(s, now, message));
+        book.update(s => recordKoruRejection(s, now, message, intent));
       });
       const filled = !new D(before[target.venue]).eq(book.state.owned[target.venue]);
       if (outcome.status === 'pending') throw conflict(outcome.message);
       if (!filled) {
-        if (opening && strategy === 'reduce' && authorized()) book.update(s => { s.job!.autoResume!.reduces!--; });
-        countTry();
+        if (!opening || strategy !== 'reduce') countTry();
         if (!opening && intent.reduceOnly) {
           close.ruleIssue = outcome.ruleIssue;
           if (close.ruleIssue && alive() && closeRestoreGrant(book.state.job!, binding) &&
@@ -252,7 +259,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
         throw conflict(outcome.message);
       }
       if (!authorized()) return;
-      book.update(s => recordKoruFill(s, now, plan, exhausted, restoreQty));
+      book.update(s => recordKoruFill(s, now, restoreQty));
     } finally {
       if (release && (!sent || (!book.state.job?.pending && !book.state.job?.ioc))) {
         try { release(); } catch { /* best effort */ }

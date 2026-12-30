@@ -1,10 +1,39 @@
 import { randomUUID } from 'node:crypto';
 import type Decimal from '../vendor/decimal.mjs';
+import { nextRepairTry, reopenWait } from './batch-budget.ts';
 import { D, matched, residualInfo } from './guards.ts';
 import type { Ledger } from './ledger.ts';
 import { isFokMode, koruBalanceKind, koruFokBatch, makerBatch } from './order-identity.ts';
 import { legacyKoruSymbol } from './pair.ts';
-import type { Job, LegacyVenue, Order, PendingHedge } from './types.ts';
+import type { Intent, Job, LegacyVenue, Order, PendingHedge } from './types.ts';
+
+// 只结算与本批、本号一起落盘的一次预扣。明确未发或原号核零才退还，不明时继续查原号。
+export function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: number) {
+  const auto = job.autoResume, charge = auto?.koruReduction;
+  if (!auto || !charge || charge.text !== intent.text || charge.batch !== auto.koruBasis?.text ||
+      job.plan.action !== 'open' || intent.venue !== 'GATE' || !intent.reduceOnly || intent.side !== 'SELL') return;
+  delete auto.koruReduction;
+  if (!positive) {
+    auto.reduces = Math.max(0, (auto.reduces ?? 0) - 1);
+    const next = nextRepairTry(auto, 'open', () => now);
+    if (next !== undefined) auto.tries = next;
+  } else if (charge.reason === 'exhausted') {
+    auto.lastReductionAt = now;
+  }
+}
+
+// 仅供原号结清且实仓核对通过的事务调用。只清本批补齐窗口，保留同一净进度的回退次数。
+export function clearMatchedKoruRepair(s: Ledger) {
+  const job = s.job, auto = job?.autoResume;
+  if (!job || !auto || auto.generic || job.pending || job.ioc || s.inBatch || s.closeReview || s.pendingConflict ||
+      s.pendingIdentityConflict || s.rebalance?.pending || !matched(s.owned, job.plan.short)) return;
+  auto.tries = 0;
+  delete auto.residual;
+  delete auto.residualAt;
+  if (auto.lastReductionAt !== undefined) {
+    auto.nextAt = Math.min(auto.until, auto.lastReductionAt + reopenWait(auto.reduces));
+  }
+}
 
 // 仅供已核实的 KORU 订单在账本草稿内使用。FOK 传本单成交量，
 // Maker 传累计量减已记成交的增量，IOC 只在终态传一次实成量。
@@ -57,6 +86,7 @@ export function advanceKoruFok(
   job: Job, owned: Ledger['owned'], order: Order, filled: Decimal, now: number,
 ) {
   const balance = koruBalanceKind(order.text);
+  if (balance === 'reduce') settleKoruReduction(job, order, filled.gt(0), now);
   const source = job.autoResume?.koruBasis;
   if (source && filled.gt(0)) {
     if (order.text === source.text && order.venue === 'GATE') {

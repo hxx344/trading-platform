@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { inferPendingHedge } from '../src/crossex/execution.ts';
 import { D } from '../src/crossex/guards.ts';
-import { advanceKoruFok, applyKoruFill } from '../src/crossex/koru-settlement.ts';
+import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair } from '../src/crossex/koru-settlement.ts';
 import { emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
 import { applyMakerTerminalDraft } from '../src/crossex/rpi.ts';
 import type { Job, Order } from '../src/crossex/types.ts';
@@ -84,4 +84,42 @@ test('KORU 双 FOK 回退首腿不推进股数，原批次仅在补齐剩余量�
   assert.equal(job.done, '7');
   assert.equal(job.batches, 1);
   assert.deepEqual(s.owned, { GATE: '7', BINANCE: '-7', OKX: '0' });
+});
+
+test('KORU 只按预扣原号结算，核零退一次，人工平衡与最小量零头不触发冷却', () => {
+  const reduce: Order = { ...gate, text: 'koru-br-' + batch, side: 'SELL', reduceOnly: true };
+  for (const kind of ['zero', 'manual', 'dust', 'partial']) {
+    const s = state('fok'), job = s.job!;
+    job.autoResume = {
+      until: job.validUntil, done: '0', attempts: 4, tries: 3, reduces: 2, residual: '10/0', residualAt: at - 3000,
+      koruBasis: { action: 'open', pair: 'koru', job: job.id, binding: 'v1', until: job.validUntil,
+        text: gate.text, before: '0', done: '0', filled: '10', id: gate.id, gateAt: at },
+    };
+    const auto = job.autoResume;
+    if (kind !== 'manual') auto.koruReduction = {
+      batch: gate.text, text: reduce.text, reason: kind === 'dust' ? 'dust' : 'exhausted',
+    };
+    s.owned.GATE = '10';
+    const filled = kind === 'zero' ? '0' : kind === 'partial' ? '3' : '10';
+    const order = { ...reduce, filled, status: filled === '10' ? 'FILLED' : 'CANCELLED' };
+    applyKoruFill(s, 'GATE', order.side, new D(filled));
+    advanceKoruFok(job, s.owned, order, new D(filled), at);
+    assert.equal(auto.koruReduction, undefined);
+    assert.equal(auto.lastReductionAt, kind === 'partial' ? at : undefined);
+    assert.equal(auto.reduces, kind === 'zero' ? 1 : 2);
+    assert.equal(auto.tries, kind === 'zero' ? 4 : 3);
+    if (kind === 'zero') {
+      advanceKoruFok(job, s.owned, order, new D(0), at + 1);
+      assert.equal(auto.reduces, 1);
+      assert.equal(auto.tries, 4);
+    }
+    s.inBatch = false;
+    clearMatchedKoruRepair(s);
+    assert.equal(auto.nextAt, undefined);
+    if (kind === 'partial') {
+      assert.equal(s.owned.GATE, '7');
+      assert.equal(auto.residual, '10/0');
+      assert.equal(auto.tries, 3);
+    }
+  }
 });

@@ -24,7 +24,7 @@ export const MAX_REDUCES = 3;
 export const HEDGE_MIN_MS = 3000;
 // 补齐连续失败后已减到配平，没有敞口。隔开再开仓，避免短时故障几秒内用完减仓次数。
 export const REOPEN_WAIT_MS = 15_000;
-export const genericReopenWait = (reduces?: number) => REOPEN_WAIT_MS * Math.max(1, reduces ?? 0);
+export const reopenWait = (reduces?: number) => REOPEN_WAIT_MS * Math.max(1, reduces ?? 0);
 const STABLE_MS = 600_000;
 
 export interface BatchCharge {
@@ -172,7 +172,8 @@ export function beginRecoveryCheck(j: Job, at: number, key: string | undefined, 
     }
     if (j.genericRepair) j.genericRepair.residualChecks = (j.genericRepair.residualChecks ?? 0) + 1;
     a.residual = key;
-  } else if (!j.pending && !j.ioc) {
+  } else if (!j.pending && !j.ioc && a.generic) {
+    // KORU 只减成交后还需核对实仓。即使重启时账面已平，也要到核仓通过才清本批标记。
     delete a.residual;
     delete a.residualAt;
   }
@@ -204,5 +205,12 @@ export function repairStrategy(job: Job, action: Job['plan']['action']) {
 
 export function afterRepairDelay(result: 'partial_hedged' | 'partial_reduced' | 'reduced' | 'hedged', reduces?: number) {
   if (result === 'partial_hedged' || result === 'partial_reduced') return 250;
-  return result === 'reduced' ? genericReopenWait(reduces) : 0;
+  return result === 'reduced' ? reopenWait(reduces) : 0;
+}
+
+// 到第三次补齐失败时仍未满三秒，保留原计数，不得提前改为只减。
+export function nextRepairTry(auto: NonNullable<Job['autoResume']>, action: Job['plan']['action'], now: () => number) {
+  const next = (auto.tries ?? 0) + 1;
+  if (action === 'open' && next === TRIES_PER_STRATEGY && now() - (auto.residualAt ?? 0) < HEDGE_MIN_MS) return;
+  return next;
 }

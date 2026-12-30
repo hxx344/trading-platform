@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
@@ -35,6 +36,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     identities: {} as Record<string, [string, string]>,
     place: (_: Intent): string | Error | Promise<string> | undefined => undefined,
     lookup: async (order: Order): Promise<Order | null> => order,
+    beforeAccount: () => {},
     onPlaced: (_: Order) => {},
     beforePlace: async (_: Intent) => {},
   };
@@ -62,7 +64,10 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     },
     clientFactory: (_credentials, _fetch, guard) => ({
       readBackoff: () => flags.limited,
-      async account() { return withPositionEvidence(structuredClone({ ...a, at: flags.now }), flags.identities); },
+      async account() {
+        flags.beforeAccount();
+        return withPositionEvidence(structuredClone({ ...a, at: flags.now }), flags.identities);
+      },
       async history() { return { orders: [], trades: [] }; },
       async subscribe() { return () => {}; },
       async place(intent) {
@@ -104,6 +109,11 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     a, flags, orders, notices, transitions, state, job, command,
     get sent() { return sent; },
     get service() { return service; },
+    ledger() {
+      const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'), { readOnly: true });
+      try { return JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger; }
+      finally { db.close(); }
+    },
     restart(edit?: (s: Ledger) => void) {
       service.close();
       if (edit) {
@@ -826,6 +836,8 @@ test('零头低于补齐腿最小委托量时直接减仓，不空等补齐失�
   assert.equal(net(f), '0');
   assert.equal(texts(f, 'koru-bh-').length, 0);
   assert.deepEqual(texts(f, 'koru-br-').map(o => [o.venue, o.side, o.qty, o.reduceOnly]), [['GATE', 'SELL', '0.4', true]]);
+  assert.equal(f.ledger().job!.autoResume!.lastReductionAt, undefined);
+  assert.equal(f.ledger().job!.autoResume!.nextAt, f.flags.now);
   await f.run(120, status(f, 'completed'));
   assert.equal(net(f), '0');
 });
@@ -842,6 +854,134 @@ test('补齐连续失败减仓后隔开再开仓，短时故障不会几秒内�
   assert.ok(f.flags.now - reducedAt >= 15_000);
   await f.run(10);
   assert.equal((await f.job()).autoResume!.reduces, 2);
+});
+
+async function rollback(t: TestContext, lost: boolean, failPost = false) {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  f.flags.onPlaced = o => {
+    if (!o.text.startsWith('koru-br-')) return;
+    f.flags.hidden = f.flags.lost = lost;
+    if (failPost) f.flags.beforeAccount = () => {
+      f.flags.beforeAccount = () => {};
+      throw new Error('核仓中断');
+    };
+  };
+  await f.start({ qty: '45', slice: '15', intervalSec: 1 });
+  await f.run(30, async () => texts(f, 'koru-br-').length > 0);
+  const order = texts(f, 'koru-br-')[0];
+  assert.deepEqual([order.venue, order.side, order.filled, order.reduceOnly], ['GATE', 'SELL', '15', true]);
+  assert.equal(net(f), '0');
+  const job = f.ledger().job!;
+  assert.equal(job.pending?.text, lost ? order.text : undefined);
+  assert.equal(job.autoResume!.reduces, 1);
+  if (lost) {
+    assert.deepEqual(job.autoResume!.koruReduction, {
+      text: order.text, batch: job.autoResume!.koruBasis!.text, reason: 'exhausted',
+    });
+    assert.equal(job.autoResume!.lastReductionAt, undefined);
+  }
+  f.flags.hidden = f.flags.lost = false;
+  f.flags.onPlaced = () => {};
+  f.flags.place = i => i.text.startsWith('koru-h-') ? REFUSED : undefined;
+  return { f, order };
+}
+
+async function nextOpening(f: Fixture) {
+  await f.run(45, async () => texts(f, 'koru-f-').length === 2);
+  return texts(f, 'koru-f-')[1].at;
+}
+
+test('CX-KORU-RETRY 只减回执丢失重启后须等满冷却再开仓，新批拒单仍先补齐', async t => {
+  const { f, order } = await rollback(t, true);
+  const { sent } = f;
+  f.restart();
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  const settledAt = f.flags.now;
+  const job = f.ledger().job!;
+  assert.equal(job.pending, null);
+  assert.equal(job.lastOrders[0].text, order.text);
+  const opened = await nextOpening(f);
+  assert.equal(opened - settledAt, 16_000, '只减发单至重开 ' + (opened - order.at) + 'ms');
+  assert.equal(job.autoResume!.koruReduction, undefined);
+  assert.equal(job.autoResume!.lastReductionAt, settledAt);
+  assert.equal(job.autoResume!.tries, 0);
+  assert.equal(job.autoResume!.residual, undefined);
+  assert.equal(job.autoResume!.residualAt, undefined);
+  assert.equal(job.autoResume!.reduces, 1);
+  await f.service.tick();
+  assert.equal(texts(f, 'koru-br-').length, 1);
+  assert.equal(texts(f, 'koru-bh-').length, 1);
+  assert.equal(f.ledger().job!.done, '15');
+  assert.deepEqual(f.a.positions, { GATE: '15', BINANCE: '-15', OKX: '0' });
+});
+
+test('KORU 只减原号跨轮核清后冷却，下一批不沿用旧的三次补齐失败', async t => {
+  const { f, order } = await rollback(t, true);
+  f.flags.now += 10_000;
+  await f.service.tick();
+  const settledAt = f.flags.now;
+  assert.equal(f.ledger().job!.lastOrders[0].text, order.text);
+  const opened = await nextOpening(f);
+  t.diagnostic('只减发单至重开 ' + (opened - order.at) + 'ms');
+  await f.run(8, async () => f.orders.at(-1)!.text.startsWith('koru-b'));
+  assert.deepEqual(f.orders.slice(-2).map(o => o.text.slice(0, 7)), ['koru-f-', 'koru-bh']);
+  assert.ok(opened - settledAt >= 16_000, '只减发单至重开 ' + (opened - order.at) + 'ms');
+  assert.equal(texts(f, 'koru-br-').length, 1);
+});
+
+test('KORU 只减入账后核仓中断，重启保留原号和冷却，核实配平后清理残腿', async t => {
+  const { f, order } = await rollback(t, false, true);
+  const interrupted = f.ledger();
+  assert.equal(interrupted.inBatch, true);
+  assert.equal(interrupted.job!.status, 'review');
+  assert.equal(interrupted.job!.lastOrders[0].text, order.text);
+  assert.equal(interrupted.job!.autoResume!.residual, '15/0');
+  assert.equal(interrupted.job!.autoResume!.tries, 3);
+  f.restart();
+  f.flags.beforeAccount = () => { f.flags.beforeAccount = () => {}; throw new Error('仍未核实'); };
+  await f.service.tick();
+  assert.equal(f.ledger().job!.autoResume!.residualAt, interrupted.job!.autoResume!.residualAt);
+  assert.equal(f.ledger().job!.autoResume!.tries, 3);
+  f.restart();
+  await f.service.tick();
+  assert.equal(f.ledger().job!.autoResume!.tries, 0);
+  const opened = await nextOpening(f);
+  assert.ok(opened - order.at >= 16_000, '只减发单至重开 ' + (opened - order.at) + 'ms');
+  assert.equal(interrupted.job!.autoResume!.lastReductionAt, order.at);
+  assert.equal(texts(f, 'koru-br-').length, 1);
+});
+
+test('KORU 相同进度连续只减等待 15 秒和 30 秒，第二笔人工核单与重启不能重置次数', async t => {
+  const { f, order } = await rollback(t, false);
+  assert.equal(f.ledger().job!.autoResume!.lastReductionAt, order.at);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  f.flags.onPlaced = o => {
+    if (o.text.startsWith('koru-br-')) f.flags.hidden = f.flags.lost = true;
+  };
+  assert.equal(await nextOpening(f) - order.at, 16_000);
+  await f.run(20, async () => texts(f, 'koru-br-').length === 2);
+  const second = texts(f, 'koru-br-')[1];
+  f.flags.hidden = f.flags.lost = false;
+  assert.equal(f.ledger().job!.pending!.text, second.text);
+  await f.control('reconcile');
+  const a = f.ledger().job!.autoResume!;
+  assert.equal(a.reduces, 2);
+  assert.equal(a.lastReductionAt, f.flags.now);
+  assert.equal(a.nextAt, f.flags.now + 30_000);
+  assert.equal(a.tries, 0);
+  assert.equal(a.residualAt, undefined);
+  const { sent } = f;
+  f.restart();
+  f.flags.now += 29_999;
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  f.flags.now++;
+  await f.service.tick();
+  assert.equal(f.ledger().job!.status, 'running');
+  assert.equal(f.ledger().job!.autoResume!.reduces, 2);
+  assert.equal(f.sent, sent);
 });
 
 test('接口返回 429 后按要求等待，不随快速重试继续请求', async t => {

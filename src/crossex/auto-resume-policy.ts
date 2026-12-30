@@ -2,7 +2,7 @@
 import { ContractError } from '../contracts.ts';
 import { canCheckMakerConflict } from './auto-conflict.ts';
 import {
-  genericReopenWait, HEDGE_MIN_MS, MAX_REDUCES, repairStrategy, retryDelayMs, TRIES_PER_STRATEGY,
+  HEDGE_MIN_MS, MAX_REDUCES, reopenWait, repairStrategy, retryDelayMs,
 } from './batch-budget.ts';
 import { eligibleResumeJob, isPairCleanlyMatched } from './batch-rules.ts';
 import { residualInfo } from './guards.ts';
@@ -44,12 +44,7 @@ export function autoResumeAt(s: Ledger) {
   return auto.nextAt ?? job.updatedAt + delayMs(s, used(s));
 }
 
-// 到第三次补齐失败时仍未满三秒，保留原计数，不得提前改为只减。
-export function nextRepairTry(auto: NonNullable<Job['autoResume']>, action: Plan['action'], now: () => number) {
-  const next = (auto.tries ?? 0) + 1;
-  if (action === 'open' && next === TRIES_PER_STRATEGY && now() - (auto.residualAt ?? 0) < HEDGE_MIN_MS) return;
-  return next;
-}
+export { nextRepairTry } from './batch-budget.ts';
 
 // 路由明确拒单可能先于补齐失败计次到顶。只等当前缺口满三秒，不再追加补齐单。
 export function genericResidualAction(s: Ledger, action: Plan['action'], now: () => number) {
@@ -86,7 +81,7 @@ export function afterReconcile(s: Ledger, action: Plan['action'], binding: strin
   // 仅在核实两腿配平后拦截重开，不能拖慢在途查单和剩余单腿只减。
   const grant = settled.autoResume!;
   if (action === 'open' && grant.lastReductionAt !== undefined) {
-    const deadline = grant.lastReductionAt + genericReopenWait(grant.reduces);
+    const deadline = grant.lastReductionAt + reopenWait(grant.reduces);
     if (now() < deadline) return { kind: 'wait', nextAt: Math.min(grant.until, deadline) } as const;
   }
   if (action === 'open' && (settled.autoResume?.reduces ?? 0) >= MAX_REDUCES) {

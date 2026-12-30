@@ -692,8 +692,10 @@ export interface Job {
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */
   autoResume?: {
     attempts: number; until: number; done?: string; at?: number; nextAt?: number; tries?: number; reduces?: number;
-    /** 通用只减与终态一同落盘。即使核仓前重启，也不得提前重开。 */
+    /** 只减回退与终态一同落盘。即使核仓前重启，也不得提前重开。 */
     lastReductionAt?: number;
+    /** 自动只减和人工平衡同用 koru-br-，必须用已预扣的原号区分，不能从前缀猜测。 */
+    koruReduction?: { text: string; batch: string; reason: 'exhausted' | 'dust' };
     residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
     // 仅新版启动或继续确认授予，旧任务重启不能从计划参数推断。
     continuousRepriceUntil?: number;

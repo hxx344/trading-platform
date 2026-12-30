@@ -274,9 +274,9 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
 
   // Orders tab displays truncation callout + resolved fee column (order 101 resolves 0.25 USDT from its two fills)
   await page.getByRole('button', { name: '历史委托', exact: true }).click();
-  assert.match(await page.locator('.cx-history').innerText(), /近期委托最多显示 100 条，历史记录可能不完整/);
   const orderRow101 = page.locator('.cx-history tbody tr').filter({ hasText: '101 / cx-open-g' });
   await orderRow101.waitFor();
+  assert.match(await page.locator('.cx-history').innerText(), /近期委托最多显示 100 条，历史记录可能不完整/);
   assert.match(await orderRow101.innerText(), /0\.25 USDT/);
 
   // The cost note includes the active order and the isolated fill without implying any position imbalance.
@@ -388,6 +388,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   assert.match(emptyTradeText, /历史记录可能不完整。近期委托和成交各最多显示 100 条/);
   assert.match(emptyTradeText, /暂无成交记录/);
   await page.getByRole('button', { name: '历史委托', exact: true }).click();
+  await page.locator('.cx-history').getByText('暂无委托记录', { exact: true }).waitFor();
   const emptyOrderText = await page.locator('.cx-history').innerText();
   assert.match(emptyOrderText, /近期委托最多显示 100 条，历史记录可能不完整/);
   assert.match(emptyOrderText, /暂无委托记录/);

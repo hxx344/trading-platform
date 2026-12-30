@@ -6,6 +6,7 @@ import { accountPosFor, baseCoinOf, formatPairLabel, isLegacyExecution, isLegacy
   samePair, usesGenericMarketHedge } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { api } from '../api.ts';
+import { currentTaskAccount } from './crossex-display.ts';
 import { activePairOfDraft, balanceBarrier, confirmMode, matchesAddition, num, previewLimits, sizeLabel, summary,
   VENUE } from './crossex-form.ts';
 import type { CrossExCommands } from './use-crossex-session.ts';
@@ -77,7 +78,11 @@ export function orderCommands(commands: CrossExCommands) {
     ].join('\n');
     if (!await tradeDialog.confirm(message, { title: '确认实盘' + (draft.addition ? '加仓' : plan.action === 'open' ? '开仓' : '平仓'), confirmLabel: '确认发送实盘委托', tone: 'danger' })) return;
     const current = latest.current;
-    if (tradeInvalid() || current.preview?.previewId !== previewId || current.deny || expiresAt <= current.serverNow()) {
+    // 确认可能先于到期定时器返回，上一帧的 deny 不能代表此刻的账户时效。
+    const now = current.serverNow();
+    const fresh = current.state && currentTaskAccount(current.state, now);
+    if (tradeInvalid() || current.preview?.previewId !== previewId || current.deny || current.unavailable ||
+        !fresh || fresh.uid !== livePreview.account.uid || expiresAt <= now) {
       setPreview(null);
       throw new Error('预览已失效或行情条件变化，请重新核对');
     }

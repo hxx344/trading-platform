@@ -1945,6 +1945,155 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
   assert.deepEqual(orders, []);
 });
 
+async function startDialog({ page, open, button }, size) {
+  await page.setViewportSize(size);
+  if (page.url().endsWith('#/crossex')) await page.reload();
+  else await open();
+  await cxView(page, '委托');
+  await button('按股数').click();
+  await page.getByLabel('每腿总股数').fill('6');
+  await page.getByLabel('每批上限').fill('2');
+  await button('预览实盘开仓').click();
+  await button('确认实盘计划').click();
+  return page.locator('dialog.tp-dialog[open]').getByRole('button', { name: '确认发送实盘委托' });
+}
+
+// 在同一次点击内跨过截止点，不给 React 和到期定时器更新上一帧读数的机会。
+async function expireOnClick(button, afterSave = false) {
+  await button.evaluate((element, afterSave) => {
+    const expire = () => {
+      const now = performance.now.bind(performance);
+      performance.now = () => now() + 6000;
+    };
+    if (!afterSave) element.addEventListener('click', expire, { once: true, capture: true });
+    else {
+      const save = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        save.call(this, key, value);
+        if (key.startsWith('tp:pending-trade:') && key.endsWith(':crossex') && JSON.parse(value).some(r => r.operation === 'start')) {
+          Storage.prototype.setItem = save;
+          expire();
+        }
+      };
+    }
+  }, afterSave);
+  await button.click();
+}
+
+test('CX-FRESH-CONFIRM 开仓确认或新号保存时账户过期均不提交，刷新后可正常启动，1280 / 390', { timeout: 30000 }, async t => {
+  const fixture = await desk(t);
+  const { page, service, orders } = fixture;
+  const writes = [];
+  page.on('request', req => { if (req.url().includes('/write/crossex/start')) writes.push(req.postDataJSON()); });
+  for (const size of [viewport, mobile]) {
+    for (const afterSave of [false, true]) {
+      await expireOnClick(await startDialog(fixture, size), afterSave);
+      await page.locator('.cx-desk > .callout').first().waitFor();
+      assert.equal(writes.length, 0);
+      await page.locator('.cx-desk > .callout.error').filter({ hasText: /预览已失效|账户现场已过期/ }).waitFor();
+      assert.equal(await page.evaluate(() => Object.keys(sessionStorage).some(key =>
+        key.startsWith('tp:pending-trade:') && key.endsWith(':crossex') && JSON.parse(sessionStorage[key]).length)), false);
+      await service.tick();
+      assert.ok(!(await service.state('BINANCE')).job);
+      assert.deepEqual(orders, []);
+    }
+  }
+  // 新鲜时正常提交，等服务受理后再让页面时钟跨过截止点，不能把迟到回执当作未发。
+  const start = await startDialog(fixture, mobile);
+  const pending = await nextRequest(page, '**/api/trade-requests/v1/write/crossex/start');
+  await start.click();
+  const route = await pending.taken;
+  const response = await route.fetch();
+  assert.equal(response.status(), 200);
+  await page.evaluate(() => {
+    const now = performance.now.bind(performance);
+    performance.now = () => now() + 6000;
+  });
+  await route.fulfill({ response });
+  await page.getByText('已受理，将在每批发送前重新核对', { exact: true }).first().waitFor();
+  await cxTask(page);
+  await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor();
+  assert.equal(writes.length, 1);
+  assert.equal((await service.state('BINANCE')).job.status, 'running');
+  assert.deepEqual(orders, []);
+  await service.tick();
+  assert.deepEqual(orders.map(o => [o.venue, o.side, o.filled]), [['GATE', 'BUY', '2'], ['BINANCE', 'SELL', '2']]);
+  const { job, owned } = await service.state('BINANCE');
+  assert.equal(job.done, '2');
+  assert.equal(job.batches, 1);
+  assert.equal(owned.GATE, '2');
+  assert.equal(owned.BINANCE, '-2');
+});
+
+test('CX-FRESH-CONFIRM 二次验证通过时账户已过期不得重放，现场新鲜才沿用原号启动，1280 / 390', { timeout: 40000 }, async t => {
+  for (const size of [viewport, mobile]) await t.test(String(size.width), child => checkStartReplay(child, size));
+});
+
+async function checkStartReplay(t, size) {
+  const fixture = await desk(t);
+  const { page, service, orders } = fixture;
+  const attempts = [], sealed = [];
+  page.on('request', req => { if (req.url().endsWith('/api/crossex/seal')) sealed.push(req.postDataJSON().requestId); });
+  await page.route('**/api/security/step-up', route => route.fulfill({
+    json: { token: 'fixture-trade', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 },
+  }));
+  await page.route('**/api/trade-requests/v1/write/crossex/start', route => {
+    attempts.push(route.request().postData());
+    if (route.request().headers()['x-pa-stepup-token'] === 'fixture-trade') return route.continue();
+    return route.fulfill({ status: 403, json: { code: 'step_up_required', scope: 'trade', methods: ['password'] } });
+  });
+  for (const expired of [true, false]) {
+    await (await startDialog(fixture, size)).click();
+    const modal = page.locator('[data-stepup-modal]');
+    await modal.locator('[data-trading-mode]').uncheck();
+    await modal.locator('[data-stepup-modal-input]').fill('fixture');
+    const submit = modal.locator('[data-stepup-modal-submit]');
+    if (expired) {
+      await expireOnClick(submit);
+      await page.locator('.cx-desk > .callout.error').filter({ hasText: /未重发请求，请刷新后重新确认/ }).waitFor();
+      assert.equal(attempts.length, 1);
+      assert.deepEqual(sealed, [JSON.parse(attempts[0]).requestId]);
+      assert.ok(!(await service.state('BINANCE')).job);
+    } else {
+      await submit.click();
+      await cxTask(page);
+      await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor();
+      assert.equal(attempts.length, 3);
+      assert.notEqual(JSON.parse(attempts[0]).requestId, JSON.parse(attempts[1]).requestId);
+      assert.equal(attempts[1], attempts[2]);
+      assert.equal(sealed.length, 1);
+      assert.equal((await service.state('BINANCE')).job.status, 'running');
+    }
+    assert.deepEqual(orders, []);
+  }
+}
+
+test('CX-FRESH-CONFIRM 账户在停发确认时过期仍可暂停、停止和全部急停', { timeout: 30000 }, async t => {
+  const fixture = await desk(t);
+  const { page, button, service, orders } = fixture;
+  const actions = [];
+  const stop = async (label, confirmation, status) => {
+    await button(label).click();
+    const answer = page.waitForResponse(r => /\/write\/crossex\/(control|portfolio)$/.test(r.url()));
+    await expireOnClick(page.locator('dialog.tp-dialog[open]').getByRole('button', { name: confirmation, exact: true }));
+    const reply = await answer;
+    assert.equal(reply.status(), 200);
+    actions.push(reply.request().postDataJSON().action);
+    assert.equal((await service.state('BINANCE')).job.status, status);
+  };
+  await (await startDialog(fixture, viewport)).click();
+  await stop('暂停任务', '确认暂停', 'paused');
+  await button('继续执行').waitFor();
+  await stop('停止任务', '确认停止任务', 'stopped');
+  await page.locator('.cxw-list').getByText('暂无当前组合').waitFor();
+  await (await startDialog(fixture, mobile)).click();
+  await cxTask(page);
+  await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor();
+  await stop('急停', '确认全部急停', 'stopped');
+  assert.deepEqual(actions, ['pause', 'stop', 'halt']);
+  assert.deepEqual(orders, []);
+});
+
 test('CX-FRESHNESS 账户剩余时效到点即禁用预览，切历史、唤醒和迟到旧账户不能续期', { timeout: 30000 }, async t => {
   const { page, open, button, orders } = await desk(t);
   const path = '**/api/crossex/state?*';

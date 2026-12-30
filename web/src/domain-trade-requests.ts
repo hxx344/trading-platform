@@ -45,6 +45,8 @@ export interface ScopedTradeStop {
 }
 type DomainWrite<T> = {
   accepts: (reply: T) => boolean;
+  /** 新号已保存，尚未调用 send。同步复查失败时抛错，不能把已发请求当成未发。 */
+  beforeSend?: () => undefined;
   stop?: ScopedTradeStop;
   sessionScope?: string;
 };
@@ -250,6 +252,11 @@ export async function submitDomainTrade<T>(
   const retained = pending.map(item => item.requestId === original?.requestId ? { ...item, retained: true } : item);
   try { storePending(domain, [...retained, request], stop !== undefined); }
   catch { throw new Error('浏览器无法保存请求编号，本次未提交'); }
+  try { options.beforeSend?.(); }
+  catch (error) {
+    discardPreDispatch(domain, requestId, original, sessionScope);
+    throw error;
+  }
   try {
     const reply = await send(requestId);
     if (!options.accepts(reply)) throw new Error('应答缺少可核对的操作结果');

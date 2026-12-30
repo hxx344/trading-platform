@@ -50,8 +50,11 @@ export function isFourLegConfirmation(value: unknown): boolean {
   return hasId(first?.id) && hasId(second?.id) && first.id !== second.id;
 }
 
+type WriteOptions = { signal?: AbortSignal; timeoutMs?: number; canReplay?: () => boolean };
+
 // A write is a POST unless the route takes another method (e.g. PUT); either way it carries x-pa-executor.
-export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST', stepUpToken }: { body?: unknown; signal?: AbortSignal; timeoutMs?: number; method?: 'POST' | 'PUT'; stepUpToken?: string } = {}): Promise<T> {
+export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, method = 'POST', stepUpToken, canReplay }:
+  WriteOptions & { body?: unknown; method?: 'POST' | 'PUT'; stepUpToken?: string } = {}): Promise<T> {
   const verb = body === undefined ? 'GET' : method;
   const requestPathname = path.split('?', 1)[0];
   const originalWritePath = tradeRequestOriginalWritePath(requestPathname);
@@ -244,6 +247,9 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       if (signal?.aborted) {
         throw new StepUpCancelledError('请求已取消，未重发高危写请求');
       }
+      if (canReplay && canReplay() !== true) {
+        throw new StepUpCancelledError('操作现场已过期或变化，未重发请求，请刷新后重新确认');
+      }
 
       // 原号重放（最多 1 次）：严格保留完全相同的 path / method / payload（含 requestId）/ headers / signal。
       try {
@@ -261,6 +267,6 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
 }
 
 /** Submits the numbered request through the v1 route and keeps the original endpoint's response. */
-export function writeTradeRequest<T>(path: `/api/${string}`, body: Record<string, unknown> & { requestId: string }, options: { timeoutMs?: number; signal?: AbortSignal } = {}) {
+export function writeTradeRequest<T>(path: `/api/${string}`, body: Record<string, unknown> & { requestId: string }, options: WriteOptions = {}) {
   return api<T>(tradeRequestWritePath(path), { ...options, body });
 }

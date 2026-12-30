@@ -11,7 +11,7 @@ import { confirmedStepUpRefusal, handleCrossExSendError, type StepUpFailure } fr
 import { matchesPortfolio } from './portfolio-form.ts';
 import { useCrossExRead } from './use-crossex-read.ts';
 import { useCrossExInputs, useCrossExDrafts, errorText } from './use-crossex-drafts.ts';
-import { canDismissReceipt, pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
+import { canDismissReceipt, currentTaskAccount, pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
 const ADL_REARM = '计价方式已变化，请重新开启 ADL 自动只减';
@@ -142,11 +142,24 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
 
   async function write(operation: Operation, body: Record<string, unknown>, stop?: ScopedTradeStop, pauseRow?: PortfolioRow) {
     if (!dialog.isAlive()) return;
-    if (!sessionScope || latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
+    if (!sessionScope) throw new Error('登录会话已变化，请重新确认');
     const scoped = !!state?.portfolio && operation !== 'setup' && operation !== 'portfolio';
     const authorizationEpoch = operation === 'rebalance-config' ? state?.portfolio?.authorizationEpoch : undefined;
-    const checkScope = () => {
+    // 停发、撤权和原号核对不依赖新鲜账户。无分组快照时仍允许按绑定 UID 申请外部全平交接。
+    const config = body.config as { enabled?: boolean; adl?: boolean } | undefined;
+    const reconcile = body.action === 'reconcile' || body.action === 'reconcile-rebalance';
+    const handoff = body.action === 'handoff' || body.action === 'handoff-conflict';
+    const needsAccount = !stop && operation !== 'setup' &&
+      (operation !== 'rebalance-config' || config?.enabled === true || config?.adl === true) &&
+      (operation !== 'portfolio' || (!!account && body.action === 'handoff-flat')) &&
+      (operation !== 'control' || (!reconcile && (!handoff || !!account)));
+    const freshAccount = () => {
+      const { state: current, serverNow, unavailable } = latest.current;
+      return !!current && !unavailable && !!accountId && currentTaskAccount(current, serverNow())?.uid === accountId;
+    };
+    const checkScope = (): undefined => {
       const { state: current, activeKey: selected } = latest.current;
+      if (current?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
       if (pauseRow && (!scoped || operation !== 'control' || body.action !== 'pause' || body.jobId !== pauseRow.job?.id ||
           !current?.portfolio?.pairs.some(r => sameRunningRow(r, pauseRow)))) throw new Error('暂停目标已变化，请重新核对组合和任务');
       if (operation === 'rebalance-config' && current?.portfolio?.authorizationEpoch !== authorizationEpoch) {
@@ -154,6 +167,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       }
       if (scoped && (!current?.portfolio || selected !== activeKey || current.bindingVersion !== state?.bindingVersion ||
           !matchesPortfolio(current, activeKey))) throw new Error('组合或账户已变化，请重新确认');
+      if (needsAccount && !freshAccount()) throw new Error('账户现场已过期或变化，请刷新后重新确认');
     };
     checkScope();
     const token = revision.current;
@@ -170,15 +184,15 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     setRebalancePreview(null);
     let sent = '', hint: string | undefined, stepUp: StepUpFailure | undefined;
     const send = async (requestId: string) => {
-      if (latest.current.state?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
-      checkScope();
+      // 依赖现场的操作已在 beforeSend 同步复查。停发沿用原有的目标复核和原号保护。
+      if (!needsAccount) checkScope();
       sent = requestId;
       readFence.current.bump();
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, {
           ...body, ...(pauseRow ? { portfolioKey: pauseRow.key } : scoped ? pairScope : {}), ...(authorizationEpoch !== undefined && { authorizationEpoch }),
           requestId, sessionScope, confirm: true,
-        }, { timeoutMs: 30000 });
+        }, { timeoutMs: 30000, canReplay: needsAccount ? () => currentDraft() && freshAccount() : undefined });
       } catch (error) {
         return await handleCrossExSendError({
           error,
@@ -195,7 +209,8 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     let result: Awaited<ReturnType<typeof submitDomainTrade<Receipt>>>;
     try {
       result = await submitDomainTrade<Receipt>('crossex', operation, send,
-        { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope });
+        { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope,
+          beforeSend: needsAccount ? checkScope : undefined });
       if (token === revision.current && result.state !== 'cancelled') {
         if (operation === 'start' && draft.addition && result.state === 'submitted' && currentDraft()) {
           updateDraft(current => current === draft ? entryDraft(activePair) : current);

@@ -11,6 +11,7 @@ import type { Quote } from '../src/crossex/market.ts';
 import { PAIR_PRESETS, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import type { Order, PairConfig } from '../src/crossex/types.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const eth: PairConfig = {
   id: 'spread', ratioMode: 'qty', ratio: '1',
@@ -27,6 +28,8 @@ async function replay(mode: string) {
   const pair = mode.startsWith('korea') ? korea : eth;
   const { legA, legB } = pair;
   const positions = { [legA.symbol]: pair === korea ? '-30' : '10', [legB.symbol]: pair === korea ? '120' : '-6' };
+  if (mode.startsWith('korea-open')) positions[legB.symbol] = '0';
+  if (mode === 'korea-close') positions[legA.symbol] = '0';
   const seed = openLedger(dir, () => {}, undefined, () => now);
   seed.update(s => {
     s.binding = { uid: '1001', fingerprint: digest(JSON.stringify([creds.key, creds.secret])) };
@@ -53,12 +56,29 @@ async function replay(mode: string) {
     clientFactory: (_c, _f, guard) => ({
       async account() {
         if (mode === 'unverified' && orders.length) throw new Error('account offline');
-        return {
-          uid: '1001', at: now, equity: '50000', initialMargin: '500', available: '40000',
-          positions: { GATE: '0', BINANCE: pair === korea ? '-30' : '0', OKX: '0' },
-          positionsBySymbol: { ...positions }, positionVersion: 'original', leverage: { GATE: '10', BINANCE: '10', OKX: '10' },
-          leverageBySymbol: { [legA.symbol]: '10', [legB.symbol]: '10' }, openOrders: [], risks: {}, openBlocked: null,
+        const ids: Record<string, [string, string]> = {
+          [legA.symbol]: ['111', '1600000000000'], [legB.symbol]: ['222', '1600000000000'],
         };
+        if (mode === 'no-created') ids[legA.symbol] = ['111', ''];
+        if (orders.length) {
+          if (mode === 'swap-a' || mode === 'korea-open-swap-a' || (mode === 'split-swap-a' && orders.length === 2)) {
+            ids[legA.symbol] = ['123', '1600000000000'];
+          }
+          if (mode === 'missing-a') ids[legA.symbol] = ['', '1600000000000'];
+          if (mode === 'recreated-a') ids[legA.symbol] = ['111', '1600000000001'];
+          if (mode === 'missing-b') ids[legB.symbol] = ['', ''];
+          if (mode === 'swap-b') ids[legB.symbol] = ['456', '1600000000000'];
+          if (mode === 'korea-open-missing') ids[legB.symbol] = ['', ''];
+          if (mode === 'korea-open' || mode === 'korea-open-replaced') {
+            ids[legB.symbol] = ['456', String(orders[0]!.at + Number(mode === 'korea-open-replaced'))];
+          }
+        }
+        return withPositionEvidence({
+          uid: '1001', at: now, equity: '50000', initialMargin: '500', available: '40000',
+          positions: { GATE: '0', BINANCE: pair === korea ? positions[legA.symbol]! : '0', OKX: '0' },
+          positionsBySymbol: { ...positions }, leverage: { GATE: '10', BINANCE: '10', OKX: '10' },
+          leverageBySymbol: { [legA.symbol]: '10', [legB.symbol]: '10' }, openOrders: [], risks: {}, openBlocked: null,
+        }, ids);
       },
       async place(intent) {
         guard!();
@@ -79,8 +99,9 @@ async function replay(mode: string) {
   });
   let service = open();
   try {
-    const preview = await service.rebalancePreview({ pair }, 'fixture');
-    assert.equal(preview.metrics.orderQty, pair === korea ? '60' : mode === 'capped' ? '2' : '4');
+    const repair = mode.startsWith('korea-open') ? 'hedge' : mode === 'korea-close' ? 'reduce' : undefined;
+    const preview = await service.rebalancePreview({ pair, repair }, 'fixture');
+    assert.equal(preview.metrics.orderQty, repair === 'hedge' ? '180' : repair ? '120' : pair === korea ? '60' : mode === 'capped' ? '2' : '4');
     if (mode.startsWith('split')) maxLimit = '2';
     const requestId = 'rebalance-receipt-' + mode;
     const submit = () => service.command('rebalance', { confirm: true, previewId: preview.previewId, requestId }, 'fixture');
@@ -93,7 +114,8 @@ async function replay(mode: string) {
     assert.equal(new Set(sent).size, sent.length);
     const pending = mode === 'unknown' || mode === 'mismatch';
     assert.equal(snapshot.rebalance?.pending?.clientOrderId, pending ? sent[0] : undefined, mode);
-    assert.equal(snapshot.ownedBySymbol?.[legB.symbol], pending ? '-6' : positions[legB.symbol], mode);
+    if (mode === 'korea-close') assert.equal(snapshot.ownedBySymbol?.[legB.symbol] ?? '0', '0');
+    else assert.equal(snapshot.ownedBySymbol?.[legB.symbol], pending ? '-6' : positions[legB.symbol], mode);
     assert.deepEqual(service.readonlyState().ownedBySymbol, snapshot.ownedBySymbol, mode);
     return { receipt, requestId, pair, orders, last: snapshot.rebalance?.lastResult };
   } finally {
@@ -101,6 +123,19 @@ async function replay(mode: string) {
     rmSync(dir, { recursive: true, force: true });
   }
 }
+
+test('CX-RECEIPT-BOTH 手动调仓核仓须核对两腿原仓身份，零仓新开和正常分片可确认', async () => {
+  for (const mode of ['korea-open', 'korea-close', 'split']) {
+    const { receipt, pair, requestId, orders } = await replay(mode);
+    assert.deepEqual(receipt.verifiedRebalance, { requestId, pairKey: pairKey(pair), orderIds: orders.map(o => o.id) }, mode);
+  }
+  for (const mode of ['swap-a', 'missing-a', 'recreated-a', 'no-created', 'swap-b', 'missing-b',
+    'split-swap-a', 'korea-open-swap-a', 'korea-open-missing', 'korea-open-replaced']) {
+    const { receipt, last } = await replay(mode);
+    assert.equal(last?.status, 'aligned', mode);
+    assert.equal(receipt.verifiedRebalance, undefined, mode);
+  }
+});
 
 test('CX-REBALANCE-RECEIPT 本次各切片按原号全成且核仓对齐才签发成功回执，重启不重发', async () => {
   for (const mode of ['full', 'split', 'korea']) {

@@ -13,6 +13,7 @@ import { validAsterQuote } from './aster-rules.ts';
 import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orders.ts';
 import { requiredMarginForGenericLeg } from './pair-pricing.ts';
 import { riskHeld } from './pricing.ts';
+import { positionIdentityFor } from './portfolio-account.ts';
 import { recordRebalanceCost } from './portfolio-cost.ts';
 import { pickTierForNotional, readAccountAfterGenericSettled } from './generic-exec.ts';
 import { D, isFlat, matchedPairPositions, requireCurrent, requireOwned, requireTradingPair } from './guards.ts';
@@ -1282,6 +1283,23 @@ export async function resolvePendingRebalance(
 
 export interface VerifiedRebalance { message: string; pairKey: string; orderIds: string[] }
 
+// 新开或清零一腿会改变整户摘要。数量已由 requireOwned 核实，仍须逐腿比对原仓和共享份额的身份。
+function verifiedSlicePositions(pair: PairConfig, before: Account, after: Account, order: Order) {
+  const valid = (row: [string, string], at: number) =>
+    /^[1-9]\d{0,39}$/.test(row[0]) && /^[1-9]\d{12}$/.test(row[1]) && Number(row[1]) <= at + 1000;
+  return [pair.legA, pair.legB].every(({ symbol }) => {
+    const prior = positionIdentityFor(before, symbol), current = positionIdentityFor(after, symbol);
+    if (prior === undefined || current === undefined || (prior && !valid(prior, before.at)) ||
+        (current && !valid(current, after.at))) return false;
+    if (prior && current) return prior[0] === current[0] && prior[1] === current[1];
+    if (prior === current) return true;
+    if (symbol !== intentSymbol(order)) return false;
+    return current
+      ? !order.reduceOnly && new D(accountPosFor(after, symbol)).abs().eq(order.filled) && Number(current[1]) <= order.at
+      : order.reduceOnly && new D(accountPosFor(before, symbol)).abs().eq(order.filled);
+  });
+}
+
 export async function executeRebalance(
   runtime: Runtime,
   pair: PairConfig,
@@ -1489,7 +1507,8 @@ export async function executeRebalance(
           if (verifiedIds.length !== sliceIdx || !order.id || verifiedIds.includes(order.id) || order.text !== intent.text ||
               (ack !== undefined && order.id !== ack) || order.status !== 'FILLED' || !new D(order.filled).eq(intent.qty) ||
               result?.status !== 'aligned' || result.auto !== false || result.orderId !== order.id || result.symbol !== intent.symbol ||
-              result.filledQty !== order.filled || reb?.pending || book.state.bindingVersion !== start.bindingVersion) return;
+              result.filledQty !== order.filled || reb?.pending || book.state.bindingVersion !== start.bindingVersion ||
+              !verifiedSlicePositions(pair, account, after, order)) return;
           // 通用组合的 aligned 仅代表本片满成。用核仓后的归属和本片行情确认没有因限额等原因留下偏离。
           if (finalSlice && !koreaPair(pair) && !pair.navQtyRatio) {
             const checked = computeRebalanceMetrics({ ...book.state, pair, account: after, market: freshMarket,

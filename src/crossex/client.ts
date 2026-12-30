@@ -665,8 +665,11 @@ function isTruncated(rawCount: number, headers: Headers, limit: number): boolean
 const completeOpenOrderLists = new WeakSet<readonly Order[]>();
 const truncatedOpenOrders = new WeakSet<readonly unknown[]>();
 const truncatedPositions = new WeakSet<readonly unknown[]>();
+// 多个组合可各自创建客户端。跨客户端按开始读取的先后区分同毫秒快照，不进入公开视图。
+let nextAccountRequest = 0;
 export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenOrderLists.has(orders);
 const makerBases = new WeakMap<Account, {
+  requestOrder?: number;
   auditMaker: boolean; singleUsdt: boolean; genericSingleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
   assets: Map<string, AssetEvidence>;
   rawAvailable: string;
@@ -2291,6 +2294,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     async account(watch, expected, opts) {
       bound(watch);
       const at = Date.now();
+      const requestOrder = ++nextAccountRequest;
       const portfolio = opts && portfolioReads.get(opts);
       const closeAudit = expected?.closeAudit && canRestoreClose(expected.plan) ? expected.closeAudit : undefined;
       const auditMaker = !!expected && ((splitKoruOpen(expected.plan) && usesKoruOpenRecovery(expected.plan)) ||
@@ -2436,11 +2440,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           allowTerminalRisk, fullAccount, closeAudit === 'reduce');
       } catch (error) {
         if (error instanceof TerminalOpenOrdersError) {
+          if (error.riskSnapshot) makerBases.get(error.riskSnapshot)!.requestOrder = requestOrder;
           if (watch) capturedLists.set(error.openOrders, watch);
           if (error.riskSnapshot && Array.isArray(positions)) positionRows.set(error.riskSnapshot, positions);
         }
         throw error;
       }
+      makerBases.get(account)!.requestOrder = requestOrder;
       if (watch) capturedLists.set(account.openOrders, watch);
       if (Array.isArray(positions)) positionRows.set(account, positions);
       uid = account.uid;

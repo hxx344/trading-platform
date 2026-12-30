@@ -1,9 +1,91 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createClient, makerBase } from '../src/crossex/client.ts';
 import { emptyEvidence, flat, ledgerStore, type Ledger } from '../src/crossex/ledger.ts';
 import { legacyKoruPair } from '../src/crossex/pair.ts';
-import { portfolioRisk, positionEpoch, projectBalanceAccount } from '../src/crossex/portfolio-risk.ts';
+import { portfolioRisk, positionEpoch, positionSeen, positionStateEpoch, projectBalanceAccount } from '../src/crossex/portfolio-risk.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
+
+function observations() {
+  const at = Date.now(), store = ledgerStore(), risk = portfolioRisk(store, () => at), pair = legacyKoruPair('BINANCE');
+  const state: Ledger = {
+    ...emptyEvidence(), binding: { uid: '42', fingerprint: 'test' }, bindingVersion: 'first', activePair: pair,
+    job: null, owned: flat(), inBatch: false, pendingAt: null, notice: null, leverage: null,
+  };
+  store.rows.set('primary', { state, revision: 1 });
+  const gate = pair.legA.symbol, short = pair.legB.symbol;
+  const observe = async (qty: string, identity: [string, string]) => {
+    const account = await withPositionEvidence({
+      uid: '42', at, positions: { ...flat(), GATE: qty, BINANCE: '-3' }, openOrders: [], risks: {}, openBlocked: null,
+      leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, equity: '10000', available: '9000', initialMargin: '1000',
+    }, { [gate]: identity });
+    risk.observe('primary', account);
+    return account;
+  };
+  return { at, store, state, risk, gate, short, observe };
+}
+
+test('CX-POS-PARTIAL 仅仓号或仅创建时间的反证不会被同毫秒旧仓回报抹去', async () => {
+  const original: [string, string] = ['702', '1700000000000'];
+  for (const partial of [['799', ''], ['', '1700000000123'], ['702', '1700000000123']] as [string, string][]) {
+    const { store, gate, short, observe } = observations();
+    await observe('5', original);
+    const concurrent = await observe('5', partial);
+    assert.deepEqual(makerBase(concurrent)?.positionsBySymbol[gate], partial);
+    await observe('5', original);
+    assert.ok(positionEpoch(store, gate) > 0, JSON.stringify(partial));
+    const next = positionEpoch(store, gate);
+    await observe('4', original);
+    assert.equal(positionEpoch(store, gate), next);
+    assert.equal(positionEpoch(store, short), 0);
+  }
+});
+
+test('CX-BALANCE-STALE 空仓与持仓往返保留独立代次，初次观察与同仓增减不误判换号', async () => {
+  const { store, state, gate, short, observe } = observations();
+  const row: [string, string] = ['702', '1700000000000'];
+  for (const [qty, expected] of [['0', 0], ['5', 1], ['0', 2], ['5', 3], ['4', 3]] as const) {
+    await observe(qty, row);
+    assert.equal(positionSeen(store, gate), expected > 0);
+    assert.equal(positionStateEpoch(store, gate), expected);
+    assert.equal(positionStateEpoch(store, short), 0);
+    assert.equal(positionEpoch(store, gate), 0);
+  }
+  state.bindingVersion = 'second';
+  assert.equal(positionStateEpoch(store, gate), 0);
+  assert.equal(positionSeen(store, gate), false);
+  await observe('5', ['', '']);
+  assert.equal(positionSeen(store, gate), true);
+  assert.equal(positionStateEpoch(store, gate), 0);
+});
+
+test('CX-PREVIEW-GUARD 同毫秒先发读取迟到不能覆盖跨客户端后发读取的余额反证', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  const { risk, gate, short } = observations();
+  let release!: () => void, begin!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  const client = (available: string, hold = false) => createClient({ key: 'fixture', secret: 'fixture' }, async url => {
+    const path = new URL(String(url)).pathname.split('crossex/')[1];
+    if (path === 'positions' && hold) { begin(); await wait; }
+    if (path === 'positions/leverage') return Response.json({ [gate]: '5', [short]: '5' });
+    if (path === 'accounts') return Response.json({ user_id: '42', account_mode: 'CROSS_EXCHANGE',
+      position_mode: 'SINGLE', exchange_type: 'CROSSEX', initial_margin: '0', maintenance_margin: '0',
+      maintenance_margin_rate: '0', initial_margin_rate: '0', available_margin: available, margin_balance: '10000' });
+    return Response.json([]);
+  }, undefined, '42', undefined, () => [gate, short]);
+  const pending = client('9000', true).account();
+  await started;
+  const newest = await client('0').account();
+  risk.observe('primary', newest);
+  release();
+  const older = await pending;
+  assert.equal(older.at, newest.at);
+  risk.observe('primary', older);
+  assert.equal(risk.latest()?.available, '0');
+  risk.observe('primary', await client('8000').account());
+  assert.equal(risk.latest()?.available, '8000');
+});
 
 test('同户逐合约保留持仓换号代次，首次观察、同仓增减和归零不换代', async () => {
   const now = Date.now(), store = ledgerStore(), risk = portfolioRisk(store, () => now);

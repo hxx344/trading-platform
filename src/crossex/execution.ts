@@ -36,8 +36,10 @@ const MAX_CONSECUTIVE_REJECTS = 10;
 export interface Runtime {
   /** 同绑定全户按合约记录的持仓身份变化次数，初次取得身份不计。 */
   positionEpoch?: (symbol: string) => number;
-  /** 当前绑定在本次服务运行期间是否已观察过该合约的非空仓号。 */
+  /** 当前绑定在本次服务运行期间是否已观察过该合约的非空持仓，不能据此认领仓号。 */
   positionSeen?: (symbol: string) => boolean;
+  /** 全户空仓与非空之间的转换次数，首次观察不计，与仓号代次独立。 */
+  positionStateEpoch?: (symbol: string) => number;
   /** 分仓之前的原始全户读数，保留私有证据，只可用于否决。 */
   latestAccount?: () => Account | undefined;
   portfolioScope?: string;

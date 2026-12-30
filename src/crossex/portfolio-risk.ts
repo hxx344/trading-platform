@@ -27,7 +27,13 @@ type Amount = InstanceType<typeof D>;
 type Release = (() => void) & { renew?: () => boolean; reservationId?: string };
 interface Snapshot { at: number; margin: Amount; gross: Amount; available: Amount }
 
-type PositionHistory = { binding: string; uid: string; legs: Map<string, { identity: string; epoch: number }> };
+type PositionObservation = {
+  held: boolean;
+  stateEpoch: number;
+  lastHeld?: [string, string];
+  epoch: number;
+};
+type PositionHistory = { binding: string; uid: string; legs: Map<string, PositionObservation> };
 const positionHistory = new WeakMap<LedgerStore, PositionHistory>();
 
 function observedPosition(store: LedgerStore, symbol: string) {
@@ -40,7 +46,11 @@ export function positionEpoch(store: LedgerStore, symbol: string): number {
 }
 
 export function positionSeen(store: LedgerStore, symbol: string): boolean {
-  return observedPosition(store, symbol) !== undefined;
+  return !!observedPosition(store, symbol)?.lastHeld;
+}
+
+export function positionStateEpoch(store: LedgerStore, symbol: string): number {
+  return observedPosition(store, symbol)?.stateEpoch ?? 0;
 }
 
 // 同户各组共用原始仓号。数量和价格变化不换代，空仓也不抹去上一仓号。
@@ -58,14 +68,29 @@ function observePositions(store: LedgerStore, binding: string, account: Account)
   }
   for (const symbol of seen.legs.keys()) if (!active.has(symbol)) seen.legs.delete(symbol);
   const rows = makerBase(account)?.positionsBySymbol;
-  if (!rows) return;
   for (const symbol of active) {
-    const row = rows[symbol];
-    if (!row?.[0] || !row[1]) continue;
-    const identity = JSON.stringify(row);
-    const previous = seen.legs.get(symbol);
-    if (previous?.identity !== identity) seen.legs.set(symbol, { identity, epoch: previous ? previous.epoch + 1 : 0 });
+    const held = accountPosFor(account, symbol) !== '0';
+    let leg = seen.legs.get(symbol);
+    if (!leg) {
+      leg = { held, stateEpoch: 0, epoch: 0 };
+      seen.legs.set(symbol, leg);
+    }
+    if (leg.held !== held) {
+      leg.held = held;
+      leg.stateEpoch++;
+    }
+    if (!held) continue;
+    // 原仓已知字段的改变或丢失都是反证。首次补齐缺项不算换号，禁止拼接两次读取建立身份。
+    const [id, created] = rows?.[symbol] ?? ['', ''];
+    const prior = leg.lastHeld;
+    if (prior && ((prior[0] && prior[0] !== id) || (prior[1] && prior[1] !== created))) leg.epoch++;
+    leg.lastHeld = [id, created];
   }
+}
+
+function laterAccount(account: Account, previous?: Account) {
+  if (!previous || account.at !== previous.at) return !previous || account.at > previous.at;
+  return (makerBase(account)?.requestOrder ?? 0) >= (makerBase(previous)?.requestOrder ?? 0);
 }
 
 function portfolioReservations(store: LedgerStore) {
@@ -119,8 +144,8 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   function observe(id: string, account: Account) {
     if (account.uid !== primary().binding?.uid || !fresh(account.at, now())) return;
     observePositions(store, primary().bindingVersion, account);
-    balances.set(id, account);
-    if (!last || last.at <= account.at) last = account;
+    if (laterAccount(account, balances.get(id))) balances.set(id, account);
+    if (laterAccount(account, last)) last = account;
   }
   function record(pair: PairConfig, m: Market) {
     if (!m.gate || !m.short || (m.gate.symbol && m.gate.symbol !== pair.legA.symbol) ||

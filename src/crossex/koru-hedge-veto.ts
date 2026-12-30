@@ -2,7 +2,7 @@ import {
   beforeRebalanceWindow, boundKoruEcho, candidateAliases, classify, conflictObservation,
   isKoruRepairIntent, koruZeroExecution, paramConflict,
 } from './client.ts';
-import { peerVeto } from './evidence-facts.ts';
+import { MAX_ALIASES, peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { logCheck } from './open-retry.ts';
@@ -59,6 +59,43 @@ export function rememberKoruRefusal(s: Ledger, zero?: Order) {
   };
 }
 
+// 和 executions 原单同事务交接。缺证或超出容量时不给予排除候选的依据。
+export function rememberKoruSettlement(s: Ledger, order: Order) {
+  if (!s.koruRefusals?.some(r => !r.id) || !s.pendingAt || s.pendingConflict || s.pendingIdentityConflict ||
+      order.text !== s.job?.pending?.text || order.id !== s.pendingId || !order.terminal) return;
+  const refs = s.koruSettled ??= [];
+  if (refs.length >= MAX_KORU_REFUSALS ||
+      refs.reduce((n, r) => n + Object.keys(r.trades).length, Object.keys(s.pendingTrades).length) > MAX_ALIASES) return;
+  refs.push({ text: order.text, id: order.id, sentAt: s.pendingAt, trades: s.pendingTrades,
+    amount: s.pendingHedgeTerminal?.executedAmount ?? undefined });
+}
+
+function settledEcho(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
+  const { binding, inBatch, koruSettled } = book.state;
+  if (!binding || !inBatch || !koruSettled || !row.order_id) return false;
+  const refs = koruSettled.filter(r => r.id === row.order_id);
+  if (refs.length !== 1) return false;
+  const ref = refs[0];
+  // 按原客户号查执行表，同时核对任务、绑定版本和组合。展示尾部不能证明归属。
+  const order = book.currentMakerExecution('text', ref.text);
+  if (!order?.terminal || order.id !== ref.id || order.text !== ref.text || order.filled === '0' ||
+      !order.average || order.orderType === 'MARKET' || book.hedgeDisputed(ref.text)) return false;
+  const intent = { ...order, tif: order.tif ?? 'FOK' };
+  const watch = { uid: binding.uid, intent, orderId: order.id, rebalanceSentAt: ref.sentAt, record() {} };
+  if (!isKoruRepairIntent(intent) || !boundKoruEcho(watch, row, trade, now)) return false;
+  const { seen, conflict } = classify(watch, [{ row, trade }]);
+  const fact = seen[0];
+  if (conflict || !fact || fact.orderId !== order.id) return false;
+  if (trade) {
+    const prior = fact.tradeId && ref.trades['trade-' + fact.tradeId];
+    return !!prior && (prior.orderId ?? prior.vetoId) === order.id && prior.at === fact.at &&
+      prior.filled === fact.filled && prior.tradePrice === fact.tradePrice;
+  }
+  const amount = fact.hedgeTerminal?.executedAmount;
+  return row.state === order.status && fact.at === order.at && fact.filled === order.filled &&
+    fact.orderAvg === order.average && (amount === undefined || amount === (order.executedAmount ?? ref.amount));
+}
+
 // 同户反证不能绑定受理号或确认成交。只有明确的其他 UID 才能排除，客户号命中但
 // 方向、合约或两个客户号相互矛盾时同样停发。裸受理号不能跨合约匹配。
 export function checkKoruVeto(
@@ -90,12 +127,12 @@ export function checkKoruVeto(
   const zeroEcho = ({ id, status }: typeof prior[number], facts: Observation[]) => id && !trade &&
     row.order_id === id && row.state === status && facts.every(o => !o.conflict && !o.positive) &&
     koruZeroExecution(row) === 'zero';
-  // 只有同任务在途原号或已核零原号可以排除无客户号候选。精确命中仍逐张核对。
+  // 同任务已绑定的在途和已结原号仅用于排除无客户号候选。精确命中仍逐张核对。
   const bound = prior.some(r => !r.id) && (
     (watch && current && !current.some(o => o.conflict) && !book.evidence.pendingConflict &&
       !book.evidence.pendingIdentityConflict && watch.intent.text === book.state.job?.pending?.text &&
       watch.uid === binding.uid && watch.orderId === book.evidence.pendingId && boundKoruEcho(watch, row, trade, now)) ||
-    (!trade && prior.some(r => {
+    settledEcho(book, row, trade, now) || (!trade && prior.some(r => {
       if (!r.id || r.id !== row.order_id || r.disputed) return false;
       const target = targetFor(r);
       return boundKoruEcho(target, row, false, now) && zeroEcho(r, factsFor(target));

@@ -92,6 +92,8 @@ export interface Ledger extends PendingEvidence {
     id?: string; status?: string; restore?: boolean; disputed?: PendingEvidence;
   }[];
   koruHistoryMissing?: true;
+  /** 本批有无受理号拒单时保留已结补单的执行表引用和清槽前逐笔。只供核对回声。 */
+  koruSettled?: { text: string; id: string; sentAt: number; amount?: string; trades: PendingEvidence['pendingTrades'] }[];
   /** 独立于交易请求和授权。只给同一原号的本地执行记录补充参考价。 */
   hedgeReference?: { text: string; px: string };
   costs?: PortfolioCost;
@@ -140,8 +142,10 @@ export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
 // 旧拒单的反证可在新单派发后才到。先保留在途单的全部证据，待它核清后再交回争议原号。
 function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
   const job = s.job, prior = s.koruRefusals;
+  if (!s.inBatch || !prior?.length || s.bindingVersion !== before.bindingVersion) delete s.koruSettled;
   // 同 UID 更换凭据不改变已送达交易所的原号归属，包括被另一张在途单遮住的争议。
   if (!job || job.id !== before.job?.id || !s.binding || s.binding.uid !== before.binding?.uid) {
+    delete s.koruSettled;
     delete s.koruRefusals;
     delete s.koruHistoryMissing;
     return;

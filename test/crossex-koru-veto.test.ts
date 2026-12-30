@@ -1161,6 +1161,73 @@ test('KORU 同一批达到拒单原号上限时停发，最早原号仍可否决
   f.held();
 });
 
+test('CX-VETO-SETTLED-ECHO 补单入账至关账前只排除已核实的无客户号回声', async t => {
+  const clean = ['核仓', '核仓补齐', '尚未关账', '重启', '展示尾部截断', '已见逐笔', '异户', '异合约'];
+  const uncertain = ['仅有展示记录', '未记录逐笔', '额外逐笔', '同逐笔改价', '同量不同均价', '缺均价', '缺户', '缺合约', '不同受理号'];
+  for (const kind of [...clean, ...uncertain]) await t.test(kind, async t => {
+    const f = fixture(t, kind === '核仓补齐' ? 'koru-bh-' : 'koru-h-');
+    await f.first();
+    f.hooks.reject = false;
+    const peer = f.peer();
+    let waiting: ReturnType<typeof peer.begin>, entered = false;
+    const trade = () => ({ ...f.trade(''), order_id: '3', price: String(f.orders.get('3')!.price) });
+    const order = (): Row => ({ ...f.orders.get('3'), text: '' });
+    if (['已见逐笔', '额外逐笔', '同逐笔改价'].includes(kind)) f.hooks.beforeLookup = () => f.recent(trade());
+    f.hooks.readingPositions = () => {
+      if (entered || f.sends.length !== 3 || f.book.state.job?.pending || f.book.state.job?.lastOrders[0]?.id !== '3') return;
+      entered = true;
+      if (kind.startsWith('核仓')) capturePush(f.book, order(), false);
+      else waiting = peer.begin();
+    };
+    await f.retry();
+    assert.ok(entered);
+    if (kind.startsWith('核仓')) {
+      assert.equal(f.book.state.inBatch, false, f.book.state.job?.message);
+      assert.equal(f.book.state.koruRefusals, undefined);
+      assert.equal(f.book.state.koruSettled, undefined);
+      assert.equal(f.book.state.job?.pending, null);
+    } else {
+      assert.ok(waiting);
+      waiting.finish();
+      assert.equal(f.book.state.inBatch, true);
+      if (kind === '展示尾部截断') f.book.update(s => { s.job!.lastOrders = []; });
+      if (kind === '仅有展示记录') {
+        const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+        try {
+          db.prepare("UPDATE executions SET payload=json_set(payload,'$._scope','other') WHERE text=?").run(f.sends[2]);
+        } finally { db.close(); }
+      }
+      if (kind !== '尚未关账') f.restart();
+      const tick = kind.includes('逐笔');
+      const row: Row = tick ? trade() : order();
+      if (kind === '额外逐笔') row.transaction_id = '444';
+      if (kind === '同逐笔改价') row.price = '10.02';
+      if (kind === '异户') row.user_id = '99';
+      if (kind === '异合约') row.symbol = gate;
+      if (kind === '同量不同均价') row.executed_avg_price = '10.02';
+      if (kind === '缺均价') delete row.executed_avg_price;
+      if (kind === '缺户') delete row.user_id;
+      if (kind === '缺合约') delete row.symbol;
+      if (kind === '不同受理号') row.order_id = '8';
+      capturePush(f.book, row, tick);
+      if (clean.includes(kind)) {
+        assert.equal(f.book.state.koruRefusals?.some(r => r.disputed), false);
+        assert.equal(f.book.state.job?.pending, null);
+      } else {
+        assert.equal(f.book.state.job?.pending?.text, f.sends[1]);
+        f.restart();
+        await f.retry(4000);
+        assert.equal(f.book.state.job?.status, 'review');
+        assert.equal(f.book.state.pendingConflict, true);
+      }
+    }
+    assert.equal(f.sends.length, 3);
+    assert.equal(f.book.state.job?.done, '10');
+    assert.equal(f.book.state.owned.BINANCE, '-10');
+    assert.equal(f.book.currentExecutions(10).length, 2);
+  });
+});
+
 test('KORU 补齐已成交但核仓期间又有在途同户读取，不能提前结束拒单核对', async t => {
   for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {
     const f = fixture(t, route);

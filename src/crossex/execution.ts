@@ -5,7 +5,7 @@ import { retainFillEvidence } from './batch-budget.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { accountWithKoruVeto, disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, koruVetoWatch, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
-import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefusal } from './koru-hedge-veto.ts';
+import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefusal, rememberKoruSettlement } from './koru-hedge-veto.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { hedgeCloseFence } from './batch-settlement.ts';
@@ -158,7 +158,7 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
     discardManualBalance(job, order.text);
     if (isKoruRepair(s)) rememberKoruRefusal(s, order);
     rememberCloseZero(s, order, fokZeroKey(order));
-  }
+  } else if (isKoruRepair(s)) rememberKoruSettlement(s, order);
   const batch = koruFokBatch(order.text);
   if (batch && order.venue === 'GATE' && filled.gt(0) && filled.eq(order.qty)) {
     s.hedgeVeto = { batch, koruGate: order };

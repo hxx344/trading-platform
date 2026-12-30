@@ -7,7 +7,7 @@ import { legLeverageLimit, pairLeverageErrors } from '../../../src/crossex/pair-
 import { isLeverageConflict, leverageReserveConflict, pendingPeerLeverage } from '../../../src/crossex/leverage-conflicts.ts';
 import type { Account, AdlRank, BalanceStrategy, HedgeOrderType, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Job, LegacyVenue, MakerLeg, OrderType, PairConfig, Plan, PortfolioRow, PositionDetail, PositionPnlCalibration, Preview, RebalanceConfig, ShortVenue, State, Venue } from '../../../src/crossex/types.ts';
 import type { Quote } from '../../../src/crossex/market.ts';
-import { isFokMode, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, REST_FUNDING_MAX_AGE_MS, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
+import { isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isTradingVenue, LEGACY_VENUES, MAKER_MODES, makerQueueWaitMs, REST_FUNDING_MAX_AGE_MS, usesMarketHedge, usesQueuePricing } from '../../../src/crossex/types.ts';
 import type { CostUnavailableReason, FeeSummary, UnmatchedReason } from '../../../src/crossex/history.ts';
 import { computeLegBTargetQty, D, estimatePairBatchUsd, pairStep, pickTierForNotional, qtyForPairAmount } from '../../../src/crossex/pair-pricing.ts';
 import {
@@ -271,6 +271,10 @@ for (const message of [
   '核实期间委托或账本已变化，请重新核对', '持仓身份已变化，请刷新后重新核实', '实仓与确认持仓不符，请刷新后重新核对',
   '实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接', '两次实仓回读间隔不足', '结清前第二次实仓读数已过期，请重新核对',
   '仅可在全部未决委托均处于冲突态时执行冲突交接', '尚未过 120 秒冲突观察等待期，请稍后再交接',
+  '对冲原号、任务或证据已变化，不能按结果未知交接', '对冲交接期间原号或证据已变化，请重新核对',
+  '原号已有委托回报，请按原号核对', '未能完整排除对冲原号的委托或成交，请保留原号并继续核对',
+  '未取得核单后的完整空仓现场，请重新核对', '调仓交接参数不符', '待核调仓与 ADL 授权组合不符',
+  '收盘调仓授权或时段已变化', '收盘调仓余量已变化',
   '空仓现场早于 120 秒等待期结束时间，请刷新后重试', '交接前第二次空仓读数已过期，请重新核对', '交接前状态或冲突证据已变化，请重新核对',
   '当日亏损熔断已触发，已暂停新开仓，请到总览页核对后手动解除',
   '当日亏损熔断状态无法读取，已暂停新开仓，平仓和减仓不受影响',
@@ -1129,20 +1133,26 @@ export function resolveConflictTargets(state: State, now: number): ResolveConfli
 }
 
 export function canHandoffConflict(state: State, now: number, rebalance = false): boolean {
-  const { account, conflictHandoffAfter } = state;
+  const { account, job, unknownIocHandoffAfter } = state;
+  const after = unknownIocHandoffAfter ?? state.conflictHandoffAfter;
   if (state.autoRecovering) return false;
-  if (rebalance) {
+  if (unknownIocHandoffAfter != null) {
+    if (rebalance || !state.bindingVersion || state.conflictHandoffAfter != null || state.rebalance?.pending ||
+        job?.status !== 'review' || !job.pending || job.ioc || !isGenericLimitIoc(job.pending) || isLegacyExecution(job.plan) ||
+        state.pendingConflict || state.pendingId || state.pendingPositive || state.pendingFill !== '0' ||
+        state.pendingLeverage || (account && !account.positionsBySymbol)) return false;
+  } else if (rebalance) {
     const pending = state.rebalance?.pending;
     if (!pending?.conflict || !pending.clientOrderId || state.job?.status === 'running' || state.job?.pending || state.job?.ioc) return false;
   } else if (!allUnsettledConflicted(state) || state.rebalance?.pending ||
       (state.job?.pending && !state.job.pending.text) || (state.job?.ioc && !state.job.ioc.text)) return false;
   if (!Number.isSafeInteger(state.revision) || state.revision < 0) return false;
-  if (conflictHandoffAfter == null || !Number.isFinite(conflictHandoffAfter) || now < conflictHandoffAfter) return false;
+  if (after == null || !Number.isSafeInteger(after) || now < after) return false;
   // 共享仓位已外部平掉时分组读数可能不可得。绑定 UID 只用于显式申请交接，空仓由服务端重新双读。
   if (!account) return Boolean(state.configured && state.portfolio && state.conflictUid);
   if (!account?.uid || state.accountError) return false;
   if (!Number.isSafeInteger(account.at) || now < account.at || now >= account.at + 6000) return false;
-  if (account.at < conflictHandoffAfter) return false;
+  if (account.at < after) return false;
   if (account.openOrders.length > 0) return false;
   if (!LEGACY_VENUES.every(v => new Decimal(account.positions[v]).isZero())) return false;
   return Object.values(account.positionsBySymbol ?? {}).every(q => new Decimal(q).isZero());

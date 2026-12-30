@@ -9,7 +9,7 @@ import { isFlat, matchedPairPositions, requireOwned, requireTradingPair } from '
 import { conflict, recordJoblessExecution, type Ledger } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import {
-  accountPosFor, activeOwnedSymbols, closeOrderSide, fxRateForCoin, koreaPair, ownedQtyFor, ownedSymbolMap,
+  accountLevFor, accountPosFor, activeOwnedSymbols, closeOrderSide, fxRateForCoin, isLegacyVenue, koreaPair, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap,
   pairKey, quoteCoinOf, resolvePair, setOwnedSymbol,
 } from './pair.ts';
 import { emptyRebalanceState, hasRebalanceEvidence, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
@@ -152,6 +152,7 @@ export interface AdlRecoveryState {
   lastBatchTargetSymbol?: string;
   lastBatchOutcome?: 'full' | 'partial' | 'zero';
   lastBatchFilled?: string;
+  ordinaryFill?: { symbol: string; at: number };
   restartPendingVerify?: boolean;
 }
 
@@ -238,6 +239,10 @@ export function adlHardDeadline(adl: AdlState): number {
     return Math.min(abs, adl.batchStartedAt + ADL_MAX_TOTAL_MS);
   }
   return abs;
+}
+
+export function adlFirstDeadline(adl: AdlState): number {
+  return Math.min(adlHardDeadline(adl), earliestAdlAt(adl) + ADL_START_WINDOW_MS);
 }
 
 function activeMergedEvents(adl: AdlState): AdlOrder[] {
@@ -351,10 +356,15 @@ export function applyAdlRestart(s: Ledger, now: number, autoResume: boolean) {
 }
 
 function ready(s: Ledger, continuingAdl = false, allowFlat = false) {
+  if (s.leverage) throw conflict('请先核清原单和两腿归属持仓');
+  return reviewPair(s, continuingAdl, allowFlat);
+}
+
+function reviewPair(s: Ledger, continuingAdl: boolean, allowFlat: boolean) {
   const j = s.job, p = s.activePair;
   if (!j || !p || !s.binding || s.inBatch || j.pending || j.ioc || j.pendingHedge || j.hedgeCheck ||
       s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.iocEvidence?.pendingIdentityConflict || s.rebalance?.pending ||
-      s.leverage || s.dividendPosition || j.plan.dividendMandate || pairKey(resolvePair(j.plan)) !== pairKey(p)) {
+      s.dividendPosition || j.plan.dividendMandate || pairKey(resolvePair(j.plan)) !== pairKey(p)) {
     throw conflict('请先核清原单和两腿归属持仓');
   }
   const owned = ownedSymbolMap(s.owned, s.ownedBySymbol);
@@ -1015,6 +1025,8 @@ function mergeSeen(existing: AdlOrder[], incoming: AdlOrder[], keepIds: Set<stri
   return [...(keepOthers > 0 ? others.slice(-keepOthers) : []), ...pinned];
 }
 
+type ConfirmLeverage = (pending: NonNullable<Ledger['leverage']>, account: Account) => void;
+
 export async function protectAdl(
   rt: Runtime,
   checkClose: (pair: PairConfig) => void,
@@ -1022,6 +1034,7 @@ export async function protectAdl(
     settledOrders?: Map<string, SettledOrder>;
     onSettled?: (order: Order, at: number) => void;
     onHistory?: (list: AdlOrder[]) => void;
+    confirmLeverage?: ConfirmLeverage;
   },
 ): Promise<boolean> {
   const { book, now } = rt;
@@ -1087,7 +1100,7 @@ export async function protectAdl(
   async function readAdlAccount(transientMsg: string, priorArm: NonNullable<AdlState['arm']>, pair: PairConfig): Promise<AdlSnapshot> {
     const settled = buildSettledMap(now());
     try {
-      const snap = await api.adlAccount!({ skipLeverage: true, allowStaleOpen: settled.size > 0 });
+      const snap = await api.adlAccount!({ skipLeverage: !book.state.leverage, allowStaleOpen: settled.size > 0 });
       if (snap.account.openOrders.length > 0) {
         if (completeOpenOrderList(snap.account.openOrders)) {
           const cls = classifyOpenOrders(snap.account.openOrders, null, null, settled, now());
@@ -1257,7 +1270,18 @@ export async function protectAdl(
     };
     guard();
     const continuing = !firstBatch || (adl.appliedEventIds?.length ?? 0) > 0;
-    const pair = ready(before, continuing, postCheckRequired && queued.length === 0);
+    // ADL 已改变实仓时，按事前持仓核实杠杆会永久拒绝。先借用首批的原号、历史和双读核实
+    // ADL 后的归属，只允许结清原杠杆，再从头走 ready。此轮不记 ADL 成交，也不发单。
+    const pendingLeverage = before.leverage;
+    const pair = pendingLeverage ? reviewPair(before, false, false) : ready(before, continuing, postCheckRequired && queued.length === 0);
+    if (pendingLeverage) {
+      const decision = book.decision(pendingLeverage.requestId);
+      if (!opts?.confirmLeverage || continuing || postCheckRequired || !decision?.receipt || decision.rejection ||
+          decision.operation !== 'leverage' || !Number.isSafeInteger(pendingLeverage.requestedAt) ||
+          pendingLeverage.requestedAt < arm.since || pendingLeverage.requestedAt > now() || decision.at > pendingLeverage.requestedAt) {
+        throw new AdlStopError('conflict', '杠杆原请求或 ADL 授权不符，已停批请人工核对');
+      }
+    }
     if (arm.job !== before.job!.id || arm.pair !== pairKey(pair) || !canProtectJob(before.job!, arm) ||
         before.rebalance?.config.enabled) throw conflict('任务状态已变化');
     const targetSymbol = event.symbol === pair.legA.symbol ? pair.legB.symbol : pair.legA.symbol;
@@ -1321,6 +1345,7 @@ export async function protectAdl(
     }
 
     const posChecks: { symbol: string; at: number }[] = [{ symbol: event.symbol, at: latestEventAt }];
+    if (rec?.ordinaryFill) posChecks.push(rec.ordinaryFill);
     const fillCheckAt = rec?.lastFilledAt ?? adl.fillAt;
     if (!firstBatch && fillCheckAt) {
       posChecks.push({ symbol: targetSymbol, at: fillCheckAt });
@@ -1534,6 +1559,23 @@ export async function protectAdl(
             !checkAdlStep(unapplied, hit.rule?.step)) {
           throw new AdlStopError('conflict', '共享 ADL 原单或分摊量与合约步长不符，已停批请人工核对');
         }
+      }
+
+      if (pendingLeverage) {
+        const { venue, requestId, requestedAt, target } = pendingLeverage;
+        const symbol = pendingLeverage.symbol ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : undefined);
+        if (!symbol || ![pair.legA, pair.legB].some(leg => leg.venue === venue && leg.symbol === symbol) ||
+            book.revision !== revision || book.state.leverage?.requestId !== requestId ||
+            !/^[1-9]\d{0,2}$/.test(target) || !first.positions[symbol] || !snapshot.positions[symbol]) {
+          throw new AdlStopError('conflict', '杠杆目标或持仓身份已变化，已停批请人工核对');
+        }
+        if ([first.account, snapshot.account].some(account => account.at < requestedAt || accountLevFor(account, symbol) !== target)) {
+          throw new AdlRetryError('conflict', '正在复核原杠杆请求与 ADL 后持仓', 'reconciling-pending', 'transient');
+        }
+        opts!.confirmLeverage!(pendingLeverage, snapshot.account);
+        if (book.state.leverage) throw conflict('杠杆原请求尚未核实');
+        steadyBatch = false;
+        continue;
       }
 
       // Commit verified queued same-side merges, L054 post-check completion, and arm position lower bounds atomically.
@@ -2057,7 +2099,7 @@ export async function protectAdl(
 
 export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFailure: () => void,
   checkClose: (pair: PairConfig) => void, notify?: (key: string, text: string) => void, log?: (line: string) => void,
-  softInterrupt: () => void = interrupt) {
+  softInterrupt: () => void = interrupt, confirmLeverage?: ConfirmLeverage) {
   const { book, now } = rt;
   let scope = '', checkedAt: number | null = null, rankAt: number | null = null;
   let ranks: AdlRank[] = [];
@@ -2374,7 +2416,7 @@ export function createAdlMonitor(rt: Runtime, interrupt: () => void, storageFail
       syncIncidentRecovery(s.adl!, r);
     });
     try {
-      const done = await protectAdl(rt, checkClose, { settledOrders, onSettled: recordSettled, onHistory: observe });
+      const done = await protectAdl(rt, checkClose, { settledOrders, onSettled: recordSettled, onHistory: observe, confirmLeverage });
       if (!done) {
         const scheduled = book.state.adl?.recovery?.nextRetryAt;
         nextAttempt = scheduled ?? now();

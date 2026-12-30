@@ -1283,7 +1283,7 @@ test('CrossEx binds partial maker and IOC terminal reports to the original UID, 
   assert.equal(partial?.filled, '0.03');
   assert.equal(partial?.terminal, false);
   assert.deepEqual((await client.account()).openOrders, [partial]);
-  assert.deepEqual(seen.splice(0), [{ orderId: ack.order_id, filled: '0.03', positive: true, at: Number(stamp) }]);
+  assert.deepEqual(seen.splice(0), [{ orderId: ack.order_id, filled: '0.03', orderAvg: '6.44', positive: true, at: Number(stamp) }]);
   const ioc = { ...makerRow, state: 'CANCELLED', side: 'SELL', symbol: okx, time_in_force: 'IOC',
     text: hedge.text, executed_avg_price: '6.48' };
   const actual = await missingFixture({ [byId]: notFound(), history_orders: [ioc] }).client.lookup(hedge, ack.order_id);
@@ -1391,7 +1391,7 @@ test('CrossEx private WS signs login, waits for both subscriptions, parses push 
   ws.push('subscribe', { ...makerRow, reduce_only: false }, 'order');
   ws.push('subscribe', { ...knownTrade, text: maker.text, position_side: '' }, 'usertrades');
   const common = { orderId: ack.order_id, filled: '0.03', positive: true, at: Number(stamp) };
-  assert.deepEqual(ws.observed, [common, { ...common, tradeId: '1200', tradePrice: '6.44' }]);
+  assert.deepEqual(ws.observed, [{ ...common, orderAvg: '6.44' }, { ...common, tradeId: '1200', tradePrice: '6.44' }]);
   t.mock.timers.tick(2000);
   assert.deepEqual(JSON.parse(ws.sent[3]), { time: time + 2, event: 'ping', channel: 'crossex.ping' });
   ws.push('ping', undefined, 'crossex.pong');
@@ -1456,7 +1456,7 @@ test('CrossEx watch matches an empty client reference by known exchange order ID
     orderId: order.order_id, tradeId: '1200', at: Number(stamp), tradePrice: '6.44', filled: '0.03', positive: true,
   }]);
   await missingFixture({ history_orders: [{ ...order, text: '' }] }).client.history(watch);
-  assert.deepEqual(seen, [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', positive: true }]);
+  assert.deepEqual(seen, [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', orderAvg: '6.44', positive: true }]);
 });
 
 for (const accounts of [{}, null, { user_id: '' }]) {
@@ -1469,7 +1469,7 @@ for (const accounts of [{}, null, { user_id: '' }]) {
       const { client } = fixture({ accounts, open_orders: accounts?.user_id === '' ? row : [row] });
       await assert.rejects(client.account(watch));
       assert.deepEqual(seen, user_id === watch.uid
-        ? [{ orderId: order.order_id, at: Number(stamp), filled: '0.03', positive: true }] : []);
+        ? [{ orderId: order.order_id, at: Number(stamp), filled: '0.03', orderAvg: '6.44', positive: true }] : []);
     }
   });
 }
@@ -1539,7 +1539,7 @@ test('CrossEx captures all trade observations, including duplicate IDs, before s
   await assert.rejects(missingFixture({ history_trades: [knownTrade] }).client.proveMissing(intent, Date.now() - 180_000, watch), OrderEvidence);
   assert.deepEqual(seen.splice(0), [first]);
   await assert.rejects(missingFixture({ history_orders: [null, order] }).client.proveMissing(intent, Date.now() - 180_000, watch), OrderEvidence);
-  assert.deepEqual(seen.splice(0), [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', positive: true }]);
+  assert.deepEqual(seen.splice(0), [{ orderId: order.order_id, at: Number(stamp), filled: '0.1', orderAvg: '6.44', positive: true }]);
 });
 
 test('CrossEx waits for late evidence on sibling failures and reports before the other read settles', async () => {

@@ -7,8 +7,8 @@ import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { createSpecHistory } from '../src/crossex/book-spec.ts';
 import { createClient, ReadFailure } from '../src/crossex/client.ts';
-import { privateReads } from '../src/crossex/evidence.ts';
-import type { Runtime } from '../src/crossex/execution.ts';
+import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
+import { markRestart, unknownIocHandoffAfter, verifyHandoffConflict, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, reconcileGenericAccount } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { flat, openLedger } from '../src/crossex/ledger.ts';
@@ -131,6 +131,7 @@ function makePepePlan(overrides: Partial<Job['plan']> = {}): Job['plan'] {
 }
 
 function makeRealPepeHarness(t: TestContext, opts?: {
+  watchSettled?: boolean;
   ownedA?: string;
   ownedB?: string;
   done?: string;
@@ -541,7 +542,12 @@ function makeRealPepeHarness(t: TestContext, opts?: {
       // Prime UID on raw client before openMaker
       await api.account();
       runtime.link = await connectMaker(
-        (notify, lost) => api.openMaker!(notify, lost),
+        (notify, lost) => api.openMaker!((channel, row, at) => {
+          if (opts?.watchSettled && (channel === 'order' || channel === 'usertrades')) {
+            checkLateRouterEvidence(book, row, channel === 'usertrades', now());
+          }
+          notify(channel, row, at);
+        }, lost),
         book.state.job!.id,
         book.state.bindingVersion,
         undefined,
@@ -1187,6 +1193,125 @@ async function replayRefresh(t: TestContext, event: 'fill' | 'partial' | 'stop' 
   const trackedAt = h.runtime.link!.prices.snapshot(job.plan)?.gate.capacityAt;
   return { h, stats, job, beforeRelease, refreshAt, trackedAt, start };
 }
+
+test('首腿成交后 cx-i 对冲超时，自动核对和重启均只查原号，200 秒后人工双读交接不重发', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = makeRealPepeHarness(t);
+  await h.runtime.prepareMaker!();
+  const { runtime, book } = h, client = runtime.client;
+  h.state.onPlaceOrder = o => h.fillOrder(o, o.qty);
+  const requests: string[] = [], reads: string[] = [];
+  runtime.client = guard => {
+    const api = client(guard), place = api.place.bind(api), lookup = api.lookup.bind(api);
+    api.place = async (...args) => {
+      const intent = args[0];
+      if (!intent.text.startsWith('cx-i-')) return place(...args);
+      guard!();
+      requests.push(intent.text);
+      throw new Error('timeout');
+    };
+    api.lookup = async (...args) => {
+      if (!args[0].text.startsWith('cx-i-')) return lookup(...args);
+      reads.push(args[0].text);
+      return null;
+    };
+    api.proveMissing = async (intent, sentAt, watch, purpose) => {
+      assert.equal(intent.text, requests[0]);
+      assert.equal(purpose, 'unknown-ioc-handoff');
+      assert.equal(watch?.orderId, null);
+      assert.equal(sentAt, book.state.pendingAt);
+    };
+    return api;
+  };
+  await executePairBatch(runtime);
+  assert.equal(requests.length, 1);
+  assert.equal(reads.length, 3);
+  const sentAt = book.state.pendingAt!;
+  t.mock.timers.tick(200_000);
+  markRestart(book, Date.now());
+  await runAutoResume({ runtime, lock: async () => {}, checkLock() {}, guardL205() {} });
+  assert.equal(requests.length, 1);
+  assert.equal(reads.length, 6);
+  assert.equal(unknownIocHandoffAfter(book.state), sentAt + 120_000);
+  h.qtyBySym[SYM_A] = h.qtyBySym[SYM_B] = '0';
+  const { change } = await verifyHandoffConflict(runtime, { uid: UID, unknownIoc: true, pendingText: requests[0],
+    revision: book.revision, bindingVersion: book.state.bindingVersion });
+  await runtime.reads.settleJob(book.state.job!.id, () => book.update(change));
+  assert.equal(reads.length, 9);
+  assert.ok(reads.every(text => text === requests[0]));
+  assert.equal(book.state.job!.status, 'stopped');
+  assert.equal(book.state.job!.autoResume, undefined);
+  assert.equal(book.state.job!.genericRepair, undefined);
+  assert.equal(book.state.job!.lastOrders.length, 1);
+  assert.equal(book.state.job!.unknownIocHandoff?.intent.text, requests[0]);
+  markRestart(book, Date.now());
+  assert.equal(autoResumeAt(book.state), null);
+  assert.equal(requests.length, 1);
+});
+
+test('原号部分撤单早末笔 1 毫秒，去重逐笔齐全才按 3000 对冲一次', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['exact', 'reread', 'late', 'new', 'change', 'price', 'missing', 'quantity', 'average',
+    'amount', 'other-id', 'other-owner', 'no-owner', 'wrong-side', 'later-open', 'missing-size', 'time'] as const) {
+    const h = makeRealPepeHarness(t, { watchSettled: true });
+    await h.runtime.prepareMaker!();
+    let echoed = false;
+    h.state.onPlaceOrder = o => h.fillOrder(o, o.time_in_force === 'POC' ? '3000' : o.qty);
+    h.state.onCancelOrder = o => {
+      o.state = 'CANCELLED';
+      o.update_time = String(Date.now());
+      if (mode === 'average') o.executed_avg_price = new D(o.price).minus('0.00000001').toFixed();
+      if (mode === 'amount') o.executed_amount = '29.99';
+      const trade = { text: o.text, user_id: UID, order_id: o.order_id, side: o.side,
+        symbol: o.symbol, qty: '1000', price: o.price, transaction_id: '301', create_time: String(Date.now() + 1) };
+      const last = { ...trade, transaction_id: '302', qty: mode === 'quantity' ? '1999' : '2000',
+        order_id: mode === 'other-id' ? '999' : o.order_id,
+        user_id: mode === 'other-owner' ? '998' : mode === 'no-owner' ? undefined : UID,
+        side: mode === 'wrong-side' ? 'SELL' : o.side,
+        create_time: String(Date.now() + (mode === 'time' ? 2 : 1)) };
+      if (mode !== 'missing') h.pushPrivate('usertrades', trade);
+      h.pushPrivate('usertrades', last);
+      if (mode === 'reread') {
+        const read = h.runtime.reads.begin()!;
+        setImmediate(() => {
+          read.watch.capture([last, trade, last], true);
+          read.finish();
+        });
+      }
+      if (mode === 'later-open' || mode === 'missing-size') h.pushPrivate('order', { ...o,
+        state: 'OPEN', update_time: last.create_time, executed_qty: mode === 'missing-size' ? undefined : '3000' });
+      h.state.onAccountRead = () => {
+        if (echoed || h.book.state.job?.pending) return;
+        echoed = true;
+        h.pushPrivate('order', { ...o });
+        h.pushPrivate('usertrades', { ...last,
+          transaction_id: mode === 'new' ? '303' : last.transaction_id,
+          qty: mode === 'change' ? '1999' : last.qty,
+          price: mode === 'price' ? '0.00998' : last.price,
+          create_time: mode === 'late' ? String(Date.now() + 2) : last.create_time });
+      };
+    };
+    await executePairBatch(h.runtime);
+    const job = h.book.state.job!;
+    const msg = mode + ' ' + job.message;
+    assert.equal(h.orders[0]!.qty, '10000', msg);
+    if (mode === 'exact' || mode === 'reread') {
+      assert.equal(echoed, true, msg);
+      assert.equal(job.pending, null, msg);
+      assert.equal(job.status, 'running', msg);
+      assert.equal(job.done, '43330', msg);
+      assert.deepEqual(h.orders.map(o => o.executed_qty), ['3000', '3000000'], msg);
+      assert.equal(job.lastOrders.length, 2, msg);
+    } else {
+      assert.equal(h.state.placeCalls, 1, msg);
+      assert.equal(job.status, 'review', msg);
+      if (!echoed) {
+        assert.equal(job.pending?.text, h.orders[0]!.text, msg);
+        assert.equal(job.done, '40330', msg);
+      }
+    }
+  }
+});
 
 test('保活在途遇满成或部分成交立即核对原号，只对冲实成量一次，迟到读数不能回写', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_110_000 });

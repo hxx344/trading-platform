@@ -9,7 +9,7 @@ import { inwardPrice, limitOrderIssue, mainHyperliquidQuote } from './limit-orde
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
-import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRouterFailure, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
+import { AccountDataError, CancelReplyError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRouterFailure, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
 import { executionRead, InvalidOpenProtection, type Quote, type Tier } from './market.ts';
 import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
@@ -302,8 +302,9 @@ function isHarmlessSettledTradeEcho(
   if (!tradeQty.gt(0) || tradeQty.gt(settledFirst.filled)) return false;
   if (typeof data.create_time !== 'string' || !STRICT_STAMP.test(data.create_time)) return false;
   const createAt = Number(data.create_time);
-  if (createAt > settledFirst.at || createAt > now + 1000 || now - createAt >= 6000) return false;
   const existing = seenTrades.get(data.transaction_id);
+  if (createAt > now + 1000 || now - createAt >= 6000 ||
+      (createAt > settledFirst.at && !(existing && settledFirst.status === 'CANCELLED' && createAt === settledFirst.at + 1))) return false;
   if (existing) {
     return new D(existing.filled).eq(tradeQty) && new D(existing.price).eq(tradePrice) && existing.at === createAt;
   }
@@ -431,6 +432,9 @@ export interface GenericRepair {
   reduced: string;
   reductions: number;
   priorReductions: number;
+  /** 首轮对冲与平仓修复同用 cx-i-。只有随意图落盘的本单预扣可以退回。 */
+  pendingReduction?: string;
+  reductionRefusals?: number;
   /** 仅用于本张未决单的查单间隔，不能给任务的恢复/只减额度退款。 */
   pendingChecks?: number;
   residualChecks?: number;
@@ -591,6 +595,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
   const first = isGenericFirstText(order.text) && (!repair || order.text.slice(5) === repair.batch);
   const child = !!repair && isGenericChildOrder(order.text, repair.batch);
   const rollback = child && order.text.startsWith('cx-br-');
+  const charged = child && repair?.pendingReduction === order.text;
   const partialRepair = child && filled.gt(0) && filled.lt(order.qty);
   if ((child || first) && filled.gt(0)) {
     // 单批也用本次已结首腿的批号核对迟到逐笔，不建立任何恢复授权。
@@ -603,6 +608,10 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     }
   }
   if (repair) {
+    if (charged) {
+      delete repair.pendingReduction;
+      delete repair.reductionRefusals;
+    }
     if (first) {
       if (filled.gt(0)) repair.first = order;
       else delete job.genericRepair;
@@ -625,6 +634,9 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
       // exactly once, including on a restart that only resolves the old ID.
       if (partialRepair || (filled.gt(0) && repair.target && new D(repair.hedged).lt(repair.target))) {
         repair.slices = (repair.slices ?? 0) + 1;
+        if (charged && order.reduceOnly && job.plan.action === 'close' && order.text.startsWith('cx-i-')) {
+          repair.reductions = Math.max(0, repair.reductions - 1);
+        }
       }
     } else if (/^cx-b[rh]-/.test(order.text) && filled.isZero()) {
       // Zero-fill manual balance keeps existing genericRepair batch context intact.
@@ -648,7 +660,9 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     }
     if (rollback && job.autoResume) {
       job.autoResume.done = job.done;
-      job.autoResume.reduces = repair!.priorReductions + 1;
+      // 只按回减后已配平的净进度重置。分片暂时多出的首腿不能解除原地回退熔断。
+      const advanced = new D(job.done).gt(repair!.beforeDone) && isPairCleanlyMatched(s, pair, order);
+      job.autoResume.reduces = advanced ? 0 : repair!.priorReductions + 1;
       job.autoResume.lastReductionAt = now;
     }
     if (isGenericHedgeText(order.text) && (!repair || new D(repair.hedged).eq(filled))) {
@@ -757,7 +771,8 @@ async function resolvePendingOrder(
     }).finally(() => { events.wake = undefined; });
   };
   const tryCancel = async (orderId: string) => {
-    if (!orderId || !runtime.cancelMaker || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict) {
+    if (!orderId || !runtime.cancelMaker || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict ||
+        book.state.job?.id !== jobId || book.state.job?.pending?.text !== watch.intent.text || book.state.binding?.uid !== watch.uid) {
       return 'skip' as const;
     }
     try {
@@ -766,6 +781,8 @@ async function resolvePendingOrder(
       return 'sent' as const;
     } catch (error) {
       if (opts?.receipts) opts.receipts.uncertain = true;
+      if (error instanceof CancelReplyError && (error.reason === 'timeout' || error.reason === 'network') &&
+          !book.evidence.pendingIdentityConflict) return 'transient' as const;
       if (error instanceof OrderEvidence || error instanceof ContractError || book.evidence.pendingIdentityConflict) {
         return 'fatal' as const;
       }
@@ -886,6 +903,7 @@ async function resolvePendingOrder(
         || now() >= deadline;
       const knownId = order?.id ?? book.evidence.pendingId;
       if (stopNow && !staleCopy && knownId && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
+          (!cancelAttempts || (!(client.readBackoff?.() ?? 0) && now() < Math.min(deadline, lastCancelAt) + 3000)) &&
           book.evidence.pendingId === knownId && !book.evidence.pendingIdentityConflict) {
         cancelAttempts++;
         lastCancelAt = now();
@@ -1009,7 +1027,10 @@ async function submitAndWait(
       s.job!.genericRepair.pendingChecks = 0;
       delete s.job!.genericRepair.shrinkNext;
       if (opts?.secondTarget) s.job!.genericRepair.target = opts.secondTarget;
-      if (opts?.reduction) s.job!.genericRepair.reductions++;
+      if (opts?.reduction) {
+        s.job!.genericRepair.reductions++;
+        s.job!.genericRepair.pendingReduction = intent.text;
+      }
     }
     if (opts?.firstCheck) s.job!.hedgeCheck = { ...opts.firstCheck, firstAt: s.pendingAt };
   });
@@ -1051,6 +1072,11 @@ async function submitAndWait(
           if (repair?.first && isGenericChildOrder(intent.text, repair.batch)) {
             const veto = s.hedgeVeto ??= { batch: repair.batch };
             (veto.refused ??= []).push(intent.text);
+            if (repair.pendingReduction === intent.text) {
+              delete repair.pendingReduction;
+              repair.reductions = Math.max(0, repair.reductions - 1);
+              repair.reductionRefusals = (repair.reductionRefusals ?? 0) + 1;
+            }
           }
           if (shrinking) {
             // No verified new exchange order exists to derive another size.
@@ -1390,6 +1416,13 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         s.inBatch = false;
         s.job!.status = wantStopped() ? 'stopped' : 'paused';
         s.job!.message = risk ?? pricing.errors[0] ?? '报价或账户条件未满足，已暂停';
+        const tail = pricing.tailMinimum, current = s.job!;
+        if (tail && current.status === 'paused' && current.autoResume && canAutoResume(current.plan) &&
+            current.done === job.done && !current.pending && !current.ioc && !current.pendingHedge &&
+            !current.genericRepair && !current.hedgeCheck && !s.rebalance?.pending && isPairCleanlyMatched(s, pair)) {
+          delete current.autoResume;
+          current.message = `两腿已配平，已完成 ${current.done}/${plan.qty}，${tail.leg} 腿剩余 ${tail.qty} 低于当前最小量 ${tail.minimum}，已暂停自动续跑`;
+        }
         s.job!.nextAt = null;
         s.job!.updatedAt = now();
       });
@@ -2474,7 +2507,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const rejects = batch.routerRejects;
   if (!rollback && (rejects?.length ?? 0) >= MAX_ROUTER_FAILURES) return;
   if (add && pepeOpeningIssue(pair)) return;
-  if ((!add && batch.reductions >= maxReductions) || (opening && batch.priorReductions >= maxReductions)) return;
+  if ((!add && (batch.reductions >= maxReductions || (batch.reductionRefusals ?? 0) >= maxReductions)) ||
+      (opening && batch.priorReductions >= maxReductions)) return;
   if ((batch.slices ?? 0) >= MAX_GENERIC_REPAIR_SLICES) {
     throw new ContractError(409, 'repair_slices_exhausted', '自动修复分片次数已达上限，请复核持仓');
   }
@@ -2482,7 +2516,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
     return;
   }
-  const gap = rollback ? (hedged.isZero() ? remaining : remaining.minus(filled.times(hedged).div(target!))) : target!.minus(hedged);
+  const rollbackGap = () => hedged.isZero() ? remaining : remaining.minus(filled.times(hedged).div(target!));
+  const gap = rollback ? rollbackGap() : target!.minus(hedged);
   const leg = rollback ? lead : other;
   if (!gap.gt(0) || (!add && gap.gt(new D(ownedQtyFor(s, leg.symbol)).abs())) ||
       (!rollback && leg.symbol === legA.symbol && new D(job.done).plus(gap).gt(plan.qty)) ||
@@ -2522,9 +2557,23 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const rule = q.rule;
   if (!rule || q.halted || quoteErrors(q, now(), add).length ||
       !new D(q.ask!).gt(q.bid!) || !new D(q.bid!).gt(0) || !new D(q.mark!).gt(0) ||
-      gap.lt(rule.min) || gap.gt(rule.maxLimit) || !gap.mod(rule.step).isZero()) {
+      gap.gt(rule.maxLimit)) {
     throw conflict('自动修复的合约、行情或数量规则不符');
   }
+  const leadQuote = aFirst ? quotes.gate : quotes.short;
+  // 只在核清原单、归属和规则后判断零头。沿用原目标精确反算，只减不检查开仓最低名义额。
+  const untradeable = (size: Decimal, spec: typeof rule) => size.lt(spec.min) || !size.mod(spec.step).isZero();
+  const belowMinimum = (reason: string): never => {
+    if (!add) throw new ContractError(409, 'repair_dust', '只减零头 ' + gap.toFixed() + ' 不满足合约最小量或步长');
+    const back = rollbackGap();
+    if (leadQuote.venue === lead.venue && leadQuote.symbol === lead.symbol && leadQuote.rule &&
+        !leadQuote.halted && !quoteErrors(leadQuote, now(), false).length && back.gt(0) &&
+        untradeable(back, leadQuote.rule)) {
+      throw new ContractError(409, 'repair_dust', reason + '，只减零头 ' + back.toFixed() + ' 也不满足合约最小量或步长');
+    }
+    throw conflict(reason);
+  };
+  if (untradeable(gap, rule)) belowMinimum('自动修复的数量规则不符（最小量或步长）');
   const slip = new D(plan.slippageBps).div(10_000);
   let limit = buy ? down(new D(q.ask!).times(slip.plus(1)), rule.tick)
     : up(new D(q.bid!).times(new D(1).minus(slip)), rule.tick);
@@ -2548,7 +2597,6 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (add) {
     // Current holdings already include the first fill and any partial hedge.
     // Verify the original ratio, but price only the missing increment.
-    const leadQuote = aFirst ? quotes.gate : quotes.short;
     if ((lead.venue === 'HYPERLIQUID' && !mainHyperliquidQuote(leadQuote)) ||
         (lead.venue === 'ASTER' && !validAsterQuote(leadQuote)) ||
         account.openBlocked || quotes.gate.symbol !== legA.symbol || quotes.short.symbol !== legB.symbol ||
@@ -2578,13 +2626,13 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       throw conflict('自动补齐时首腿持仓杠杆超限');
     }
     const wholeA = aFirst ? filled : target!, wholeB = aFirst ? target! : filled;
+    if (rule.minNotional !== null && qty.times(D.min(limit, buy ? q.ask! : q.bid!)).lt(rule.minNotional)) {
+      belowMinimum('自动补齐数量低于最小名义额');
+    }
     const expected = computeLegBTargetQty(pair, wholeA, new D(quotes.gate.mark!), new D(quotes.short.mark!),
       new D(aFirst ? leadFx : fx), new D(aFirst ? fx : leadFx), quotes.short.rule!.step);
     if (!wholeA.mod(quotes.gate.rule!.step).isZero() || !expected.eq(wholeB)) {
       throw conflict('自动补齐时原批次配比已变化');
-    }
-    if (rule.minNotional !== null && qty.times(D.min(limit, buy ? q.ask! : q.bid!)).lt(rule.minNotional)) {
-      throw conflict('自动补齐数量低于最小名义额');
     }
     const held = riskHeld(account, leg.symbol, new D(ownedQtyFor(s, leg.symbol)).abs());
     const leverage = new D(accountLevFor(account, leg.symbol)!);

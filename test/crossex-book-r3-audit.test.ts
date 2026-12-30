@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError } from '../src/contracts.ts';
 import { createClient, OrderRejected } from '../src/crossex/client.ts';
+import { saveCredentials } from '../src/crossex/credentials.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
 import type { Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch } from '../src/crossex/generic-exec.ts';
@@ -358,6 +359,124 @@ test('P1-4: rebalance 同步 OrderRejected 在 auto 下指数退避、满 5 次�
   });
   assert.equal(isDueAutoRebalance(book.state.rebalance!, metricsNow, now), false);
   await assert.rejects(executeRebalance(rt, genericEthPair, { auto: true }), /今日调仓尝试已达上限/);
+});
+
+test('普通收盘部分成交后按原方向和限价冷却续调，过窗、改向、死区、重启与未决均不能重下', async t => {
+  for (const mode of ['more', 'reverse', 'aligned', 'restart', 'pending', 'deadline', 'max', 'daily', 'stop']) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-close-rest-'));
+    const creds = { key: 'fixture-key', secret: 'fixture-secret' };
+    saveCredentials(dir, creds);
+    const clock = Date.parse('2026-12-24T17:50:00Z'); // 美东半日市
+    let now = clock, anchor = '100', missing = mode === 'pending';
+    const pair: PairConfig = { ...genericEthPair, ratioMode: 'notional' };
+    const positions = { [pair.legA.symbol]: '10', [pair.legB.symbol]: '-6' };
+    const mkt = () => ({
+      gate: quoteOf('GATE', pair.legA.symbol, anchor, anchor, anchor, now),
+      short: quoteOf('BINANCE', pair.legB.symbol, '100', '100.1', '100', now),
+    });
+    const book = openLedger(dir, () => {}, undefined, () => now);
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: digest(JSON.stringify([creds.key, creds.secret])) };
+      s.activePair = pair;
+      s.ownedBySymbol = { ...positions };
+      s.rebalance = {
+        ...emptyRebalanceState(), authorization: pairKey(pair),
+        config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true },
+        ...(mode === 'daily' && { daily: { date: '2026-12-24', added: '0', attempts: 47 } }),
+      };
+    });
+    book.close();
+    const sent: Order[] = [];
+    const create = () => openCrossEx({
+      dir, now: () => now, assertWriter() {}, pause: async ms => { now += ms; }, holdLocks: async () => ({ release() {} }),
+      market: { read: async () => mkt(), readPair: async () => mkt() },
+      clientFactory: (_c, _f, guard) => ({
+        account: async () => accountOf(now, { positionsBySymbol: { ...positions } }),
+        history: async () => ({ orders: [], trades: [] }), adlOrders: async () => [], adlRank: async () => null,
+        async place(intent) {
+          if (mode === 'deadline' && sent.length) now = clock + 8 * 60_000 + 1;
+          guard!();
+          assert.equal(intent.side, 'SELL');
+          const filled = mode === 'max' ? '0.1' : sent.length ? intent.qty : '1';
+          const id = String(1001 + sent.length);
+          sent.push({ ...intent, id, filled, status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
+            terminal: true, average: '100', at: now });
+          positions[intent.symbol!] = new D(positions[intent.symbol!]!).minus(filled).toFixed();
+          return id;
+        },
+        async lookup(intent) { return missing ? null : sent.find(order => order.text === intent.text) ?? null; },
+        async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
+      }),
+    });
+    let svc = create();
+    try {
+      await svc.tick();
+      assert.deepEqual(sent.map(o => o.qty), ['4'], mode + ' ' + JSON.stringify(svc.readonlyState().rebalance));
+      if (mode === 'pending' || mode === 'restart') {
+        svc.close();
+        missing = false;
+        svc = create();
+        await svc.tick();
+      }
+      if (mode === 'stop') {
+        const state = svc.readonlyState();
+        await svc.command('portfolio', { action: 'halt', requestId: randomUUID(), confirm: true,
+          bindingVersion: state.bindingVersion, version: state.portfolio!.version }, 'test');
+      }
+      if (mode === 'reverse') anchor = '50';
+      if (mode === 'aligned') anchor = '70';
+      if (mode === 'more') anchor = '160';
+      await svc.pollAdl();
+      await svc.state('BINANCE');
+      now = clock + 30_000;
+      await svc.tick();
+      assert.equal(sent.length, 1, '冷却内不续调');
+      for (let i = 1; i <= 6; i++) {
+        now = clock + i * 60_000;
+        await svc.tick();
+        if (mode === 'reverse' || mode === 'aligned') anchor = '100';
+      }
+      assert.deepEqual(sent.map(o => o.qty), mode === 'more' ? ['4', '3'] :
+        mode === 'max' ? ['4', '3.9', '3.8', '3.7', '3.6'] : ['4'], mode);
+      assert.equal(svc.readonlyState().rebalance?.lastAutoNyDate, '2026-12-24');
+      assert.equal(svc.readonlyState().rebalance?.pending, null);
+    } finally {
+      svc.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('手动调仓终态零成交不累计自动调仓零成熔断，也不清除已有退避', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-manual-zero-'));
+  const now = Date.parse('2026-12-24T17:50:00Z');
+  const book = openLedger(dir, () => {}, undefined, () => now);
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  const positions = { GATE_FUTURE_ETH_USDT: '10', BINANCE_FUTURE_ETH_USDT: '-6' };
+  book.update(s => {
+    s.binding = { uid: '1001', fingerprint: 'fp' };
+    s.activePair = genericEthPair;
+    s.ownedBySymbol = positions;
+    s.rebalance = { ...emptyRebalanceState(), config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true },
+      consecutiveZeroFills: 4, cooldownUntil: now + 5_000 };
+  });
+  const mkt = async () => ({ gate: quoteOf('GATE', genericEthPair.legA.symbol, '100', '100.1', '100', now),
+    short: quoteOf('BINANCE', genericEthPair.legB.symbol, '100', '100.1', '100', now) });
+  const rt: Runtime = {
+    book, now: () => now, market: { read: mkt, readPair: mkt }, reads: privateReads(book),
+    pause: async () => {}, stopping: () => false, prepareMaker: async () => undefined, cancelMaker: async () => {},
+    client: () => ({
+      account: async () => accountOf(now, { positionsBySymbol: positions }),
+      history: async () => ({ orders: [], trades: [] }), place: async () => '999',
+      lookup: async intent => ({ ...intent, id: '999', terminal: true, filled: '0', average: null, status: 'CANCELLED', at: now }),
+      async proveMissing() {}, async setLeverage() {},
+    }),
+  };
+  await executeRebalance(rt, genericEthPair);
+  assert.equal(book.state.rebalance?.consecutiveZeroFills, 4);
+  assert.equal(book.state.rebalance?.cooldownUntil, now + 5_000);
+  assert.equal(book.state.rebalance?.lastResult?.auto, false);
+  assert.equal(book.state.rebalance?.config.enabled, true);
 });
 
 test('P1-5: rebalance 手动确认对通用组合强校验 positionVersion，预览后仅改 create_time 确认抛 409 且零发单', async t => {

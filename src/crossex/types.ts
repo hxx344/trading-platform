@@ -281,6 +281,9 @@ export function makerBatch(text: string, tif: unknown) {
 export const iocBatch = (text: string) =>
   text.match(/^(?:koru|cx)-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
 
+export const isGenericLimitIoc = (intent: Intent) => intent.tif === 'IOC' &&
+  (intent.orderType ?? 'LIMIT') === 'LIMIT' && intent.text.startsWith('cx-i-') && !!iocBatch(intent.text);
+
 export const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
 
 // 手动平衡也用 cx-br-，但没有自动回退的子单后缀。旧对冲原号保留既有识别范围。
@@ -379,6 +382,12 @@ export interface Account {
   openBlocked: string | null;
 }
 export interface Observation {
+  /** 只记录同一行的均价。跨委托、跨时间的均价不能补齐本行。 */
+  orderAvg?: string;
+  /** 含 UID、合约、方向、委托和成交编号的完整逐笔，供原号撤单核对。 */
+  verifiedTrade?: true;
+  /** 不完整或同号带错的记录不可用来解释跨通道时间差。 */
+  partialUnsafe?: true;
   /** 仅否决相互矛盾的通用对冲终态。末笔数量不能替代订单累计。 */
   hedgeTerminal?: { status: string; filled?: string; average?: string };
   /** 跨组原号只用于核对本组随后独立确认的受理号。 */
@@ -587,7 +596,7 @@ export interface CrossExClient {
   openMaker?(notify: PrivatePush, lost: () => void): Promise<{ ws: PrivateSocket; prices: ExecutionPrices }>;
   subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
-  proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch): Promise<void>;
+  proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch, purpose?: 'unknown-ioc-handoff'): Promise<void>;
   setLeverage(venue: Venue, leverage: string, symbol?: string): Promise<void>;
 }
 export interface DividendMandate {
@@ -692,6 +701,8 @@ export interface RepairDepth {
 }
 
 export interface Job {
+  /** 人工全平交接留痕。原号无终态，不能作为已确认成交、拒绝或零成交。 */
+  unknownIocHandoff?: { intent: Intent; sentAt: number; first: number; second: number };
   /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */
   conditionalExit?: {
     binding: string; pair: string; positionVersion: string; baseA: string; baseB: string;
@@ -829,6 +840,7 @@ export interface State {
   pendingLeverage: { venue: Venue; symbol?: string; target: string; requestedAt: number; requestId: string } | null;
   absentAfter: number | null;
   conflictHandoffAfter?: number | null;
+  unknownIocHandoffAfter?: number | null;
   pendingFill: string;
   pendingId: string | null;
   pendingPositive: boolean;

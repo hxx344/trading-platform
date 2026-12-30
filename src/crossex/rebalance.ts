@@ -31,7 +31,7 @@ import {
   koreaPair, isLegacyKoruPair,
   openOrderSide,
   ownedQtyFor,
-  ownedSymbolMap,
+  ownedSymbolMap, pairKey,
   quoteCoinOf,
   REBALANCE_LIMITS,
   setOwnedSymbol,
@@ -597,15 +597,40 @@ export function assertRebalancePreviewReady(metrics: RebalanceMetrics, hasPendin
   }
 }
 
-export function isDueAutoRebalance(state: RebalanceState, metrics: RebalanceMetrics | null, now: number): boolean {
+// 首笔已成交就落盘当天标记。只有本写者在原号、账户均核清后才能持有本轮余量。
+// 进程重启或账本修订后不从 lastResult 猜测剩余授权，也不持锁等待冷却。
+const closeRemainders = new WeakMap<Book, {
+  revision: number; binding: string; job?: string; orderId: string; slices: number; ceiling: RebalanceMetrics;
+}>();
+
+export function hasCloseRemainder(book: Book, pair: PairConfig, day: string, now: number, metrics?: RebalanceMetrics) {
+  const rest = closeRemainders.get(book);
+  if (!rest) return false;
+  const s = book.state, reb = s.rebalance, c = rest.ceiling;
+  if (book.blocked || book.revision !== rest.revision || !s.binding || s.bindingVersion !== rest.binding || s.job?.id !== rest.job ||
+      !reb?.config.enabled || reb.config.mode !== 'close' || reb.pending || reb.authorization !== pairKey(pair) ||
+      pairKey(c.pair) !== reb.authorization || reb.lastAutoNyDate !== day || c.nyDate !== day ||
+      !closeWindow(pair, reb.config, now) || rest.slices >= MAX_REBALANCE_SLICES ||
+      reb.lastResult?.orderId !== rest.orderId || !reb.lastResult.auto || reb.lastResult.status !== 'partial' ||
+      (metrics?.ready && (!metrics.needsRebalance || metrics.action !== c.action || metrics.targetLeg !== c.targetLeg ||
+        metrics.targetSymbol !== c.targetSymbol || metrics.orderSide !== c.orderSide || metrics.reduceOnly !== c.reduceOnly))) {
+    closeRemainders.delete(book);
+    return false;
+  }
+  return true;
+}
+
+export function isDueAutoRebalance(state: RebalanceState, metrics: RebalanceMetrics | null, now: number, book?: Book): boolean {
   if (!state.config.enabled || state.pending) return false;
   if (state.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) return false;
   if (state.cooldownUntil && now < state.cooldownUntil) return false;
-  if (!metrics || !metrics.ready || !metrics.needsRebalance || !metrics.orderQty) return false;
+  if (!metrics) return false;
+  const remainder = book && hasCloseRemainder(book, metrics.pair, metrics.nyDate, now, metrics);
+  if (!metrics.ready || !metrics.needsRebalance || !metrics.orderQty) return false;
   if (state.daily && state.daily.date === metrics.nyDate && state.daily.attempts >= 48) return false;
   if (state.config.mode === 'close') {
     if (!metrics.inCloseWindow) return false;
-    return state.lastAutoNyDate !== metrics.nyDate;
+    return state.lastAutoNyDate !== metrics.nyDate || !!remainder;
   }
   return state.lastAutoAt === null || now - state.lastAutoAt >= state.config.intervalMin * 60_000;
 }
@@ -914,8 +939,8 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
         transientStreak: prevRec?.transientStreak ?? 0,
         lagStreak: prevRec?.lagStreak ?? 0,
         staleOpenStreak: prevRec?.staleOpenStreak ?? 0,
-        zeroFillStreak: prevRec?.zeroFillStreak ?? 0,
-        partialStreak: prevRec?.partialStreak ?? 0,
+        zeroFillStreak: full ? 0 : prevRec?.zeroFillStreak ?? 0,
+        partialStreak: full ? 0 : prevRec?.partialStreak ?? 0,
         currentTier: nextTier,
         restarts: prevRec?.restarts ?? 0,
         lastHeartbeatAt: now,
@@ -960,6 +985,10 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
       symbol: sym, side: order.side, filledQty: order.filled };
     return;
   }
+  if (filled.gt(0) && draft.adl?.arm && draft.adl.incident?.status === 'checking') {
+    if (!draft.adl.recovery || pairKey(pending.pair) !== draft.adl.arm.pair) throw conflict('待核调仓与 ADL 授权组合不符');
+    draft.adl.recovery.ordinaryFill = { symbol: sym, at: order.at };
+  }
   const korea = koreaPair(pending.pair);
   const recheck = korea || !!pending.pair.navQtyRatio;
   if (korea && pending.nyDate && pending.intent.symbol === pending.pair.legB.symbol && !pending.intent.reduceOnly && filled.gt(0)) {
@@ -976,17 +1005,17 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
       reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
       msg = `自动调仓委托 ${order.id} 被拒绝（${order.rejection}），已自动暂停自动调仓`;
       draft.notice = msg;
-    } else {
+    } else if (auto) {
       reb.consecutiveZeroFills += 1;
       const backoffMs = Math.min(30 * 60_000, REBALANCE_COOLDOWN_MS * (2 ** Math.min(5, reb.consecutiveZeroFills - 1)));
       reb.cooldownUntil = now + backoffMs;
-      if (auto && reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
+      if (reb.consecutiveZeroFills >= MAX_CONSECUTIVE_ZERO_FILLS) {
         reb.config = { ...reb.config, enabled: false };
         msg = `连续 ${reb.consecutiveZeroFills} 次自动调仓未成交，已自动暂停自动调仓，请检查盘口流动性与滑点`;
         draft.notice = msg;
       }
     }
-  } else {
+  } else if (auto) {
     reb.consecutiveZeroFills = 0;
     reb.cooldownUntil = null;
   }
@@ -1003,7 +1032,7 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
   if (auto && filled.gt(0)) {
     reb.lastAutoAt = now;
     if (reb.config.mode === 'close' && pending.nyDate && !recheck) reb.lastAutoNyDate = pending.nyDate;
-    if (recheck) reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
+    if (recheck || (!full && reb.config.mode === 'close')) reb.cooldownUntil = now + REBALANCE_COOLDOWN_MS;
   }
   draft.rebalance = reb;
 }
@@ -1246,6 +1275,14 @@ export async function executeRebalance(
   requireTradingPair(pair);
   const auto = Boolean(opts.auto);
   const preview = opts.preview;
+  const start = book.state;
+  const close = auto && !koreaPair(pair) && !pair.navQtyRatio && start.rebalance?.config.mode === 'close';
+  const day = close ? nyseMarketCloseInfo(now()).nyDate : null;
+  const rest = day && hasCloseRemainder(book, pair, day, now()) ? closeRemainders.get(book) : undefined;
+  if (close && (start.rebalance?.lastAutoNyDate === day && !rest || (start.rebalance?.cooldownUntil ?? 0) > now())) {
+    return '本轮收盘调仓已结束或尚在冷却';
+  }
+  const ceiling = preview ?? rest?.ceiling;
   if (preview) {
     if (!preview.ready || !preview.needsRebalance || !preview.orderQty || !preview.limitPrice
         || !preview.targetSymbol || !preview.orderSide || !preview.targetLeg || preview.action === 'none') {
@@ -1259,7 +1296,7 @@ export async function executeRebalance(
   const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
   let lastMessage = '当前无需调仓';
   let anySent = false;
-  let previewRemainingQty = preview?.orderQty ? new D(preview.orderQty) : null;
+  let previewRemainingQty = ceiling?.orderQty ? new D(ceiling.orderQty) : null;
 
   for (let sliceIdx = 0; sliceIdx < MAX_REBALANCE_SLICES; sliceIdx++) {
     // P2-26: 每片循环内重读最新调仓配置，自动调仓中途停用立即停止续片
@@ -1290,6 +1327,8 @@ export async function executeRebalance(
       now: now(),
     });
     if (auto && koreaPair(pair) && currentReb.config.mode === 'close' && !metrics.inCloseWindow) break;
+    if (close && (day !== metrics.nyDate || !metrics.inCloseWindow ||
+        (rest && !hasCloseRemainder(book, pair, metrics.nyDate, now(), metrics)))) break;
     if (!metrics.ready || !metrics.needsRebalance || !metrics.orderQty || !metrics.targetSymbol || !metrics.orderSide || !metrics.limitPrice || !metrics.targetLeg || metrics.action === 'none') {
       if (sliceIdx === 0) {
         const msg = metrics.blockedReason ?? metrics.cappedReason ?? '偏离度在死区内，无需调仓';
@@ -1315,12 +1354,12 @@ export async function executeRebalance(
     const targetQuote = metrics.targetLeg === 'legA' ? freshMarket.gate : freshMarket.short;
     let orderQtyStr = metrics.orderQty;
     let limitPriceStr = metrics.limitPrice;
-    if (preview) {
-      if (metrics.action !== preview.action
-        || metrics.targetLeg !== preview.targetLeg
-        || metrics.targetSymbol !== preview.targetSymbol
-        || metrics.orderSide !== preview.orderSide
-        || metrics.reduceOnly !== preview.reduceOnly) {
+    if (ceiling) {
+      if (metrics.action !== ceiling.action
+        || metrics.targetLeg !== ceiling.targetLeg
+        || metrics.targetSymbol !== ceiling.targetSymbol
+        || metrics.orderSide !== ceiling.orderSide
+        || metrics.reduceOnly !== ceiling.reduceOnly) {
         if (sliceIdx === 0) throw conflict('调仓方向、合约或只减属性已变化，请重新预览');
         break;
       }
@@ -1330,8 +1369,8 @@ export async function executeRebalance(
         break;
       }
       const tightenedLimit = metrics.orderSide === 'BUY'
-        ? D.min(preview.limitPrice!, metrics.limitPrice)
-        : D.max(preview.limitPrice!, metrics.limitPrice);
+        ? D.min(ceiling.limitPrice!, metrics.limitPrice)
+        : D.max(ceiling.limitPrice!, metrics.limitPrice);
       const cappedQty = D.min(new D(metrics.orderQty), previewRemainingQty!);
       const alignedQty = down(cappedQty, targetRule.step);
       const minPx = metrics.orderSide === 'BUY' && targetQuote.ask ? D.min(tightenedLimit, new D(targetQuote.ask)) : tightenedLimit;
@@ -1418,6 +1457,11 @@ export async function executeRebalance(
         requireCurrentMarks();
         const at = now();
         requireOwned(book.state, account, at);
+        if (close && (book.state.bindingVersion !== start.bindingVersion || book.state.job?.id !== start.job?.id ||
+            book.state.rebalance?.authorization !== currentReb.authorization || book.state.rebalance?.config.mode !== 'close' ||
+            !closeWindow(pair, currentReb.config, at) || day !== nyseMarketCloseInfo(at).nyDate)) {
+          throw conflict('收盘调仓授权或时段已变化');
+        }
         const { gate, short } = freshMarket;
         const target = metrics.targetLeg === 'legA' ? gate : short;
         if (gate.symbol !== pair.legA.symbol || short.symbol !== pair.legB.symbol ||
@@ -1453,6 +1497,7 @@ export async function executeRebalance(
         }
       };
       const placeApi = client(beforeSend);
+      if (rest && !hasCloseRemainder(book, pair, metrics.nyDate, now(), metrics)) throw conflict('收盘调仓余量已变化');
       if (auto && sliceIdx > 0 && anySent) {
         const curDaily = book.state.rebalance?.daily;
         if (curDaily?.date === metrics.nyDate && curDaily.attempts >= 48) break;
@@ -1469,6 +1514,7 @@ export async function executeRebalance(
         s.rebalance = reb;
         s.inBatch = true;
       });
+      closeRemainders.delete(book);
       anySent = sliceIdx > 0;
 
       const watch = watchRebalanceEvidence(book)!;
@@ -1480,7 +1526,16 @@ export async function executeRebalance(
       opts.onDispatched?.();
       watch.record([{ orderId }]);
       lastMessage = await resolvePendingRebalance(runtime);
-      const filledThisSlice = book.state.rebalance?.lastResult?.filledQty;
+      const result = book.state.rebalance?.lastResult;
+      const filledThisSlice = result?.filledQty;
+      const slices = (rest?.slices ?? 0) + 1;
+      if (close && slices < MAX_REBALANCE_SLICES && result?.auto && result.status === 'partial' &&
+          result.orderId === orderId && filledThisSlice && new D(filledThisSlice).gt(0) && new D(filledThisSlice).lt(orderQtyStr) &&
+          book.state.rebalance?.config.enabled && book.state.rebalance.authorization === pairKey(pair) &&
+          book.state.bindingVersion === start.bindingVersion && book.state.job?.id === start.job?.id && !runtime.stopping()) {
+        closeRemainders.set(book, { revision: book.revision, binding: start.bindingVersion, job: start.job?.id, orderId, slices,
+          ceiling: { ...metrics, orderQty: new D(orderQtyStr).minus(filledThisSlice).toFixed(), limitPrice: limitPriceStr } });
+      }
       if (previewRemainingQty && filledThisSlice) {
         previewRemainingQty = D.max(0, previewRemainingQty.minus(filledThisSlice));
       }
@@ -1565,7 +1620,7 @@ export async function executeRebalance(
     }
 
     const afterResult = book.state.rebalance?.lastResult;
-    if (koreaPair(pair) || pair.navQtyRatio || !afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
+    if (close || koreaPair(pair) || pair.navQtyRatio || !afterResult || afterResult.status === 'skipped' || afterResult.status === 'partial') break;
     if (runtime.stopping()) break;
   }
   return lastMessage;

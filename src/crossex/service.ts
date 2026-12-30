@@ -6,7 +6,7 @@ import { applyPortfolioStop } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { conflictAccount } from './portfolio-handoff.ts';
 import {
-  ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlHardDeadline, applyAdlRestart, armAdl,
+  ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlFirstDeadline, adlHardDeadline, applyAdlRestart, armAdl,
   createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
 } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
@@ -21,7 +21,7 @@ import { validTradeRequestId } from '../trade-request.ts';
 import { AccountDataError, createClient, makerBase, OrderRejected, ReadFailure } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
-import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
+import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
 import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
@@ -88,7 +88,7 @@ import {
   assertRebalancePreviewReady,
   buildRebalanceView,
   computeRebalanceMetrics,
-  closeWindow, emptyRebalanceState,
+  closeWindow, emptyRebalanceState, hasCloseRemainder,
   executeRebalance,
   isDueAutoRebalance,
   MAX_CONSECUTIVE_ZERO_FILLS,
@@ -253,6 +253,7 @@ export interface CrossExLocalSnapshot {
   readonly pendingLeverage: State['pendingLeverage'];
   readonly absentAfter: number | null;
   readonly conflictHandoffAfter?: number | null;
+  readonly unknownIocHandoffAfter?: number | null;
   readonly pendingId: string | null;
   readonly pendingFill: string;
   readonly pendingPositive: boolean;
@@ -486,10 +487,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   const runtime: Runtime = {
     checkDividend,
     book, market, client, now, reads,
-    async conflictAccount(watch) {
-      if (hooks.store.rows.size === 1) return client().account(watch);
+    async conflictAccount(watch, requireComplete) {
+      const options = requireComplete ? { requireComplete } : undefined;
+      if (hooks.store.rows.size === 1) return client().account(watch, undefined, options);
       assertActive();
-      const raw = await clientFactory(connected(), undefined, undefined, book.state.binding!.uid, undefined, () => ['*']).account(watch);
+      const raw = await clientFactory(connected(), undefined, undefined, book.state.binding!.uid, undefined, () => ['*']).account(watch, undefined, options);
       const states = new Map([...hooks.store.rows].map(([id, r]) => [id, r.state]));
       return conflictAccount(raw, states, hooks.id, now());
     },
@@ -684,7 +686,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     checkL205?.({ action: 'close', uid: book.state.binding!.uid, venues: [pair.legA.venue, pair.legB.venue],
       symbol: symbols[0]!, symbols, notionalUsd: null, reserve: false });
   }
-  const adl = createAdlMonitor(runtime, interruptAdl, () => { halted = true; interruptAdl(); }, checkAdlClose, notifyOnce, log, softInterruptAdl);
+  const adl = createAdlMonitor(runtime, interruptAdl, () => { halted = true; interruptAdl(); }, checkAdlClose, notifyOnce, log, softInterruptAdl, confirmLeverage);
   let wakeAdlMonitor: (() => void) | undefined;
   const orderStream = adlStream(runtime, adl.pushed, () => wakeAdlMonitor?.());
   runtime.adlOrderPush = orderStream.orderPush;
@@ -917,6 +919,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       sessionScope: sessionScope(subject), revision: book.revision,
       bindingVersion, leverageBlocked, pendingLeverage: pendingLeverageView(s.leverage), absentAfter: blocked() ? null : absentAfter(s),
       conflictHandoffAfter: blocked() ? null : conflictHandoffAfter(s),
+      unknownIocHandoffAfter: blocked() ? null : unknownIocHandoffAfter(s),
       pendingId: evidence.pendingId, pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive, pendingConflict: evidence.pendingConflict,
       iocId: book.iocEvidence?.pendingId, iocFill: book.iocEvidence?.pendingFill,
@@ -1207,6 +1210,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (!pending) return;
     const account = await client().account(undefined, undefined, pending.pairProgress ? { requireComplete: true } : undefined);
     requireLeverageReady(book.state, account, now());
+    // ADL 接管期间必须按事件和双读实仓共同核验，不能用并发的事件前快照结清。
+    if (book.state.adl?.incident?.status === 'checking') return;
+    confirmLeverage(pending, account);
+  }
+
+  function confirmLeverage(pending: NonNullable<Ledger['leverage']>, account: Account) {
     const targetSym = pending.symbol ?? (isLegacyVenue(pending.venue) ? legacyKoruSymbol(pending.venue) : undefined);
     const liveLev = targetSym ? accountLevFor(account, targetSym) : (isLegacyVenue(pending.venue) ? account.leverage[pending.venue] : undefined);
     if (book.state.leverage?.requestId === pending.requestId && account.at >= pending.requestedAt &&
@@ -1271,7 +1280,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       : operation === 'settle-leverage' ? ['revision', 'positionVersion']
         : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
           : action === 'resolve-conflict' ? ['positionVersion']
-            : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version'] : [];
+            : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version', 'unknownIoc', 'bindingVersion'] : [];
     const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg', 'hedgeOrderType'] : [];
     const grants = operation === 'start' ? ['restoreClose', 'continuousReprice', 'exitUntil'] :
       action === 'resume' ? ['restoreClose', 'continuousReprice'] : [];
@@ -1494,6 +1503,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return await reads.settle(s.rebalance!.pending!.intent.text, () => accept({ message }, change));
         }
         if (action === 'handoff-conflict' && jobId === 'rebalance') {
+          if (body.unknownIoc !== undefined || body.bindingVersion !== undefined) throw conflict('调仓交接参数不符');
           if (working || job?.status === 'running') throw conflict('请先暂停，等待当前批次完成');
           await acquireRecoveryLock();
           const { change, message } = await verifyHandoffRebalanceConflict(runtime, body);
@@ -1603,7 +1613,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           if (working || job.status === 'running') throw conflict('请先暂停，等待当前批次完成');
           await acquireRecoveryLock();
           const { change, message } = await verifyHandoffConflict(runtime, body);
-          const receipt = await reads.settleJob(job.id, () => accept({ message, jobId: job.id }, change));
+          const receipt = await reads.settleJob(job.id, () => {
+            if (body.unknownIoc) connected();
+            return accept({ message, jobId: job.id }, change);
+          });
           automaticCheck = false;
           return receipt;
         }
@@ -2427,6 +2440,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         const curPending = book.state.rebalance?.pending;
         const pendingText = curPending?.intent.text ?? '';
         const isAdlArmed = Boolean(curPending?.adlOrderId && book.state.adl?.arm && !curPending.conflict);
+        const waitingForOrdinary = waitingForOrdinaryRebalance();
         const maxAttempts = isAdlArmed ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
         if (rebalanceRecoveryText !== pendingText) {
           rebalanceRecoveryText = pendingText;
@@ -2450,24 +2464,26 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (book.state.adl?.arm && !book.state.rebalance?.pending && book.state.adl.incident?.status === 'checking' && !stopping && !blocked()) {
           if (adl.delay() === 0) await adl.execute();
           nextCheck = now();
-        } else if (isAdlArmed && book.state.rebalance?.pending && book.state.adl?.arm) {
+        } else if ((isAdlArmed || waitingForOrdinary) && book.state.rebalance?.pending && book.state.adl?.arm) {
           const p = book.state.rebalance.pending;
           const adlState = book.state.adl;
-          if (p.conflict) {
-            book.update(s => disarmAdl(s, '保护单核对出现冲突证据，已停批撤权，请按原号核对或满 120 秒全平交接', 'conflict'));
+          const label = isAdlArmed ? '保护单' : '调仓单';
+          const deadline = isAdlArmed ? adlHardDeadline(adlState) : adlFirstDeadline(adlState);
+          if (p.conflict || p.intent.text !== pendingText) {
+            book.update(s => disarmAdl(s, label + '核对出现冲突证据，已停批撤权，请按原号核对或满 120 秒全平交接', 'conflict'));
             nextCheck = now() + (held ? 30_000 : 3000);
-          } else if (adlState && now() >= adlHardDeadline(adlState)) {
-            book.update(s => disarmAdl(s, '保护单待核超出安全硬超时窗口，已撤权请按原号人工核对', 'timeout'));
+          } else if (now() >= deadline) {
+            book.update(s => disarmAdl(s, label + '待核超出安全硬超时窗口，已撤权请按原号人工核对', 'timeout'));
             nextCheck = now() + (held ? 30_000 : 3000);
           } else if (rebalanceRecoveryAttempts >= maxAttempts) {
-            book.update(s => disarmAdl(s, '保护单原号快查已达上限（' + maxAttempts + ' 次），已撤权请按原号人工核对', 'transient-exhausted'));
+            book.update(s => disarmAdl(s, label + '原号快查已达上限（' + maxAttempts + ' 次），已撤权请按原号人工核对', 'transient-exhausted'));
             nextCheck = now() + (held ? 30_000 : 3000);
           } else {
             let clientBackoff = 0;
             try { clientBackoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
             const baseDelay = ADL_PENDING_BACKOFF_MS[Math.min(ADL_PENDING_BACKOFF_MS.length - 1, Math.max(0, rebalanceRecoveryAttempts - 1))]!;
             const delayMs = Math.max(baseDelay, clientBackoff);
-            const nextAdlCheck = Math.min(now() + delayMs, adlHardDeadline(adlState));
+            const nextAdlCheck = Math.min(now() + delayMs, deadline);
             if (adlState?.arm) {
               book.update(s => {
                 if (!s.adl?.arm) return;
@@ -2475,7 +2491,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
                 r.phase = 'reconciling-pending';
                 r.lastHeartbeatAt = now();
                 r.nextRetryAt = nextAdlCheck;
-                r.lastReason = '保护单回执待核清，已发起第 ' + rebalanceRecoveryAttempts + '/' + maxAttempts + ' 次快查';
+                r.lastReason = label + '回执待核清，已发起第 ' + rebalanceRecoveryAttempts + '/' + maxAttempts + ' 次快查';
                 if (s.adl.incident) {
                   s.adl.incident.phase = r.phase;
                   s.adl.incident.retryCount = rebalanceRecoveryAttempts;
@@ -2527,7 +2543,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         nextCheck = now() + Math.max(backoff, clientBackoff);
       } else if (adl.delay() === 0) {
         await adl.execute();
-      } else if (leverage && !active(book.state) && now() >= nextCheck) {
+      } else if (leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking' && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (!active(book.state) && book.state.rebalance?.config.enabled && book.state.binding && held?.uid === book.state.binding.uid && !book.state.leverage && now() >= nextCheck) {
@@ -2555,7 +2571,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const underZeroFillLimit = (reb.consecutiveZeroFills ?? 0) < MAX_CONSECUTIVE_ZERO_FILLS;
           const windowDue = cooled && underZeroFillLimit && (
             reb.config.mode === 'close'
-              ? inCloseWindow && reb.lastAutoNyDate !== closeInfo.nyDate
+              ? inCloseWindow && (reb.lastAutoNyDate !== closeInfo.nyDate || hasCloseRemainder(book, autoPair, closeInfo.nyDate, tNow))
               : (reb.lastAutoAt === null || tNow - reb.lastAutoAt >= reb.config.intervalMin * 60_000)
           );
           if (windowDue) {
@@ -2588,7 +2604,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             if (koreaPair(autoPair) && (metrics.cappedByRisk || (metrics.blockedReason && (!new D(metrics.legAQty).isZero() || !new D(metrics.legBQty).isZero())))) {
               warn('blocked', metrics.blockedReason ?? metrics.cappedReason ?? '调仓受限');
             }
-            if (isDueAutoRebalance(reb, metrics, now())) {
+            if (isDueAutoRebalance(reb, metrics, now(), book)) {
               const autoFence = killFence;
               await executeRebalance(autoRuntime, autoPair, {
                 auto: true,
@@ -2712,8 +2728,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const maxAttempts = p?.adlOrderId && book.state.adl?.arm ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
     return rebalanceRecoveryText !== pendingText || rebalanceRecoveryAttempts < maxAttempts;
   }
+  function waitingForOrdinaryRebalance() {
+    const { adl, rebalance } = book.state;
+    return !!(adl?.arm && adl.incident?.status === 'checking' && rebalance?.pending && !rebalance.pending.adlOrderId);
+  }
   function recoveryDueAt() {
     const { adl, rebalance } = book.state;
+    if (adl && waitingForOrdinaryRebalance()) return Math.min(adl.recovery?.nextRetryAt ?? 0, adlFirstDeadline(adl));
     if (!adl?.arm || !rebalance?.pending?.adlOrderId) return nextCheck;
     // A new intent has no retry time. Its first lookup is due immediately.
     return Math.min(adl.recovery?.nextRetryAt ?? 0, adlHardDeadline(adl));
@@ -2757,7 +2778,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const resumeAt = autoResumeAt(book.state);
     if (resumeAt !== null) delay = Math.min(delay, Math.max(0, resumeAt - now()));
     if (needsRebalanceRecovery()) delay = Math.min(delay, Math.max(0, recoveryDueAt() - now()));
-    if ((leverage && !active(book.state)) || needsLegacyRecovery() || needsGenericPendingRecovery() ||
+    if ((leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking') || needsLegacyRecovery() || needsGenericPendingRecovery() ||
         (book.state.rebalance?.config.enabled && held?.uid === book.state.binding?.uid && !active(book.state))) {
       delay = Math.min(delay, Math.max(0, nextCheck - now()));
     }
@@ -2799,6 +2820,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       pendingLeverage: pendingLeverageView(s.leverage),
       absentAfter: isBlocked ? null : absentAfter(s),
       conflictHandoffAfter: isBlocked ? null : conflictHandoffAfter(s),
+      unknownIocHandoffAfter: isBlocked ? null : unknownIocHandoffAfter(s),
       pendingId: evidence.pendingId,
       pendingFill: evidence.pendingFill,
       pendingPositive: evidence.pendingPositive,

@@ -316,7 +316,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       // Opening still needs all prior adjustments settled. An unrelated leg can be adjusted independently.
       result.account = { ...result.account, openBlocked: pendingPeerLeverage };
     }
-    if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict ||
+    if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict || result.unknownIocHandoffAfter != null ||
         engine.book.state.rebalance?.pending?.conflict)) result.conflictUid = root().binding!.uid;
     result.portfolio = risk.view();
     // 实收与本轮收益只复用已核验的实仓和近期入账缓存。
@@ -454,7 +454,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     for (const e of all()) e.wake();
     return receipt;
   }
-  async function handoff(op: 'portfolio' | 'control', raw: unknown, subject: string, engine: Engine) {
+  async function handoff(op: 'portfolio' | 'control', raw: unknown, subject: string, engine: Engine, refusal?: string) {
     const single = op === 'control';
     const b = exactSecretKeys(raw, ['requestId','confirm','bindingVersion','version','action',
       ...(single ? ['jobId','portfolioKey','revision'] : [])], ['sessionScope']);
@@ -470,6 +470,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
             b.revision !== engine.book.revision))) throw conflict(error.changed);
     };
     try {
+      if (refusal) throw conflict(refusal);
       check();
       const change = await verifyPortfolioHandoff({
         states: () => new Map(Object.entries(scopes())), ...(single && { target: idOf(engine) }),
@@ -506,18 +507,21 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       (op === 'control' && (body.action === 'handoff' || body.action === 'handoff-conflict'));
     const dispatch = op === 'rebalance' || op === 'balance';
     const id = idOf(engine);
-    if (accountWrite || (exclusive && inflight.size > 0)) {
-      if (op === 'leverage') {
+    const busy = accountWrite || (exclusive && inflight.size > 0);
+    // 尚未启动的独占写让位给已获授权的残腿。核实旧杠杆和交接不在此列。
+    if (busy || ((op === 'leverage' || op === 'setup') && risk.repairing())) {
+      let refusal: string = !busy ? error.repairing : engine.currentCommand() ? error.busyUndispatched : error.busy;
+      if (busy && op === 'leverage') {
         const writer = [...inflight.values()].find(item => !item.refusalOnly && item.engine !== engine);
         const pair = writer && selected(writer.engine);
-        const refusal = pair ? leverageConflictMessage('', pair, 'writing') : error.busyUndispatched;
-        // Protect this request ID until the decision is durable, without naming it as a writer.
-        inflight.set(request, { op, subject, engine, hash, refusalOnly: true });
-        try { return await engine.command(op, raw, subject, refusal); }
-        finally { inflight.delete(request); }
+        refusal = pair ? leverageConflictMessage('', pair, 'writing') : error.busyUndispatched;
       }
-      if (portfolioHandoff || !engine.currentCommand()) throw conflict(error.busy);
-      return engine.command(op, raw, subject);
+      // 先占请求号，再经各自的载荷校验与重放入口记录拒绝。不占账户写锁。
+      inflight.set(request, { op, subject, engine, hash, refusalOnly: true });
+      try {
+        if (portfolioHandoff && (op === 'portfolio' || op === 'control')) return await handoff(op, raw, subject, engine, refusal);
+        return await engine.command(op, raw, subject, refusal);
+      } finally { inflight.delete(request); }
     }
     if (op !== 'setup' && body.portfolioKey !== undefined && !selected(engine) && engine === primary) {
       const p = viewed.get(String(body.portfolioKey)) ?? risk.config().saved.find(pair => pairKey(pair) === body.portfolioKey);
@@ -529,11 +533,13 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     let locked = false;
     try {
       if (op === 'control' && body.action === 'handoff-conflict' &&
-          all().some(e => e !== engine && (e.readonlyState().working || e.dispatchBlocked()))) throw conflict(error.busy);
+          all().some(e => e !== engine && (e.readonlyState().working || e.dispatchBlocked()))) {
+        return await engine.command(op, raw, subject, error.busy);
+      }
       if (portfolioHandoff && (op === 'portfolio' || op === 'control')) return await handoff(op, raw, subject, engine);
       if (dispatch && !primary.book.decision(request)) {
         locked = risk.enter(id, engine.book.state);
-        if (!locked) throw conflict(error.busy);
+        if (!locked) return await engine.command(op, raw, subject, error.busy);
       }
       const receipt = await engine.command(op, raw, subject);
       if (op === 'setup' && root().bindingVersion !== before) {

@@ -1582,6 +1582,21 @@ test('双向选 Maker：toPlan、confirmMode、modeLabel、summary、previewLimi
     ...conflictState,
     account: { ...conflictState.account, positionsBySymbol: { BINANCE_FUTURE_KORU_USDT: '0', GATE_FUTURE_EWY_USDT: '0' } },
   }, now), true);
+  const unknown = {
+    ...conflictState, bindingVersion: 'binding', pendingId: null, pendingPositive: false, pendingFill: '0',
+    pendingConflict: false, conflictHandoffAfter: null, unknownIocHandoffAfter: now,
+    account: { ...conflictState.account, positionsBySymbol: {} },
+    job: { ...conflictState.job, pending: { ...conflictState.job.pending,
+      tif: 'IOC', text: 'cx-i-11111111-1111-4111-8111-111111111111-1234567890abcdef' } },
+  };
+  assert.equal(canHandoffConflict(unknown, now), true);
+  assert.equal(canArchiveMissing(unknown, now), false);
+  for (const change of [
+    { unknownIocHandoffAfter: now + 1 }, { pendingConflict: true }, { pendingPositive: true }, { pendingId: '2' },
+    { job: { ...unknown.job, pending: { ...unknown.job.pending, orderType: 'MARKET' } } },
+    { job: { ...unknown.job, ioc: unknown.job.pending } }, { account: conflictState.account },
+    { bindingVersion: '' }, { conflictHandoffAfter: now }, { rebalance: { pending: {} } }, { autoRecovering: true },
+  ]) assert.equal(canHandoffConflict({ ...unknown, ...change }, now), false);
 });
 
 test('按金额折算分批、切换补丁与总量/单批提示分离（含失败路径与预览锁定防漂移）', () => {
@@ -1878,6 +1893,21 @@ test('按金额折算分批、切换补丁与总量/单批提示分离（含失�
   });
   assert.equal(emptyView.totalQty, '—');
   assert.equal(emptyView.batchQty, '—');
+});
+
+test('对冲交接、调仓与修复保护的拒绝提示须精确匹配错误码和全文', () => {
+  for (const text of [
+    '对冲原号、任务或证据已变化，不能按结果未知交接', '对冲交接期间原号或证据已变化，请重新核对',
+    '原号已有委托回报，请按原号核对', '未能完整排除对冲原号的委托或成交，请保留原号并继续核对',
+    '未取得核单后的完整空仓现场，请重新核对', '调仓交接参数不符', '待核调仓与 ADL 授权组合不符',
+    '收盘调仓授权或时段已变化', '收盘调仓余量已变化',
+    '同户组合正在处理残腿，本次未派发。请等修复完成或先停用自动修复',
+  ]) {
+    assert.equal(refusalHint(409, 'precondition_failed', text), text + '。');
+    assert.equal(refusalHint(409, 'precondition_failed', text + ' fixture-secret'), undefined);
+    assert.equal(refusalHint(409, 'request_reused', text), undefined);
+    assert.equal(refusalHint(503, 'precondition_failed', text), undefined);
+  }
 });
 
 test('P2-7 & #57：全量 409/503 refusalHints 对齐与错误码严格隔离（防反射输入污染）', () => {

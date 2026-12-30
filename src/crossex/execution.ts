@@ -1,5 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
+import { disarmAdl } from './adl-outcome.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { disputedFirstMessage, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
@@ -8,14 +9,14 @@ import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { otherLegResult } from './pair-leverage.ts';
 import type { MarketFeed } from './market.ts';
-import { canAutoResume, accountLevFor, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitOpenPlan } from './pair.ts';
+import { canAutoResume, accountLevFor, closeOrderSide, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, openOrderSide, pairKey, resolveMakerLeg, resolvePair, resolveRoleSpecs, splitOpenPlan } from './pair.ts';
 import { koruWaitRisk, onlyMarketIssues, planHedgeSlice, priceBalance, pricePlan } from './pricing.ts';
 import { MarketMoved } from './maker-market.ts';
 import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
-import { isFokMode, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
+import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
 
 const samePositions = (a: Record<LegacyVenue, string>, b: Record<LegacyVenue, string>) =>
@@ -39,7 +40,7 @@ export interface Runtime {
   market: MarketFeed;
   client: (guard?: () => void) => CrossExClient;
   /** 仅供冲突交接双读。普通核单不得扣除外部平仓造成的归属差异。 */
-  conflictAccount?: (watch?: EvidenceWatch) => Promise<Account>;
+  conflictAccount?: (watch?: EvidenceWatch, requireComplete?: boolean) => Promise<Account>;
   now: () => number;
   pause: (ms: number) => Promise<void>;
   cancelMaker: (intent: Intent, orderId: string) => Promise<void>;
@@ -383,6 +384,31 @@ export function absentAfter(state: Ledger) {
   return null;
 }
 
+// 只表示最早可申请人工核查的时间。查无须在确认后重新取证，不能用自动核对次数推断。
+export function unknownIocHandoffAfter(s: Ledger): number | null {
+  const { job, pendingAt: at } = s, intent = job?.pending;
+  if (!job || job.status !== 'review' || !intent || !s.inBatch || job.ioc || s.iocEvidence ||
+      !isGenericLimitIoc(intent) || isLegacyExecution(job.plan) || !s.binding || !s.bindingVersion ||
+      !at || !Number.isSafeInteger(at) || at < 1e12 || at >= 1e13 ||
+      s.leverage || s.rebalance?.pending || s.closeReview || job.pendingHedge ||
+      ['checking', 'pending', 'review'].includes(s.adl?.incident?.status ?? '') ||
+      s.pendingId !== null || s.pendingFill !== '0' || s.pendingUpdate !== 0 || s.pendingOrderUpdate ||
+      s.pendingNonTradeUpdate || s.pendingPartialUnsafe || s.pendingOrderAvg ||
+      (s.pendingOrderFill !== undefined && s.pendingOrderFill !== '0') ||
+      s.orderEvidence !== false || s.pendingPositive || s.pendingConflict || s.pendingIdentityConflict ||
+      s.pendingOrderRegressed || s.pendingVetoId || s.pendingHedgeTerminal || s.pendingRouterOutcome ||
+      s.pendingReads !== 0 || Object.keys(s.pendingTrades).length || hasUnboundPendingCandidate(s, at)) return null;
+  const pair = resolvePair(job.plan), repair = job.genericRepair;
+  const { hedgeSpec } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
+  const opening = job.plan.action === 'open';
+  if (intent.symbol !== hedgeSpec.symbol || intent.venue !== hedgeSpec.venue || intent.reduceOnly !== !opening ||
+      intent.side !== (opening ? openOrderSide(hedgeSpec.side) : closeOrderSide(hedgeSpec.side)) ||
+      (s.activePair && pairKey(s.activePair) !== pairKey(pair)) ||
+      (repair && (repair.batch !== iocBatch(intent.text) || repair.binding !== s.bindingVersion ||
+        repair.pair !== pairKey(pair)))) return null;
+  return at + SETTLEMENT_DELAY;
+}
+
 export function conflictHandoffAfter(state: Ledger): number | null {
   const job = state.job;
   if (job && job.status === 'review') {
@@ -528,9 +554,7 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   };
 }
 
-// Last-resort escape when every unsettled order is conflicted and cannot be settled by an
-// authoritative terminal lookup. Never fabricates an order or zero fill (L039): requires
-// 120s cooldown plus two 3s-separated flat zero-open-order reads, then permanently stops.
+// 人工交接只采纳核实后的现场，不伪造终态或零成交。未知 IOC 与已冲突委托必须分别确认。
 const LEGACY_KORU_SYMBOLS = new Set(venues.map(legacyKoruSymbol));
 const nonFlatMessage = (positionsBySymbol?: Record<string, string>) =>
   Object.keys(positionsBySymbol ?? {}).some(sym => !LEGACY_KORU_SYMBOLS.has(sym))
@@ -539,12 +563,15 @@ const nonFlatMessage = (positionsBySymbol?: Record<string, string>) =>
 
 export async function verifyHandoffConflict(runtime: Runtime, input: Record<string, unknown>) {
   const { book, now, client, pause } = runtime;
-  const { binding, job } = book.state;
-  const after = conflictHandoffAfter(book.state);
+  const { binding, job, pendingAt, bindingVersion } = book.state;
+  const unknown = input.unknownIoc === true;
+  const handoffAfter = unknown ? unknownIocHandoffAfter : conflictHandoffAfter;
+  const after = handoffAfter(book.state);
   if (!binding || !job || after === null) {
-    throw conflict('仅可在全部未决委托均处于冲突态时执行冲突交接');
+    throw conflict(unknown ? '对冲原号、任务或证据已变化，不能按结果未知交接' : '仅可在全部未决委托均处于冲突态时执行冲突交接');
   }
-  if (input.uid !== binding.uid || input.revision !== book.revision) {
+  if (input.uid !== binding.uid || input.revision !== book.revision ||
+      (unknown ? input.bindingVersion !== bindingVersion : input.unknownIoc !== undefined || input.bindingVersion !== undefined)) {
     throw conflict('账户或任务状态已变化，请刷新后重新确认');
   }
   const wantPending = job.pending?.text;
@@ -557,38 +584,84 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
   }
   if (book.state.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
   const expectedRevision = book.revision;
-  const api = runtime.conflictAccount ? { account: runtime.conflictAccount } : client();
-  const flatRead = async () => {
-    const pending = runtime.conflictAccount && watchEvidence(book);
+  const watch = unknown ? watchEvidence(book) : undefined;
+  const checkUnknown = () => {
+    const s = book.state;
+    if (!watch || book.blocked || book.revision !== expectedRevision || s.bindingVersion !== bindingVersion ||
+        s.binding?.uid !== binding.uid || s.job?.id !== job.id || s.job.pending?.text !== wantPending ||
+        unknownIocHandoffAfter(s) !== after || now() < after) throw conflict('对冲交接期间原号或证据已变化，请重新核对');
+  };
+  // 两轮均先核原号和完整历史，再重读实仓。确认后的三次原号查询只接受明确的 null。
+  const proveUnknown = async (checks: number) => {
+    checkUnknown();
+    const reader = client(), intent = watch!.intent;
+    try {
+      for (let i = 0; i < checks; i++) {
+        const order = await reader.lookup(intent, null, watch);
+        if (order !== null) {
+          if (order) rememberEvidence(watch, [order]);
+          throw conflict('原号已有委托回报，请按原号核对');
+        }
+        checkUnknown();
+      }
+      await reader.proveMissing(intent, pendingAt!, watch, 'unknown-ioc-handoff');
+    } catch (error) {
+      if (error instanceof OrderEvidence && !error.unrelated) watch!.record([{}]);
+      throw conflict('未能完整排除对冲原号的委托或成交，请保留原号并继续核对');
+    }
+    checkUnknown();
+  };
+  const readAccount = runtime.conflictAccount ?? ((target?: EvidenceWatch) =>
+    client().account(target, undefined, unknown ? { requireComplete: true } : undefined));
+  const flatRead = async (checks: number) => {
+    if (unknown) await proveUnknown(checks);
+    const pending = watch ?? (runtime.conflictAccount && watchEvidence(book));
     const ioc = runtime.conflictAccount && watchEvidence(book, 'ioc');
-    const snapshot = await api.account(pending ?? ioc);
+    const start = now();
+    const snapshot = await readAccount(pending ?? ioc, unknown);
     if (snapshot.uid === binding.uid && snapshot.openOrders.length) {
       rememberEvidence(pending, snapshot.openOrders);
       rememberEvidence(ioc, snapshot.openOrders);
     }
     requireCurrent(snapshot, now());
     if (snapshot.uid !== binding.uid) throw conflict('账户身份不符');
+    if (unknown) {
+      checkUnknown();
+      if (snapshot.at < start || !snapshot.positionsBySymbol || !isFlat(snapshot.positions)) {
+        throw conflict('未取得核单后的完整空仓现场，请重新核对');
+      }
+    }
     if (book.revision !== expectedRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (snapshot.at < after) throw conflict('空仓现场早于 120 秒等待期结束时间，请刷新后重试');
     if (!isFlat(snapshot.positions, snapshot.positionsBySymbol)) throw conflict(nonFlatMessage(snapshot.positionsBySymbol));
     return { at: snapshot.at, version: snapshot.positionVersion, peers: JSON.stringify(snapshot.peerPositionsBySymbol) };
   };
-  const { at: first, version, peers } = await flatRead();
+  const { at: first, version, peers } = await flatRead(2);
   await pause(3000);
-  const { at: second, version: nextVersion, peers: nextPeers } = await flatRead();
-  if (peers !== nextPeers || (peers && version !== nextVersion)) throw conflict('核实期间委托或账本已变化，请重新核对');
+  const { at: second, version: nextVersion, peers: nextPeers } = await flatRead(1);
+  if (peers !== nextPeers || ((unknown || peers) && version !== nextVersion)) throw conflict('核实期间委托或账本已变化，请重新核对');
   if (second - first < 3000) throw conflict('两次空仓现场间隔不足');
   const texts = [wantPending, wantIoc].filter((t): t is string => Boolean(t)).join(' / ');
-  const message = '已人工确认冲突委托（' + texts + '）外部全平并交接，两次空仓复核 ' + first + ' / ' + second;
+  const message = (unknown
+    ? '已人工核对并交接对冲原号 ' + texts + '，三次查无，成交结果仍未知，未补发，原计划已永久停止'
+    : '已人工确认冲突委托（' + texts + '）外部全平并交接') + '，两次空仓复核 ' + first + ' / ' + second;
   return {
     message,
     change(s: Ledger) {
       const at = now();
       if (!(second <= at && at - second < 6000)) throw conflict('交接前第二次空仓读数已过期，请重新核对');
       if (book.revision !== expectedRevision || book.blocked || s.binding?.uid !== binding.uid ||
-          s.job?.id !== job.id || conflictHandoffAfter(s) !== after ||
+          s.bindingVersion !== bindingVersion || s.job?.id !== job.id || handoffAfter(s) !== after ||
           s.job.pending?.text !== wantPending || s.job.ioc?.text !== wantIoc || at < after) {
         throw conflict('交接前状态或冲突证据已变化，请重新核对');
+      }
+      if (unknown) {
+        s.job.unknownIocHandoff = { intent: s.job.pending!, sentAt: pendingAt!, first, second };
+        disarmAdl(s, message);
+        if (s.rebalance) {
+          s.rebalance.config.enabled = false;
+          delete s.rebalance.authorization;
+        }
       }
       s.job.pending = null;
       s.job.ioc = null;

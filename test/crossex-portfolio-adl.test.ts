@@ -754,6 +754,7 @@ test('路由拒单核零后仅缩下一张 IOC，0.1 → 0.05 全成仍补余 0.
     assert.equal(j.genericRepair?.hedged, '0.05', j.message);
     assert.equal(quality().filled, 0);
     assert.equal(j.genericRepair?.slices, 1);
+    assert.equal(j.genericRepair?.reductions, 0, '缩量单全成仍有缺口，只计分片');
     assert.equal(j.genericRepair?.shrinkNext, undefined);
     assert.match(j.message, /继续补齐剩余量/);
     assert.equal(j.status, 'review');

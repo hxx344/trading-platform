@@ -153,6 +153,87 @@ async function desk(t, leverage) {
     openWorkbench: () => page.goto(site.origin + '/#/crossex') };
 }
 
+test('CrossEx 对冲结果未知时确认全平交接，核对中有新证据须重新确认，1280 / 390', { timeout: 30000 }, async t => {
+  const { page, button, confirm, open, orders } = await desk(t);
+  const text = 'cx-i-11111111-1111-4111-8111-111111111111-1234567890abcdef';
+  const after = Date.now() - 10000, writes = [], attempts = [];
+  let verified = false;
+  let changed = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.account = null;
+    s.accountError = '共享仓位与组合归属不符';
+    s.conflictUid = '31415';
+    s.unknownIocHandoffAfter = changed ? null : after;
+    s.pendingId = changed ? '123' : null;
+    s.activePair = s.ownedPair = binance;
+    s.owned = { GATE: '0', BINANCE: '-2', OKX: '0' };
+    s.job = { id: 'unknown', status: 'review', done: '0', batches: 0, lastOrders: [], nextAt: null,
+      validUntil: s.now + 60000, createdAt: after - 130000, updatedAt: after, message: '请核对原号',
+      pending: { text, venue: 'GATE', symbol: binance.legA.symbol, qty: '2', price: '10', side: 'BUY', tif: 'IOC', reduceOnly: false },
+      plan: { action: 'open', short: 'BINANCE', mode: 'maker', makerLeg: 'B', pair: binance,
+        qty: '2', slice: '2', intervalSec: 60, capital: '100000', gateLeverage: '25', shortLeverage: '20',
+        spreadBps: '80', slippageBps: '10', feeBps: '7.5', dividend: '0' } };
+    s.portfolio = { ...s.portfolio, version: 10, handoffVersion: 23, pairs: [
+      { pair: binance, key: pairKey(binance), job: s.job, pending: true, revision: s.revision, ownedA: '0', ownedB: '-2',
+        saved: true, pendingLeverage: false, reservedUsd: '0', exposureUsd: '0', pnlUsd: null,
+        adl: false, rebalance: false, residual: true, spreadBps: null, at: null, notice: null },
+    ] };
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/security/step-up', async route => {
+    const request = route.request().postDataJSON();
+    verified = request.scope === 'standard' && !request.tradingMode && request.password === 'fixture';
+    await route.fulfill(verified
+      ? { json: { token: 'fixture-standard', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 } }
+      : { status: 403, json: { code: 'forbidden' } });
+  });
+  await page.route('**/api/trade-requests/v1/write/crossex/*', async route => {
+    const request = route.request();
+    attempts.push(request.postData());
+    if (!verified || request.headers()['x-pa-stepup-token'] !== 'fixture-standard') {
+      return route.fulfill({ status: 403, json: { code: 'step_up_required', scope: 'standard', methods: ['password'] } });
+    }
+    writes.push(request.postDataJSON());
+    await route.fulfill({ json: { message: '已确认结果未知交接' } });
+  });
+  await open();
+  await cxDefaultPair(page);
+  await cxTask(page);
+  const apply = button('对冲结果未知，已全平交接');
+  await apply.click();
+  await page.getByRole('dialog').getByText(/成交结果仍未知，不记为零成交/).waitFor();
+  await layout(page, 'unknown-ioc-1280');
+  changed = true;
+  await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') && (await r.json()).pendingId === '123');
+  await apply.waitFor({ state: 'hidden' });
+  await confirm('确认全平并永久停止');
+  await page.getByText('账户、任务或冲突状态已变化，请重新核对').waitFor();
+  assert.equal(attempts.length, 0);
+  assert.equal(writes.length, 0);
+  changed = false;
+  await page.setViewportSize(mobile);
+  await cxTask(page);
+  await apply.click();
+  await layout(page, 'unknown-ioc-390');
+  await confirm('确认全平并永久停止');
+  const stepUp = page.locator('[data-stepup-modal]');
+  await stepUp.waitFor();
+  assert.doesNotMatch(await stepUp.innerText(), /交易模式/);
+  assert.equal(attempts.length, 1);
+  assert.equal(writes.length, 0);
+  await stepUp.locator('[data-stepup-modal-input]').fill('fixture');
+  await stepUp.locator('[data-stepup-modal-submit]').click();
+  await page.getByText('已确认结果未知交接', { exact: true }).waitFor();
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1], attempts[0]);
+  assert.equal(writes.length, 1);
+  assert.partialDeepStrictEqual(writes[0], { action: 'handoff-conflict', unknownIoc: true, jobId: 'unknown',
+    uid: '31415', pendingText: text, portfolioKey: pairKey(binance), version: 23 });
+  assert.ok(writes[0].bindingVersion && writes[0].requestId && writes[0].sessionScope);
+  assert.deepEqual(orders, []);
+});
+
 test('配对杠杆展示最高档范围，一次确认按两腿不同上限提交，取消不写入，1280 / 390', { timeout: 35000 }, async t => {
   const { page, button, confirm, open, changes, flags, orders } = await desk(t, { GATE: '3', BINANCE: '4', OKX: '12' });
   flags.adlSymbols = true;

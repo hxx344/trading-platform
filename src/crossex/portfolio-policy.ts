@@ -10,6 +10,7 @@ export const portfolioErrors = {
   occupied: '组合仍有持仓、任务或待核操作，请先处理',
   busy: '其他组合正在执行，请稍后核对',
   busyUndispatched: '其他操作正在处理中，本次未派发',
+  repairing: '同户组合正在处理残腿，本次未派发。请等修复完成或先停用自动修复',
   limit: '请核对并发数与美元限额',
   full: '在线组合数量已达上限，请移除空闲组合',
   exclusive: '除息授权期间须独占账户，请先核清所有组合',

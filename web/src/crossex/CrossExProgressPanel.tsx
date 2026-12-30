@@ -305,6 +305,11 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
           </span>;
         })}
       </div>}
+      {!recovering && review && pending && state.unknownIocHandoffAfter != null && <div className="cx-line">
+        <span>对冲成交结果未知。{stamp(state.unknownIocHandoffAfter)} 起，若已核对原号、撤清挂单并在 CrossEx 平掉本组全部仓位，可申请交接。共享合约须保留其他组份额。</span>
+        <button type="button" className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}
+          onClick={() => void vm.handoffConflict()}>对冲结果未知，已全平交接</button>
+      </div>}
       {!recovering && allConflicted && state.conflictHandoffAfter != null && <div className="cx-line">
         <span>{stamp(state.conflictHandoffAfter)} 起，若原单无法按终态结清且{multiHeld || state.conflictUid ? '本组份额' : isLegacyPair ? '三腿' : '全部归属合约'}已外部全平至 0 股无挂单，可执行冲突交接。{(multiHeld || state.conflictUid) && '共享合约须保留其他组合份额。'}</span>
         <button type="button" className="button danger" disabled={locked || !canHandoffConflict(state, vm.now)}

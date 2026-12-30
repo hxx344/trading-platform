@@ -9,6 +9,7 @@
 | 改动涉及 | 先读 |
 | --- | --- |
 | 开发质量、共享能力、架构决策、测试选择、审查和候选发布 | [质量治理](quality.md) · [CI 与验收](ci.md) · [审查](code-review.md) · [发布](release.md) |
+| CrossEx 未决 IOC 人工全平交接、部分成交撤余、残腿与尾量、ADL 和调仓保护、账户写入与命令账 | [CrossEx](crossex.md#未决交接残腿修复与调仓保护2026-12-30r3) · [原号与补差](crossex-repair.md) |
 | CrossEx 通用双腿执行行情、挂单保活中断、首腿核仓与补差及只减回退的原号复核 | [CrossEx](crossex.md#通用双腿挂单保活与残腿核对2026-12-30r3) |
 | CrossEx 新挂单复核、PEPE 市价、快速成交价差与 MCP 诊断 | [CrossEx](crossex.md#新挂单复核pepe-市价与快速成交参考2026-12-30r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) |
 | CrossEx 统一工作台入口、多组合对比与带参直达 | [统一工作台入口](crossex.md#统一工作台入口2026-12-30r3) |

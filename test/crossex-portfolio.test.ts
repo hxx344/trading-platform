@@ -15,7 +15,7 @@ import { ContractError } from '../src/contracts.ts';
 import { classifyHighRiskWrite } from '../src/security/step-up.ts';
 import { readTokenAllows, readTokenCrossExStateView } from '../src/read-token.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
-import type { Account, CrossExClient, LegSpec, Order, PairConfig, Plan, Trade } from '../src/crossex/types.ts';
+import type { Account, AdlOrder, CrossExClient, LegSpec, Order, PairConfig, Plan, Trade } from '../src/crossex/types.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import type { ExecutionPrices } from '../src/crossex/maker-market.ts';
 import type { PrivatePush } from '../src/crossex/private-stream.ts';
@@ -55,6 +55,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
+    adlEvents: [] as AdlOrder[], wrongDetail: false, adlDetails: 0, fills: [] as string[],
     adjust: undefined as CrossExClient['setLeverage'] | undefined, readAccount: undefined as CrossExClient['account'] | undefined,
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
@@ -77,7 +78,12 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     clientFactory: (_c, _f, guard) => ({
       openMaker: flags.openMaker, fundingPage: flags.fundingPage,
       ...(onAdlRead && {
-        adlOrders: async () => [],
+        adlOrders: async () => flags.adlEvents,
+        adlDetail: async id => {
+          flags.adlDetails++;
+          const event = flags.adlEvents.find(o => o.id === id)!;
+          return flags.wrongDetail ? { ...event, id: '777777' } : event;
+        },
         adlRank: async () => null,
         adlAccount: async () => {
           const account = structuredClone(a);
@@ -109,9 +115,11 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
           flags.resting(o);
           return id;
         }
-        orders.push({ ...intent, id, at: a.at, terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price || '10',
+        const filled = flags.fills.shift() ?? intent.qty;
+        orders.push({ ...intent, id, at: a.at, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
+          filled, average: filled === '0' ? null : intent.price || '10',
           ...(flags.fee && { fee: flags.fee, feeCoin: 'USDT' }) });
-        a.positionsBySymbol![sym] = String(Number(a.positionsBySymbol![sym] ?? 0) + (intent.side === 'BUY' ? 1 : -1) * Number(intent.qty));
+        a.positionsBySymbol![sym] = String(Number(a.positionsBySymbol![sym] ?? 0) + (intent.side === 'BUY' ? 1 : -1) * Number(filled));
         if (sym.includes('_KORU_')) a.positions[intent.venue as 'GATE' | 'BINANCE' | 'OKX'] = a.positionsBySymbol![sym]!;
         if (sym === flags.lost) throw new Error('lost');
         return id;
@@ -1416,6 +1424,152 @@ test('TRX 只阻止另一组合占用的 OKX 腿，Bybit 腿可调，启动和�
   assert.deepEqual(f.flags.targets, [trx.legA.symbol]);
   assert.equal((await f.state(trxGate)).job?.status, 'paused');
   assert.equal(f.orders.length, 0);
+});
+
+async function armedGroup(t: TestContext, p = btc, read = async () => {}) {
+  const f = await fixture(t, read);
+  f.a.positionVersion = 'group-id';
+  await f.launch(p);
+  await f.svc.tick();
+  await f.svc.pollAdl();
+  const s = await f.state(p);
+  const portfolioKey = pairKey(p);
+  await f.command('rebalance-config', { portfolioKey, bindingVersion: s.bindingVersion, revision: s.revision,
+    config: { adl: true, pair: portfolioKey, positionVersion: s.account!.positionVersion } });
+  return { f, portfolioKey, async observe() {
+    f.a.at += 100;
+    f.flags.adlEvents.push({ id: '440', symbol: p.legA.symbol, side: 'SELL', filled: '4', created: f.a.at, at: f.a.at });
+    f.a.positionsBySymbol![p.legA.symbol] = '6';
+    await f.svc.pollAdl();
+    assert.equal((await f.state(p)).adl?.incident?.status, 'checking');
+  } };
+}
+
+test('同组 ADL 遇未决杠杆先核原号、历史与两份归属实仓，目标未生效或读取失败不发保护单', async t => {
+  for (const mode of ['ok', 'wait', 'failed', 'wrong', 'deadline', 'stop']) {
+    let fail = false;
+    const { f, portfolioKey, observe } = await armedGroup(t, btc, async () => {
+      if (fail) throw new ReadFailure('network', false, true);
+    });
+    const s = await f.state(btc);
+    await f.command('leverage', { portfolioKey, uid: f.a.uid, revision: s.revision, expectedPosition: '10',
+      positionVersion: s.account!.positionVersion, venue: 'GATE', symbol: btc.legA.symbol, expectedLeverage: '5', leverage: '6' }, 'lev-adl');
+    assert.equal(f.svc.readonlyState().pendingLeverage?.requestId, 'lev-adl');
+    await observe();
+    fail = mode === 'failed';
+    f.flags.wrongDetail = mode === 'wrong';
+    if (!['wait', 'stop', 'deadline'].includes(mode)) f.a.leverageBySymbol![btc.legA.symbol] = '6';
+    await f.svc.tick();
+    if (mode !== 'ok') {
+      assert.equal(f.orders.length, 2, mode);
+      assert.equal(f.svc.readonlyState().pendingLeverage?.requestId, 'lev-adl');
+      if (mode !== 'wrong') assert.equal((await f.state(btc)).adl?.incident?.status, 'checking', mode);
+      if (mode === 'stop') await f.manage('halt');
+      fail = false;
+      f.a.leverageBySymbol![btc.legA.symbol] = '6';
+      f.a.at += mode === 'deadline' ? 90_000 : 500;
+      await f.svc.tick();
+    }
+    const state = await f.state(btc);
+    const pass = ['ok', 'wait', 'failed'].includes(mode);
+    assert.equal(state.adl?.incident?.status, pass ? 'done' : 'review', mode + ' ' + JSON.stringify(state.adl));
+    assert.equal(f.flags.changes, 1);
+    assert.equal(f.orders.length, pass ? 3 : 2);
+    if (pass) {
+      assert.equal(state.pendingLeverage, null);
+      assert.ok(f.flags.adlDetails >= 2, '核清杠杆后须重新查 ADL 原号');
+      assert.equal(f.orders[2]!.qty, '4');
+      assert.equal(f.orders[2]!.reduceOnly, true);
+    }
+  }
+});
+
+test('同组 ADL 先查普通调仓原号，短时查无保留授权，核清后只处理净敞口', async t => {
+  const p: PairConfig = { ...btc, ratioMode: 'notional' };
+  const { f, portfolioKey, observe } = await armedGroup(t, p);
+  const s = await f.state(p);
+  await f.command('rebalance-config', { portfolioKey, bindingVersion: s.bindingVersion, revision: s.revision,
+    activePair: p, config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'interval' } });
+  f.flags.editQuotes = m => { m.gate.mark = '20'; };
+  f.flags.lost = p.legB.symbol;
+  await f.svc.tick();
+  const pending = f.svc.readonlyState().rebalance?.pending;
+  assert.ok(pending, JSON.stringify(f.svc.readonlyState().rebalance));
+  assert.equal(f.orders.length, 3);
+  f.flags.editQuotes = undefined;
+  await observe();
+  await f.svc.tick();
+  const checking = await f.state(p);
+  assert.equal(checking.adl?.incident?.status, 'checking', JSON.stringify(checking.adl));
+  assert.equal(checking.rebalance?.pending?.clientOrderId, pending.clientOrderId);
+  assert.equal(f.orders.length, 3);
+  f.flags.lost = '';
+  f.a.at += 500;
+  await f.svc.tick();
+  const after = await f.state(p);
+  // 普通调仓时名义配比不同，已产生额外偏差。ADL 不能借机多减事件量之外的仓位。
+  assert.equal(after.adl?.incident?.status, 'review', JSON.stringify(after.adl));
+  assert.equal(after.adl?.incident?.stopReason, 'cap');
+  assert.equal(after.adl?.incident?.reduced, '4');
+  assert.equal(after.rebalance?.pending, null);
+  assert.equal(f.orders.filter(o => o.text === pending.clientOrderId).length, 1);
+  assert.ok(f.orders.slice(3).every(o => o.reduceOnly && o.symbol === p.legB.symbol));
+  assert.equal(f.a.positionsBySymbol![p.legB.symbol], '-16');
+});
+
+test('后台 ADL 满成原号核清时同事务清零连续零成和部分成交，不重复只减', async t => {
+  const { f, observe } = await armedGroup(t);
+  await observe();
+  f.flags.fills.push('1', '0');
+  await f.svc.tick();
+  f.a.at += 500;
+  await f.svc.tick();
+  f.flags.lost = btc.legB.symbol;
+  f.a.at += 500;
+  await f.svc.tick();
+  const read = () => {
+    const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'), { readOnly: true });
+    try {
+      const row = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+      return [row.adl.recovery.zeroFillStreak, row.adl.recovery.partialStreak, row.adl.reducedTotal];
+    } finally { db.close(); }
+  };
+  assert.deepEqual(read(), [1, 1, '1']);
+  assert.equal(f.orders.length, 5);
+  assert.ok(f.svc.readonlyState().rebalance?.pending);
+  f.flags.lost = '';
+  f.a.at += 500;
+  await f.svc.tick();
+  assert.deepEqual(read(), [0, 0, '4']);
+  assert.equal(f.orders.length, 5);
+  assert.equal(f.a.positionsBySymbol![btc.legB.symbol], '-6');
+});
+
+test('账户写锁忙碌拒绝留痕，组合交接和单笔命令均按原载荷重放，同号在途仍返回 503', async t => {
+  const f = await fixture(t);
+  const owner = { uid: f.a.uid, venue: 'GATE', expectedLeverage: '5', leverage: '7' };
+  const setup = { bindingVersion: f.svc.readonlyState().bindingVersion, credentials: null };
+  const handoff = { bindingVersion: setup.bindingVersion, version: 'stale-version', action: 'handoff-flat' };
+  let release!: () => void, notify!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  const read = new Promise<void>(resolve => { notify = resolve; });
+  f.flags.onRead = async () => { notify(); await pending; };
+  const first = f.command('leverage', owner, 'busy-owner');
+  await read;
+  try {
+    await assert.rejects(f.command('leverage', owner, 'busy-owner'), (e: ContractError) => e.code === 'busy');
+    assert.equal(f.svc.status('leverage', 'busy-owner', 'mock').state, 'unknown');
+    for (const [op, body] of [['setup', setup], ['portfolio', handoff], ['balance', {previewId: 'p'}]] as const) {
+      await assert.rejects(f.command(op, body, 'busy-' + op), /正在处理|正在执行/);
+      assert.equal(f.svc.status(op, 'busy-' + op, 'mock').state, 'rejected');
+    }
+  } finally { release(); await first; }
+  assert.equal(f.svc.status('leverage', 'busy-owner', 'mock').state, 'accepted');
+  f.restart();
+  await assert.rejects(f.command('portfolio', handoff, 'busy-portfolio'), /正在处理|正在执行/);
+  await assert.rejects(f.command('portfolio', { ...handoff, version: 'other' }, 'busy-portfolio'), /请求编号/);
+  await assert.rejects(f.command('setup', setup, 'busy-setup'), /正在处理|正在执行/);
+  await assert.rejects(f.command('balance', {previewId: 'p'}, 'busy-balance'), /正在处理|正在执行/);
 });
 
 test('同时提交仍只允许一个账户写者，指出占用的组合，完成后仅按合约检查', async t => {

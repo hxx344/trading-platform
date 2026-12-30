@@ -27,6 +27,7 @@ const MAX_CLOSE_RESTORES = 3;
 const HEDGE_MIN_MS = 3000;
 // 补齐连续失败后已减到配平，没有敞口。隔开再开仓，避免短时故障几秒内用完减仓次数。
 const REOPEN_WAIT_MS = 15_000;
+const genericReopenWait = (reduces?: number) => REOPEN_WAIT_MS * Math.max(1, reduces ?? 0);
 const NOTICE_AT = 6;
 const URGENT_NOTICE_AT = 10;
 const STABLE_MS = 600_000;
@@ -745,7 +746,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
             const a = s.job!.autoResume!;
             const isPartial = result === 'partial_hedged' || result === 'partial_reduced';
             const isReduced = result === 'reduced' || result === 'partial_reduced';
-            a.nextAt = now() + (isPartial ? 250 : isReduced ? REOPEN_WAIT_MS * (a.reduces ?? 1) : 0);
+            a.nextAt = now() + (isPartial ? 250 : isReduced ? genericReopenWait(a.reduces) : 0);
             s.job!.message = result === 'partial_reduced'
               ? '已部分只减本批多出的一腿，继续减仓对齐'
               : result === 'partial_hedged'
@@ -756,7 +757,11 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           });
           return;
         } catch (error) {
-          if (error instanceof ContractError && error.code === 'repair_slices_exhausted') {
+          const current = book.state.job;
+          if (alive() && !current?.pending && (current?.genericRepair?.reductionRefusals ?? 0) >= MAX_REDUCES) {
+            return giveUp('只减修复连续 ' + MAX_REDUCES + ' 次未获受理');
+          }
+          if (error instanceof ContractError && (error.code === 'repair_slices_exhausted' || error.code === 'repair_dust')) {
             return giveUp(error.message);
           }
           if (!reduce && alive() && !book.state.job!.pending) countTry();
@@ -771,7 +776,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     // 仅在核实两腿配平后拦截重开，不能拖慢在途查单和剩余单腿只减。
     const grant = settled.autoResume!;
     if (plan.action === 'open' && grant.lastReductionAt !== undefined) {
-      const deadline = grant.lastReductionAt + REOPEN_WAIT_MS * (grant.reduces ?? 1);
+      const deadline = grant.lastReductionAt + genericReopenWait(grant.reduces);
       if (now() < deadline) {
         book.update(s => {
           s.job!.autoResume!.nextAt = Math.min(grant.until, deadline);

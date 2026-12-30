@@ -1045,20 +1045,25 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     if (!uid || !jobId || (!pendingText && !iocText)) return;
     const rev = state.revision;
     const texts = [pendingText, iocText].filter(Boolean).join(' / ');
+    const unknown = state.unknownIocHandoffAfter != null;
     const text = [
       'CrossEx 账户 ' + uid + (rebalance ? ' · 调仓委托' : ' · 任务 ' + jobId),
-      '冲突原号：' + texts,
+      (unknown ? '对冲原号 ' : '冲突原号：') + texts,
       ...(!account ? ['账户分仓读数不可用。请先在 CrossEx 核实本组平仓结果及其他组合应保留的份额。'] : []),
-      state.conflictUid || heldRows(state).length > 1
+      unknown ? '请确认已在 CrossEx 核对原号，撤清全部挂单，手动平掉本组全部仓位并保留其他组份额。'
+        : state.conflictUid || heldRows(state).length > 1
         ? '仅在原委托无法按终态结清、已撤清挂单且本组份额已平至 0 股并满 120 秒观察期后继续。共享合约须保留其他组合份额。'
         : '仅在确认原委托无法按终态结清、已在 CrossEx 撤清全部挂单并将全部归属合约平至 0 股且满 120 秒观察期后继续。',
-      '服务将间隔 3 秒做两次空仓复核，通过后清空本组持仓归属与冲突记录并永久停止原计划。此操作不会下单，也不会伪造委托成交记录。',
+      unknown ? '服务将按原号查询三次，核查委托与成交历史，并间隔至少 3 秒复核两次实仓。通过后永久停止原计划，撤销本组自动授权，不补发。成交结果仍未知，不记为零成交。'
+        : '服务将间隔 3 秒做两次空仓复核，通过后清空本组持仓归属与冲突记录并永久停止原计划。此操作不会下单，也不会伪造委托成交记录。',
     ].join('\n');
-    if (!await dialog.confirm(text, { title: '冲突已在外部全平交接', confirmLabel: '确认已全平并交接', tone: 'danger' })) return;
+    if (!await dialog.confirm(text, { title: unknown ? '对冲结果未知，确认外部全平交接' : '冲突已在外部全平交接',
+      confirmLabel: unknown ? '确认全平并永久停止' : '确认已全平并交接', tone: 'danger' })) return;
     const current = latest.current;
     const fresh = current.state;
     if (current.unavailable || !fresh || !sameHandoff(state, fresh) || fresh.job?.id !== job?.id ||
         fresh.conflictHandoffAfter !== state.conflictHandoffAfter || fresh.conflictUid !== state.conflictUid ||
+        fresh.unknownIocHandoffAfter !== state.unknownIocHandoffAfter ||
         fresh.account?.uid !== account?.uid ||
         (rebalance ? fresh.rebalance?.pending?.clientOrderId !== pendingText :
           fresh.job?.pending?.text !== pendingText || fresh.job?.ioc?.text !== iocText) ||
@@ -1067,6 +1072,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
     }
     await write('control', {
       action: 'handoff-conflict', jobId, uid, revision: rev,
+      ...(unknown && { unknownIoc: true, bindingVersion: state.bindingVersion }),
       ...(state.portfolio && { version: handoffVersion(state) }),
       ...(pendingText !== undefined ? { pendingText } : {}),
       ...(iocText !== undefined ? { iocText } : {}),

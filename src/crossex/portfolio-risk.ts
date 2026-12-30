@@ -407,6 +407,8 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   }
   return { observe, config, version, record, priceRisk, reserve, guardOrder, enter, leave, renew, canShare, view, peers,
     dispatch, wakeQueue, release, handoffVersion, guardLeverageMargin, settledMargin,
+    // 等待下一轮补差或回退的组暂未占用 running，仍须避免新独占写跨过该轮。
+    repairing: () => [...store.rows].some(([id, { state }]) => !store.blocked.get(id)?.() && !!currentRepair(state)),
     pendingQuotas: () => [...store.rows.values()].flatMap(({state}) => {
       const q = state.reservation;
       if (!q || !state.binding || !unsettled(state)) return [];

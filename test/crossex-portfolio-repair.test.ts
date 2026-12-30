@@ -54,6 +54,66 @@ function residual(p = eth, maker: 'A' | 'B' = 'A') {
   return state;
 }
 
+test('同户共享腿处于残腿退避时拒绝新杠杆和换凭据，旧杠杆仍可核清，拒绝原号不再派发', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-repair-exclusive-'));
+  let clock = start, reads = 0;
+  const now = () => clock;
+  const credentials = { key: 'fixture-key', secret: 'fixture-secret' };
+  saveCredentials(dir, credentials);
+  const store = ledgerStore(), owner = residual(), peer = opening(shared);
+  owner.binding!.fingerprint = digest(JSON.stringify([credentials.key, credentials.secret]));
+  owner.job!.autoResume!.nextAt = start + 30_000;
+  peer.binding = owner.binding;
+  peer.ownedBySymbol = { [shared.legA.symbol]: '10', [shared.legB.symbol]: '-10' };
+  Object.assign(peer.job!, { done: '10', status: 'completed', nextAt: null });
+  peer.leverage = { requestId: 'prior-lev', requestedAt: start - 130_000,
+    venue: shared.legB.venue, symbol: shared.legB.symbol, target: '7' };
+  const root = openLedger(dir, () => {}, undefined, now, undefined, store);
+  try {
+    root.update(s => Object.assign(s, owner), undefined, owner.job!.genericRepair!.first);
+    const child = openLedger(dir, () => {}, undefined, now, undefined, store, digest(pairKey(shared)), shared);
+    try { child.update(s => Object.assign(s, peer)); } finally { child.close(); }
+  } finally { root.close(); }
+  const svc = openCrossEx({
+    dir, now, holdLocks: async () => ({ release() {} }), pause: async ms => { clock += ms; },
+    assertWriter() {}, market: { read: async () => assert.fail() },
+    clientFactory: () => ({
+      account: async () => {
+        reads++;
+        return { uid: '456', at: clock, equity: '10000', available: '9000', initialMargin: '10',
+          positions: flat(), positionsBySymbol: { [shared.legA.symbol]: '20', [shared.legB.symbol]: '-10' },
+          openOrders: [], risks: {}, openBlocked: null, leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
+          leverageBySymbol: { [shared.legA.symbol]: '5', [shared.legB.symbol]: '5' } };
+      },
+      place: async () => assert.fail(), lookup: async () => assert.fail(),
+      history: async () => ({ orders: [], trades: [] }), proveMissing: async () => assert.fail(), setLeverage: async () => assert.fail(),
+    }),
+  });
+  t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+  const uid = '456', portfolioKey = pairKey(shared);
+  const old = svc.readonlyStateForPair(portfolioKey)!;
+  const lev = { confirm: true, requestId: 'new-lev', portfolioKey, uid, venue: 'BYBIT',
+    symbol: shared.legB.symbol, expectedLeverage: '5', leverage: '6' };
+  const setup = { confirm: true, requestId: 'rotate', bindingVersion: old.bindingVersion, credentials };
+  for (const [op, body] of [['leverage', lev], ['setup', setup]] as const) {
+    await assert.rejects(svc.command(op, body, 'client'), /处理残腿/);
+    assert.equal(svc.status(op, body.requestId, 'client').state, 'rejected');
+  }
+  assert.equal(reads, 0);
+  await svc.command('settle-leverage', { requestId: randomUUID(), confirm: true, uid, portfolioKey,
+    revision: old.revision, pendingRequestId: 'prior-lev', observed: '5' }, 'client');
+  assert.equal(reads, 2);
+  assert.equal(svc.readonlyStateForPair(portfolioKey)!.pendingLeverage, null);
+  assert.ok(svc.readonlyStateForPair(pairKey(eth))?.job?.autoResume?.generic);
+  const held = svc.readonlyState();
+  await svc.command('portfolio', { requestId: randomUUID(), confirm: true, action: 'halt',
+    bindingVersion: held.bindingVersion, version: held.portfolio!.version }, 'client');
+  assert.equal(svc.readonlyStateForPair(pairKey(eth))?.job?.autoResume, undefined);
+  await assert.rejects(svc.command('leverage', lev, 'client'), /处理残腿/);
+  await assert.rejects(svc.command('setup', setup, 'client'), /处理残腿/);
+  assert.equal(reads, 2);
+});
+
 test('核清原号后共享腿新开仓让出自动修复机会，退避期间也不能插入长挂单', () => {
   for (const delay of [0, 250]) {
     const store = ledgerStore(), risk = portfolioRisk(store, () => start);
@@ -272,7 +332,8 @@ test('并发 1 和默认 3 的发单名额占满时仍即时只减本批残腿',
 
 test('只减已获优先权时临发仍校验时效，连续三次真实失效仍转人工', async t => {
   const { stats, state } = await rollbackReplay(t, 1, true);
-  assert.deepEqual(stats, { queued: 0, guards: 3, sent: 0, reductions: 3, authorized: false });
+  assert.deepEqual(stats, { queued: 0, guards: 3, sent: 0, reductions: 0, authorized: false });
+  assert.match(state.job!.message, /连续.*未获受理/);
   assert.equal(ownedQtyFor(state, eth.legA.symbol), '10');
 });
 

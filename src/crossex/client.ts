@@ -14,7 +14,7 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { canRestoreClose, intentSymbol, limitOnlyVenue, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
-import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isGenericChildOrder, isGenericFirstText, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
+import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
@@ -131,16 +131,17 @@ export function beforeRebalanceWindow(at: number | undefined, sentAt: number | u
     at !== undefined && Number.isSafeInteger(at) && at >= 1e12 && at < sentAt - PROOF_GUARD_MS;
 }
 
-function proofClock(sentAt: number) {
+function proofClock(sentAt: number, handoff = false) {
   const start = Date.now(), monotonic = performance.now();
   let previous = start;
   return () => {
     const now = Date.now();
     check(Number.isSafeInteger(sentAt) && sentAt >= 1e12 && sentAt < 1e13 &&
       Number.isSafeInteger(start) && Number.isSafeInteger(now) && now >= previous &&
-      start - sentAt >= PROOF_GUARD_MS && now - sentAt <= PROOF_AGE_MS &&
+      start - sentAt >= PROOF_GUARD_MS && (handoff || now - sentAt <= PROOF_AGE_MS) &&
       now - start < 6000 && Math.abs(now - start - (performance.now() - monotonic)) < 1000,
-    'CrossEx 查无核对须在委托发出 120 秒至 24 小时内完成，请检查时钟与响应时效');
+    handoff ? 'CrossEx 对冲交接须等待 120 秒，请检查时钟与响应时效' :
+      'CrossEx 查无核对须在委托发出 120 秒至 24 小时内完成，请检查时钟与响应时效');
     previous = now;
     return now;
   };
@@ -456,6 +457,9 @@ function routerFailure(row: Row) {
 // history item or the display-only rejectionCode cannot mint this proof.
 const routerFailures = new WeakSet<Order>();
 export const confirmedRouterFailure = (order: Order) => routerFailures.has(order);
+// 仅本账户经原号校验的查单结果可与逐笔对时，撤单回执和私有推送不能提供此证明。
+const partialCancels = new WeakMap<Order, string>();
+export const confirmedPartialCancel = (order: Order, uid: string) => partialCancels.get(order) === uid;
 
 // Preserve protocol vetoes from the actual response, including open_orders
 // and delayed duplicates. Never persist exchange payloads or error text.
@@ -1615,6 +1619,15 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     const fact = observation(row, trade);
+    if (!trade && fact.at && fact.filled && !absent(row.executed_avg_price)) {
+      const avg = usable(() => amount(row.executed_avg_price, 'positive'));
+      if (avg) fact.orderAvg = avg;
+    }
+    if (trade && (child || first) && fact.orderId && fact.tradeId && fact.at && fact.tradePrice &&
+        fact.filled && fact.filled !== '0' && row.user_id === uid && row.symbol === intentSymbol(intent) &&
+        row.side === intent.side && cleanMakerFields(row)) fact.verifiedTrade = true;
+    if ((child || first) && (trade ? !fact.verifiedTrade :
+        !absent(row.error) || !absent(row.label) || (!absent(row.update_time) && !fact.at))) fact.partialUnsafe = true;
     if (trade && child && (!fact.tradeId || !fact.filled || fact.filled === '0')) {
       fact.conflict = conflict = true;
     }
@@ -2579,6 +2592,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
           check(isRecord(data) && orderUid(data, id(uid ?? watch?.uid), intent, reply ? 'detail' : 'history') === 'ok');
         }
         const order = matchOrder(data, intent, uid, orderId);
+        if (uid && order.status === 'CANCELLED' && order.filled !== '0' && order.filled !== order.qty &&
+            genericOrder(intent) && !isMarketOrder(intent) && cleanMakerReport(order)) partialCancels.set(order, uid);
         if (uid && isRecord(data) && /^cx-[ih]-/.test(intent.text) && order.terminal && order.filled === '0' &&
             data.type === 'LIMIT' && (data.time_in_force === 'IOC' || data.time_in_force === 'FOK') &&
             (data.attribute == null || data.attribute === 'COMMON') && (absent(data.position_mode) || data.position_mode === 'SINGLE') &&
@@ -2587,20 +2602,22 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       catch { throw new OrderEvidence(); }
     },
-    async proveMissing(intent, sentAt, watch) {
+    async proveMissing(intent, sentAt, watch, purpose) {
       validIntent(intent);
+      const handoff = purpose === 'unknown-ioc-handoff';
       const allowMissing = (intent.tif ?? 'FOK') === 'FOK'
         || (intent.tif === 'IOC' && isRebalanceOrderText(intent.text) && !isAdlRebalanceOrderText(intent.text));
-      check(!isMarketOrder(intent) && !isAdlRebalanceOrderText(intent.text) && allowMissing, 'CrossEx 仅限双 FOK 执行查无归档');
+      if (handoff) check(isGenericLimitIoc(intent) && watch && !watch.orderId, '仅可人工核对未受理的通用限价 IOC 对冲');
+      else check(!isMarketOrder(intent) && !isAdlRebalanceOrderText(intent.text) && allowMissing, 'CrossEx 仅限双 FOK 执行查无归档');
       bound(watch, intent);
       const user = id(uid);
-      const clock = proofClock(sentAt);
+      const clock = proofClock(sentAt, handoff);
       clock();
       if (await detail(intent.text, watch)) throw new OrderEvidence();
-      // Gate signatures tolerate 60s of skew. Pad both sides of the FOK send by 120s.
+      // 人工交接另有三次不限日期的原号查询。这里固定查发送窗口，不以空读认定 IOC 未创建。
       const from = sentAt - PROOF_GUARD_MS, to = sentAt + PROOF_GUARD_MS;
       const page = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + from;
-      const orders = await historyRows('history_orders', page + '&to=' + clock() + '&text=' + intent.text, watch);
+      const orders = await historyRows('history_orders', page + '&to=' + (handoff ? to : clock()) + '&text=' + intent.text, watch);
       check(Array.isArray(orders), 'CrossEx 委托历史不完整');
       if (orders.length) throw new OrderEvidence();
       clock();

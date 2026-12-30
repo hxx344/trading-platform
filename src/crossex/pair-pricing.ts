@@ -261,6 +261,8 @@ export function qtyForPairAmount(
   return qty.gt(0) && qty.isFinite() ? qty.toFixed() : null;
 }
 
+type PairPricing = Pricing & { tailMinimum?: { leg: 'A' | 'B'; qty: string; minimum: string } };
+
 export function computePairPricing(
   market: Market,
   plan: Plan,
@@ -268,7 +270,7 @@ export function computePairPricing(
   ownedMap: Readonly<Record<string, string>>,
   now: number,
   done = '0',
-): Pricing {
+): PairPricing {
   const pair = resolvePair(plan);
   const { legA, legB } = pair;
   const sizes = pepeHedge(pair);
@@ -288,7 +290,7 @@ export function computePairPricing(
     qB.at + 6000, qB.ruleAt + 30_000, qB.markAt + 12_000, opening ? qB.capacityAt + 6000 : Infinity,
     account ? account.at + 6000 : Infinity,
   );
-  const result: Pricing = {
+  const result: PairPricing = {
     errors: [], waitForSpread: false, expiresAt,
     next: '0', batches: null, step: qA.rule?.step ?? null,
     gateLimit: null, shortLimit: null, shortEstimate: null, worstBps: null,
@@ -487,6 +489,9 @@ export function computePairPricing(
   } else {
     const effMinA = up(D.max(minA, minAFromB), step);
     if (count.times(effMinA).gt(remaining) || count.gt(Number.MAX_SAFE_INTEGER)) {
+      if (count.eq(1) && new D(done).gt(0) && !result.errors.length) {
+        result.tailMinimum = { leg: 'A', qty: remaining.toFixed(), minimum: effMinA.toFixed() };
+      }
       result.errors.push(`无法按每批上限拆分，主腿每批至少 ${effMinA.toFixed()} 股（含双腿最小量与最低名义额）`);
       return result;
     }
@@ -526,6 +531,9 @@ export function computePairPricing(
   result.nextB = nextB.toFixed();
   const minBRaw = minQty(qB.rule, effMinPriceB, opening);
   if (nextB.lt(minBRaw)) {
+    if (count.eq(1) && new D(done).gt(0) && !result.errors.length) {
+      result.tailMinimum = { leg: 'B', qty: nextB.toFixed(), minimum: minB.toFixed() };
+    }
     result.errors.push(`${labelB} 计算量 ${nextB.toFixed()} 低于最小下单量 ${minBRaw.toFixed()}，请适当增大本批金额`);
   }
   if (marketHedgeB) {

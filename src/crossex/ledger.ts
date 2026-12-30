@@ -31,6 +31,9 @@ export interface PendingEvidence {
   pendingId: string | null;
   pendingFill: string;
   pendingUpdate: number;
+  /** 含缺少累计量的委托推送。旧账本无法分辨来源时按已有最大时间保护。 */
+  pendingNonTradeUpdate?: number;
+  pendingPartialUnsafe?: boolean;
   pendingOrderUpdate?: number;
   pendingOrderFill?: string;
   pendingOrderAvg?: string | null;
@@ -53,7 +56,8 @@ export type EvidenceSlot = 'pending' | 'ioc' | 'rebalance';
 export const emptyEvidence = (): PendingEvidence => ({
   pendingHedgeTerminal: undefined,
   pendingVetoId: undefined,
-  pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
+  pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingNonTradeUpdate: 0, pendingPartialUnsafe: false,
+  pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });

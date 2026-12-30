@@ -9,7 +9,7 @@
 | 改动涉及 | 先读 |
 | --- | --- |
 | 开发质量、共享能力、架构决策、测试选择、审查和候选发布 | [质量治理](quality.md) · [CI 与验收](ci.md) · [审查](code-review.md) · [发布](release.md) |
-| 合约价差带入 CrossEx、在售目录缺腿和手动重查 | [合约价差](monitor.md#crossex-交易入口) · [CrossEx](crossex.md#从合约价差核对在售合约2026-12-30r2) |
+| 合约价差带入 CrossEx、在售目录缺腿和手动重查 | [合约价差](monitor.md#crossex-交易入口) · [CrossEx](crossex.md#从合约价差核对在售合约2026-12-30r2) · [审查和验证](reviews/2026-12-30-crossex-entry-check.md) |
 | CrossEx 账户手续费、退出估算、缩量对冲与执行质量、历史净费差 | [CrossEx](crossex.md#账户费用对冲执行与历史资金费2026-12-30r3) · [账户费用](crossex-cost.md) · [路由拒单](crossex-repair.md) · [历史资金费](crossex-carry.md) · [集成验收](reviews/2026-12-30-crossex-integration.md) |
 | CrossEx 通用双腿首轮对冲误杀修复与可选市价对冲（R3，回滚 `v0.422.0`） | [CrossEx](crossex.md#通用双腿首轮对冲误杀修复与可选市价对冲2026-12-30r3回滚版本-v04220) · [审查与验收](reviews/2026-12-30-crossex-generic-market-hedge.md) |
 | 原生规则暂停改参、批量暂停开仓、分时挂单、未配平单腿，CrossEx 通用条件退出 | [原生跨所](native-spread.md)、[CrossEx](crossex.md)、[回退预览](update.md) · [审查与验证](reviews/2026-12-30-dual-desk-controls.md) |
@@ -165,4 +165,4 @@
 | 跟踪核仓时尚未结清的撤单、已结清委托 `open_orders` 索引滞留识别、有界重试与独立重试预算、专户缺失和并发反证、多行资产和全币种推送、跨所全户保证金与折算风险、分批核仓遇资产更新与持仓滞后 | L234 |
 | 批量行情请求、正文大小、单项失败隔离和跨批告警 | L235 |
 | 执行器停下后自动核清续跑、自动补齐或减仓、授权撤销与降级再升级 | L236 |
-| 合约价差带入 CrossEx、原生币名、计价币与结算币、行情目录换约、主盘规则冲突、Aster 首次缓存与在途撤查 | L237 |
+| 合约价差带入 CrossEx、原生与在售目录差异、计价币与结算币、原生币名、行情目录换约、主盘规则冲突、Aster 首次缓存与在途撤查 | L237 |

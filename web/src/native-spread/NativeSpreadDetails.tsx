@@ -1,12 +1,13 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { NativeSpreadChart } from './NativeSpreadChart.tsx';
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { ArrowDownRight, ArrowUpRight, ChevronsDown } from 'lucide-react';
+import { ArrowDownRight, ArrowUpRight, ChevronsDown, RefreshCw } from 'lucide-react';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
 import type { Venue } from '../../../src/contracts.ts';
 import type { DepthLevel, NativeLegDetail, NativeSpreadDetails as NativeSpreadDetailsView } from '../../../src/native-spread/details.ts';
 import { isDynamicNativeSymbol, normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import { formatNativeLegPosition } from './native-spread-form.ts';
+import { focusNativeTicket, NativeDirections } from './NativeWorkbench.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 
 const refreshLabels = {
@@ -149,6 +150,16 @@ function DepthTable({ leg, base, side }: { leg: NativeLegDetail; base: string; s
   </div>;
 }
 
+function TopQuote({ leg }: { leg: NativeLegDetail }) {
+  return <div className="ns-book-top">
+    <strong>{leg.venueName} · {leg.settleAsset} <small>{timeLabel(leg.quoteTime)}</small></strong>
+    <span>买一 <b title={leg.bid ?? undefined}>{formatPriceText(leg.bid)}</b></span>
+    <span>卖一 <b title={leg.ask ?? undefined}>{formatPriceText(leg.ask)}</b></span>
+    {!leg.bound && <small className="ns-warn-text">仅公开/未绑定</small>}
+    {leg.quoteStale && <small className="ns-warn-text">报价较旧</small>}
+  </div>;
+}
+
 function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
   const long = leg.side === 'long';
   const Direction = long ? ArrowUpRight : ArrowDownRight;
@@ -159,13 +170,9 @@ function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
       </h3>
       <small className="muted">{leg.venueSymbol}</small>
     </header>
-    <div className="ns-leg-quote">
-      <div><span>买一 · {leg.settleAsset}</span><strong title={leg.bid ?? undefined}>{formatPriceText(leg.bid)}</strong></div>
-      <div><span>卖一 · {leg.settleAsset}</span><strong title={leg.ask ?? undefined}>{formatPriceText(leg.ask)}</strong></div>
-      <div className="ns-badges">
-        <span className={`ns-tag ${leg.bound ? 'ok' : 'muted'}`}>{leg.bound ? '账户已绑定' : '仅公开/未绑定'}</span>
-        {leg.quoteStale ? <span className="ns-tag warn">报价较旧</span> : null}
-      </div>
+    <div className="ns-badges">
+      <span className={`ns-tag ${leg.bound ? 'ok' : 'muted'}`}>{leg.bound ? '账户已绑定' : '仅公开/未绑定'}</span>
+      {leg.quoteStale ? <span className="ns-tag warn">报价较旧</span> : null}
     </div>
     <dl className="ns-kv-grid">
       <div><dt>买卖价差</dt><dd className="mono" title={leg.bidAskDiff ?? undefined}>{formatPriceText(leg.bidAskDiff)} · {formatBpsAbs(leg.bidAskBps)} {leg.bidAskPct !== null ? `(${leg.bidAskPct.toFixed(4)}%)` : ''}</dd></div>
@@ -262,69 +269,82 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   if (!validQuery) {
     return <section className="trading-panel execution-panel ns-details-panel" id="native-details" tabIndex={-1}>
       <header className="trading-panel-heading"><h2>标的跨所详情</h2>
-        <button type="button" className="spread-shortcut ns-switch" onClick={() => focusSpreadSection('native-ticket')}>返回委托</button>
+        <button type="button" className="spread-shortcut ns-switch" onClick={focusNativeTicket}>返回委托</button>
       </header>
       <p className="execution-message">请先选择有效的 1:1 加密或股票/ETF 线性永续合约及两个不同的交易所。</p>
     </section>;
   }
 
-  return <section className="trading-panel execution-panel ns-details-panel" aria-label="双边标的详情" id="native-details" tabIndex={-1}>
-    <header className="trading-panel-heading">
-      <div>
+  const stale = res.status !== 'ready' || Boolean(oldQuotes || res.error || res.resuming);
+  return <>
+    <section className="trading-panel execution-panel ns-details-panel" aria-label="双边标的详情" id="native-details" tabIndex={-1}>
+      <header className="trading-panel-heading">
         <h2>{normalizedSym} <span>双边标的详情</span></h2>
-      </div>
-      <button type="button" className="spread-shortcut ns-switch" onClick={() => focusSpreadSection('native-ticket')}>返回委托</button>
-      <div className="ns-head-actions">
-        {data ? <span className="muted">{res.resuming ? '上次数据' : refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span> : null}
-        {data && <button type="button" className="spread-shortcut" onClick={() => focusSpreadSection('native-depth')}>
-          <ChevronsDown size={15} aria-hidden="true" />盘口深度
-        </button>}
-        <button type="button" className="button secondary" disabled={switching || res.status === 'loading'} onClick={() => void refresh()}>
-          {res.status === 'loading' && !res.resuming ? '读取中…' : '刷新详情'}
+        <NativeDirections longVenue={longVenue} shortVenue={shortVenue} />
+        <button type="button" className="spread-shortcut ns-switch" onClick={focusNativeTicket}>返回委托</button>
+        <button type="button" className="spread-shortcut ns-refresh" aria-label="刷新详情" title="刷新详情"
+          disabled={switching || res.status === 'loading'} onClick={() => void refresh()}>
+          <RefreshCw size={16} aria-hidden="true" />
         </button>
-      </div>
-    </header>
+      </header>
 
-    {res.error && !data && !switching ? <p className="execution-message warning" role="status">读取标的详情失败：{res.error.message}</p> : null}
-    {res.error && data ? <p className="notice" role="status">详情刷新失败，暂保留上次数据：{res.error.message}</p> : null}
-    {!data && (switching || res.status === 'loading') ? <p className="execution-message">正在读取两所盘口、深度与资金费…</p> : null}
+      {res.error && !data && !switching ? <p className="execution-message warning" role="status">读取标的详情失败：{res.error.message}</p> : null}
+      {res.error && data ? <p className="notice" role="status">详情刷新失败，暂保留上次数据：{res.error.message}</p> : null}
+      {!data && (switching || res.status === 'loading') ? <p className="execution-message">正在读取两所盘口、深度与资金费…</p> : null}
 
-    {data ? <>
-      {oldQuotes && <p className="ns-warning-note" role="status">部分报价较旧，请核对两腿报价时间。</p>}
-      <div className="ns-kpi-grid" data-stale={res.status !== 'ready' || Boolean(oldQuotes || res.error)}>
-        <div className="ns-kpi-card">
-          <span>开仓毛价差 <span className="ns-formula">（空买一 − 多卖一）</span></span>
-          <strong className={toneOf(data.pair.openSpreadPct)}>{formatSpreadPct(data.pair.openSpreadPct)}</strong>
-          <small>{formatBpsSigned(data.pair.openSpreadBps)}{data.pair.execOpenSpreadPct ? ` · 按 ${data.quantity} ${data.base}：${formatSpreadPct(data.pair.execOpenSpreadPct)} (${formatBpsSigned(data.pair.execOpenSpreadBps)})` : ''}</small>
+      {data && <>
+        {oldQuotes && <p className="ns-warning-note" role="status">部分报价较旧，请核对两腿报价时间。</p>}
+        <div className="ns-kpi-grid" data-stale={stale}>
+          <div className="ns-kpi-card">
+            <span>开仓毛价差</span>
+            <strong className={toneOf(data.pair.openSpreadPct)}>{formatSpreadPct(data.pair.openSpreadPct)}</strong>
+            <small>{formatBpsSigned(data.pair.openSpreadBps)}{data.pair.execOpenSpreadPct ? ` · 按 ${data.quantity} ${data.base}：${formatSpreadPct(data.pair.execOpenSpreadPct)} (${formatBpsSigned(data.pair.execOpenSpreadBps)})` : ''}</small>
+          </div>
+          <div className="ns-kpi-card">
+            <span>平仓毛价差</span>
+            <strong className={toneOf(data.pair.closeSpreadPct)}>{formatSpreadPct(data.pair.closeSpreadPct)}</strong>
+            <small>{formatBpsSigned(data.pair.closeSpreadBps)}</small>
+          </div>
+          <div className="ns-kpi-card">
+            <span>年化净资金费差</span>
+            <strong className={toneOf(data.pair.funding.netAnnualized)}>
+              {data.pair.funding.netAnnualized !== null ? `${data.pair.funding.direction === 'earn' ? '净收 ' : data.pair.funding.direction === 'pay' ? '净付 ' : ''}${formatAnnualPct(data.pair.funding.netAnnualized)}` : '—'}
+            </strong>
+            <small>8h {formatRatePct(data.pair.funding.net8h)}</small>
+          </div>
         </div>
-        <div className="ns-kpi-card">
-          <span>平仓毛价差 / 中间价差</span>
-          <strong className={toneOf(data.pair.closeSpreadPct)}>{formatSpreadPct(data.pair.closeSpreadPct)}</strong>
-          <small>平仓 {formatBpsSigned(data.pair.closeSpreadBps)} · 中间 {formatSpreadPct(data.pair.midSpreadPct)}</small>
+        <div className="ns-books-top" data-stale={stale}>
+          <TopQuote leg={data.long} /><TopQuote leg={data.short} />
         </div>
-        <div className="ns-kpi-card">
-          <span>净资金费差（空收 − 多付）</span>
-          <strong className={toneOf(data.pair.funding.netAnnualized)}>
-            {data.pair.funding.netAnnualized !== null ? `${data.pair.funding.direction === 'earn' ? '净收 ' : data.pair.funding.direction === 'pay' ? '净付 ' : ''}年化 ${formatAnnualPct(data.pair.funding.netAnnualized)}` : '—'}
-          </strong>
-          <small>8h 净费差 {formatRatePct(data.pair.funding.net8h)} · 双边买卖点差之和 {formatBpsAbs(data.pair.combinedBidAskBps)}</small>
+        {data.pair.crossSettlement && <p className="ns-warning-note"><strong>跨币结算</strong> · {data.pair.settlementNote}</p>}
+        <div className="ns-head-actions">
+          <span className={stale ? 'ns-warn-text' : 'muted'}>{res.resuming ? '上次数据' : refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span>
+          <button type="button" className="spread-shortcut" onClick={() => focusSpreadSection('native-legs')}>合约与费率</button>
+          <button type="button" className="spread-shortcut" onClick={() => focusSpreadSection('native-depth')}>
+            <ChevronsDown size={15} aria-hidden="true" />盘口深度
+          </button>
         </div>
-      </div>
-      <div className={data.pair.crossSettlement ? 'ns-settle ns-warning-note' : 'ns-settle'}>
-        <strong>{data.pair.crossSettlement ? `跨币结算（${data.long.settleAsset} / ${data.short.settleAsset}）` : `${data.long.settleAsset} 同币结算`}</strong>
-        <span>{data.pair.settlementNote}</span>
-      </div>
-
-      <NativeSpreadChart />
+        <NativeSpreadChart />
+      </>}
+    </section>
+    {data && <section className="trading-panel ns-market-detail" aria-label="合约与费率" id="native-legs" tabIndex={-1}>
+      <header className="trading-panel-heading">
+        <h2>{normalizedSym} · 合约与费率</h2>
+        <span>中间价差 {formatSpreadPct(data.pair.midSpreadPct)} · 双边买卖点差之和 {formatBpsAbs(data.pair.combinedBidAskBps)}</span>
+        <span className={stale || data.pair.crossSettlement ? 'ns-warn-text' : ''}>
+          {stale && '上次数据 · '}{data.pair.crossSettlement ? '跨币结算' : `${data.long.settleAsset} 同币结算`}
+        </span>
+      </header>
       <div className="ns-legs-grid">
         <LegDetailCard leg={data.long} base={data.base} />
         <LegDetailCard leg={data.short} base={data.base} />
       </div>
 
       <div className="ns-depth-grid" id="native-depth" tabIndex={-1} aria-label="双腿盘口深度" role="group">
+        <h3>{normalizedSym} · 盘口深度 <small className={stale ? 'ns-warn-text' : 'muted'}>{stale && '上次数据 · '}{timeLabel(data.fetchedAt)} 北京时间</small></h3>
         <DepthTable side="long" leg={data.long} base={data.base} />
         <DepthTable side="short" leg={data.short} base={data.base} />
       </div>
-    </> : null}
-  </section>;
+    </section>}
+  </>;
 });

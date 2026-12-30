@@ -1,4 +1,4 @@
-import { Activity, ArrowLeftRight, ChevronDown, CircleAlert, History, KeyRound, RefreshCw, Rows3, SlidersHorizontal, Wallet, WalletCards } from 'lucide-react';
+import { Activity, ArrowLeftRight, ChevronDown, CircleAlert, KeyRound, RefreshCw } from 'lucide-react';
 import { focusSpreadSection, SpreadMark, SpreadVenue } from '../SpreadDesk.tsx';
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../../src/contracts.ts';
@@ -37,6 +37,7 @@ import { PauseRules, RuleMaintenance } from './NativeRuleControls.tsx';
 import { NativeHistoryProvider, NativeQuantiles } from './NativeSpreadChart.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
+import { focusNativeTicket, NativePositionIndex, NativeWorkspaceNav, positionsSynced, singleRowKey } from './NativeWorkbench.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
 import { NativeSingleOrder } from './NativeSingleOrder.tsx';
 import { pairBalance, singleIssue, type SingleDraft } from './single-order-form.ts';
@@ -69,6 +70,10 @@ interface RuleView {
   fundingSwitch?: { longVenue: string; shortVenue: string; gapPct: number; note: string; at: number } | null;
   id: string; ticket: NativeTicket; phase: keyof typeof phases; held: string; completed: number; stopping: boolean; note: string;
   positionVerified: boolean; jobId: string | null; observation: { percent: string; at: number; action: 'open' | 'close' } | null;
+}
+function ruleStatus(rule: RuleView) {
+  return rule.paused === 'all' ? '已暂停' : rule.paused === 'open' ? '开仓已暂停'
+    : rule.ticket.automation?.ladder && rule.phase === 'holding' ? '持仓中' : phases[rule.phase];
 }
 interface AdlAttemptView {
   attempt: number;
@@ -267,18 +272,18 @@ function TimedProgress({ rule, base }: { rule: RuleView; base: string }) {
 
 const OverviewStrip = memo(function OverviewStrip({ portfolio, stale }: { portfolio: NativePortfolioView; stale: boolean }) {
   const { summary, accounts } = portfolio;
-  const live = (slot: 'positions' | 'balance') => accounts.every(account =>
-    nativeReadState(account[slot], stale, portfolio.now, 2 * portfolio.readEveryMs + portfolio.timeoutMs) === 'live');
-  const positionsLive = summary.complete && live('positions');
+  const balanceLive = summary.balanceComplete && accounts.every(account =>
+    nativeReadState(account.balance, stale, portfolio.now, 2 * portfolio.readEveryMs + portfolio.timeoutMs) === 'live');
+  const positionsLive = positionsSynced(portfolio, stale);
   const currencySummary = summary.byCurrency.map(item =>
     `${balanceCurrencyLabel(item.currency)} 权益 ${formatNativeMoney(item.equity)}${item.available !== null ? ` · 可用 ${formatNativeMoney(item.available)}` : ''}`
   ).join(' / ');
-  return <section className="trading-panel native-overview" aria-label="账户与持仓概览">
+  return <section className="native-overview" aria-label="账户与持仓概览">
       <div className="native-summary-grid">
         <div className="native-summary-card">
           <span>已绑定执行账户</span>
           <strong>{summary.configuredAccounts} 个</strong>
-          <small>{currencySummary || '等待首次读取账户余额'}{summary.byCurrency.length > 0 && (!summary.balanceComplete || !live('balance')) ? '（部分未同步）' : ''}</small>
+          <small>{currencySummary || '等待首次读取账户余额'}{summary.byCurrency.length > 0 && !balanceLive ? '（部分未同步）' : ''}</small>
         </div>
         <div className="native-summary-card">
           <span>持仓名义汇总（分币种）</span>
@@ -286,7 +291,7 @@ const OverviewStrip = memo(function OverviewStrip({ portfolio, stale }: { portfo
             {summary.byPositionCurrency.map(item => <span key={item.currency}>
               {moneyWithCurrency(item.notional, item.currency)}
             </span>)}
-          </strong> : <strong>0</strong>}
+          </strong> : <strong>{positionsLive ? '0' : '—'}</strong>}
           <small>{positionsLive ? '全部加密与股票/ETF 永续合计' : '部分账户持仓未同步，可能不完整'}</small>
         </div>
         <div className="native-summary-card">
@@ -295,7 +300,7 @@ const OverviewStrip = memo(function OverviewStrip({ portfolio, stale }: { portfo
             {summary.byPositionCurrency.map(item => <span key={item.currency} className={polarity(item.unrealizedPnl)}>
               {moneyWithCurrency(item.unrealizedPnl, item.currency, true)}
             </span>)}
-          </strong> : <strong>0</strong>}
+          </strong> : <strong>{positionsLive ? '0' : '—'}</strong>}
           <small>{summary.legCount} 条永续持仓腿（不含原油/金油）</small>
         </div>
         <div className="native-summary-card">
@@ -314,12 +319,12 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
     <header className="trading-panel-heading">
       <div>
         <h2 id="native-assets-title">执行账户资产</h2>
-        <p>各交易所执行账户支持 1:1 加密及已核对的股票 / ETF 线性永续合约。</p>
-        <p>CEX 共用执行账户，Variational 使用 USDC 会话，Hyperliquid（含 XYZ）、Aster 使用专用 API 钱包，Bitget / Gate 使用专用 API Key，Lighter（USDC）/ Lighter RH（USDG）使用专用 API 密钥 · 每 {Math.round(portfolio.readEveryMs / 1000)} 秒同步 · 按原计价币种分别展示，不跨币种合并</p>
+        <p>全部执行账户 · 每 {Math.round(portfolio.readEveryMs / 1000)} 秒同步 · 按原计价币种展示，不跨币种合并</p>
       </div>
       {portfolio.readAt ? <span className="execution-badge">最近同步 {time(portfolio.readAt)} 北京时间</span> : null}
     </header>
     {accounts.length ? <>
+      <OverviewStrip portfolio={portfolio} stale={stale} />
       <div className="trading-position-scroll">
         <table className="trading-position-table native-table-wide" aria-label="执行账户资产明细">
           <thead>
@@ -389,7 +394,7 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
           })}</tbody>
         </table>
       </div>
-    </> : <p className="trading-footnote">尚未绑定原生执行账户。<a href="#/settings">设置 → 从工作台导入 → 原油执行账户</a>，或在上方配置 Variational 会话、Hyperliquid（含 XYZ）、Aster、Bitget、Gate、Lighter 或 Lighter RH 账户</p>}
+    </> : <p className="trading-footnote">尚未读取执行账户。可在<a href="#/native-accounts">交易账户</a>检查绑定或从<a href="#/settings">设置</a>导入。</p>}
     <p className="trading-footnote">资产包含同账户下所有合约的共享保证金（如原油、海力士、金油及人工持仓）。OKX、Bybit 与 Binance 联合/组合保证金总权益按 USD 估值，Binance 普通单币与 Aster、Bitget、Gate 按 USDT，Variational、Hyperliquid（主盘与股票盘合计）、Hyperliquid XYZ 与 Lighter 按 USDC，Lighter RH 按 USDG，互不混加。</p>
   </section>;
 });
@@ -513,7 +518,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                   <small>{leg.accountId} · {distance(leg, side)}</small>
                 </div>;
               };
-              return <tr key={pair.id}>
+              return <tr key={pair.id} id={'native-pair-' + pair.id} tabIndex={-1}>
                 <th scope="row" className="trading-leg-name">
                   <strong>{pairDisplayTitle(pair.symbol, pair.base, pair.assetClass)}</strong>
                   <span className={unbalanced ? 'trading-warning' : undefined}>{formatNativeQty(pair.matchedQuantity)} {pair.base}{unbalanced ? ` · 净敞口 ${formatNativeQty(pair.netQuantity)}` : ''}</span>
@@ -532,7 +537,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 <td data-label="毛价差（开仓 / 当前）">
                   <div className="native-cell-stack">
                     <span>开仓 {formatNativePercent(pair.entrySpreadPercent, true)}</span>
-                    <span>当前 {formatNativePercent(pair.markSpreadPercent, true)}</span>
+                    <span>{livePair ? '当前' : '上次'} {formatNativePercent(pair.markSpreadPercent, true)}</span>
                   </div>
                 </td>
                 <PairRateCells rates={rates.read(pair)} window={rates.window} />
@@ -597,9 +602,9 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 <th scope="col">操作</th>
               </tr>
             </thead>
-            <tbody>{unmatched.map(item => {
+            <tbody>{unmatched.map((item, index) => {
               const modeMismatch = hasOkxMarginMismatch(item.venue, item.accountMode, item.marginMode);
-              const rowKey = `${item.assetClass}:${item.base}:${item.venue}:${item.accountId}:${item.venueSymbol}:${item.side}:${item.marginMode ?? ''}`;
+              const rowKey = singleRowKey(item);
               const manualDisabled = item.ruleId ? '自动规则占用的单腿不能标记为手动持仓'
                 : stale ? '执行状态已过期，请等待连接恢复'
                 : !item.manual && !summary.complete ? '部分账户持仓尚未同步完成，请等待完整后再标记'
@@ -613,7 +618,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 return <button type="button" className="button secondary" title={reason || undefined} disabled={!!reason}
                   onClick={() => setSingle(draft)}>{method === 'add' ? '带入补齐' : '带入减仓'}</button>;
               };
-              return <tr key={rowKey}>
+              return <tr key={rowKey} id={'native-single-' + index} tabIndex={-1}>
                 <th scope="row" className="trading-leg-name">
                   <strong>{VENUE_NAMES[item.venue]}</strong>
                   <span>{item.accountId} · {nativeMarginModeLabel(item.marginMode ?? item.accountMode)}{item.updatedAt ? ` · ${time(item.updatedAt)}` : ''}</span>
@@ -744,7 +749,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
             })}</tbody>
           </table>
         </div> : null}
-      </details> : <p className="trading-footnote">{summary.complete ? '当前无加密或股票/ETF 永续持仓（原油 CL/BZ 与金油 XAU 持仓请在对应专页查看）。' : '正在读取持仓或部分账户读取失败，暂不能确认空仓。'}</p>}
+      </details> : <p className="trading-footnote">{positionsSynced(portfolio, stale) ? '当前无加密或股票/ETF 永续持仓（原油 CL/BZ 与金油 XAU 持仓请在对应专页查看）。' : '持仓未同步或已过期，暂不能确认空仓。'}</p>}
     </> : <p className="trading-footnote">没有绑定原生执行账户。</p>}
   </section>;
 });
@@ -794,6 +799,11 @@ function Ticket({
   planRef.current = plan;
   const formLocked = plan !== null || pending !== null || record === 'invalid' || busy;
   useEffect(() => { onLockChange(formLocked); }, [formLocked, onLockChange]);
+  const wasReviewing = useRef(false);
+  useLayoutEffect(() => {
+    if (plan || wasReviewing.current) focusNativeTicket();
+    wasReviewing.current = !!plan;
+  }, [plan]);
   useEffect(() => {
     if (prefillNonce <= appliedPrefill.current || formLocked) return;
     appliedPrefill.current = prefillNonce;
@@ -1030,7 +1040,7 @@ function Ticket({
       <span className="execution-badge" data-live={state.transport === 'live'}>{state.transport === 'live' ? '实盘' : '模拟'}</span>
     </header>
     {record === 'unavailable' && <p className="notice" role="status">无法读取此标签页的确认记录。请允许本站使用会话存储，再确认委托。 <button type="button" className="button secondary" onClick={readRecord}>重新读取</button></p>}
-    {(pending || record === 'invalid') && <section className="execution-review" aria-label="上次确认">
+    {(pending || record === 'invalid') && <section className="execution-review ns-pending-review" aria-label="上次确认">
       <div className="execution-review-title"><div><h3>{pending?.kind === 'auto' ? '自动规则启动记录' : pending ? '双腿委托确认记录' : '确认记录待核对'}</h3>
         <p>{pending ? `请求编号 ${pending.requestId}` : '此标签页的原请求编号无法读取，请先核对现有任务与自动规则。'}</p></div></div>
       <div className="execution-actions">
@@ -1043,7 +1053,7 @@ function Ticket({
         {form.increase ? <div className="execution-row">
           <strong>配对加仓 · {form.symbol}</strong>
           <button type="button" className="button secondary" onClick={() => { setForm(exitNativeIncrease); setMessage(null); }}>退出加仓</button>
-        </div> : <div className="execution-row"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => form.funding ? requireFixed() : set('mode', value)} /></div>}
+        </div> : <div className="ns-mode"><Choice label="执行方式" value={form.mode} options={Object.entries(modes) as [NativeForm['mode'], string][]} onChange={value => form.funding ? requireFixed() : set('mode', value)} /></div>}
         {validSymbol && <OrderPreset scope={{ desk: 'native', pair: [normalizeNativeSymbol(form.symbol), form.longVenue, form.shortVenue].join('/'),
           action: form.increase ? 'increase' : form.mode, unit: form.openAmount === undefined ? base : VENUE_SETTLE[form.longVenue] + ' 金额', timed: !!form.timed }}
           values={{ slippage: form.slippage, batch: form.timed?.maxQuantity, interval: form.timed?.intervalSec }}
@@ -1096,12 +1106,12 @@ function Ticket({
           {pepe && !unsupported && <small className="muted ns-span-all">按 PEPE 数量填写。1 份 Binance 1000PEPE = 1,000 PEPE，OKX 张数按当前合约面值换算。</small>}
           {form.mode === 'auto' && <div className="ns-span-all"><Choice label="仓位管理" value={form.sizingMode ?? 'fixed'}
             options={[['fixed', '固定数量'], ['ladder', '金额梯度']] as const} onChange={value => form.funding ? requireFixed() : set('sizingMode', value)} /></div>}
-          {form.mode !== 'auto' && <div className="ns-span-all"><Choice label="拆单方式" value={timed ? 'timed' : 'single'}
+          {form.mode !== 'auto' && <div className={form.mode === 'open' && !form.increase && !timed ? 'ns-unit' : 'ns-span-all'}><Choice label="拆单方式" value={timed ? 'timed' : 'single'}
             options={[['single', '单次'], ['timed', '分时']] as const} onChange={value => {
               setForm(prev => setNativeTimed(prev, value === 'timed'));
               setMessage(null);
             }} /></div>}
-          {form.mode === 'open' && !form.increase && !timed && <div className="ns-span-all">
+          {form.mode === 'open' && !form.increase && !timed && <div className="ns-unit">
             <Choice label="开仓单位" value={amount ? 'amount' : 'quantity'} options={[['quantity', '按数量'], ['amount', '按金额']] as const}
               onChange={value => {
                 if ((value === 'amount') === !!amount) return;
@@ -1211,7 +1221,7 @@ function Ticket({
         {form.longVenue === form.shortVenue && <span role="status"> 请选择两个不同交易所。</span>}
       </fieldset>
     </form>}
-    {plan && <section className="execution-review ns-plan-review" aria-label="原生交易预览">
+    {plan && <section className="execution-review ns-plan-review" id="native-preview" tabIndex={-1} aria-label="原生交易预览">
       <div className="execution-review-title"><div><h3>{planName}预览</h3><p>预览有效至 {time(plan.expiresAt)} 北京时间 · <span className={`execution-countdown${countdown?.urgent ? ' warning' : ''}`} role="timer" aria-live="off">{countdown?.text}</span></p></div></div>
       <p className="ns-order-text">{orderText(plan.intent.native)}</p>
       {plan.intent.native.automation?.ladder && <p>下表按首档首笔试算。实际每笔按已成交仓位、当前价差与可用额度重新计算。</p>}
@@ -1406,47 +1416,41 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       void desk.refresh();
     }
   }
+  const synced = positionsSynced(portfolio, stale);
+  const activeRules = state.rules.filter(rule => rule.phase !== 'ended');
   return <div className="trading-page oil-page spread-desk ns-desk">
-    <header className="ns-route">
+    <header className="ns-top">
       <h1 className="spread-title"><SpreadMark />原生跨所套利</h1>
-      <nav aria-label="原生跨所工作区">
-        {([['native-details', '行情', Activity], ['native-ticket', '委托', Rows3],
-          ['native-positions', '持仓', Wallet], ['native-assets', '资产', WalletCards],
-          ['native-rules', '规则', SlidersHorizontal], ['native-jobs', '任务', History]] as const).map(([id, label, Icon]) =>
-          <button key={id} className="spread-shortcut" type="button" onClick={() => focusSpreadSection(id)}>
-            <Icon size={15} aria-hidden="true" />{label}
-          </button>)}
-      </nav>
-      <div className="ns-head-actions">
-        <button type="button" className="button secondary" disabled={refreshing || desk.status === 'offline'} onClick={() => void refreshPortfolio()}>
-          <RefreshCw size={15} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
-          {refreshing ? '正在刷新…' : '刷新持仓与资产'}
-        </button>
-        {hasVarScreener ? <a className="button secondary" href="#/var-screener">Var 标的筛选</a> : null}
-        <a className="button secondary" href="#/perpetual">合约价差机会</a>
+      <span className="execution-badge" data-live={state.transport === 'live'}>{state.transport === 'live' ? '实盘' : '模拟'}</span>
+      <div className="ns-links">
+        {hasVarScreener && <a href="#/var-screener">Var 标的筛选</a>}
+        <a href="#/perpetual">合约价差机会</a>
       </div>
+      <section className="ns-var-panel" aria-label="交易账户概览">
+        <span className="ns-sync" data-ready={synced}>
+          {!state.venues.length ? '未绑定账户' : !synced ? '持仓待同步'
+            : portfolio.legs.length ? '持仓已同步' : '暂无套利持仓'}
+          {portfolio.readAt ? <small> · {time(portfolio.readAt)} 北京时间</small> : null}
+        </span>
+        <span className="ns-bound" title={state.venues.map(venue => VENUE_NAMES[venue]).join('、')}>
+          已绑定 {state.venues.length} / {VENUES.length} 所
+        </span>
+        <a className="spread-shortcut" aria-label="管理交易账户" title="管理交易账户" href="#/native-accounts">
+          <KeyRound size={16} aria-hidden="true" /><span>管理交易账户</span>
+        </a>
+        <button type="button" className="spread-shortcut" aria-label={refreshing ? '正在刷新…' : '刷新持仓与资产'}
+          title="刷新持仓与资产" disabled={refreshing || desk.status === 'offline'} onClick={() => void refreshPortfolio()}>
+          <RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
+          <span>{refreshing ? '正在刷新…' : '刷新持仓与资产'}</span>
+        </button>
+      </section>
     </header>
+    <NativeWorkspaceNav pairs={portfolio.pairs.length} rules={activeRules.length} jobs={jobs.length}
+      adl={!!state.adl?.incidents.length} attention={attentionTotal} />
     {stale && <p className="notice" role="status">执行状态可能已过期 · {desk.error?.message ?? '等待读取恢复'}</p>}
     {refreshError && <p className="execution-message warning" role="alert">刷新持仓与资产失败：{refreshError}</p>}
-
-    <section className="trading-panel ns-var-panel" aria-label="交易账户概览">
-      <div className="ns-var-bar">
-        <div className="ns-var-summary">
-          <strong>已绑定交易账户（{state.venues.length} / {VENUES.length}）</strong>
-          <span className="muted">
-            {state.venues.length > 0
-              ? state.venues.map(venue => VENUE_NAMES[venue]).join('、')
-              : '尚未绑定执行账户，请前往「交易账户」配置 OKX、Variational、Hyperliquid、Gate 等场所'}
-          </span>
-        </div>
-        <a className="button secondary" href="#/native-accounts">
-          <KeyRound size={15} aria-hidden="true" />
-          管理交易账户
-        </a>
-      </div>
-    </section>
-    {portfolio.accounts.length ? <OverviewStrip portfolio={portfolio} stale={stale} /> : null}
-    {attentionTotal > 0 ? <section className="trading-panel ns-attention-panel" aria-label="待人工处理提醒">
+    {!state.venues.length && <p className="notice">尚未绑定执行账户。<a href="#/native-accounts">前往交易账户配置</a></p>}
+    {attentionTotal > 0 ? <section className="trading-panel ns-attention-panel" id="native-attention" tabIndex={-1} aria-label="待人工处理提醒">
       <div className="ns-attention-bar">
         <div className="ns-attention-summary">
           <strong><CircleAlert size={15} aria-hidden="true" />待人工处理（{attentionTotal}）</strong>
@@ -1467,8 +1471,19 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
     </section> : null}
 
     <div className="ns-workspace-box"><div className="ns-workspace">
+      <NativePositionIndex portfolio={portfolio} selected={form} stale={stale}
+        rules={activeRules.map(rule => ({ id: rule.id, ticket: rule.ticket, status: ruleStatus(rule), review: rule.phase === 'review' }))} />
       <NativeHistoryProvider quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
         hasPerpetualMonitor={hasPerpetualMonitor} details={details} symbol={form.symbol} longVenue={form.longVenue} shortVenue={form.shortVenue} onExpired={sessionExpired}>
+      <NativeSpreadDetails
+        symbol={form.symbol}
+        longVenue={form.longVenue}
+        shortVenue={form.shortVenue}
+        quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
+        refreshTrigger={0}
+        onDetails={setDetails}
+        onExpired={sessionExpired}
+      />
       <Ticket
         form={form}
         details={details}
@@ -1481,15 +1496,6 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
         onLockChange={setFormLocked}
         onExpired={sessionExpired}
         onAccepted={accepted}
-      />
-      <NativeSpreadDetails
-        symbol={form.symbol}
-        longVenue={form.longVenue}
-        shortVenue={form.shortVenue}
-        quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
-        refreshTrigger={0}
-        onDetails={setDetails}
-        onExpired={sessionExpired}
       />
       </NativeHistoryProvider>
     </div></div>
@@ -1543,9 +1549,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
         const rBase = baseOfSymbol(rule.ticket.symbol);
         const spec = rule.ticket.automation, ladder = spec?.ladder;
         const rSettle = VENUE_SETTLE[rule.ticket.longVenue] === VENUE_SETTLE[rule.ticket.shortVenue] ? VENUE_SETTLE[rule.ticket.longVenue] : `${VENUE_SETTLE[rule.ticket.longVenue]}/${VENUE_SETTLE[rule.ticket.shortVenue]}`;
-        return <article key={rule.id} className="execution-job"><header><div><h3>{spec?.timed && `${timedName(rule.ticket)} · `}{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
-          <p><span className="ns-phase" data-phase={rule.phase}>{rule.paused === 'all' ? '已暂停' : rule.paused === 'open' ? '开仓已暂停'
-            : ladder && rule.phase === 'holding' ? '持仓中' : phases[rule.phase]}</span> {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
+        return <article key={rule.id} id={'native-rule-' + rule.id} tabIndex={-1} className="execution-job"><header><div><h3>{spec?.timed && `${timedName(rule.ticket)} · `}{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
+          <p><span className="ns-phase" data-phase={rule.phase}>{ruleStatus(rule)}</span> {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
             <PauseRules key={rule.revision} rules={[rule]} {...ruleControls} />
             {ladder && !rule.closeOnly && rule.phase !== 'review' && rule.paused !== 'all' && <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule, true)}>只平不开</button>}
             <button type="button" className="button secondary" disabled={rule.stopping || stale} onClick={() => void stop(rule)}>{spec?.timed ? '停止计划' : '停止规则'}</button></div>}</header>
@@ -1565,7 +1570,10 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
               setForm(copyRule(rule.ticket));
               setPrefillNonce(n => n + 1);
             }}>复制为新规则</button>}
-          {rule.jobId && <button type="button" className="button secondary" title={rule.jobId} onClick={() => track(rule.jobId)}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
+          {rule.jobId && <button type="button" className="button secondary" title={rule.jobId} onClick={() => {
+            track(rule.jobId);
+            focusSpreadSection('native-jobs');
+          }}>查看最近任务 {rule.jobId.slice(0, 8)}</button>}
           </div>
         </article>;
       })}

@@ -69,29 +69,7 @@
 .oil-page .ns-indicative-box>div{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .oil-page .ns-note{line-height:1.6}
 .oil-page .ns-mini-table{min-width:0}
-/* 详情面板按自身宽度换列：它既会占满整行，也会和委托面板并排。 */
-.oil-page .ns-details-panel{container-type:inline-size;container-name:ns-details}
-@container ns-details (max-width:860px){
-  .oil-page .ns-kpi-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
-}
-@container ns-details (max-width:760px){
-  .oil-page .ns-legs-grid,.oil-page .ns-depth-grid{grid-template-columns:minmax(0,1fr)}
-}
-@container ns-details (max-width:520px){
-  .oil-page .ns-kpi-grid,.oil-page .ns-kv-grid{grid-template-columns:minmax(0,1fr)}
-}
 .oil-page .ns-depth-meta .text-button{border:0;background:none;padding:0;min-height:0;color:var(--accent);cursor:pointer;font-size:inherit}
-/* 交易工作区：够宽时详情在左、委托在右；出现委托预览时委托占满整行，预览表不用横向滚动。 */
-.oil-page .ns-workspace-box{container-type:inline-size;container-name:ns-workspace;min-width:0}
-.oil-page .ns-workspace{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;align-items:start}
-@container ns-workspace (min-width:960px){
-  .oil-page .ns-workspace{grid-template-columns:minmax(0,1fr) 340px}
-  .oil-page .ns-workspace>.ns-ticket{grid-column:2;grid-row:1;position:sticky;top:calc(var(--topbar-height) + 12px);max-height:calc(100dvh - var(--topbar-height) - 24px);overflow:auto}
-  .oil-page .ns-workspace>.ns-details-panel{grid-column:1;grid-row:1}
-  .oil-page .ns-workspace:has(.ns-plan-review){grid-template-columns:minmax(0,1fr)}
-  .oil-page .ns-workspace:has(.ns-plan-review)>.ns-ticket{grid-column:1;position:static;max-height:none}
-  .oil-page .ns-workspace:has(.ns-plan-review)>.ns-details-panel{grid-row:2}
-}
 .oil-page .ns-form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;max-width:560px;margin-bottom:14px}
 .oil-page .ns-form-grid .ns-span-all{grid-column:1/-1}
 .oil-page .ns-form-grid .ns-core-chips{margin:-4px 0 0}

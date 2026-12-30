@@ -1045,6 +1045,35 @@ test('CX-RETRY-LEGACY 旧版或错批只减先核清原号，缺少预扣依据�
   });
 });
 
+test('CX-RETRY-LEGACY 旧版只减已入账但核仓中断，重启核实配平后也不能绕过缺证保护', async t => {
+  const { f, order } = await rollback(t, false, true);
+  const { sent } = f;
+  f.restart(s => {
+    assert.ok(s.inBatch);
+    assert.equal(s.job!.pending, null);
+    assert.equal(s.job!.lastOrders[0].text, order.text);
+    assert.equal(s.owned.GATE, '0');
+    const auto = s.job!.autoResume!;
+    assert.deepEqual([auto.tries, auto.reduces], [3, 1]);
+    delete auto.koruBasis;
+    delete auto.koruReduction;
+    delete auto.lastReductionAt;
+    delete s.koruRefusals;
+    auto.nextAt = f.flags.now + 60_000;
+  });
+  await f.service.tick();
+  const checked = f.ledger();
+  assert.equal(checked.inBatch, false);
+  assert.equal(checked.job!.lastOrders[0].text, order.text);
+  assert.equal(checked.job!.autoResume, undefined);
+  assert.match(checked.job!.message, /已停止自动恢复，请人工核对/);
+  assert.match(checked.job!.pushChecks![0].reason, /只减.*预扣/);
+  f.restart();
+  await f.run(90);
+  assert.equal(f.sent, sent);
+  assert.equal(net(f), '0');
+});
+
 async function nextOpening(f: Fixture) {
   await f.run(45, async () => texts(f, 'koru-f-').length === 2);
   return texts(f, 'koru-f-')[1].at;

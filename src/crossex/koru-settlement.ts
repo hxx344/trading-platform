@@ -24,6 +24,17 @@ export function settleKoruRepair(job: Job, intent: Intent, positive: boolean, no
   }
 }
 
+// 旧版在途只减与人工平衡共用前缀。原号照常结算，不能猜测回退次数或免除冷却。
+function holdUnprovenReduction(job: Job, intent: Intent, now: number) {
+  delete job.autoResume;
+  if (job.status === 'running') job.status = 'review';
+  job.nextAt = null;
+  const reason = '只减原号 ' + intent.text + ' 缺少匹配的本批预扣记录';
+  job.message = reason + '，已停止自动恢复，请人工核对';
+  logCheck(job, now, reason, '停止自动恢复，转人工核对');
+  return job.message;
+}
+
 // 只结算与本批、本号一起落盘的一次预扣。明确未发或原号核零才退还。
 function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: number) {
   const auto = job.autoResume!;
@@ -32,13 +43,7 @@ function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: n
       basis.job !== job.id || basis.action !== job.plan.action || basis.until !== job.validUntil ||
       auto.done !== job.done || !Number.isSafeInteger(auto.reduces) || (auto.reduces ?? 0) < 1 ||
       (charge.reason !== 'exhausted' && charge.reason !== 'dust')) {
-    // 旧版在途只减与人工平衡共用前缀。原号照常结算，不能猜测回退次数或免除冷却。
-    delete job.autoResume;
-    job.status = 'review';
-    job.nextAt = null;
-    const reason = '只减原号 ' + intent.text + ' 缺少匹配的本批预扣记录';
-    job.message = reason + '，已停止自动恢复，请人工核对';
-    logCheck(job, now, reason, '停止自动恢复，转人工核对');
+    holdUnprovenReduction(job, intent, now);
     return;
   }
   delete auto.koruReduction;
@@ -51,10 +56,18 @@ function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: n
 }
 
 // 仅供原号结清且实仓核对通过的事务调用。只清本批补齐窗口，保留同一净进度的回退次数。
-export function clearMatchedKoruRepair(s: Ledger) {
+export function clearMatchedKoruRepair(s: Ledger, now?: number) {
   const job = s.job, auto = job?.autoResume;
   if (!job || !auto || auto.generic || job.pending || job.ioc || s.inBatch || s.closeReview || s.pendingConflict ||
       s.pendingIdentityConflict || s.rebalance?.pending || !matched(s.owned, job.plan.short)) return;
+  // 旧版可能只减已入账、核仓前中断。这时没有 pending，不会再次经过原号结算。
+  const last = job.lastOrders[0], basis = auto.koruBasis;
+  if (job.plan.action === 'open' && last?.venue === 'GATE' && last.side === 'SELL' && last.reduceOnly &&
+      koruBalanceKind(last.text) === 'reduce' && new D(last.filled).gt(0) &&
+      (!basis?.reduced || basis.job !== job.id || basis.binding !== s.bindingVersion || basis.until !== job.validUntil ||
+        auto.done !== job.done || (auto.reduces ?? 0) < 1)) {
+    return holdUnprovenReduction(job, last, now ?? job.updatedAt);
+  }
   auto.tries = 0;
   delete auto.residual;
   delete auto.residualAt;

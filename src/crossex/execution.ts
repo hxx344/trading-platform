@@ -334,9 +334,9 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     requireKoruVetoClear(book);
     s.inBatch = false;
     if (s.job) s.job.pendingHedge = null;
-    clearMatchedKoruRepair(s);
+    const repairStop = clearMatchedKoruRepair(s, now());
     if (s.job!.status === 'review') {
-      transition(s, postMatchedStatus(s.job!, s.owned), rejectPause(s.job!) ?? '两腿与委托已核实，未追加委托', now());
+      transition(s, postMatchedStatus(s.job!, s.owned), rejectPause(s.job!) ?? repairStop ?? '两腿与委托已核实，未追加委托', now());
     }
   };
 }

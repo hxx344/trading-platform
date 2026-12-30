@@ -250,6 +250,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       }
       if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
       book.update(change);
+      if (!authorized()) return;
     } else {
       const resolvingFirst = Boolean(book.state.job?.pending && isMakerMode(plan.mode) &&
         book.state.job.genericRepair && !book.state.job.genericRepair.first);

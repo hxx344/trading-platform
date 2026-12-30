@@ -5,15 +5,9 @@ import { otherLegResult } from './pair-leverage.ts';
 import { applyPortfolioStop } from './portfolio-ledger.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { conflictAccount } from './portfolio-handoff.ts';
-import {
-  ADL_MAX_PENDING_RECOVERIES, ADL_PENDING_BACKOFF_MS, adlFirstDeadline, adlHardDeadline, applyAdlRestart, armAdl,
-  createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
-} from './adl.ts';
+import { applyAdlRestart, armAdl, createAdlMonitor, disarmAdl, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
-import {
-  autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, HEDGE_WAIT_MS,
-  runAutoResume,
-} from './auto-resume.ts';
+import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, runAutoResume } from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck, rejectPause, REJECT_REVIEW } from './entry-rejects.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
@@ -43,7 +37,7 @@ import {
   requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo,
 } from './guards.ts';
 import { buildCrossExLocalHistory, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot } from './history.ts';
-import { executionReason, logCheck } from './open-retry.ts';
+import { executionReason } from './open-retry.ts';
 import { EXIT_DAY } from './exit-conditions.ts';
 import { requireExitBalance, requireExitOwnership } from './conditional-exit.ts';
 import { conflict, digest, emptyEvidence, makerCloseReview, openLedger, venues, type Command, type Ledger } from './ledger.ts';
@@ -58,9 +52,9 @@ import {
 } from './pair.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import {
-  assertRebalancePreviewReady, computeRebalanceMetrics, closeWindow, emptyRebalanceState, hasCloseRemainder,
-  observeClosePositions, executeRebalance, isDueAutoRebalance, MAX_CONSECUTIVE_ZERO_FILLS, parseRebalanceConfig,
-  resolvePendingRebalance, rebalancePositionVersion, verifyHandoffRebalanceConflict, verifyMissingRebalance,
+  assertRebalancePreviewReady, computeRebalanceMetrics, emptyRebalanceState, observeClosePositions, executeRebalance,
+  parseRebalanceConfig, resolvePendingRebalance, rebalancePositionVersion, verifyHandoffRebalanceConflict,
+  verifyMissingRebalance,
 } from './rebalance.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
@@ -73,6 +67,8 @@ import {
 import { fingerprint, reason, sessionScope, normL205Sym } from './service-access.ts';
 import { createServiceHistory } from './service-history.ts';
 import { createServiceViews } from './service-views.ts';
+import { createBatchSchedule } from './service-scheduler.ts';
+import { prepareAutoRebalance } from './service-auto-rebalance.ts';
 
 export { sessionScope } from './service-access.ts';
 
@@ -240,7 +236,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   };
   let automaticCheck = false, halted = false, stopPending = false;
   const blocked = () => halted || book.blocked;
-  let nextCheck = 0, nextHedgeAt = 0, consecutiveQuoteErrors = 0;
+  let nextCheck = 0;
 
   let idleGrant = idleAdlCandidate(book.state, autoResume);
   try {
@@ -1343,8 +1339,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           }
           const at = now();
           const msg = '已恢复自动等待价差补对冲（待补 ' + unhedged + ' 股，Gate 均价 ' + inferred.gateAvgPrice + '）';
-          nextHedgeAt = 0;
-          consecutiveQuoteErrors = 0;
+          schedule.resetHedge();
           const receipt = accept({ message: msg, jobId: job.id }, draft => {
             draft.inBatch = true;
             draft.job!.pendingHedge = { ...inferred, consecutiveRejects: 0, manual: true };
@@ -2077,6 +2072,36 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     } finally { commanding = undefined; retireIdleLink(); commandDone?.(); wake(); }
   }
 
+  const schedule = createBatchSchedule({
+    runtime, adl, hooks, blocked, notifyOnce, warn,
+    get busy() { return Boolean(commanding || working); },
+    get heldUid() { return held?.uid; },
+  });
+  const { recovery } = schedule;
+  const { needsLegacyRecovery, needsGenericPendingRecovery, hasGenericPendingForDrain,
+    needsRebalanceRecovery, needsRecovery, recordRecoveryFailure } = recovery;
+
+  function recoverLedger() {
+    // Never automatically return to the running state, even if storage starts working again.
+    book.recover(s => {
+      disarmAdl(s, '账本恢复后请人工核查 ADL');
+      if (s.job) delete s.job.autoResume;
+      const jobInFlight = Boolean(s.job && (
+        s.job.status === 'running' || s.job.pending || s.job.ioc || s.job.pendingHedge || (s.inBatch && !s.rebalance?.pending)
+      ));
+      if (jobInFlight) {
+        transition(s, s.inBatch ? 'review' : 'paused', '执行账本已恢复，请核对现场后再操作', now());
+      } else if (s.rebalance?.pending) {
+        s.notice = '执行账本已恢复，存在待核调仓委托，请核对后再操作';
+      }
+      if (stopPending) applyPortfolioStop(s, now(), hooks.id === 'primary');
+    });
+    if (stopPending) { book.clearPortfolioStop(); stopPending = false; }
+    automaticCheck = false;
+    halted = false;
+  }
+
+  // 所有 await 仍留在同一轮内，避免在同步结束、撤权或释放执行名额前多让出一次。
   async function tick() {
     await adlReady;
     if (stopping || commanding || working) return;
@@ -2086,23 +2111,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     working = true;
     try {
       if (blocked()) {
-        // Never automatically return to the running state, even if storage starts working again.
-        book.recover(s => {
-          disarmAdl(s, '账本恢复后请人工核查 ADL');
-          if (s.job) delete s.job.autoResume;
-          const jobInFlight = Boolean(s.job && (
-            s.job.status === 'running' || s.job.pending || s.job.ioc || s.job.pendingHedge || (s.inBatch && !s.rebalance?.pending)
-          ));
-          if (jobInFlight) {
-            transition(s, s.inBatch ? 'review' : 'paused', '执行账本已恢复，请核对现场后再操作', now());
-          } else if (s.rebalance?.pending) {
-            s.notice = '执行账本已恢复，存在待核调仓委托，请核对后再操作';
-          }
-          if (stopPending) applyPortfolioStop(s, now(), hooks.id === 'primary');
-        });
-        if (stopPending) { book.clearPortfolioStop(); stopPending = false; }
-        automaticCheck = false;
-        halted = false;
+        recoverLedger();
       } else if (job?.status === 'running' && job.plan.exit && !job.pending && !job.ioc && !book.state.inBatch && now() >= job.validUntil) {
         book.update(s => transition(s, 'stopped', '条件退出已到期，授权结束，请重新预览', now()));
       } else if (automaticCheck && job?.status === 'review') {
@@ -2126,76 +2135,26 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           },
         });
         nextCheck = now() + 3000;
-      } else if (needsRebalanceRecovery() && now() >= recoveryDueAt()) {
-        const curPending = book.state.rebalance?.pending;
-        const pendingText = curPending?.intent.text ?? '';
-        const isAdlArmed = Boolean(curPending?.adlOrderId && book.state.adl?.arm && !curPending.conflict);
-        const waitingForOrdinary = waitingForOrdinaryRebalance();
-        const maxAttempts = isAdlArmed ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
-        if (rebalanceRecoveryText !== pendingText) {
-          rebalanceRecoveryText = pendingText;
-          rebalanceRecoveryAttempts = 0;
-        }
+      } else if (needsRebalanceRecovery() && now() >= recovery.recoveryDueAt(nextCheck)) {
+        const attempt = recovery.beginRebalanceRecovery();
         let lockReady = false;
         try {
           await acquireRecoveryLock();
           lockReady = true;
         } catch { /* Lock wait must not exhaust recovery budget */ }
-        if (lockReady && rebalanceRecoveryAttempts < maxAttempts) {
-          rebalanceRecoveryAttempts++;
+        if (lockReady && recovery.takeRebalanceAttempt(attempt.maxAttempts)) {
           try {
-            await resolvePendingRebalance(runtime, isAdlArmed
+            await resolvePendingRebalance(runtime, attempt.isAdlArmed
               ? { keepArmForAdl: true, onSettled: adl.recordSettled }
               : undefined);
-            rebalanceRecoveryText = '';
-            rebalanceRecoveryAttempts = 0;
+            recovery.settledRebalance();
           } catch { /* Keep pending rebalance order for manual reconcile; bounded retry below. */ }
         }
         if (book.state.adl?.arm && !book.state.rebalance?.pending && book.state.adl.incident?.status === 'checking' && !stopping && !blocked()) {
           if (adl.delay() === 0) await adl.execute();
           nextCheck = now();
-        } else if ((isAdlArmed || waitingForOrdinary) && book.state.rebalance?.pending && book.state.adl?.arm) {
-          const p = book.state.rebalance.pending;
-          const adlState = book.state.adl;
-          const label = isAdlArmed ? '保护单' : '调仓单';
-          const deadline = isAdlArmed ? adlHardDeadline(adlState) : adlFirstDeadline(adlState);
-          if (p.conflict || p.intent.text !== pendingText) {
-            book.update(s => disarmAdl(s, label + '核对出现冲突证据，已停批撤权，请按原号核对或满 120 秒全平交接', 'conflict'));
-            nextCheck = now() + (held ? 30_000 : 3000);
-          } else if (now() >= deadline) {
-            book.update(s => disarmAdl(s, label + '待核超出安全硬超时窗口，已撤权请按原号人工核对', 'timeout'));
-            nextCheck = now() + (held ? 30_000 : 3000);
-          } else if (rebalanceRecoveryAttempts >= maxAttempts) {
-            book.update(s => disarmAdl(s, label + '原号快查已达上限（' + maxAttempts + ' 次），已撤权请按原号人工核对', 'transient-exhausted'));
-            nextCheck = now() + (held ? 30_000 : 3000);
-          } else {
-            let clientBackoff = 0;
-            try { clientBackoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
-            const baseDelay = ADL_PENDING_BACKOFF_MS[Math.min(ADL_PENDING_BACKOFF_MS.length - 1, Math.max(0, rebalanceRecoveryAttempts - 1))]!;
-            const delayMs = Math.max(baseDelay, clientBackoff);
-            const nextAdlCheck = Math.min(now() + delayMs, deadline);
-            if (adlState?.arm) {
-              book.update(s => {
-                if (!s.adl?.arm) return;
-                const r = ensureAdlRecovery(s.adl, now());
-                r.phase = 'reconciling-pending';
-                r.lastHeartbeatAt = now();
-                r.nextRetryAt = nextAdlCheck;
-                r.lastReason = label + '回执待核清，已发起第 ' + rebalanceRecoveryAttempts + '/' + maxAttempts + ' 次快查';
-                if (s.adl.incident) {
-                  s.adl.incident.phase = r.phase;
-                  s.adl.incident.retryCount = rebalanceRecoveryAttempts;
-                  s.adl.incident.maxRetries = maxAttempts;
-                  s.adl.incident.nextRetryAt = nextAdlCheck;
-                  s.adl.incident.lastRetryReason = r.lastReason;
-                  s.adl.incident.message = r.lastReason;
-                }
-              });
-            }
-          }
         } else {
-          const backoff = Math.min(30_000, 3000 * (2 ** Math.min(4, Math.max(0, rebalanceRecoveryAttempts - 1))));
-          nextCheck = now() + (held ? Math.max(backoff, 30_000) : 3000);
+          nextCheck = recovery.afterRebalanceRecovery(attempt, nextCheck);
         }
       } else if (needsLegacyRecovery() && now() >= nextCheck) {
         try {
@@ -2209,164 +2168,50 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         catch (error) { recordRecoveryFailure('挂单或对冲原号恢复核对', error); }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (needsGenericPendingRecovery() && now() >= nextCheck) {
-        const pendingText = book.state.job?.pending?.text ?? '';
-        if (genericRecoveryText !== pendingText) {
-          genericRecoveryText = pendingText;
-          genericRecoveryAttempts = 0;
-        }
+        recovery.beginGenericRecovery();
         let lockReady = false;
         try {
           await acquireRecoveryLock();
           lockReady = true;
         } catch { /* Lock wait must not exhaust recovery budget (P2-24) */ }
-        if (lockReady && genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS) {
-          genericRecoveryAttempts++;
+        if (lockReady && recovery.takeGenericAttempt()) {
           try {
             await reconcileGenericPending(runtime);
-            genericRecoveryText = '';
-            genericRecoveryAttempts = 0;
+            recovery.settledGeneric();
           } catch (error) { recordRecoveryFailure('双腿原号恢复核对', error); }
         }
-        let clientBackoff = 0;
-        try { clientBackoff = client().readBackoff?.() ?? 0; } catch { /* ignore */ }
-        const backoff = Math.min(30_000, 1000 * (2 ** Math.min(5, Math.max(0, genericRecoveryAttempts - 1))));
-        nextCheck = now() + Math.max(backoff, clientBackoff);
+        nextCheck = recovery.nextGenericCheck();
       } else if (adl.delay() === 0) {
         await adl.execute();
       } else if (leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking' && now() >= nextCheck) {
         try { await acquireRecoveryLock(); await refreshLeverage(); } catch { /* Only a matching read-back clears the hold. */ }
         nextCheck = now() + (held ? 30_000 : 3000);
       } else if (!active(book.state) && book.state.rebalance?.config.enabled && book.state.binding && held?.uid === book.state.binding.uid && !book.state.leverage && now() >= nextCheck) {
-        let autoPair = currentActivePair();
+        const auto = prepareAutoRebalance(currentActivePair(), { runtime, client, dividendDesk, latestAccount, warn, guardL205Open });
         try {
-          requireTradingPair(autoPair);
-          const reb = book.state.rebalance;
-          if (koreaPair(autoPair) && reb.authorization !== pairKey(autoPair)) {
-            book.update(s => { s.rebalance!.config.enabled = false; s.notice = '请重新确认 KORU/EWY 自动调仓授权'; });
-            return;
-          }
-          const tNow = now();
-          const cooled = !reb.cooldownUntil || tNow >= reb.cooldownUntil;
-          const closeInfo = nyseMarketCloseInfo(tNow);
-          const inCloseWindow = closeWindow(autoPair, reb.config, tNow);
-          const resetTarget = () => {
-            const job = book.state.job;
-            if (!job || job.status !== 'completed' || job.plan.action !== 'open' || !job.plan.dividendMandate?.balance ||
-                !job.plan.pair || pairKey(job.plan.pair) !== pairKey(autoPair) || reb.authorization !== pairKey(autoPair) ||
-                !closeWindow(autoPair, reb.config, now())) throw conflict('收盘配平授权或时段失效');
-            const target = dividendDesk?.()?.reset(job.plan);
-            if (!target) throw conflict('等待收盘净值');
-            return target;
-          };
-          const underZeroFillLimit = (reb.consecutiveZeroFills ?? 0) < MAX_CONSECUTIVE_ZERO_FILLS;
-          const windowDue = cooled && underZeroFillLimit && (
-            reb.config.mode === 'close'
-              ? inCloseWindow && (reb.lastAutoNyDate !== closeInfo.nyDate || hasCloseRemainder(book, autoPair, closeInfo.nyDate, tNow))
-              : (reb.lastAutoAt === null || tNow - reb.lastAutoAt >= reb.config.intervalMin * 60_000)
-          );
-          if (windowDue) {
-            if (autoPair.navQtyRatio) autoPair = { ...autoPair, navQtyRatio: resetTarget() };
-            const autoRuntime: Runtime = {
-              ...runtime,
-              client: guard => client(guard, [autoPair.legA.symbol, autoPair.legB.symbol]),
-            };
-            const validCache = latestAccount();
-            const cachedAcc = validCache
-              && validCache.account.uid === book.state.binding.uid
-              && validCache.account.openOrders.length === 0
-              && validCache.account.at <= tNow
-              && tNow - validCache.account.at < 6000
-              ? validCache.account
-              : null;
-            const acc = cachedAcc ?? await autoRuntime.client().account();
+          const plan = auto.plan();
+          if (plan === 'revoked') return;
+          if (plan) {
+            const acc = plan.cachedAcc ?? await plan.autoRuntime.client().account();
             // 缓存只保留展示字段，原始账户在写入缓存前已核对持仓身份。
-            if (!cachedAcc) observeClosePositions(book, acc);
-            const mkt = !isLegacyKoruPair(autoPair) && market.readPair
-              ? await market.readPair(autoPair, true)
-              : await market.read(autoPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
-            const metrics = computeRebalanceMetrics({
-              pair: autoPair,
-              owned: book.state.owned,
-              ownedBySymbol: book.state.ownedBySymbol,
-              account: acc,
-              market: mkt,
-              config: reb.config, daily: reb.daily,
-              now: now(),
-            });
-            if (koreaPair(autoPair) && (metrics.cappedByRisk || (metrics.blockedReason && (!new D(metrics.legAQty).isZero() || !new D(metrics.legBQty).isZero())))) {
-              warn('blocked', metrics.blockedReason ?? metrics.cappedReason ?? '调仓受限');
-            }
-            if (isDueAutoRebalance(reb, metrics, now(), book)) {
-              const autoFence = killFence;
-              await executeRebalance(autoRuntime, autoPair, {
-                auto: true,
-                assertCanSend: () => {
-                  if (autoPair.navQtyRatio && resetTarget() !== autoPair.navQtyRatio) throw conflict('收盘净值已变化');
-                  if (killFence !== autoFence || !book.state.rebalance?.config.enabled ||
-                      (koreaPair(autoPair) && book.state.rebalance.authorization !== pairKey(autoPair))) {
-                    throw conflict('自动调仓已停用或服务正在停止，拒绝发单');
-                  }
-                },
-                checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n)),
-              });
-              const result = book.state.rebalance?.lastResult;
-              if (koreaPair(autoPair) && result && result.status !== 'aligned') warn('drift', '调仓后仍有偏离或未获成交，请检查持仓、当日限额与流动性');
+            if (!plan.cachedAcc) observeClosePositions(book, acc);
+            const mkt = await plan.readMarket();
+            const dispatch = plan.dispatch(acc, mkt);
+            if (dispatch) {
+              await dispatch;
+              plan.checkResult();
             }
           }
-        } catch (error) {
-          if (error instanceof ContractError && (error.code === 'loss_breaker_open' || error.code === 'loss_breaker_unknown')) {
-            const message = error.message + '，自动调仓等待解除，未生成调仓委托';
-            if (book.state.rebalance?.lastResult?.message !== message) {
-              book.update(s => {
-                if (!s.rebalance || s.rebalance.pending) return;
-                s.rebalance.lastResult = { at: now(), status: 'skipped', message, symbol: autoPair.legA.symbol, auto: true };
-              });
-            }
-          } else if (koreaPair(autoPair)) {
-            warn('error', '调仓失败或待核对，请检查原单及持仓');
-          }
-        }
+        } catch (error) { auto.failed(error); }
         nextCheck = now() + 30_000;
       } else if (job?.status === 'running' && job.pendingHedge && !job.pending && !job.ioc) {
-        const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
-        if (due <= now() && job.autoResume && !job.pendingHedge.manual && now() - job.pendingHedge.startedAt >= HEDGE_WAIT_MS) {
-          nextHedgeAt = 0;
-          consecutiveQuoteErrors = 0;
-          book.update(s => transition(s, 'review', '等价差补对冲已满 60 秒，改按任务滑点上限自动补齐', now()));
-        } else if (due <= now()) {
+        if (schedule.hedgeDue(job)) {
           const outcome = await executeHedgeTick(runtime);
-          if (outcome.transientQuoteError) {
-            consecutiveQuoteErrors++;
-            if (consecutiveQuoteErrors >= 10) {
-              consecutiveQuoteErrors = 0;
-              nextHedgeAt = 0;
-              book.update(s => {
-                if (s.job?.pendingHedge) {
-                  s.job.pendingHedge.lastKind = 'local-veto';
-                  s.job.pendingHedge.lastReason = outcome.transientQuoteError;
-                }
-                transition(s, 'review', '等待补对冲期间连续多次盘口不可用（' + outcome.transientQuoteError + '），已转入待核对，请恢复后继续或一键平衡', now());
-              });
-            } else {
-              nextHedgeAt = now() + (outcome.retryAfterMs ?? 2000);
-            }
-          } else {
-            consecutiveQuoteErrors = 0;
-            nextHedgeAt = outcome.retryAfterMs ? now() + outcome.retryAfterMs : 0;
-          }
+          schedule.afterHedge(outcome);
         }
       } else if (job?.status === 'running' && !job.pendingHedge && job.nextAt !== null && job.nextAt <= now()) {
         const outcome = await executeBatch(runtime);
-        const current = book.state.job;
-        if (current?.plan.dividendMandate && ['review', 'paused', 'stopped'].includes(current.status)) {
-          try { notifyOnce?.('cx-exdiv-' + current.id, '【CrossEx 除息任务暂停】请按原号核对两腿并接管剩余持仓，未核清前自动退出暂停。'); }
-          catch { /* 通知故障不得影响账本 */ }
-        }
-        if (current && koreaPair(resolvePair(current.plan)) && ['review', 'paused'].includes(current.status)) {
-          warn('execution', '交易已暂停，请核对两腿持仓、盘口和委托原号');
-        }
-        consecutiveQuoteErrors = 0;
-        nextHedgeAt = outcome.retryAfterMs ? now() + outcome.retryAfterMs : 0;
+        schedule.afterBatch(outcome);
       }
     } catch {
       // The scheduler must outlive a transient SQLite failure. Fence dispatch in memory
@@ -2374,70 +2219,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       halted = true;
     } finally { working = false; hooks.leave(); retireIdleLink(); }
   }
-  let genericRecoveryText = '';
-  let genericRecoveryAttempts = 0;
-  const MAX_GENERIC_RECOVERY_ATTEMPTS = 10;
-  let rebalanceRecoveryText = '';
-  let rebalanceRecoveryAttempts = 0;
-  const MAX_REBALANCE_RECOVERY_ATTEMPTS = 10;
-  function recordRecoveryFailure(stage: string, error: unknown) {
-    const job = book.state.job;
-    if (!job || job.status !== 'review' || book.blocked) return;
-    const detail = executionReason(error, '未能核实账户锁、原单或成交');
-    const prior = job.pushChecks?.[0];
-    const result = '保留待核状态，未恢复计划';
-    const cause = stage + '时，' + detail;
-    if (prior?.reason === cause && prior.result === result) return;
-    book.update(s => logCheck(s.job!, now(), cause, result));
-  }
-  function needsLegacyRecovery() {
-    const job = book.state.job;
-    return job?.status === 'review' && isLegacyExecution(job.plan) && isMakerMode(job.plan.mode) &&
-      (isMakerTif(job.pending?.tif) || Boolean(job.ioc)) && !fullMakerConflict(book.state);
-  }
-  function hasGenericRecoveryBudget() {
-    const pendingText = book.state.job?.pending?.text ?? '';
-    return genericRecoveryText !== pendingText || genericRecoveryAttempts < MAX_GENERIC_RECOVERY_ATTEMPTS;
-  }
-  function hasGenericPendingForDrain() {
-    const job = book.state.job;
-    const e = book.evidence;
-    return Boolean(
-      job?.status === 'review' && !isLegacyExecution(job.plan) &&
-      job.pending &&
-      !e.pendingConflict && !e.pendingIdentityConflict &&
-      hasGenericRecoveryBudget(),
-    );
-  }
-  function needsGenericPendingRecovery() {
-    // 持有有效自动续跑授权的通用任务统一交由 runAutoResume 在同轮核清并续跑，
-    // 避免此处提前核零后置 paused 丢弃已核实账户并切入慢退避。
-    return hasGenericPendingForDrain() && !autoResumeJob(book.state);
-  }
-  function hasRebalanceRecoveryBudget() {
-    const p = book.state.rebalance?.pending;
-    const pendingText = p?.intent.text ?? '';
-    const maxAttempts = p?.adlOrderId && book.state.adl?.arm ? ADL_MAX_PENDING_RECOVERIES : MAX_REBALANCE_RECOVERY_ATTEMPTS;
-    return rebalanceRecoveryText !== pendingText || rebalanceRecoveryAttempts < maxAttempts;
-  }
-  function waitingForOrdinaryRebalance() {
-    const { adl, rebalance } = book.state;
-    return !!(adl?.arm && adl.incident?.status === 'checking' && rebalance?.pending && !rebalance.pending.adlOrderId);
-  }
-  function recoveryDueAt() {
-    const { adl, rebalance } = book.state;
-    if (adl && waitingForOrdinaryRebalance()) return Math.min(adl.recovery?.nextRetryAt ?? 0, adlFirstDeadline(adl));
-    if (!adl?.arm || !rebalance?.pending?.adlOrderId) return nextCheck;
-    // A new intent has no retry time. Its first lookup is due immediately.
-    return Math.min(adl.recovery?.nextRetryAt ?? 0, adlHardDeadline(adl));
-  }
-  function needsRebalanceRecovery() {
-    const p = book.state.rebalance?.pending;
-    return Boolean(p && !p.conflict && hasRebalanceRecoveryBudget());
-  }
-  function needsRecovery() {
-    return needsLegacyRecovery() || hasGenericPendingForDrain() || needsRebalanceRecovery();
-  }
+
   // A retired writer may still be draining when this instance acquires its lease.
   // Only reacquire the persisted UID for recovery, never switch accounts or resume.
   async function acquireRecoveryLock(allowStopping = false) {
@@ -2450,31 +2232,6 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       release();
       throw conflict('接管时账户已变化，停止核对');
     }
-  }
-  function nextDelay() {
-    if (hooks.waiting()) return 150;
-    if (blocked()) return 3000;
-    if (commanding || working) return 500;
-    const { job, leverage } = book.state;
-    if (automaticCheck && job?.status === 'review') return 0;
-    let delay = Math.min(60_000, adl.delay());
-    if (job?.status === 'running') {
-      if (job.plan.exit) delay = Math.min(delay, Math.max(0, job.validUntil - now()));
-      if (job.pendingHedge && !job.pending && !job.ioc) {
-        const due = Math.max(job.nextAt ?? 0, nextHedgeAt);
-        delay = Math.min(delay, Math.max(0, due - now()));
-      } else if (job.nextAt !== null) {
-        delay = Math.min(delay, Math.max(0, job.nextAt - now()));
-      }
-    }
-    const resumeAt = autoResumeAt(book.state);
-    if (resumeAt !== null) delay = Math.min(delay, Math.max(0, resumeAt - now()));
-    if (needsRebalanceRecovery()) delay = Math.min(delay, Math.max(0, recoveryDueAt() - now()));
-    if ((leverage && !active(book.state) && book.state.adl?.incident?.status !== 'checking') || needsLegacyRecovery() || needsGenericPendingRecovery() ||
-        (book.state.rebalance?.config.enabled && held?.uid === book.state.binding?.uid && !active(book.state))) {
-      delay = Math.min(delay, Math.max(0, nextCheck - now()));
-    }
-    return delay;
   }
 
   function preemptInFlight() {
@@ -2680,7 +2437,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         while (!ctx.stopped() && !stopping) {
           await tick();
           if (ctx.stopped() || stopping) break;
-          const delay = nextDelay();
+          const delay = schedule.nextDelay(automaticCheck, nextCheck);
           if (delay > 0) {
             try {
               await Promise.race([

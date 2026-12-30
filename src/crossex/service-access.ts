@@ -2,7 +2,7 @@ import type { Runtime } from './execution.ts';
 import { historyRepairBatches } from './history-repairs.ts';
 import { digest, type ExecutionRecord, type Book } from './ledger.ts';
 import { parseSymbolInfo } from './pair.ts';
-import type { Credentials, Order, PairConfig, CrossExClient } from './types.ts';
+import type { Credentials, Order, PairConfig, ShortVenue, CrossExClient } from './types.ts';
 
 export const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
 export const sessionScope = (subject: string) => digest('crossex:page:' + subject);
@@ -35,3 +35,7 @@ export const normL205Sym = (sym: string) => {
   const p = parseSymbolInfo(sym);
   return p ? `${p.base}${p.quote}` : 'KORUUSDT';
 };
+export type GuardL205 = (
+  short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string,
+  purpose?: 'new-risk' | 'hedge',
+) => (() => void) | void;

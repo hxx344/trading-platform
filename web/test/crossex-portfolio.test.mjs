@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { currentSpread, workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
+import { currentSpread, workbenchPosition, positionMarks, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
+import { entryBasisView } from '../src/crossex/desk-insights.ts';
 import { accountWindow, createReadClock, currentTaskAccount, routineMaker, taskMessage } from '../src/crossex/crossex-display.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
@@ -512,6 +513,71 @@ test('工作台区分当前持仓与已完成任务，过期、共享或切组�
     assert.equal(stale.legs[0].pnl, null);
     assert.equal(stale.legs[0].notional, null);
   }
+});
+
+test('双腿持仓只使用本组成本参考，切组、快照过期、未决和账实不符时撤下，两腿标记价独立核算', () => {
+  const pair = { legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SHORT' }, ratioMode: 'qty', ratio: '1' };
+  const now = 100000, a = pair.legA.symbol, b = pair.legB.symbol;
+  const owned = { [a]: '172', [b]: '-172' };
+  const account = { at: now, positionsBySymbol: owned, peerPositionsBySymbol: { [a]: '56' },
+    positionDetailsBySymbol: { [a]: { qty: '172', entryPrice: '9' }, [b]: { qty: '-172', entryPrice: '8' } } };
+  const market = { gate: { ...pair.legA, mark: '3.5987', markAt: now }, short: { ...pair.legB, mark: '3.59401', markAt: now } };
+  const state = { activePair: pair, account, ownedBySymbol: owned, owned: {}, market };
+  const row = { pair, key: pairKey(pair), ownedA: '172', ownedB: '-172', reservedUsd: '0', entryBasis: null,
+    entryBasisUnavailableReason: 'history-truncated', entryCostReference: {
+      avgPriceA: '3.36', avgPriceB: '3.3684', spreadBps: '25', costAt: now - 1 } };
+  const view = (s = state, r = row, at = now) => workbenchPosition(s, portfolioLists([r]).current[0], at, false);
+  const marks = (pos, quotes = market) => positionMarks(pair, quotes, now, false, pos);
+  assert.equal(entryBasisView(row, true).available, false, '组合对比不把成本参考当成实成');
+  assert.equal(view().entry.costReference, true);
+  assert.equal(view().entry.avgPairText, '3.36 / 3.3684');
+  assert.equal(view().entry.spreadText, '+25 bp');
+  assert.equal(marks(view()).spreadBps, '-13.03248395');
+  assert.equal(view(state, { ...row, entryBasis: { avgPriceA: '3', avgPriceB: '3', spreadBps: '0' } }).entry.spreadText, '0 bp');
+  for (const invalid of [view({ ...state, activePair: PAIR_PRESETS[0] }), view(state, row, now + 6000),
+    view({ ...state, revision: 2 }, { ...row, revision: 3 }), view({ ...state, pendingConflict: true }),
+    view(state, { ...row, pending: true }), view(state, { ...row, residual: true }),
+    view({ ...state, account: { ...account, positionsBySymbol: { ...owned, [b]: '-171' } } })]) {
+    assert.equal(invalid.entry.available, false);
+    assert.equal(marks(invalid).spreadBps, undefined);
+  }
+  for (const noBasis of [view({ ...state, account: { ...account, at: now - 2 } }),
+    view(state, { ...row, entryBasisUnavailableReason: 'repair-adjusted' }),
+    view(state, { ...row, entryBasisUnavailableReason: 'missing-basis' })]) {
+    assert.equal(noBasis.entry.avgPriceA, '—');
+    assert.equal(marks(noBasis).spreadBps, '-13.03248395');
+  }
+  for (const invalid of [{ symbol: b }, { venue: 'GATE' }, { quoteCoin: 'USDC' }, { mark: 'bad' }, { mark: '0' },
+    { markAt: now - 12000 }, { markAt: now + 1001 }, { halted: true }, { error: '不可用' },
+    { bookSpec: { at: now, validAfter: now } }]) {
+    const result = marks(view(), { ...market, gate: { ...market.gate, ...invalid } });
+    assert.deepEqual(result.marks, [undefined, '3.59401']);
+    assert.equal(result.spreadBps, undefined);
+  }
+  const skew = age => marks(view(), { ...market, gate: { ...market.gate, markAt: now - age } });
+  assert.equal(skew(2000).spreadBps, '-13.03248395');
+  assert.equal(skew(2001).spreadBps, undefined);
+  assert.deepEqual(skew(2001).marks, ['3.5987', '3.59401']);
+});
+
+test('持仓价差按真实多空方向与每币标记价比较，跨币、非等量及名义组合不拼价差', () => {
+  const pair = { legA: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' }, ratioMode: 'qty', ratio: '0.001' };
+  function spread(p, heldB = '1') {
+    const market = { gate: { ...p.legA, mark: '0.00000808', markAt: 100 }, short: { ...p.legB, mark: '0.008', markAt: 100 } };
+    const row = { pair: p, key: pairKey(p), ownedA: '-1000', ownedB: heldB, reservedUsd: '0' };
+    const owned = { [p.legA.symbol]: row.ownedA, [p.legB.symbol]: heldB };
+    const state = { activePair: p, market, owned: {}, ownedBySymbol: owned, account: { at: 100, positionsBySymbol: owned } };
+    const pos = workbenchPosition(state, portfolioLists([row]).current[0], 100, false);
+    return positionMarks(p, market, 100, false, pos).spreadBps;
+  }
+  assert.equal(spread(pair), '100.00000000');
+  assert.equal(spread(pair, '1.000000000000000001'), undefined);
+  assert.equal(spread({ ...pair, ratio: '1', ratioMode: 'notional' }, '1000'), undefined);
+  const btc = { ...pair, ratio: '1', legA: { ...pair.legA, symbol: 'OKX_FUTURE_BTC_USDT' } };
+  assert.equal(spread(btc, '1000'), undefined);
+  assert.equal(spread({ ...btc, legB: { ...pair.legB, symbol: 'BINANCE_FUTURE_BTC_USDC' } }, '1000'), undefined);
 });
 
 test('工作台数量配比按实仓精确核对，名义组合偏离、缺少或错组指标不宣称已配平', () => {

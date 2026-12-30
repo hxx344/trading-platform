@@ -9,7 +9,6 @@ import { PAIR_PRESETS } from '../../../src/crossex/pair.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { PairEarnings, PairFundingSummary } from './CrossExInsights.tsx';
-import { entryBasisView } from './desk-insights.ts';
 import { WorkbenchTrend } from './WorkbenchTrend.tsx';
 import { WorkbenchBooks } from './WorkbenchBooks.tsx';
 import { WorkbenchRecords, type RecordTab } from './WorkbenchRecords.tsx';
@@ -163,7 +162,7 @@ export function CrossExWorkbench(props: Props) {
   const tool = compact && screen !== 'overview' ? screen : panel ?? (active ? 'task' : item?.attention ? 'risk' : 'trade');
   const overview = !compact || screen === 'overview';
   const position = item && workbenchPosition(state, item, vm.now, !account);
-  const entry = row && entryBasisView(row, !!position?.confirmed);
+  const entry = position?.entry;
   const pair = vm.activePair;
   const single = state.configured && !portfolio
     ? (state.job && vm.busyJob ? '单组 · ' + TASK_STATUS[state.job.status] : '单组模式') : undefined;
@@ -337,7 +336,7 @@ export function CrossExWorkbench(props: Props) {
         <div className="cxw-market">
           <div className="cxw-prices" ref={props.setLiveHost} />
           <div className="cxw-metric cxw-entry" title={entry?.note ?? '已核实成交加权均价折算'}>
-            <span>实际开仓</span><strong className={entry?.spreadTone}>{entry?.spreadText ?? '—'}</strong>
+            <span>{entry?.costReference ? '开仓参考' : '实际开仓'}</span><strong className={entry?.spreadTone}>{entry?.spreadText ?? '—'}</strong>
           </div>
         </div>
         {ready && needsReview && <button type="button" className="cxw-attention cx-warn" onClick={() => navigate(active ? 'task' : 'risk')}>
@@ -349,7 +348,7 @@ export function CrossExWorkbench(props: Props) {
             {portfolio && <button className="cxw-link" type="button" onClick={() => open('manage')}>多组对比</button>}</div>
           {ready && <>
             {row && (row.revision > 0 || row.job || row.realizedByCoin !== undefined || row.entryBasis)
-              ? <PairEarnings key={row.key} row={row} vm={vm} state={state} onExpired={onExpired} />
+              ? <PairEarnings key={row.key} row={row} entry={entry} vm={vm} state={state} onExpired={onExpired} />
               : <PairFundingSummary row={row} vm={vm} state={state} />}
             {overview && <div ref={props.setCarryHost} />}
           </>}

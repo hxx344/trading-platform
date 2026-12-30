@@ -58,6 +58,7 @@ const ENTRY_UNAVAILABLE_TEXT: Record<EntryBasisUnavailableReason, string> = {
 
 export interface EntryBasisView {
   available: boolean;
+  costReference?: boolean;
   avgPriceA: string;
   avgPriceB: string;
   avgPairText: string | null;
@@ -75,7 +76,7 @@ function entryPriceDigits(pair: PairConfig, symbol: string, value: InstanceType<
   return value.lt('0.1') ? 8 : 6;
 }
 
-export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisView | null {
+export function entryBasisView(row: PortfolioRow, fresh: boolean, positionAt?: number): EntryBasisView | null {
   const qtyA = amount(row.ownedA), qtyB = amount(row.ownedB);
   const hasPosition = Boolean((qtyA && !qtyA.isZero()) || (qtyB && !qtyB.isZero()));
   if (!hasPosition) return null;
@@ -86,10 +87,14 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
     return {
       available: false, avgPriceA: '—', avgPriceB: '—', avgPairText: null,
       quoteA, quoteB, crossQuote, spreadText: '—', spreadCompact: null, spreadTone: '',
-      note: '账户待刷新',
+      note: positionAt === undefined ? '账户待刷新' : '待核实实仓或未决委托',
     };
   }
-  const basis = row.entryBasis;
+  // 只有选中组合的持仓快照可以使用成本参考。多组对比的「实成」仍只读已核实成交。
+  const ref = row.entryBasisUnavailableReason === 'history-truncated' ? row.entryCostReference : undefined;
+  const costReference = !row.entryBasis && !!ref && Number.isSafeInteger(ref.costAt) && ref.costAt > 0
+    && positionAt !== undefined && ref.costAt <= positionAt;
+  const basis = costReference ? ref : row.entryBasis;
   const rawA = amount(basis?.avgPriceA), rawB = amount(basis?.avgPriceB);
   if (!basis || !rawA || !rawA.gt(0) || !rawB || !rawB.gt(0)) {
     const reason = row.entryBasisUnavailableReason;
@@ -110,7 +115,8 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
     const spreadTone: EntryBasisView['spreadTone'] = spread.isZero() ? '' : spread.gt(0) ? 'cx-up' : 'cx-down';
     return {
       available: true, avgPriceA, avgPriceB, avgPairText, quoteA, quoteB, crossQuote,
-      spreadText: formattedSpread, spreadCompact: formattedSpread, spreadTone, note: null,
+      spreadText: formattedSpread, spreadCompact: formattedSpread, spreadTone, costReference,
+      note: costReference ? '成交记录不全，均价按本组持仓成本计算' : null,
     };
   }
   const spreadNote = crossQuote
@@ -121,7 +127,8 @@ export function entryBasisView(row: PortfolioRow, fresh: boolean): EntryBasisVie
       : '当前组合不适用价差折算';
   return {
     available: true, avgPriceA, avgPriceB, avgPairText, quoteA, quoteB, crossQuote,
-    spreadText: '—', spreadCompact: null, spreadTone: '', note: spreadNote,
+    spreadText: '—', spreadCompact: null, spreadTone: '', costReference,
+    note: costReference ? '均价按本组持仓成本计算 · ' + spreadNote : spreadNote,
   };
 }
 

@@ -3,7 +3,7 @@ import { isPairCleanlyMatched } from './batch-rules.ts';
 import type { Ledger, RecentExecutions } from './ledger.ts';
 import { accountPosFor, intentSymbol, parseSymbolInfo, signedFactor, supportsMinSpread } from './pair.ts';
 import { pepeHedge } from './pepe.ts';
-import type { Account, EntryBasisUnavailableReason, Order, PairConfig, PortfolioEntryBasis } from './types.ts';
+import type { Account, EntryBasisUnavailableReason, Order, PairConfig, PortfolioEntryBasis, PortfolioRow } from './types.ts';
 
 const D = Decimal.clone({ precision: 160 });
 type Dec = InstanceType<typeof D>;
@@ -31,10 +31,7 @@ export interface PortfolioEntryInput {
   readRecent?: () => Readonly<RecentExecutions> | null;
 }
 
-export interface PortfolioEntryResult {
-  entryBasis?: PortfolioEntryBasis | null;
-  entryBasisUnavailableReason?: EntryBasisUnavailableReason;
-}
+export type PortfolioEntryResult = Pick<PortfolioRow, 'entryBasis' | 'entryBasisUnavailableReason' | 'entryCostReference'>;
 
 interface CycleEvent {
   rowid: number;
@@ -229,8 +226,20 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     return fail('missing-basis');
   }
 
+  const sizes = pepeHedge(pair);
+  const parsedA = parseSymbolInfo(symA);
+  const parsedB = parseSymbolInfo(symB);
+  const sameBaseOneToOne = parsedA && parsedB && parsedA.base === parsedB.base && safeDec(pair.ratio)?.eq(1);
+  const spreadComparable = supportsMinSpread(pair) && !hasDividendQtyRatio(pair, s) && Boolean(sizes || sameBaseOneToOne);
+  const absA = qtyA.abs(), absB = qtyB.abs();
+  // 只有归属、方向、实仓、成本与时点都已核对后，才允许单独列出本组成本。
+  // 交易所的整仓均价可能混合多个组合，不可替代本组账本。
+  const truncated = (): PortfolioEntryResult => ({
+    ...fail('history-truncated'),
+    entryCostReference: { ...basis(costValA, costValB), costAt: Math.max(costAtA, costAtB) },
+  });
   const recent = input.recent !== undefined ? input.recent : (input.readRecent?.() ?? null);
-  if (!recent) return fail('history-truncated');
+  if (!recent) return truncated();
 
   const floor = s.bindingExecFloor ?? 0;
   const scoped = recent.groups.get(scope) ?? [];
@@ -247,7 +256,7 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
   const events: CycleEvent[] = [];
   for (let i = relevant.length - 1; i >= 0; i--) {
     const rec = relevant[i]!;
-    if (rec.rowid < recent.contiguousFrom) return fail('history-truncated');
+    if (rec.rowid < recent.contiguousFrom) return truncated();
     const { order, leg } = rec;
     const filled = safeDec(order.filled);
     if (!filled || filled.lt(0)) return fail('missing-basis');
@@ -280,23 +289,14 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
   }
 
   if (!remA.isZero() || !remB.isZero() || events.length === 0) {
-    return fail('history-truncated');
+    return truncated();
   }
   events.reverse();
-
-  const sizes = pepeHedge(pair);
-  const parsedA = parseSymbolInfo(symA);
-  const parsedB = parseSymbolInfo(symB);
-  const ratioDec = safeDec(pair.ratio);
-  const sameBaseOneToOne = Boolean(parsedA && parsedB && parsedA.base === parsedB.base && ratioDec?.eq(1));
-  const spreadComparable = supportsMinSpread(pair) && !hasDividendQtyRatio(pair, s) && Boolean(sizes || sameBaseOneToOne);
 
   if (!checkRepairContamination(events, spreadComparable, sizes)) {
     return fail('repair-adjusted');
   }
 
-  const absA = qtyA.abs();
-  const absB = qtyB.abs();
   const valueA = replayLegMwa(events, 'A', absA);
   const valueB = replayLegMwa(events, 'B', absB);
   if (!valueA || !valueB) return fail('missing-basis');
@@ -307,31 +307,24 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     return fail('missing-basis');
   }
 
-  const rawAvgA = valueA.div(absA);
-  const rawAvgB = valueB.div(absB);
-  const avgPriceA = normalizeZero(rawAvgA.toDecimalPlaces(12));
-  const avgPriceB = normalizeZero(rawAvgB.toDecimalPlaces(12));
+  return { entryBasis: basis(valueA, valueB) };
 
-  if (!spreadComparable) {
-    return { entryBasis: { avgPriceA, avgPriceB, spreadBps: null, spreadUnavailableReason: 'non-spread-pair' } };
+  function basis(a: Dec, b: Dec): PortfolioEntryBasis {
+    const rawA = a.div(absA), rawB = b.div(absB);
+    const avgPriceA = normalizeZero(rawA.toDecimalPlaces(12));
+    const avgPriceB = normalizeZero(rawB.toDecimalPlaces(12));
+    if (!spreadComparable) {
+      return { avgPriceA, avgPriceB, spreadBps: null, spreadUnavailableReason: 'non-spread-pair' };
+    }
+    if (!parsedA || !parsedB || parsedA.quote !== parsedB.quote) {
+      return { avgPriceA, avgPriceB, spreadBps: null, spreadUnavailableReason: 'cross-quote' };
+    }
+    // 等量时直接比较两腿金额，避免先除数量舍入。否则先换成同一基础单位。
+    const sizeA = sizes?.a ?? 1, sizeB = sizes?.b ?? 1;
+    const equal = absA.mul(sizeA).eq(absB.mul(sizeB));
+    const left = equal ? a : rawA.div(sizeA), right = equal ? b : rawB.div(sizeB);
+    const [buy, sell] = pair.legA.side === 'LONG' ? [left, right] : [right, left];
+    const spread = sell.minus(buy).div(buy).mul(10_000).toDecimalPlaces(8);
+    return { avgPriceA, avgPriceB, spreadBps: normalizeZero(spread) };
   }
-  if (!parsedA || !parsedB || parsedA.quote !== parsedB.quote) {
-    return { entryBasis: { avgPriceA, avgPriceB, spreadBps: null, spreadUnavailableReason: 'cross-quote' } };
-  }
-
-  const sizeA = sizes?.a ?? 1;
-  const sizeB = sizes?.b ?? 1;
-  const unitA = rawAvgA.div(sizeA);
-  const unitB = rawAvgB.div(sizeB);
-  const buyUnit = pair.legA.side === 'LONG' ? unitA : unitB;
-  const sellUnit = pair.legA.side === 'LONG' ? unitB : unitA;
-  const spreadDec = absA.mul(sizeA).eq(absB.mul(sizeB))
-    ? (() => {
-      const buyVal = pair.legA.side === 'LONG' ? valueA : valueB;
-      const sellVal = pair.legA.side === 'LONG' ? valueB : valueA;
-      return sellVal.minus(buyVal).div(buyVal).mul(10_000).toDecimalPlaces(8);
-    })()
-    : sellUnit.minus(buyUnit).div(buyUnit).mul(10_000).toDecimalPlaces(8);
-
-  return { entryBasis: { avgPriceA, avgPriceB, spreadBps: normalizeZero(spreadDec) } };
 }

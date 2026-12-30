@@ -145,6 +145,11 @@
 .cxw-positions tbody :is(td,th){border-top:var(--rule);background:var(--surface-1)}
 .cxw-positions tbody small{display:block}
 .cxw-positions .cxw-line{margin-top:var(--space-xs)}
+.cxw-position-spreads,.cxw-position-spreads>div{display:flex;align-items:baseline;gap:var(--space-sm)}
+.cxw-position-spreads{padding:0 var(--pad) var(--space-sm);gap:var(--space-md)}
+.cxw-position-spreads>div{flex-wrap:wrap}
+.cxw-position-spreads>div+div{border-left:var(--rule);padding-left:var(--space-md)}
+.cxw-position-spreads dd{font-weight:700;font-size:1.12em;white-space:nowrap}
 .cxw-scroll{flex:1 1 0;min-height:0;overflow:auto;scrollbar-gutter:stable;scrollbar-width:thin}
 .cxw-trade,.cxw-task,.cxw-risk{padding:var(--space-sm) var(--pad);display:grid;gap:var(--space-sm);grid-template-columns:minmax(0,1fr)}
 .cxw-book{display:grid;grid-template-columns:1fr 1fr}
@@ -258,6 +263,10 @@ body:has(.cxw-drawer[open]){overflow:hidden}
   .cxw-top{gap:var(--space-sm);height:42px}
   .cxw-top>strong{font-size:1.2em;gap:var(--space-xs)}
   .cxw-top .cxw-halt{padding-inline:var(--space-sm)}
+  .cxw-position-spreads{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--space-sm)}
+  .cxw-position-spreads>div{display:grid;grid-template-columns:auto 1fr;gap:var(--space-xs) var(--space-sm)}
+  .cxw-position-spreads>div+div{padding-left:var(--space-sm)}
+  .cxw-position-spreads dd{grid-column:1/-1;grid-row:2}
   .cxw-positions :is(table,tbody){display:block}
   .cxw-positions thead{display:none}
   .cxw-positions tr{display:grid;grid-template-columns:auto auto 1fr 1fr;align-items:baseline;padding:var(--space-sm);gap:var(--space-xs)}

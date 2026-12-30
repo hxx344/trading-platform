@@ -386,6 +386,8 @@ test('PEPE 1000PEPE / PEPE 按单位折算价差，跨计价币与名义/除息/
     evalEntry(pepePair, sp, recentOf('primary', [pA, pB].map(order => ({ order })))),
     { entryBasis: { avgPriceA: '0.008', avgPriceB: '0.00000808', spreadBps: '100' } },
   );
+  assert.deepEqual(evalEntry(pepePair, sp, null).entryCostReference,
+    { avgPriceA: '0.008', avgPriceB: '0.00000808', spreadBps: '100', costAt: pB.at });
 
   // PEPE reversed (PEPE SHORT @ 0.00000808, 1000PEPE LONG @ 0.008 -> +100 bp)
   let spr = makeLedger(pepeReversed);
@@ -408,6 +410,7 @@ test('PEPE 1000PEPE / PEPE 按单位折算价差，跨计价币与名义/除息/
     evalEntry(crossQuotePair, sc, recentOf('primary', [cA, cB].map(order => ({ order })))),
     { entryBasis: { avgPriceA: '3000.5', avgPriceB: '3005.25', spreadBps: null, spreadUnavailableReason: 'cross-quote' } },
   );
+  assert.equal(evalEntry(crossQuotePair, sc, null).entryCostReference?.spreadUnavailableReason, 'cross-quote');
 
   // Nominal pair with legitimate cx-reb- add and reduce included in leg MWA
   let sn = makeLedger(koreaNotional);
@@ -542,6 +545,30 @@ test('单腿修复污染严格拦截（含回滚、平仓回补、全减再开�
     evalEntry(koreaNotional, s7, recentOf('primary', [nA, nB, nRed, nBhAfter].map(order => ({ order })))),
     { entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' },
   );
+});
+
+test('MAGMA 加仓后历史不全只给本组成本参考，账实、成本时点或绑定不符不补均价', () => {
+  const pair: PairConfig = { id: 'magma', ratioMode: 'qty', ratio: '1',
+    legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SHORT' } };
+  const fills = [
+    makeOrder(pair, 'A', { qty: '86', average: '3.32' }), makeOrder(pair, 'B', { qty: '86', average: '3.33' }),
+    makeOrder(pair, 'A', { qty: '86', average: '3.4' }), makeOrder(pair, 'B', { qty: '86', average: '3.4068' }),
+  ];
+  let s = makeLedger(pair);
+  for (const order of fills) s = applyFill(s, order);
+  const recent = recentOf('primary', fills.slice(2).map(order => ({ order })), { truncated: true });
+  const expected = { avgPriceA: '3.36', avgPriceB: '3.3684', spreadBps: '25' };
+  assert.deepEqual(evalEntry(pair, s, recent), { entryBasis: null, entryBasisUnavailableReason: 'history-truncated',
+    entryCostReference: { ...expected, costAt: NOW - 500 } });
+  assert.deepEqual(evalEntry(pair, s, recentOf('primary', fills.map(order => ({ order })))), { entryBasis: expected });
+  const held = { [pair.legA.symbol]: '172', [pair.legB.symbol]: '-172' };
+  for (const account of [makeAccount(held, { uid: 'other' }), makeAccount(held, { at: NOW - 501 }),
+    makeAccount({ ...held, [pair.legB.symbol]: '-173' })]) {
+    assert.deepEqual(evalEntry(pair, s, recent, { account }), { entryBasis: null, entryBasisUnavailableReason: 'unverified' });
+  }
+  s.costs!.binding = 'previous';
+  assert.deepEqual(evalEntry(pair, s, recent), { entryBasis: null, entryBasisUnavailableReason: 'missing-basis' });
 });
 
 test('状态门禁、L054 过期快照、L205 外部未追踪仓、成本偏差与畸形订单均 fail-closed', () => {
@@ -704,6 +731,7 @@ test('SQLite 重开持久化、共享合约隔离（L205）与 pruneExecs 中间
   for (const r of busyRisk.view().pairs) {
     assert.equal(r.entryBasis, null);
     assert.equal(r.entryBasisUnavailableReason, 'history-truncated');
+    assert.equal(r.entryCostReference?.avgPriceA, r.key === pairKey(koruBn) ? '100' : '104');
   }
   store.readRecent = origReadRecent;
   risk = portfolioRisk(store, () => NOW);
@@ -740,6 +768,7 @@ test('SQLite 重开持久化、共享合约隔离（L205）与 pruneExecs 中间
   const primaryAfterGap = rows.find(r => r.key === pairKey(koruBn))!;
   assert.equal(primaryAfterGap.entryBasis, null);
   assert.equal(primaryAfterGap.entryBasisUnavailableReason, 'history-truncated');
+  assert.deepEqual(primaryAfterGap.entryCostReference, { avgPriceA: '100', avgPriceB: '101', spreadBps: '100', costAt: pB.at });
   // Secondary (rowids 5,6 >= contiguousFrom 5) -> still VALID!
   const secAfterGap = rows.find(r => r.key === pairKey(koruOkx))!;
   assert.deepEqual(secAfterGap.entryBasis, { avgPriceA: '104', avgPriceB: '105.04', spreadBps: '100' });
@@ -808,7 +837,8 @@ test('ADL jobless execution 落库与 limit 截断边界核验', t => {
   assert.equal(truncatedRecent.contiguousFrom, 3);
   assert.deepEqual(
     evalEntry(koruBn, book.state, truncatedRecent),
-    { entryBasis: null, entryBasisUnavailableReason: 'history-truncated' },
+    { entryBasis: null, entryBasisUnavailableReason: 'history-truncated',
+      entryCostReference: { avgPriceA: '100', avgPriceB: '101', spreadBps: '100', costAt: rebB.at } },
   );
 });
 

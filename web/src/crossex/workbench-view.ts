@@ -2,11 +2,12 @@ import type { Account, PairConfig, PortfolioRow, State } from '../../../src/cros
 import { accountDetailFor, accountPosFor, baseCoinOf, fxRateForCoin, ownedSymbolMap, pairKey,
   quoteCoinOf, signedFactor } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
-import { calibratedLegView, positionValuation } from './crossex-form.ts';
+import { calibratedLegView, positionValuation, quoteView } from './crossex-form.ts';
 import { currentTaskAccount } from './crossex-display.ts';
-import { holdingResult, holdingView } from './desk-insights.ts';
+import { entryBasisView, holdingResult, holdingView } from './desk-insights.ts';
 import { portfolioQuote, type PortfolioItem } from './portfolio-form.ts';
-import { priceUnit } from './trade-trend.ts';
+import { topSpread } from './spread-series.ts';
+import { priceUnit, tradeIdentity } from './trade-trend.ts';
 
 export function pairName(pair: PairConfig) {
   const a = pair.legA.symbol, b = pair.legB.symbol;
@@ -28,6 +29,27 @@ export function itemStatus({ job, attention, held, row, routine }: PortfolioItem
 
 export function currentSpread(row: PortfolioRow, now: number, unavailable: boolean) {
   return !unavailable && portfolioQuote(row, now) === 'fresh' ? row.spreadBps : null;
+}
+
+// 表格与持仓价差使用同一对未取整标记价。单腿仍有效时可单独展示，跨时点不拼价差。
+export function positionMarks(pair: PairConfig, market: State['market'], now: number, unavailable: boolean,
+  position?: ReturnType<typeof workbenchPosition>) {
+  const marks = [pair.legA, pair.legB].map((leg, i) => {
+    const q = i ? market.short : market.gate;
+    if (unavailable || q.symbol !== leg.symbol || q.venue !== leg.venue || q.error || q.halted ||
+        (q.quoteCoin && q.quoteCoin !== quoteCoinOf(leg.symbol)) || quoteView(q, now).expired ||
+        !q.mark || !/^\d+(?:\.\d+)?$/.test(q.mark) || !new D(q.mark).gt(0)) return undefined;
+    return q.mark;
+  });
+  const [a, b] = marks;
+  const identity = tradeIdentity(pair);
+  if (!identity) return { marks, note: '不可比' };
+  if (!position?.matched || position.key !== pairKey(pair)) return { marks, note: '持仓待核' };
+  if (!a || !b) return { marks, note: '标记价待刷新' };
+  if (Math.abs(market.gate.markAt - market.short.markAt) > 2000) return { marks, note: '标记时间差超 2 秒' };
+  const { reverse, sizes } = identity;
+  const spreadBps = reverse ? topSpread(a, b, sizes?.a, sizes?.b) : topSpread(b, a, sizes?.b, sizes?.a);
+  return { marks, spreadBps, note: '标记价' };
 }
 
 function legFigures(state: State, row: PortfolioRow, account: Account | null, index: 0 | 1, now: number) {
@@ -57,10 +79,10 @@ function legFigures(state: State, row: PortfolioRow, account: Account | null, in
 }
 
 // 两腿均非零不能证明名义配比仍然符合目标。只有数量配比可以直接从持仓核实。
-function matchedStatus(state: State, row: PortfolioRow) {
+function matchedStatus(state: State, row: PortfolioRow, matched: boolean) {
   if (new D(row.ownedA).isZero() || new D(row.ownedB).isZero()) return '单腿持仓';
   if (row.pair.ratioMode === 'qty') {
-    return new D(row.ownedA).abs().times(row.pair.ratio).eq(new D(row.ownedB).abs()) ? '两腿已配平' : '数量配比偏离';
+    return matched ? '两腿已配平' : '数量配比偏离';
   }
   const metrics = state.rebalance?.metrics;
   if (metrics?.ready && metrics.needsRebalance && pairKey(metrics.pair) === row.key
@@ -77,14 +99,20 @@ export function workbenchPosition(state: State, item: PortfolioItem, now: number
   const mismatch = legs.some(leg => !leg.match);
   const shared = legs.some(leg => leg.shared);
   const confirmed = !!account && !mismatch && !item.attention && !item.routine;
+  const matched = row.pair.ratioMode === 'qty' && !new D(row.ownedA).isZero() &&
+    new D(row.ownedA).abs().times(row.pair.ratio).eq(new D(row.ownedB).abs());
+  const ready = confirmed && row.revision === state.revision && !state.pendingConflict && !state.iocConflict &&
+    !state.balanceCloseReview && (row.pair.ratioMode !== 'qty' || matched);
+  const entry = entryBasisView(row, ready, account?.at);
   const funding = confirmed && !shared ? holdingResult(state, row, now)?.funding ?? holdingView(state, row, now)?.paid : null;
   const status = !account ? '账户待刷新' : mismatch ? '持仓归属待核' : item.attention ? item.issue || '需核对'
-    : item.routine ? '挂单在途' : shared ? '共享合约' : !item.held ? '本组空仓' : matchedStatus(state, row);
+    : item.routine ? '挂单在途' : shared ? '共享合约' : !item.held ? '本组空仓' : matchedStatus(state, row, matched);
   // 摘要与两腿同口径。整组有账本数但单腿不可拆分时，保留来源，不用缺失腿补零。
   const [a, b] = legs;
   const complete = a.pnl != null && b.pnl != null;
   const pnl = !account || mismatch ? null : complete ? new D(a.pnl!).plus(b.pnl!).toFixed() : row.pnlUsd;
   const pnlNote = complete ? [...new Set(legs.map(leg => leg.pnlNote).filter(Boolean))].join(' / ')
     : pnl != null && item.held ? '组合记录' : '';
-  return { legs, status, funding: funding?.toFixed(), confirmed, pnl, pnlNote };
+  return { key: row.key, legs, status, funding: funding?.toFixed(), confirmed, entry, pnl, pnlNote,
+    matched: ready && matched && !row.dividendOwned && row.entryBasisUnavailableReason !== 'unverified' };
 }

@@ -838,6 +838,8 @@ export interface PortfolioRow {
   };
   entryBasis?: PortfolioEntryBasis | null;
   entryBasisUnavailableReason?: EntryBasisUnavailableReason;
+  /** 仅用于持仓展示。成交回放不全时保留本组成本参考，不能证明本轮成交或净收益。 */
+  entryCostReference?: PortfolioEntryBasis & { costAt: number };
   spreadBps: string | null;
   at: number | null;
   notice: string | null;

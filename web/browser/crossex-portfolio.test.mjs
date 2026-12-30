@@ -1129,14 +1129,16 @@ test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，
   const sol = pair('GATE', 'BYBIT', 'SOL'), eth = pair('OKX', 'BINANCE', 'ETH');
   const power = pair('GATE', 'BINANCE', 'POWER');
   const writes = [];
-  let complete = false;
+  let complete = false, truncated = false;
   page.on('request', r => { if (r.url().includes('/write/crossex/')) writes.push(r.url()); });
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
     const now = s.now;
     const row = (p, status, spreadBps, ownedA = '0', ownedB = '0') => ({
       pair: p, key: pairKey(p), saved: false, revision: 5, ownedA, ownedB, reservedUsd: '0', spreadBps, at: now,
-      entryBasis: p === magma ? { avgPriceA: '3.36', avgPriceB: '3.3684', spreadBps: '25' } : undefined,
+      entryBasis: p === magma && !truncated ? { avgPriceA: '3.36', avgPriceB: '3.3684', spreadBps: '25' } : undefined,
+      ...(p === magma && truncated && { entryBasis: null, entryBasisUnavailableReason: 'history-truncated',
+        entryCostReference: { avgPriceA: '3.15', avgPriceB: '3.15441', spreadBps: '14', costAt: s.account.at - 1000 } }),
       exposureUsd: '1160.05', pnlUsd: '-0.74', holding: { at: s.account.at, fundingUsd: '3.0966' },
       residual: p === eth, adl: false, rebalance: false, pending: false, notice: null,
       job: { id: 'demo-' + p.legA.symbol, status, message: '', pending: null, startOwned: '162',
@@ -1162,12 +1164,13 @@ test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，
       s.revision = chosen.revision;
       s.ownedBySymbol = s.account.positionsBySymbol = { [a.symbol]: chosen.ownedA, [b.symbol]: chosen.ownedB };
       s.account.positionDetailsBySymbol = {
-        [a.symbol]: { qty: chosen.ownedA, notional: '580.10', unrealizedPnl: '1.24' },
-        [b.symbol]: { qty: chosen.ownedB, notional: '579.95', unrealizedPnl: '-1.98' },
+        [a.symbol]: { qty: chosen.ownedA, notional: truncated ? '618.9764' : '580.10', unrealizedPnl: truncated ? '77.1764' : '1.24' },
+        [b.symbol]: { qty: chosen.ownedB, notional: truncated ? '618.16972' : '579.95', unrealizedPnl: truncated ? '-75.6112' : '-1.98' },
       };
       for (const [quote, leg, price] of [[s.market.gate, a, '3.37000'], [s.market.short, b, '3.37584']]) {
-        Object.assign(quote, { venue: leg.venue, symbol: leg.symbol, bid: price, ask: price,
-          bids: [[price, '10000']], asks: [[price, '10000']], mark: price, at: now, markAt: now });
+        const mark = truncated ? (leg === a ? '3.5987' : '3.59401') : price;
+        Object.assign(quote, { venue: leg.venue, symbol: leg.symbol, bid: price, ask: price, error: null,
+          bids: [[price, '10000']], asks: [[price, '10000']], mark, at: now, markAt: now });
       }
     }
     await route.fulfill({ json: s });
@@ -1188,6 +1191,12 @@ test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，
   await legend.getByText(/Bybit 多/).waitFor();
   await board.locator('.cxw-spread').getByText('+17.33 bp').waitFor();
   await board.locator('.cxw-entry').getByText('+25 bp').waitFor();
+  const positions = board.locator('.cxw-positions');
+  const spreads = positions.locator('.cxw-position-spreads');
+  const averages = positions.locator('tbody td:nth-child(4)');
+  assert.deepEqual(await averages.allTextContents(), ['3.36', '3.3684']);
+  assert.deepEqual(await spreads.locator('dt').allTextContents(), ['开仓价差', '持仓价差']);
+  assert.deepEqual(await spreads.locator('dd').allTextContents(), ['+25 bp', '+17.33 bp']);
   assert.equal(await items.count(), 4);
   assert.doesNotMatch(await board.innerText(), /POWER|已完成|已停止|100%/);
   await board.locator('.cxw-title').getByText('两腿已配平').waitFor();
@@ -1245,18 +1254,42 @@ test('CrossEx 三栏工作台双腿价格联动，终态只留持仓和风险，
   assert.equal(reads.at(-1).searchParams.get('minutes'), '15');
   await button('1小时').click();
   await legend.waitFor();
+  truncated = true;
+  await button('刷新').click();
+  await spreads.getByText('成本参考').waitFor();
+  await board.locator('.cxw-entry').getByText('开仓参考').waitFor();
+  await button('收益明细').click();
+  await board.locator('.cx-entry-basis').getByText('开仓价差参考').waitFor();
+  await board.locator('.cx-entry-basis').getByText('+14 bp').waitFor();
+  await button('返回价格与价差').click();
   for (const size of [{ width: 1680, height: 1080 }, viewport, mobile]) {
     await page.setViewportSize(size);
     await page.locator('.cx-workbench[data-compact="' + (size === mobile) + '"]').waitFor();
     if (size === mobile) await button('总览').click();
     await legend.waitFor();
+    await spreads.getByText('-13.03 bp').waitFor();
+    assert.deepEqual(await spreads.locator('dd').allTextContents(), ['+14 bp', '-13.03 bp']);
+    assert.deepEqual(await averages.allTextContents(), ['3.15', '3.15441']);
+    assert.deepEqual(await positions.locator('tbody td:nth-child(5)').allTextContents(), ['3.5987', '3.59401']);
+    assert.match(await positions.innerText(), /成交记录不全，均价按本组持仓成本计算/);
     await getShot('workbench-' + size.width);
+    await positions.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    if (size === mobile) {
+      const bounds = await positions.boundingBox();
+      assert.ok(bounds.y + bounds.height <= (await board.locator('.cxw-bottom').boundingBox()).y);
+    }
+    if (process.env.TP_CROSSEX_SCREENSHOTS) {
+      await positions.screenshot({ path: 'output/playwright/positions-' + size.width + '.png', caret: 'initial' });
+    }
     await cxCompare(page);
     await board.locator('.cx-portfolio-table').waitFor();
     await getShot('compare-' + size.width);
     await cxDismiss(page);
     await legend.waitFor();
   }
+  truncated = false;
+  await spreads.getByText('成交加权').waitFor();
+  assert.deepEqual(await averages.allTextContents(), ['3.36', '3.3684']);
   await button('放大图表').click();
   await page.setViewportSize({ width: 844, height: 390 });
   await button('放大时间轴').click();

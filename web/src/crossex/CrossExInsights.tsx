@@ -13,7 +13,7 @@ import { Callout } from '../StateViews.tsx';
 import { useLiveResource } from '../use-live-resource.ts';
 import { currentTaskAccount } from './crossex-display.ts';
 import { formatDecimal, marginLegLabels } from './crossex-form.ts';
-import { entryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
+import { type EntryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
 import { feeRates, previewFees, rateLabel, type CostRates } from './entry-costs.ts';
 import { fundingGeneration, watchFundingWindow } from './funding-window.ts';
 import { CostLeader, MakerBookContext, useEntryComparison } from './CrossExMakerAdvice.tsx';
@@ -149,8 +149,8 @@ export function PairFundingSummary({ row, vm, state }: { row?: PortfolioRow; vm:
   </div>;
 }
 
-export function PairEarnings({ row, vm, state, onExpired }: {
-  row: PortfolioRow; vm: CrossExVM; state: State; onExpired: () => void;
+export function PairEarnings({ row, entry, vm, state, onExpired }: {
+  row: PortfolioRow; entry?: EntryBasisView | null; vm: CrossExVM; state: State; onExpired: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const account = vm.unavailable || vm.switchingShort ? null : currentTaskAccount(state, vm.now);
@@ -163,7 +163,6 @@ export function PairEarnings({ row, vm, state, onExpired }: {
   const balance = waiting ? '归属待核' : row.residual ? '待配平' : active ? '已配平' : '已空仓';
   const net = waiting ? null : trading.net;
   const income = !waiting && active ? holdingResult(state, row, vm.now) : null;
-  const entry = entryBasisView(row, !!account);
   return <section className="cx-earnings" aria-label="当前组合收益">
     <div className="cx-line">
       <h3><WalletCards size={16} aria-hidden="true" />{a} / {b}
@@ -177,9 +176,9 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         : '两腿须独占，按本轮成交、手续费及资金费核对'}</small>
     </div>}
     {active && <div ref={vm.setEarningsExitHost} />}
-    {entry && <dl className="cx-entry-basis" aria-label="开仓均价与实际价差">
+    {entry && <dl className="cx-entry-basis" aria-label="开仓均价与价差">
       <div>
-        <dt>实际开仓价差</dt>
+        <dt>{entry.costReference ? '开仓价差参考' : '实际开仓价差'}</dt>
         <dd className={entry.spreadTone || undefined}>{entry.spreadText}</dd>
         <small className={!entry.available ? 'cx-warn' : undefined}>{entry.note ?? '当前持仓周期加权'}</small>
       </div>
@@ -220,7 +219,7 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         <p>下期净年化用主腿名义金额作分母。杠杆年化用两腿在仓初始保证金之和，不含任务预留。两腿保证金均须可核实且大于零。</p>
         <p>交易损益 = 已实现毛盈亏 + 浮盈 − 手续费，按账户汇率折算。两腿结算相差不超过 60 秒才汇总下期预估。缺数据或汇率时显示 —。</p>
         <p>综合净收益 = 本轮已实现毛利 + 浮盈 − 实收手续费 + 在仓净资金费。按当前标记价和账户汇率折算，不含预计平仓成本、下期预估或历史轮次。负手续费为返佣。</p>
-        <p>开仓均价按本轮已核实成交移动加权，减仓不改均价。仅同标的、等量且同计价币的组合计算实际开仓价差（bp）。有未决委托、单腿修复、实仓或成本账不符、成交记录截断时显示 —。</p>
+        <p>开仓均价按本轮已核实成交移动加权，减仓不改均价。成交记录不全时，按本组剩余成本和持仓量显示参考值。仅同标的、等量且同计价币的组合计算价差（bp）。未决委托、单腿修复或账实不符时显示 —。</p>
       </details>
       <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && !canReadLedger}
         onClick={() => setExpanded(!expanded)}>历史已实现资金费 <ChevronDown size={14} aria-hidden="true" /></button>

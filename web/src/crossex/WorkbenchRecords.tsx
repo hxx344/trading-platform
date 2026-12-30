@@ -6,15 +6,14 @@ import { LazyBoundary } from '../LazyBoundary.tsx';
 import { TableEmpty } from '../StateViews.tsx';
 import { priceLabel } from './trade-trend.ts';
 import { clock } from '../labels.ts';
-import { formatDecimal, quoteView, VENUE } from './crossex-form.ts';
+import { formatDecimal, spreadTone, VENUE } from './crossex-form.ts';
 import { currentTaskAccount } from './crossex-display.ts';
-import { entryBasisView } from './desk-insights.ts';
 import { canReadFundingLedger, FundingLedger } from './CrossExInsights.tsx';
 import { OrderRows, TradeRows } from './CrossExOrderRows.tsx';
 import { VenueMark } from './VenueMark.tsx';
 import type { PortfolioItem } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
-import type { workbenchPosition } from './workbench-view.ts';
+import { positionMarks, type workbenchPosition } from './workbench-view.ts';
 
 const History = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
 const tabs = { positions: '双腿持仓', open: '当前挂单', orders: '历史委托', trades: '成交记录', funding: '资金费账单' };
@@ -24,15 +23,27 @@ type Props = {
   tab: RecordTab; select: (tab: RecordTab) => void; onExpired: () => void; onRisk: () => void;
 };
 
-function Legs({ position, item, state, vm, onRisk, single }: Props) {
-  const entry = item && entryBasisView(item.row, !!position?.confirmed);
+function Legs({ position, state, vm, onRisk, single }: Props) {
+  const entry = position?.entry;
   const legs = [vm.activePair.legA, vm.activePair.legB];
+  const { marks, spreadBps, note } = positionMarks(vm.activePair, state.market, vm.now, vm.unavailable, position);
+  const tone = spreadTone(spreadBps);
   return <div className="cxw-positions">
+    {!single && entry && <dl className="cxw-position-spreads" aria-label="双腿价差">
+      <div title="按空腿开仓均价相对多腿开仓均价计算">
+        <dt>开仓价差</dt><dd className={entry.spreadTone}>{entry.spreadText}</dd>
+        {entry.available && <small>{entry.costReference ? '成本参考' : '成交加权'}</small>}
+      </div>
+      <div title="按空腿标记价相对多腿标记价计算">
+        <dt>持仓价差</dt><dd className={tone && 'cx-' + tone}>
+          {spreadBps == null ? '—' : formatDecimal(spreadBps, 2, { signed: true }) + ' bp'}</dd>
+        <small>{note}</small>
+      </div>
+    </dl>}
     {!single && <table aria-label="双腿持仓">
       <thead><tr><th>交易所</th><th>方向</th><th>本组数量</th><th>开仓均价</th><th>标记价</th><th>名义 (USD)</th><th>浮盈 (USD)</th></tr></thead>
       <tbody>{legs.map((leg, i) => {
-        const line = position?.legs[i], quote = i ? state.market.short : state.market.gate;
-        const mark = !vm.unavailable && quote.symbol === leg.symbol && !quoteView(quote, vm.now).expired ? quote.mark : null;
+        const line = position?.legs[i];
         const avg = i ? entry?.avgPriceB : entry?.avgPriceA;
         return <tr key={leg.symbol}>
           <th scope="row"><span className="cxw-exchange"><VenueMark venue={leg.venue} />{VENUE[leg.venue]}</span>
@@ -40,7 +51,7 @@ function Legs({ position, item, state, vm, onRisk, single }: Props) {
           <td>{leg.side === 'LONG' ? <b className="cx-up">多</b> : <b className="cx-down">空</b>}</td>
           <td>{formatDecimal(line?.qty, 18, { signed: true })} {baseCoinOf(leg.symbol)}</td>
           <td title={entry?.note ?? undefined}>{avg ?? '—'}</td>
-          <td title={priceLabel(leg.symbol)}>{formatDecimal(mark, 12)}</td>
+          <td title={priceLabel(leg.symbol)}>{formatDecimal(marks[i], 12)}</td>
           <td>{formatDecimal(line?.notional, 2)}</td>
           <td className={Number(line?.pnl) > 0 ? 'cx-up' : Number(line?.pnl) < 0 ? 'cx-down' : ''}>
             {formatDecimal(line?.pnl, 2, { signed: true })}{line?.pnlNote && <small>{line.pnlNote}</small>}</td>

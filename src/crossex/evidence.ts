@@ -6,7 +6,7 @@ import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { isGenericFirstOfBatch, mentionsOrderText } from './order-identity.ts';
 import { confirmedOtherContract, otherOrderContract } from './order-contract.ts';
-import { intentSymbol } from './pair.ts';
+import { intentSymbol, isLegacyExecution } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerMode } from './types.ts';
 import type { CrossExClient, EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
@@ -24,7 +24,7 @@ type RouterObserver = {
 const routerObservers = new WeakMap<Book, RouterObserver>();
 // 按当前绑定查询所有已开始的近期读取。它们可能早于首腿意图，不能在读起点固定观察者。
 // 首腿核实后，任何对冲原号的反证都可能改变尚可补差的数量。
-function routerReads(book: Book) {
+function routerReads(book: Book, phase: 'settle' | 'refused' = 'settle') {
   const { binding, bindingVersion, job } = book.state;
   const waits: Promise<void>[] = [];
   // 单批对冲没有自动补差授权，人工全平交接也必须等同绑定的跨组历史返回。
@@ -33,7 +33,9 @@ function routerReads(book: Book) {
       !(job?.status === 'review' && job.pending && isGenericLimitIoc(job.pending)))) return waits;
   if (koru) waits.push(...book.historyPages.pending);
   for (const [wait, read] of book.accountReads) {
-    if (read.koruJob !== undefined && read.koruJob !== job?.id) continue;
+    // 同步拒绝先将原号移入反证索引。旧预览仍受监视，不能让它等待拒绝、拒绝又等待它。
+    // 普通近期/历史读取仍等到其候选采集完毕。原号结算、再次派发和关账检查全部相关读取。
+    if (read.koruJob !== undefined && (read.koruJob !== job?.id || phase === 'refused')) continue;
     if (read.uid === binding.uid && (koru || (!read.koruOnly && read.bindingVersion === bindingVersion))) waits.push(wait);
   }
   return waits;
@@ -136,15 +138,18 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
 }
 
 // 挂单原始页可能含已成终态，解析账户时会拒绝整页。先留同户本批原号反证，不给当前委托绑定受理号。
-export function koruVetoWatch(book: Book): ReadBatch | undefined {
+export function koruVetoWatch(book: Book, scope: 'snapshot' | 'account' = 'snapshot'): ReadBatch | undefined {
   const { binding, job, koruRefusals } = book.state;
-  if (!binding || !job || !koruRefusals?.length) return;
-  const texts = new Set(koruRefusals.map(r => r.intent.text));
+  if (!binding || !job || (scope === 'snapshot' ? !koruRefusals?.length : !isLegacyExecution(job.plan))) return;
+  // 旧凭据的历史分页和交接只看读起点已有的原号。交易账户读取可能早于首次派发。
+  const texts = scope === 'snapshot' ? new Set(koruRefusals?.map(r => r.intent.text)) : undefined;
   return {
     uid: binding.uid, record() {}, openOrdersDone() {},
     capture(data, trade) {
       if (book.state.binding?.uid !== binding.uid || book.state.job?.id !== job.id) return;
-      for (const { row } of evidenceRows(data, trade)) checkKoruVeto(book, row, trade, Date.now(), undefined, texts);
+      for (const { row } of evidenceRows(data, trade)) {
+        checkKoruVeto(book, row, trade, Date.now(), scope === 'account' ? watchEvidence(book) : undefined, texts);
+      }
     },
   };
 }
@@ -156,7 +161,7 @@ type AccountArgs = Parameters<CrossExClient['account']>;
 export async function accountWithKoruVeto(
   book: Book, api: CrossExClient, expected?: AccountArgs[1], options?: AccountArgs[2],
 ) {
-  const watch = koruVetoWatch(book);
+  const watch = koruVetoWatch(book, 'account');
   if (!watch) return api.account(undefined, expected, options);
   const job = book.state.job!.id;
   let group = koruReads.get(book);
@@ -511,7 +516,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     if (failure) throw failure;
   }
 
-  async function settle<T>(text: string, commit: () => T): Promise<T> {
+  async function settle<T>(text: string, commit: () => T, phase: 'settle' | 'refused' = 'settle'): Promise<T> {
     const { job, binding, bindingVersion, rebalance } = book.state;
     const slot = rebalance?.pending?.intent.text === text ? 'rebalance' : job?.ioc?.text === text ? 'ioc' : 'pending';
     const batch = slot === 'pending' && job?.genericRepair?.first &&
@@ -528,14 +533,14 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       const pending = [...active].filter(([, read]) => slot === 'rebalance'
         ? read.slot === 'rebalance' && read.uid === binding?.uid
         : read.jobId === job?.id).map(([wait]) => wait);
-      if (batch || koru) pending.push(...routerReads(book));
+      if (batch || koru) pending.push(...routerReads(book, phase));
       if (pending.length) await Promise.race([
         Promise.all(pending),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(conflict('私有读取尚未结束，保留未决委托')), 6000);
         }),
       ]);
-      if (book.blocked || evidence(book, slot)?.pendingReads || !current() || ((batch || koru) && routerReads(book).length) ||
+      if (book.blocked || evidence(book, slot)?.pendingReads || !current() || ((batch || koru) && routerReads(book, phase).length) ||
           (koru && (book.state.bindingVersion !== bindingVersion || failures !== book.historyPages.failures))) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createClient } from '../src/crossex/client.ts';
+import { accountWithKoruVeto, hasPrivateRead } from '../src/crossex/evidence.ts';
 import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair } from '../src/crossex/pair.ts';
@@ -14,14 +15,16 @@ const subject = 'balance-test';
 const symbol = (venue: string) => venue + '_FUTURE_KORU_USDT';
 
 // 仅替换 HTTP 和行情。凭据核验、挂单原始页、查单、预览代次及临发互斥均走真实路径。
-async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strategy: 'hedge' | 'reduce' = 'hedge') {
+async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strategy: 'hedge' | 'reduce' = 'hedge', clock = false) {
   const dir = mkdtempSync(join(tmpdir(), 'koru-reads-'));
   const at = Date.now();
-  t.mock.timers.enable({ apis: ['Date'], now: at });
+  t.mock.timers.enable({ apis: clock ? ['Date', 'setTimeout'] : ['Date'], now: at });
   let seq = 0;
   const positions = flat(), sends: Row[] = [], orders = new Map<string, Row>();
   const hooks = {
     uid: '42', zero: false, quoteFailure: false, trades: [] as Row[],
+    async beforeResponse() {},
+    lookup() {},
     async open(): Promise<Row[]> { return []; },
   };
   const fetcher: typeof fetch = async (input, init) => {
@@ -45,6 +48,7 @@ async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strate
     if (path === 'orders' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
       sends.push(body);
+      await hooks.beforeResponse();
       if (sends.length === 1 && !hooks.zero) return Response.json({ label: 'TRADE_ORDER_FOK_FAILED' }, { status: 400 });
       const order_id = String(20 + sends.length), zero = sends.length === 1;
       if (!zero) {
@@ -56,7 +60,10 @@ async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strate
           : { state: 'FILLED', executed_qty: body.qty, executed_avg_price: body.price }) });
       return Response.json({ order_id, text: body.text });
     }
-    if (path.startsWith('orders/')) return Response.json(orders.get(path.slice(7)));
+    if (path.startsWith('orders/')) {
+      hooks.lookup();
+      return Response.json(orders.get(path.slice(7)));
+    }
     throw Error(path);
   };
   const quote = (venue: 'GATE' | 'BINANCE'): Quote => ({
@@ -137,6 +144,121 @@ async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strate
   }
   return { hooks, state, sends, restart, connect, preview, send, refuse, filled, held, late, handoff };
 }
+
+async function earlyPreview(f: Awaited<ReturnType<typeof fixture>>, timeout = false) {
+  let begin!: () => void, release!: (rows: Row[]) => void;
+  const entered = new Promise<void>(resolve => { begin = resolve; });
+  const waiting = new Promise<Row[]>(resolve => { release = resolve; });
+  f.hooks.open = async () => {
+    f.hooks.open = async () => [];
+    begin();
+    return waiting;
+  };
+  const stale = assert.rejects(f.preview(), timeout ? /读取超时/ : /挂单与终态矛盾|变更|变化|失效|账户|用户|当前操作/);
+  await entered;
+  return async (rows: Row[]) => { release(rows); await stale; };
+}
+
+test('CX-VETO-PREVIEW-EARLY 首次拒单前启动的旧预览在返回前后都能阻止重复补空', async t => {
+  for (const mode of ['在途', '拒后返回', '拒前返回', '空页', '异户']) await t.test(mode, async t => {
+    const f = await fixture(t);
+    const release = await earlyPreview(f);
+    if (mode === '拒前返回') {
+      f.hooks.beforeResponse = () => release([f.filled()]);
+      await f.send();
+    } else {
+      await f.refuse();
+      if (mode === '在途') {
+        try {
+          await assert.rejects(f.send(), /未发出|停止补发/);
+          assert.equal(f.sends.length, 1);
+        } finally { await release([f.filled()]); }
+      } else await release(mode === '空页' ? [] : [f.filled(mode === '异户' ? '99' : '42')]);
+    }
+    if (mode === '空页' || mode === '异户') {
+      await f.send();
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.state().job?.status, 'completed');
+      return;
+    }
+    await assert.rejects(f.send(), /待核|未决/);
+    f.held();
+    f.restart();
+    f.held();
+  });
+});
+
+test('KORU 预览先于首次回号，查单核零须等待该次读取而同步拒绝不用等待', async t => {
+  const f = await fixture(t);
+  const release = await earlyPreview(f);
+  f.hooks.zero = true;
+  let entered!: () => void;
+  const lookup = new Promise<void>(resolve => { entered = resolve; });
+  f.hooks.lookup = entered;
+  const sent = f.send();
+  await lookup;
+  await new Promise(resolve => setImmediate(resolve));
+  try {
+    assert.equal(f.state().job?.pending?.text, f.sends[0].text);
+    assert.equal(f.state().job?.lastOrders.length, 0);
+  } finally { await release([f.filled()]); await sent; }
+  f.held();
+  assert.equal(f.state().job?.lastOrders.length, 0);
+});
+
+test('KORU 旧预览超过六秒仍未返回，核零有界退出并保留原号', async t => {
+  const f = await fixture(t, 'open', 'hedge', true);
+  const release = await earlyPreview(f, true);
+  f.hooks.zero = true;
+  let entered!: () => void;
+  const lookup = new Promise<void>(resolve => { entered = resolve; });
+  f.hooks.lookup = entered;
+  const sent = f.send();
+  await lookup;
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(6001);
+  await sent;
+  f.held();
+  assert.equal(f.state().job?.lastOrders.length, 0);
+  await release([]);
+  f.held();
+});
+
+test('KORU 旧账户读只等待同任务，换任务后返回的同名记录不得否决新任务', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'koru-read-task-'));
+  const book = openLedger(dir, () => {});
+  t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+  const at = Date.now();
+  book.update(s => {
+    s.binding = { uid: '42', fingerprint: 'fixture' };
+    s.inBatch = true;
+    s.job = {
+      id: 'prior', status: 'review', done: '0', batches: 0, pending: null, nextAt: null, lastOrders: [],
+      message: '', createdAt: at, updatedAt: at, validUntil: at + 86_400_000,
+      plan: { action: 'open', short: 'BINANCE', qty: '5', slice: '5', intervalSec: 15, spreadBps: '-50',
+        slippageBps: '10', capital: '10000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0' },
+    };
+  });
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async () => assert.fail());
+  api.account = async watch => {
+    await wait;
+    if (watch && 'capture' in watch) watch.capture([{ user_id: '42', text: 'koru-bh-t', state: 'FILLED' }], false);
+    throw Error('结束读取');
+  };
+  const stale = assert.rejects(accountWithKoruVeto(book, api), /结束读取/);
+  assert.equal(book.accountReads.size, 1);
+  book.update(s => { s.job!.id = 'current'; });
+  book.update(s => { s.koruRefusals = [{ at, intent: { text: 'koru-bh-t', venue: 'BINANCE',
+    side: 'SELL', qty: '2', price: '10', reduceOnly: false, tif: 'FOK' } }]; });
+  assert.equal(hasPrivateRead(book), false);
+  release();
+  await stale;
+  assert.equal(book.accountReads.size, 0);
+  assert.equal(book.state.job?.pending, null);
+  assert.equal(book.state.koruRefusals?.[0].disputed, undefined);
+});
 
 test('CX-VETO-PENDING 被替换的预览或提前失败的行情仍须等账户反证返回才允许补发', async t => {
   for (const mode of ['迟到成交', '行情中断', '空页', '请求失败']) await t.test(mode, async t => {

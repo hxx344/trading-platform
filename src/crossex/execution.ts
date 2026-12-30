@@ -301,7 +301,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
             if (hedge) rememberKoruRefusal(s);
             clear(s);
           });
-        });
+        }, 'refused');
       } catch (cause) {
         if (hedge && !book.blocked && book.state.job?.pending?.text === intent.text) holdRejectedHedge(book, now());
         throw cause;
@@ -1232,7 +1232,7 @@ export async function executeAcceptedBalance(
           } else if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
           onRejected?.(error.message);
           rejected = true;
-        });
+        }, 'refused');
       } catch {
         if (isKoruRepair(book.state, intent) && book.state.job?.pending?.text === intent.text) {
           if (!book.blocked) holdRejectedHedge(book, now());

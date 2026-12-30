@@ -735,12 +735,13 @@ async function settleOriginal(
   job: BitgetKoruJob,
   order: BitgetKoruOrderRecord,
   account: ResolvedAccountCredentials,
-  knownExternalQty: string | null,
+  manual: { knownExternalQty: string; signal: AbortSignal } | null,
   stopSignal?: AbortSignal,
   makerWaitMs = 0,
   onMakerUpdate?: MakerUpdate,
   hedgeSignal = stopSignal,
 ): Promise<Settlement> {
+  const knownExternalQty = manual?.knownExternalQty ?? null;
   if (account.venue !== order.venue || account.accountId !== order.accountId || account.uid !== order.uid || job.id !== order.jobId) {
     return { status: 'error', message: '核单账户、UID 或任务归属不符' };
   }
@@ -935,6 +936,8 @@ async function settleOriginal(
         const actual = rows.reduce((acc, p) => add(acc, p.qty), '0');
         const owned = ensureAccountPosition(deps.store, account, deps.now()).ownedQtyBySymbol[symbol] ?? '0';
         if (cmp(actual, add(owned, knownExternalQty)) !== 0) throw new Error('远端实仓与账本及已知外仓不符');
+        // 人工取消只阻止按查无归档，不能复用 Maker 停止信号触发撤余或截断已受理原单的收尾。
+        if (manual?.signal.aborted) throw new Error('本次人工核查已取消');
       } catch (err) {
         return unresolved(`L039 归档被阻：${sanitizeErrorText(err)}`);
       }
@@ -1082,7 +1085,7 @@ export async function reconcileUncertainOrder(
   knownExternalQty: string | null = '0',
 ): Promise<{ status: 'cleared' | 'settled' | 'still_working' | 'error'; message: string }> {
   if (signal.aborted) return { status: 'error', message: '核单已取消' };
-  const result = await settleOriginal(deps, job, order, account, knownExternalQty);
+  const result = await settleOriginal(deps, job, order, account, knownExternalQty === null ? null : { knownExternalQty, signal });
   return { status: result.status === 'attention' ? 'error' : result.status, message: result.message };
 }
 

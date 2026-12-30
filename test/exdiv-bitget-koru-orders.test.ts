@@ -604,6 +604,33 @@ test('L039 Bitget UTA 查无归档前挂单尚未读完时空仓证据失效，�
   assert.equal(f.h.placedRequests.length, 1);
 });
 
+test('L039 Bitget UTA 人工核单等待挂单时取消，不能按查无归档或触发撤单', async t => {
+  const f = fixture(t);
+  f.account.credentials.bitgetUtaUid = f.account.uid;
+  f.h.venues.bitget.uta = true;
+  f.h.venues.bitget.uid = f.account.uid;
+  f.h.behavior.placeMode = () => 'timeout_5xx';
+  assert.equal((await f.execute()).status, 'uncertain');
+  f.h.advance(125_000);
+  await f.reconcile();
+  await f.reconcile();
+  const client = f.deps.getClient('bitget');
+  const controller = new AbortController();
+  client.readPendingOrders = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    controller.abort();
+    return { orders: [], algos: [] };
+  };
+  const order = f.read();
+  const result = await reconcileUncertainOrder(f.deps, f.store.getJob(f.job.id)!, order, f.account, controller.signal);
+  assert.equal(controller.signal.aborted, true);
+  assert.equal(result.status, 'error');
+  assert.equal(f.store.listUnresolvedOrders()[0]?.clOrdId, order.clOrdId);
+  assert.equal(f.read().consecutiveMisses, 0);
+  assert.equal(f.requests.some(r => r.includes('/cancel-order')), false);
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
 test('L039 挂单读取结束后旧分页回调失效，即使持仓请求尚未结束也不能冻结或改写邻单', async t => {
   const f = fixture(t);
   f.account.credentials.bitgetUtaUid = f.account.uid;

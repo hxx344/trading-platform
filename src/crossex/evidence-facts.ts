@@ -47,6 +47,23 @@ export function finerAverage(base: string | null | undefined, other: string | nu
   return base && other && other !== base && new Exact(other).dp() > new Exact(base).dp() ? other : undefined;
 }
 
+// 只按明确的累计量比较。回报的先后、时间和精度均不能使旧进度的反证失效。
+export function averageUpdate(averages: PendingEvidence['pendingAverages'], filled?: string, average?: string, size?: number) {
+  if (!filled || filled === '0' || !average) return;
+  const prior = averages?.[filled];
+  if (prior) {
+    if (conflictingAverages(prior, average)) return 'conflict' as const;
+    if (!finerAverage(prior, average)) return;
+  } else if (averages && (size ?? Object.keys(averages).length) >= MAX_ALIASES) return 'conflict' as const;
+  return { filled, average };
+}
+
+export function preciseReportAverage(order: Order, current: PendingEvidence) {
+  const prior = current.pendingAverages?.[order.filled] ??
+    (current.pendingOrderFill === order.filled ? current.pendingOrderAvg : undefined);
+  return finerAverage(order.average, prior);
+}
+
 // 输入已经按原单、成交号隔离去重。数量和价格都用本合约的交易单位，
 // 不套配对乘数或计价币汇率。仅作否决，不从逐笔补写订单均价或新增成交。
 export function tradeAmountConflict(report: FillReport, trades: PendingEvidence['pendingTrades']) {
@@ -109,9 +126,12 @@ export function lateEvidence(
     if ((avg || fact.hedgeTerminal) &&
         tradeAmountConflict({ ...report, ...fact.hedgeTerminal, average: avg ?? order.average }, prior)) return true;
     if ((!first || state) && fact.at && fact.at > order.at && state !== order.status) return true;
+    const progress = fact.filled && filled.gt(fact.filled)
+      ? averageUpdate(hedgeVeto?.progressAverages?.[order.text], fact.filled, fact.orderAvg) : undefined;
+    if (progress === 'conflict') return true;
     const executedAmount = report.executedAmount === undefined ? fact.hedgeTerminal?.executedAmount : undefined;
     const preciseAverage = finerAverage(report.preciseAverage ?? order.average, avg);
-    if (batchId && (executedAmount !== undefined || preciseAverage)) return { batchId, executedAmount, preciseAverage };
+    if (batchId && (executedAmount !== undefined || preciseAverage || progress)) return { batchId, executedAmount, preciseAverage, progress };
     return false;
   }
   // 部分撤单只能回放结清前已经核实的同一笔；新编号、缺项或改量改价仍须停发。
@@ -192,7 +212,7 @@ const TRADE_AMOUNT_ERROR = '逐笔成交与委托数量、均价或累计金额�
 
 function reportAmountConflict(order: Order, current: PendingEvidence) {
   const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
-  const preciseAverage = current.pendingOrderFill === order.filled ? finerAverage(order.average, current.pendingOrderAvg) : undefined;
+  const preciseAverage = preciseReportAverage(order, current);
   return tradeAmountConflict({ ...order, executedAmount, preciseAverage }, current.pendingTrades);
 }
 
@@ -247,7 +267,10 @@ export function reportVerdict(
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly) return mismatch('委托类型、时效、方向或只减标记不一致');
   if (!new D(order.qty).eq(intent.qty) || !priceOk) return mismatch('委托量或限价不一致');
   if (new D(order.filled).gt(intent.qty)) return mismatch('成交超过委托量');
-  if (checkAverage && avgConflict) return { detail: '同一累计成交量的均价冲突', amountConflict: true };
+  const prior = current.pendingAverages?.[order.filled];
+  if (checkAverage && (avgConflict || (prior && order.average && conflictingAverages(order.average, prior)))) {
+    return { detail: '同一累计成交量的均价冲突', amountConflict: true };
+  }
   if (!lagging && (!new D(order.filled).gte(current.pendingFill)
     || (current.pendingPositive && !new D(order.filled).gt(0)))) return mismatch('低于已知成交下限');
   if (!lagging && !timeOk) {

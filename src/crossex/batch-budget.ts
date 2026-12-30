@@ -2,7 +2,7 @@
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { isPairCleanlyMatched, type GenericRepair } from './batch-rules.ts';
-import { finerAverage } from './evidence-facts.ts';
+import { preciseReportAverage } from './evidence-facts.ts';
 import { D } from './guards.ts';
 import type { Ledger } from './ledger.ts';
 import { canAutoResume, isLegacyExecution } from './pair.ts';
@@ -81,11 +81,13 @@ export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
   const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
     tradeId && (filled || tradePrice) ? [[id, { filled, tradePrice, at }]] : []);
   const amount = order.executedAmount === undefined ? s.pendingHedgeTerminal?.executedAmount : undefined;
-  const preciseAverage = s.pendingOrderFill === order.filled ? finerAverage(order.average, s.pendingOrderAvg) : undefined;
-  if (trades.length || amount !== undefined || preciseAverage) {
+  const preciseAverage = preciseReportAverage(order, s);
+  const progress = Object.entries(s.pendingAverages ?? {}).filter(([qty]) => qty !== order.filled);
+  if (trades.length || amount !== undefined || preciseAverage || progress.length) {
     const veto = s.hedgeVeto ??= { batch };
     if (amount !== undefined) (veto.amounts ??= {})[order.text] = amount;
     if (preciseAverage) (veto.preciseAverages ??= {})[order.text] = preciseAverage;
+    if (progress.length) (veto.progressAverages ??= {})[order.text] = Object.fromEntries(progress);
     if (trades.length) (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
   }
 }

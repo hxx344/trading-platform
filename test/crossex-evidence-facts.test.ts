@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { rememberEvidence } from '../src/crossex/evidence.ts';
-import { hasSubmissionEvidence, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, tradeAmountConflict } from '../src/crossex/evidence-facts.ts';
+import { hasSubmissionEvidence, lateEvidence, MAX_ALIASES, partialCancelMatchesTrades, peerVeto, reportVerdict, tradeAmountConflict } from '../src/crossex/evidence-facts.ts';
 import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
 import { emptyEvidence, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { Intent, Observation, Order } from '../src/crossex/types.ts';
@@ -19,6 +19,38 @@ const context: Parameters<typeof mergeObservations>[3] = {
 function merge(old: PendingEvidence, rows: Observation[], options: Partial<typeof context> = {}) {
   return mergeObservations(old, intent, identifyObservations(old.pendingId, rows), { ...context, ...options });
 }
+
+test('CX-AMOUNT-REORDER 无时标均价反证有界去重，超限停核且不覆盖旧进度或授权跨时钟结算', () => {
+  const rows = Array.from({ length: MAX_ALIASES }, (_, i) => ({ orderId, filled: String((i + 1) / 1000), orderAvg: '10' }));
+  const seen = merge(emptyEvidence(), rows)!;
+  assert.equal(Object.keys(seen.pendingAverages!).length, MAX_ALIASES);
+  assert.equal(seen.pendingConflict, false);
+  assert.equal(seen.pendingOrderUpdate, 0);
+  assert.equal(seen.pendingOrderFill, '0');
+  assert.equal(seen.pendingOrderAvg, null);
+  assert.equal(seen.pendingPartialUnsafe, true);
+  assert.equal(merge(seen, rows), undefined);
+  const precise = merge(seen, [{ ...rows[0], orderAvg: '10.000000001' }])!;
+  assert.equal(precise.pendingAverages![rows[0].filled], '10.000000001');
+  assert.equal(seen.pendingAverages![rows[0].filled], '10');
+  assert.equal(precise.pendingConflict, false);
+  const overflow = merge(precise, [{ orderId, filled: '9', orderAvg: '10' }])!;
+  assert.equal(overflow.pendingConflict, true);
+  assert.equal(overflow.pendingMakerRecheck, undefined);
+  assert.deepEqual(overflow.pendingAverages, precise.pendingAverages);
+});
+
+test('CX-AMOUNT-REORDER 旧账本原有最新均价进入反证，缺失均价的后续进度不能覆盖它', () => {
+  const old = { ...emptyEvidence(), pendingId: orderId, pendingOrderAvg: '10', pendingOrderFill: '4',
+    pendingOrderUpdate: at, pendingFill: '4', pendingUpdate: at, pendingPositive: true, orderEvidence: true };
+  const newer = merge(old, [{ orderId, at: at + 1, filled: '6' }])!;
+  assert.equal(newer.pendingConflict, false);
+  assert.equal(newer.pendingOrderAvg, null);
+  const disputed = merge(newer, [{ orderId, filled: '4', orderAvg: '9' }])!;
+  assert.equal(disputed.pendingConflict, true);
+  assert.equal(disputed.pendingOrderFill, '6');
+  assert.equal(disputed.pendingOrderUpdate, at + 1);
+});
 
 test('受理号首次绑定时合并同号候选和并行逐笔，重复回声没有新写入，改量保留旧值并否决', () => {
   const early = { orderId, tradeId: '1', filled: '2', tradePrice: '10', at };

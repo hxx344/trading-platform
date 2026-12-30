@@ -1640,7 +1640,8 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     const fact = observation(row, trade);
     // 末笔量也能抬高成交下限，但不能把这一行的均价挂到恰好相等的旧累计量上。
     const cumulative = !trade && !absent(row.executed_qty) ? usable(() => amount(row.executed_qty, 'nonnegative')) : undefined;
-    if (fact.at && cumulative && cumulative === fact.filled && !absent(row.executed_avg_price)) {
+    // 缺失或无效的时间不能授予结算，但同一行的明确累计量与均价仍可否决。
+    if (cumulative && cumulative === fact.filled && !absent(row.executed_avg_price)) {
       const avg = usable(() => amount(row.executed_avg_price, 'positive'));
       if (avg) fact.orderAvg = avg;
     }

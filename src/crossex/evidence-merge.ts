@@ -3,7 +3,7 @@ import type { EvidenceSlot, PendingEvidence } from './ledger.ts';
 import { isGenericBatchOrder } from './order-identity.ts';
 import type { Intent, Observation } from './types.ts';
 import {
-  conflictingAverages, Exact, finerAverage, inconsistentTerminal, MAX_ALIASES, sumObservedTrades, timedReport, tradeAmountConflict, type PartialReport,
+  averageUpdate, conflictingAverages, Exact, finerAverage, inconsistentTerminal, MAX_ALIASES, sumObservedTrades, timedReport, tradeAmountConflict, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -103,6 +103,23 @@ export function mergeObservations(
     else if (!disputed) recheck = {};
     disputed = true;
   }
+  // 旧库只保留最新有时标的量价。在推进最新量前交接，缺均价的回报也不能覆盖它。
+  let averages = old.pendingAverages;
+  if (checkAverage && !averages && latestOrderAvg && latestOrderFill !== '0') averages = { [latestOrderFill]: latestOrderAvg };
+  let averageCount: number | undefined;
+  function rememberAverage(row: Observation) {
+    const update = averageUpdate(averages, row.filled, row.orderAvg, averageCount);
+    if (update === 'conflict') {
+      partialUnsafe = true;
+      dispute(slot === 'pending' && row.makerReportConflict === true && row.filled === latestOrderFill &&
+        !!latestOrderAvg && !!row.orderAvg && conflictingAverages(latestOrderAvg, row.orderAvg));
+    } else if (update) {
+      if (!averages || averages === old.pendingAverages) averages = { ...averages };
+      // 整页读取只在首次增加进度时计数，重复回声不复制、不触发写盘。
+      if (!averages[update.filled]) averageCount = (averageCount ?? Object.keys(averages).length) + 1;
+      averages[update.filled] = update.average;
+    }
+  }
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const vetoId = old.pendingVetoId ?? rows.find(o => o.vetoId)?.vetoId;
@@ -140,6 +157,7 @@ export function mergeObservations(
     if (!row.tradeId) {
       if (row.at && Number.isSafeInteger(row.at)) nonTrade = Math.max(nonTrade, row.at);
       if (row.filled) floor = D.max(floor, row.filled);
+      if (checkAverage && row.filled && row.orderAvg) rememberAverage(row);
       // 并行读取的临时占位没有回报字段，收齐原始行后再逐行核实。
       if (trackPartial && !partialUnsafe && !provisional) {
         const result = mergePartialReport(partialAmounts, row);
@@ -157,7 +175,7 @@ export function mergeObservations(
           partialUnsafe = true;
           if (checkAverage) dispute(slot === 'pending' && row.makerReportConflict === true);
         }
-        // 通用批次和 Gate FOK 待结算时仅保留同一累计量的最高精度，最终成交价仍取原号查单。
+        // 最新推送仍供快速挂单核对原价。所有模式另用上方的累计量反证核对最高精度。
         const keepPrecision = sameQty && !avgMismatch && (trackPartial || intent.text.startsWith('koru-f-'));
         const regressed = latestOrder > 0 && (
           (row.at > latestOrder && fill.lt(latestOrderFill)) ||
@@ -197,7 +215,7 @@ export function mergeObservations(
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest,
     pendingNonTradeUpdate: nonTrade, pendingPartialUnsafe: partialUnsafe,
     pendingPartialAmounts: Object.keys(partialAmounts).length ? partialAmounts : undefined,
-    pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
+    pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg, pendingAverages: averages,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
     pendingConflict: disputed, pendingMakerRecheck: recheck, pendingIdentityConflict: identityConflict, pendingTrades: trades,
@@ -205,7 +223,7 @@ export function mergeObservations(
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged ||
+  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged || averages !== old.pendingAverages ||
       routerOutcome !== old.pendingRouterOutcome || terminal !== old.pendingHedgeTerminal ||
       next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||

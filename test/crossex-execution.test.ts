@@ -23,6 +23,7 @@ import { crossExModule } from '../src/crossex/module.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Control, CrossExClient, EvidenceWatch, Intent, Order, Plan, ReadWatch, Trade, Venue } from '../src/crossex/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const plan: Plan = {
   action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 15,
@@ -81,12 +82,13 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     market: { async read(short) { await flags.onMarket?.(); return { gate: quote('GATE'), short: quote(short) }; } },
     clientFactory: (_credentials, _fetch, guard) => ({
       ...flags.adl,
-      async account(watch) {
+      async account(watch, _expected, options) {
         if (flags.reads.account) return flags.reads.account(watch);
         flags.seen++;
         if (flags.readFailed) throw new Error('offline');
         await flags.onAccount?.();
-        return structuredClone({ ...a, positions: flags.delayed ? flat() : a.positions, at: flags.now - flags.accountAge });
+        const account = structuredClone({ ...a, positions: flags.delayed ? flat() : a.positions, at: flags.now - flags.accountAge });
+        return options?.requireComplete && !account.positionVersion ? withPositionEvidence(account) : account;
       },
       async history(watch) {
         if (flags.reads.history) return flags.reads.history(watch);

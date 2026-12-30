@@ -22,11 +22,13 @@ import { priceBalance, pricePlan } from './pricing.ts';
 import { assertRebalancePreviewReady, computeRebalanceMetrics, emptyRebalanceState, rebalancePositionVersion } from './rebalance.ts';
 import type { BalancePreview, Job, PairConfig, Preview, RebalancePreview } from './types.ts';
 import type { GuardL205, ServiceClient } from './service-access.ts';
+import type { BalanceItem } from './service-balance.ts';
+import { legacyBalancePosition } from './service-balance-position.ts';
 
 interface PreviewOptions {
   ready: Promise<void>;
   runtime: Pick<Runtime, 'book' | 'now' | 'market'>;
-  hooks: Pick<EngineHooks, 'id'>;
+  hooks: Pick<EngineHooks, 'id' | 'latest'>;
   client: ServiceClient;
   guardL205Open: GuardL205;
   currentActivePair(): PairConfig;
@@ -42,15 +44,16 @@ export function createServicePreviews(options: PreviewOptions) {
   const { ready, runtime: { book, now, market }, hooks, client, guardL205Open, currentActivePair,
     dividendPosition, checkDividend, blocked } = options;
   const previews = new Map<string, { subject: string; revision: number; view: Preview; asterMarket?: Market }>();
-  const balancePreviews = new Map<string, { subject: string; revision: number; view: BalancePreview }>();
+  const balancePreviews = new Map<string, BalanceItem>();
   const rebalancePreviews = new Map<string, { subject: string; revision: number; view: RebalancePreview; positionVersion?: string }>();
   const rebalanceReads = new Map<string, symbol>();
 
   function saveBalance(view: BalancePreview, subject: string, revision: number, fence: number) {
+    const position = view.pair ? undefined : legacyBalancePosition(book.state, view.account, view.shortVenue, hooks.latest());
     for (const [id, item] of balancePreviews) if (item.subject === subject || item.view.expiresAt <= now()) balancePreviews.delete(id);
     if (balancePreviews.size >= 32) throw conflict('预览较多，请稍后重试');
     if (fence !== options.killFence) throw conflict('账户或任务有变更，请重新预览');
-    balancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view) });
+    balancePreviews.set(view.previewId, { subject, revision, view: structuredClone(view), position, latest: hooks.latest });
     return view;
   }
 
@@ -271,9 +274,10 @@ export function createServicePreviews(options: PreviewOptions) {
       const snap = await market.read(localInfo.shortVenue, true);
       return orderSpec.venue === 'GATE' ? snap.gate : snap.short;
     };
-    const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
+    const [targetQuote, account] = await Promise.all([readTarget(), client().account(undefined, undefined, { requireComplete: true })]);
     if (book.revision !== revision || options.busy) throw conflict('账户或任务有变更，请重新预览');
     const info = requireBalanceReady(book.state, account, now(), strategy, fallbackShort);
+    requireExitBalance(book.state, jobPair, account);
     const spec = strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
     if (spec.venue !== orderSpec.venue) throw conflict('残腿方向已变化，请重新预览');
     const bp = priceBalance(targetQuote, {

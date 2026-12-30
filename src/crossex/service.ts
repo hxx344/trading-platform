@@ -883,7 +883,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (operation === 'balance') {
         const balance = prepareBalance({ runtime, balancePreviews, connected, guardL205Open, assertNotPreempted, cmd, journal },
           s, body, subject);
-        const [quote, account] = await Promise.all([balance.readTarget(), client().account()]);
+        const [quote, account] = await Promise.all([balance.readTarget(),
+          client().account(undefined, undefined, balance.requireComplete ? { requireComplete: true } : undefined)]);
         const pending = balance.price(quote, account);
         try {
           const outcome = await pending.dispatch();

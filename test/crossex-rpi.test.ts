@@ -12,6 +12,7 @@ import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const plan: Plan = {
   mode: 'rpi', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 3,
@@ -82,12 +83,13 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
       },
     },
     clientFactory: (_credentials, _fetch, guard) => ({
-      async account() {
+      async account(_watch, _expected, options) {
         await flags.onAccount();
         const active = (flags.page?.orders ?? orders).filter(o => !o.terminal);
         const list = flags.onOpenOrders ? flags.onOpenOrders([...active, ...a.openOrders]) : [...active, ...a.openOrders];
         if (list.some(o => o.terminal)) throw new TerminalOpenOrdersError(a.uid, structuredClone(list));
-        return structuredClone({ ...a, at: flags.now, openOrders: list });
+        const account = structuredClone({ ...a, at: flags.now, openOrders: list });
+        return options?.requireComplete && !account.positionVersion ? withPositionEvidence(account) : account;
       },
       async history() { await flags.onHistory(); return structuredClone(flags.page ?? { orders, trades: [] }); },
       async subscribe(uid, notify, lost) {

@@ -11,8 +11,11 @@ import type { Account, BalancePreview, Intent, PairConfig, Receipt } from './typ
 import type { GuardL205 } from './service-access.ts';
 import type { CommandJournal } from './service-command.ts';
 import type { Quote } from './market.ts';
+import { legacyBalancePosition } from './service-balance-position.ts';
 
-type BalanceItem = { subject: string; revision: number; view: BalancePreview };
+export type BalanceItem = {
+  subject: string; revision: number; view: BalancePreview; position?: string; latest(): Account | undefined;
+};
 type BalanceOutcome = Awaited<ReturnType<typeof executeAcceptedBalance>>;
 
 interface BalanceOptions {
@@ -35,7 +38,8 @@ export function prepareBalance(options: BalanceOptions, s: Ledger, body: Record<
   if (!s.job) throw conflict('未找到对应任务记录，请刷新核对');
   const jobPair = resolvePair(s.job.plan);
   const isGeneric = Boolean(view.pair) || !isLegacyKoruPair(jobPair) || hasNonLegacyOwned(s);
-  return isGeneric ? genericBalance(options, s, item, jobPair) : legacyBalance(options, s, item);
+  const balance = isGeneric ? genericBalance(options, s, item, jobPair) : legacyBalance(options, s, item);
+  return { ...balance, requireComplete: !isGeneric };
 }
 
 function genericBalance(options: BalanceOptions, s: Ledger, item: BalanceItem, jobPair: PairConfig) {
@@ -153,6 +157,16 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
   const { view } = item;
   if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
   connected();
+  // 一次确认只消费一次，核仓中断或身份失效后换请求号也不能沿用原授权。
+  balancePreviews.delete(view.previewId);
+  const checkPosition = (account: Account) => {
+    if (view.expiresAt <= now()) throw conflict('一键平衡预览失效，请重新预览');
+    if (!item.position || legacyBalancePosition(book.state, account, view.shortVenue, item.latest()) !== item.position) {
+      throw conflict('持仓身份已变化，请重新预览一键平衡');
+    }
+    requireBalanceDirection(book.state, view.reduceOnly);
+    requireExitBalance(book.state, resolvePair(book.state.job!.plan), account);
+  };
   const readTarget = async () => {
     if (market.readQuote) {
       return await market.readQuote(view.venue, { fresh: true, capacity: !view.reduceOnly, funding: false });
@@ -163,6 +177,7 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
   const price = (targetQuote: Quote, account: Account) => {
     assertNotPreempted();
     if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
+    checkPosition(account);
     const info = requireBalanceReady(book.state, account, now(), view.strategy, view.shortVenue);
     const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
     if (spec.venue !== view.venue || spec.side !== view.side || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
@@ -206,8 +221,8 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
       text: (view.strategy === 'reduce' ? 'koru-br-' : 'koru-bh-') + randomUUID(),
     };
     const beforeBalance = { ...book.state.owned };
-    balancePreviews.delete(view.previewId);
     const guardDispatch = () => {
+      checkPosition(account);
       requireOwned(book.state, account, now());
       // 落盘和网络排队可能跨过盘口、规则、标记价或增仓容量的截止时间，按读取时的原始时戳再验一次。
       const current = priceNow();

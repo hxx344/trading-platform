@@ -16,7 +16,7 @@ import { ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { pricePairBalance } from '../src/crossex/pair-pricing.ts';
 import { projectAccount } from '../src/crossex/portfolio-account.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
-import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
+import { portfolioRisk, positionEpoch, positionSeen, positionSegment, positionStateEpoch } from '../src/crossex/portfolio-risk.ts';
 import { executionConfirmation } from '../src/crossex/service-command.ts';
 import { prepareJobTransition } from '../src/crossex/service-control.ts';
 import type { Account, Intent, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
@@ -78,7 +78,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     positions: flat(), positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' },
     assetPrices: { USDT: '1' }, assetCoins: ['USDT'], openOrders: [], risks: {}, openBlocked: null, positionVersion: 'v1',
   });
-  const scope = { self: () => book.state, peers: () => [peer], observe() {}, availableDebit: () => '0' };
+  const scope = { self: () => book.state, peers: () => [peer], observe(_account: Account) {}, availableDebit: () => '0' };
   const account = () => projectAccount(rawAccount(), scope);
   const read = async () => ({ gate: quote(pair.legA, at), short: quote(pair.legB, at) });
   function report(i: Intent, id: string, filled: string, terminal: boolean) {
@@ -163,19 +163,139 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     book = openLedger(dir, () => {}, undefined, now, undefined, store);
     markRestart(book, at);
   }
-  async function resume() {
+  async function resume(observed?: Runtime) {
     const due = autoResumeAt(book.state);
     assert.ok(due, book.state.job!.message);
     at = Math.max(at, due);
-    await runAutoResume({ runtime: runtime(), lock: async () => {}, checkLock() {}, guardL205() {} });
+    await runAutoResume({ runtime: observed ?? runtime(), lock: async () => {}, checkLock() {}, guardL205() {} });
   }
   function progress() {
     const job = book.state.job!;
     return [job.status, job.done, job.batches, ownedQtyFor(book.state, a), ownedQtyFor(book.state, b)];
   }
   return { get book() { return book; }, get job() { return book.state.job!; }, get store() { return store; },
-    runtime, restart, resume, progress, now, account, peer, positions, identities, orders, sends, receivedVia, atSend, cancels, queries, hedgeFills, fault };
+    runtime, restart, resume, progress, now, account, rawAccount, scope, peer, positions, identities, orders, sends, receivedVia, atSend, cancels, queries, hedgeFills, fault };
 }
+
+function observedRuntime(r: ReturnType<typeof replay>, transport: 'WS' | 'REST') {
+  const runtime = r.runtime(transport), risk = portfolioRisk(r.store, r.now);
+  r.scope.observe = account => risk.observe('primary', account);
+  runtime.positionEpoch = symbol => positionEpoch(r.store, symbol);
+  runtime.positionSeen = symbol => positionSeen(r.store, symbol);
+  runtime.positionStateEpoch = symbol => positionStateEpoch(r.store, symbol);
+  runtime.positionSegment = symbol => positionSegment(r.store, symbol);
+  runtime.latestAccount = risk.latest;
+  return { runtime, risk };
+}
+
+async function afterFlat(t: TestContext, transport: 'WS' | 'REST') {
+  const r = replay(t), { runtime, risk } = observedRuntime(r, transport);
+  r.positions[a] = '4';
+  r.identities[a] = ['701', '1700000000000'];
+  await runtime.client().account();
+  r.positions[a] = '0';
+  await runtime.client().account();
+  return { r, runtime, risk };
+}
+
+type SourcePosition = [string, string];
+async function reopened(t: TestContext, transport: 'WS' | 'REST', first: SourcePosition, current: SourcePosition,
+  intermediate?: SourcePosition | 'flat') {
+  const { r, runtime, risk } = await afterFlat(t, transport);
+  const client = runtime.client;
+  let observed = false;
+  runtime.client = guard => {
+    const api = client(guard), read = api.account;
+    api.account = async (...args) => {
+      if (!observed && r.sends.length === 1) {
+        observed = true;
+        assert.equal(r.job.genericRepair?.first?.filled, '4');
+        risk.observe('peer', await withPositionEvidence(r.rawAccount(), { [a]: first }));
+        if (intermediate) {
+          const raw = r.rawAccount();
+          if (intermediate === 'flat') raw.positionsBySymbol![a] = '0';
+          risk.observe('peer', await withPositionEvidence(raw, { [a]: intermediate === 'flat' ? first : intermediate }));
+        }
+        await runtime.pause(20);
+        assert.ok(r.now() > risk.latest()!.at);
+        assert.ok(Number(current[1]) <= r.job.genericRepair!.first!.at);
+        r.identities[a] = current;
+      }
+      return read(...args);
+    };
+    return api;
+  };
+  await executePairBatch(runtime);
+  assert.ok(observed);
+  return r;
+}
+
+test('CX-POS-SEGMENT 全平后首个非空仍为旧仓号，后续换仓不得对冲或重启补单', async t => {
+  for (const transport of ['WS', 'REST'] as const) await t.test(transport, async t => {
+    const r = await reopened(t, transport, ['701', '1700000000000'], ['731', '1800000000000']);
+    assert.deepEqual(r.sends.map(o => [o.side, o.qty]), [['BUY', '6']], r.job.message);
+    assert.deepEqual(r.receivedVia, [transport]);
+    assert.deepEqual(r.progress(), ['review', '4', 0, '4', '0']);
+    assert.equal(r.job.autoResume, undefined);
+    assert.equal(r.job.genericRepair?.positions?.a, null);
+    assert.equal(r.job.pending, null);
+    assert.match(r.job.message, /持仓身份/);
+    r.restart();
+    assert.equal(autoResumeAt(r.book.state), null);
+    await reconcileGenericPending(r.runtime());
+    assert.deepEqual(r.book.currentExecutions(10).map(o => [o.text, o.filled]), [[r.sends[0].text, '4']]);
+    assert.equal(r.sends.length, 1);
+  });
+});
+
+test('CX-POS-SEGMENT 直接新开或合法沿用旧号均可对冲，首报不全、换号、丢字段或再次过零则停发', async t => {
+  const old: SourcePosition = ['701', '1700000000000'], next: SourcePosition = ['731', '1800000000000'];
+  for (const identity of [old, next]) {
+    const r = await reopened(t, 'WS', identity, identity);
+    assert.deepEqual(r.sends.map(o => [o.side, o.qty]), [['BUY', '6'], ['SELL', '4']], r.job.message);
+    assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4']);
+    assert.ok(r.job.autoResume);
+    assert.equal(r.job.pending, null);
+  }
+  const conflicts: [SourcePosition, (SourcePosition | 'flat')?][] = [
+    [['733', next[1]]], [[next[0], old[1]]], [[next[0], '']], [['', next[1]]], [['', '']],
+    [next, [next[0], '']], [next, ['', next[1]]], [next, 'flat'],
+  ];
+  for (const [first, intermediate] of conflicts) {
+    const r = await reopened(t, 'REST', first, next, intermediate);
+    assert.equal(r.sends.length, 1, JSON.stringify({ first, intermediate }));
+    assert.equal(r.job.autoResume, undefined);
+    assert.equal(r.job.genericRepair?.positions?.a, null);
+    assert.match(r.job.message, /持仓身份/);
+  }
+});
+
+test('CX-POS-SEGMENT 全平后开仓撤余未决，重启按原号记账且不凭当前仓号补单', async t => {
+  const { r, runtime, risk } = await afterFlat(t, 'WS');
+  r.fault.hideCancelled = true;
+  await executePairBatch(runtime);
+  const [first] = r.sends;
+  assert.equal(r.job.pending?.text, first.text);
+  assert.deepEqual(r.progress(), ['review', '0', 0, '0', '0']);
+  assert.equal(r.positions[a], '4');
+  risk.observe('peer', await withPositionEvidence(r.rawAccount(), r.identities));
+  r.identities[a] = ['731', '1800000000000'];
+  await runtime.client().account();
+  assert.notEqual(positionSegment(r.store, a)?.epoch, positionEpoch(r.store, a));
+  const queries = r.queries.length;
+  r.restart();
+  assert.equal(positionSegment(r.store, a), undefined);
+  r.fault.hideCancelled = false;
+  await r.resume(observedRuntime(r, 'WS').runtime);
+  // 最后一次撤单后首先查无，再按同一原号核清终态。
+  assert.deepEqual(r.queries.slice(queries), [first.text, first.text]);
+  assert.deepEqual(r.book.currentExecutions(10).map(o => [o.text, o.filled]), [[first.text, '4']]);
+  assert.deepEqual(r.progress(), ['review', '4', 0, '4', '0']);
+  assert.equal(r.job.genericRepair?.positions?.a, null);
+  assert.equal(r.job.pending, null);
+  assert.equal(r.job.autoResume, undefined);
+  assert.deepEqual(r.receivedVia, ['WS']);
+});
 
 // 由真实查单解析器核实撤余原号及逐笔，区分成交、建仓与撤余终态的时刻。
 async function timedOpening(t: TestContext, created: number, times: number[], mode: 'normal' | 'late' | 'missing-id' = 'normal') {

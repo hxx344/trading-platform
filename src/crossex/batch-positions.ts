@@ -142,7 +142,6 @@ export function verifyBatchPositions(
     if (phase === 'repair' && before !== null && !before) return stop();
     // 先返回的异号即使采样更早或同毫秒，也不能被迟到的旧账户覆盖。全户快照只可否决。
     const seen = observed(runtime, leg.symbol), prior = start[key];
-    // 初次见仓号不换代。曾有旧仓且本批起点已平，合法新开才允许在空仓基础上换代一次。
     const opening = before === null && job.plan.action === 'open' && !new D(held).isZero() &&
       (phase === 'lag' || (actual !== null && settled && openedHere(settled, leg, batch, held)));
     const closed = before !== null && actual === null && new D(held).isZero() &&
@@ -150,7 +149,11 @@ export function verifyBatchPositions(
     // 只接受本批已核实的开仓或只减清零。原号相同也不能掩盖仓位在空与非空之间往返。
     if (seen.stateEpoch !== prior.stateEpoch &&
         (!(opening || closed) || seen.stateEpoch !== prior.stateEpoch + 1)) return stop();
-    if (seen.epoch !== prior.epoch && !(opening && prior.seen && seen.epoch === prior.epoch + 1)) return stop();
+    // 仅豁免从全户空仓进入本段时的换号。首报沿用上段号码，也已经固定本段身份。
+    if (opening && phase !== 'lag' && runtime.positionSegment) {
+      const first = runtime.positionSegment(leg.symbol);
+      if (!first?.complete || seen.stateEpoch !== prior.stateEpoch + 1 || first.epoch !== seen.epoch) return stop();
+    } else if (seen.epoch !== prior.epoch) return stop();
     if (before === null && !opening && !prior.seen && seen.seen) return stop();
     if (phase !== 'lag' && latest && latest.uid === account.uid && latest.at >= account.at &&
         position(latest, leg) !== actual) return stop();
@@ -165,7 +168,7 @@ export function verifyBatchPositions(
       continue;
     }
     if (opening && actual !== null) {
-      if ((!actual && phase === 'repair') || account.peerPositionsBySymbol?.[leg.symbol] ||
+      if (!actual || account.peerPositionsBySymbol?.[leg.symbol] ||
           !Number.isSafeInteger(batch.openingAt?.[key]) || created >= batch.until) return stop();
       next[key] = actual;
       start[key] = seen;

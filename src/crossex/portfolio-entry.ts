@@ -263,7 +263,6 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
   const events: CycleEvent[] = [];
   for (let i = relevant.length - 1; i >= 0; i--) {
     const rec = relevant[i]!;
-    if (rec.rowid < recent.contiguousFrom) break;
     if (rec.hedgeConflict) return fail('unverified');
     const { order, leg } = rec;
     const filled = safeDec(order.filled);
@@ -280,9 +279,6 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     const delta = order.side === 'BUY' ? filled : filled.neg();
     const isOpen = delta.times(dir).gt(0);
     if (isOpen !== !order.reduceOnly) return fail('missing-basis');
-    const currentRem = leg === 'A' ? remA : remB;
-    const prevRem = currentRem.minus(delta);
-    if (prevRem.times(dir).lt(0)) return fail('missing-basis');
     let average: Dec | null = null;
     if (!order.reduceOnly) {
       average = safeDec(order.average);
@@ -290,6 +286,18 @@ export function computePortfolioEntryBasis(input: PortfolioEntryInput): Portfoli
     } else if (order.average !== null && order.average !== undefined && order.average !== '') {
       average = safeDec(order.average);
     }
+    if (rec.rowid < recent.contiguousFrom) {
+      // 断层前的反证仍有效，但不能跨缺口配对补差、倒推数量或证明已归零。
+      const text = order.text ?? '';
+      if (BALANCE_REDUCE.test(text) || BALANCE_HEDGE.test(text) ||
+          (spreadComparable && REBALANCE.test(text) && !ADL_REBALANCE.test(text))) {
+        return fail('repair-adjusted');
+      }
+      continue;
+    }
+    const currentRem = leg === 'A' ? remA : remB;
+    const prevRem = currentRem.minus(delta);
+    if (prevRem.times(dir).lt(0)) return fail('missing-basis');
     events.push({ rowid: rec.rowid, leg, order, filled, average, reduceOnly: order.reduceOnly });
     if (leg === 'A') remA = prevRem;
     else remB = prevRem;

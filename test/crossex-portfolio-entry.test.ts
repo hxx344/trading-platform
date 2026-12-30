@@ -554,10 +554,16 @@ test('历史截断仍拦截可见的单腿回滚、同腿回补与普通调仓�
     let s = makeLedger(koruBn);
     for (const o of [makeOrder(koruBn, 'A', { qty: '10', average: '100' }),
       makeOrder(koruBn, 'B', { qty: '10', average: '101' }), first, repair]) s = applyFill(s, o);
-    for (const contiguousFrom of [1, 2]) {
+    for (const contiguousFrom of [1, 2, 4]) {
       const recent = recentOf('primary', [first, repair].map(order => ({ order })), { truncated: true, contiguousFrom });
       assert.deepEqual(evalEntry(koruBn, s, recent), { entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' });
     }
+    const addA = makeOrder(koruBn, 'A', { qty: '5', average: '100' });
+    const addB = makeOrder(koruBn, 'B', { qty: '5', average: '101' });
+    const gap = recentOf('primary', [{ order: first }, { order: repair }, { rowid: 4, order: addA },
+      { rowid: 5, order: addB }], { contiguousFrom: 4 });
+    assert.deepEqual(evalEntry(koruBn, applyFill(applyFill(s, addA), addB), gap),
+      { entryBasis: null, entryBasisUnavailableReason: 'repair-adjusted' });
   }
   const a = makeOrder(koruBn, 'A', { qty: '10', average: '100' });
   const b = makeOrder(koruBn, 'B', { qty: '10', average: '101' });
@@ -607,6 +613,34 @@ test('同向同量换仓时，交易所创建时间晚于本腿末笔成本就�
   for (const window of [recent, recentOf('primary', [{ order: first }, { order: second }])]) {
     assert.deepEqual(evalEntry(koruBn, s, window, { account: reopened }),
       { entryBasis: null, entryBasisUnavailableReason: 'unverified' });
+  }
+});
+
+test('加仓后成本时点有效，断层前的换仓或对冲冲突仍否决参考，干净记录不跨断层拼接', async () => {
+  const first = makeOrder(koruBn, 'A', { qty: '10', average: '100', at: NOW - 3600000 });
+  const second = makeOrder(koruBn, 'B', { qty: '10', average: '101', at: NOW - 3500000 });
+  const addA = makeOrder(koruBn, 'A', { qty: '5', average: '100', at: NOW - 600 });
+  const addB = makeOrder(koruBn, 'B', { qty: '5', average: '101', at: NOW - 500 });
+  let s = makeLedger(koruBn);
+  for (const order of [first, second, addA, addB]) s = applyFill(s, order);
+  const uid = '31415';
+  s.binding!.uid = uid;
+  const current = makeAccount({ [koruBn.legA.symbol]: '15', [koruBn.legB.symbol]: '-15' }, { uid });
+  const account = await withPositionEvidence(structuredClone(current), {
+    [koruBn.legA.symbol]: ['123', String(NOW - 60000)], [koruBn.legB.symbol]: ['456', String(second.at)] });
+  const invalid = { entryBasis: null, entryBasisUnavailableReason: 'unverified' };
+  for (const start of [3, 4]) {
+    const recent = recentOf('primary', [{ order: first }, { order: second },
+      { rowid: start, order: addA }, { rowid: start + 1, order: addB }], { contiguousFrom: start === 3 ? 1 : start });
+    const clean = evalEntry(koruBn, s, recent, { account: current });
+    if (start === 3) assert.equal(clean.entryBasis?.spreadBps, '100');
+    else {
+      assert.equal(clean.entryBasis, null);
+      assert.equal(clean.entryCostReference?.spreadBps, '100');
+    }
+    assert.deepEqual(evalEntry(koruBn, s, recent, { account }), invalid);
+    recent.groups.get('primary')![0]!.hedgeConflict = true;
+    assert.deepEqual(evalEntry(koruBn, s, recent, { account: current }), invalid);
   }
 });
 

@@ -10,9 +10,10 @@ import { gzip } from 'node:zlib';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ContractError, exactKeys, isVersionedExecutionRequestId } from './contracts.ts';
 import type { Executor } from './executor.ts';
-import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, boundedHttpServer, closeAfterResponse, controlRoute, openModuleSse, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
+import { APP_HEADERS, CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, PAGE_HEADERS, MAX_LOGIN_BYTES, acceptsGzip, allowedPageHost, boundedHttpServer, closeAfterResponse, controlRoute, openModuleSse, readBody, readJson, sendJson, sendJsonText, sendWebAsset, sessionCookieName } from './http-public.ts';
 import { isSettingsPath, serveSettingsRoute } from './http-settings.ts';
-import { GLOBAL_LOGIN_LIMITS, LoginThrottle, MAX_PASSWORD_LENGTH, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
+import { GLOBAL_LOGIN_LIMITS, LoginThrottle, throttleAddress, verifyPassword, type PasswordHash, type ThrottleLimits } from './login-password.ts';
+import { isHtmlNavigation, LOGIN_REQUIRED, loginForm, PASSWORD_FORM_HEADER, sendPasswordPage, totpLoginForm } from './login-page.ts';
 import { openSessionStore, type SessionInfo, type SessionStore } from './sessions.ts';
 import { READ_SCOPE_NAMES, READ_TOKEN_BULK_PER_MINUTE, READ_TOKEN_BULK_ROUTES, READ_TOKEN_CONCURRENT, READ_TOKEN_MAX_BYTES, READ_TOKEN_PER_MINUTE, READ_TOKEN_TOTAL_CONCURRENT, ReadTokenError, readTokenHostView, readTokenScope, readTokenSystemStatus, type ReadScope, type ReadTokens, type ReplyRedactor } from './read-token.ts';
 import type { WebApp } from './web-assets.ts';
@@ -58,8 +59,6 @@ function computeVarScreenerWatchSig(body: unknown): string | null {
 
 export type ExecutorShell = () => { modules: Partial<ShellView['modules']>; monitor: ShellView['monitor'] };
 
-const LOOPBACK = /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/;
-
 /** A read JSON answer at least this large goes out gzip-compressed when the client takes it (docs/mcp.md, docs/var-screener.md). */
 const JSON_GZIP_MIN_BYTES = 4 * 1024;
 /** Bound concurrent libuv gzip jobs for browser session reads so burst requests cannot pile up large buffers. */
@@ -76,44 +75,6 @@ function etagMatches(header: string | undefined, etag: string): boolean {
   }
   return false;
 }
-
-const LOGIN_STYLE = '<style>'
-  + '*{box-sizing:border-box}'
-  + 'body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px 16px;background:#080B0F;color:#E6EAF0;color-scheme:dark;font:14px/1.55 "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",sans-serif;-webkit-font-smoothing:antialiased}'
-  + '.card{width:min(360px,100%);padding:24px;border:1px solid #222B38;border-radius:10px;background:#121720;box-shadow:0 24px 64px rgba(0,0,0,.6),inset 0 1px 0 rgba(255,255,255,.04)}'
-  + '.brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}'
-  + '.mark{width:20px;height:20px;display:grid;grid-template-columns:1fr 1fr;gap:3px;flex-shrink:0}'
-  + '.mark i{border-radius:2px;background:#38BDF8}.mark i:last-child{background:#2DBE87}'
-  + 'h1{margin:0;font-size:17px;font-weight:650;letter-spacing:.01em}'
-  + '.sub{margin:2px 0 0;font-size:12px;color:#7A8591}'
-  + 'label{display:block;font-size:12px;color:#A3ADB9;margin:0 0 14px}'
-  + 'input,button{font:inherit;width:100%;border-radius:6px}'
-  + 'input{margin-top:6px;height:38px;padding:8px 11px;border:1px solid #303B4B;background:#0D1117;color:#E6EAF0;outline:none;transition:border-color .15s,box-shadow .15s}'
-  + 'input:focus{border-color:#38BDF8;box-shadow:0 0 0 3px rgba(56,189,248,.16)}'
-  + 'button{height:38px;border:1px solid #38BDF8;background:#38BDF8;color:#04131D;font-weight:600;cursor:pointer;transition:background-color .15s,border-color .15s}'
-  + 'button:hover{background:#5CCAF9;border-color:#5CCAF9}'
-  + '.notice{margin:14px 0 0;padding:9px 11px;border:1px solid rgba(242,98,107,.35);border-radius:6px;background:rgba(242,98,107,.13);color:#FF9AA1;font-size:12px;line-height:1.6}'
-  + '.hint{margin:0;font-size:13px;color:#A3ADB9;line-height:1.7}'
-  + '.hint-gap{margin:0 0 14px}'
-  + '.back-link{display:inline-block;margin-top:12px;color:#38BDF8;font-size:12px;text-decoration:none}'
-  + '.back-link:hover{text-decoration:underline}'
-  + '</style>';
-const LOGIN_REQUIRED = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>需要登录</title>'
-  + LOGIN_STYLE + '<main class="card"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>统一交易平台</h1><p class="sub">交易服务</p></div></div><p class="hint">请使用数据目录 access-url 中的登录链接打开（用 sudo bash install.sh --set-password 设置登录密码后可直接输入密码）。</p></main>';
-const loginForm = (notice: string): string => '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>登录</title>'
-  + LOGIN_STYLE
-  + '<main class="card"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>统一交易平台</h1><p class="sub">登录交易服务</p></div></div>'
-  + '<form method="post" action="/login"><label>登录密码<input type="password" name="password" autocomplete="current-password" required autofocus maxlength="' + 2 * MAX_PASSWORD_LENGTH + '"></label><button>登录</button></form>'
-  + (notice ? `<p class="notice">${notice}</p>` : '') + '</main>';
-const totpLoginForm = (challenge: string, notice: string): string => '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>两步验证</title>'
-  + LOGIN_STYLE
-  + '<main class="card" data-auth-code="totp_required"><div class="brand"><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span><div><h1>统一交易平台</h1><p class="sub">两步验证（2FA）</p></div></div>'
-  + '<p class="hint hint-gap">登录密码已核验，请输入验证器 6 位动态验证码或 8 位一次性恢复码。</p>'
-  + '<form method="post" action="/login"><input type="hidden" name="challenge" value="' + challenge + '">'
-  + '<label>动态验证码 / 恢复码<input type="text" name="totp" inputmode="text" autocomplete="one-time-code" placeholder="6 位数字或 XXXX-XXXX" required autofocus maxlength="32"></label>'
-  + '<button>验证并登录</button></form>'
-  + (notice ? `<p class="notice">${notice}</p>` : '')
-  + '<a class="back-link" href="/login">返回密码登录</a></main>';
 
 /** The page's workbench import (the ASTER service only): leaves a request for the root helper and reads its answer. */
 export interface ImportChannel { submit(body: unknown): { id: string; at: number }; latest(): unknown; legacyUpdate?(): UpdateView['job'] }
@@ -251,8 +212,6 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     if (active) requestSessions.set(request, active);
     return active !== null;
   };
-  // Loopback by any port (a tunnel may map it), the chosen address by itself or with a port.
-  const allowedHost = (value: string): boolean => LOOPBACK.test(value) || (host !== undefined && (value === host || (value.startsWith(`${host}:`) && /^\d{1,5}$/.test(value.slice(host.length + 1)))));
   /** A new session for the browser, with its cookie; the one the browser still carried, if any, ends (it is replaced). */
   const sessionCookie = (request: IncomingMessage): string => {
     const previous = activeCookie(request);
@@ -689,7 +648,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
   };
 
   async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    if (!allowedHost(request.headers.host ?? '')) return send(response, 421, { code: 'host', message: '访问地址不在允许范围内' });
+    if (!allowedPageHost(request.headers.host ?? '', host)) return send(response, 421, { code: 'host', message: '访问地址不在允许范围内' });
     if (privateSocket && request.headers[EXECUTION_HEADER] !== executionBuild) return send(response, 503, { code: 'execution_version', message: '页面与执行器版本尚未匹配，请稍后重试' }, { [EXECUTION_HEADER]: executionBuild });
     const rawUrl = request.url ?? '/';
     if (!rawUrl.startsWith('/') || rawUrl.startsWith('//') || rawUrl.includes('\\')) {
@@ -736,6 +695,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       if (privateSocket) {
         headers[EXECUTION_HEADER] = executionBuild;
         headers[LISTEN_HEADER] = JSON.stringify([browserPort, host ?? null]);
+        if (password) headers[PASSWORD_FORM_HEADER] = '1';
         const sample = request.headers[CONTROL_COUNTERS_HEADER];
         if (typeof sample === 'string' && sample.length <= 512) {
           try { views?.observeControl?.(sample, url.searchParams.get('runtimeProbe')); } catch { /* telemetry cannot affect readiness */ }
@@ -747,7 +707,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
     }
     const kind = controlRoute(request.method, url.pathname);
     if (kind === 'page') {
-      if (!authorized(request)) return loginPage(response, 401);
+      if (!authorized(request)) {
+        // A browser needs the actual form, even when a proxy replaces 401 response bodies.
+        if (password && (privateSocket || isHtmlNavigation(request))) return sendPasswordPage(response, privateSocket);
+        return loginPage(response, 401);
+      }
       if (privateSocket) return handOff(response);
       if (app) { response.writeHead(200, APP_HEADERS); response.end(app.index); return; }
       const fallback = page ?? (await import('./page.ts'))[executor.environment === 'mainnet' ? 'LIVE_PAGE' : 'PAGE'];

@@ -12,7 +12,8 @@ import { setImmediate as nextTurn } from 'node:timers/promises';
 import { constants, createGunzip, createGzip, gunzipSync, gzipSync, type Gzip } from 'node:zlib';
 import { createControl } from '../src/control/main.ts';
 import { ContractError, UUID } from '../src/contracts.ts';
-import { CONTROL_HEADER, EXECUTION_HEADER, readJson, sendJson } from '../src/http-public.ts';
+import { CONTROL_HEADER, EXECUTION_HEADER, LISTEN_HEADER, readJson, sendJson, sessionCookieName } from '../src/http-public.ts';
+import { PASSWORD_FORM_HEADER } from '../src/login-page.ts';
 import { api, ApiError } from '../web/src/api.ts';
 import { RequestIds } from '../web/src/shared/request-ids.ts';
 
@@ -35,6 +36,107 @@ async function listener(t: TestContext, upstream: RequestListener, upstreamLimit
   const port = (control.server.address() as AddressInfo).port;
   return { dir, port, base: `http://127.0.0.1:${port}`, server: control.server };
 }
+
+function navigate(url: string, headers: Record<string, string> = {}) {
+  return new Promise<Response>((resolve, reject) => {
+    get(url, { headers: { accept: 'text/html,application/xhtml+xml', ...headers } }, res => {
+      const chunks: Buffer[] = [];
+      res.on('data', chunk => chunks.push(chunk));
+      res.on('error', reject);
+      res.on('end', () => {
+        const headers = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i]!, res.rawHeaders[i + 1]!);
+        resolve(new Response(Buffer.concat(chunks), { status: res.statusCode, headers }));
+      });
+    }).on('error', reject);
+  });
+}
+
+test('无本端口会话时先显示登录表单，携带旧会话、只读令牌及非页面请求仍交执行器', async t => {
+  let pages = 0, submits = 0;
+  const { base, port } = await listener(t, (req, res) => {
+    assert.equal(req.headers[PASSWORD_FORM_HEADER], undefined);
+    if (req.url === '/api/ready') {
+      return sendJson(res, 200, { ready: true }, { [EXECUTION_HEADER]: 'development',
+        [LISTEN_HEADER]: JSON.stringify([port, null]), [PASSWORD_FORM_HEADER]: '1' });
+    }
+    if (req.url === '/login' && req.method === 'POST') {
+      submits++;
+      return sendJson(res, 401, { code: 'totp_required' });
+    }
+    if (req.url !== '/') return sendJson(res, 401, { code: 'session' });
+    pages++;
+    if (req.headers.host === 'wrong.invalid') return sendJson(res, 421, { code: 'host' });
+    if (req.headers.authorization) return sendJson(res, 403, { code: 'read_only' });
+    if (req.headers.cookie === sessionCookieName(port) + '=valid') return res.writeHead(204, { [CONTROL_HEADER]: '1' }).end();
+    res.writeHead(401, { [PASSWORD_FORM_HEADER]: '1' }).end('private denial');
+  });
+  const cold = await navigate(base, { [PASSWORD_FORM_HEADER]: '1' });
+  assert.equal(cold.status, 200);
+  assert.equal(pages, 1, '客户端不能声明支持密码登录');
+  const ready = await fetch(base + '/api/ready');
+  assert.equal(ready.headers.get(PASSWORD_FORM_HEADER), null);
+  assert.deepEqual(await ready.json(), { ready: true });
+  const page = await navigate(base + '/?view=old', { cookie: sessionCookieName(port + 1) + '=other; ' + sessionCookieName(port) + '_trade=proof' });
+  assert.equal(pages, 1, '无会话不等待执行器');
+  assert.equal(page.status, 200);
+  assert.equal(page.headers.get('set-cookie'), null);
+  assert.equal(page.headers.get('referrer-policy'), 'same-origin');
+  assert.equal(page.headers.get('cache-control'), 'no-store');
+  assert.match(page.headers.get('content-security-policy') ?? '', /form-action 'self'/);
+  const html = await page.text();
+  assert.match(html, /<form method="post" action="\/login">.*type="password"/);
+  assert.doesNotMatch(html, /<script|\/assets\/|private denial|控制面/);
+  assert.equal(await cold.text(), html);
+  assert.equal(await (await navigate(base, { cookie: 'other=1; ' + sessionCookieName(port) + '=expired' })).text(), html);
+  assert.equal(pages, 2);
+  assert.equal(await (await navigate(base, { cookie: sessionCookieName(port) + '=valid' })).text(), '<title>控制面</title>');
+  assert.equal((await navigate(base, { authorization: 'Bearer fixture' })).status, 403);
+  assert.equal((await navigate(base, { host: 'wrong.invalid' })).status, 421);
+  assert.equal((await navigate(base, { 'sec-fetch-mode': 'cors' })).status, 401);
+  assert.equal((await navigate(base, { 'sec-fetch-dest': 'iframe' })).status, 401);
+  assert.equal((await fetch(base)).status, 401);
+  for (const path of ['/api/shell', '/assets/index.js', '/login?token=invalid']) assert.equal((await navigate(base + path)).status, 401);
+  const challenge = await fetch(base + '/login', { method: 'POST', body: 'password=fixture' });
+  assert.equal(challenge.status, 401);
+  assert.deepEqual(await challenge.json(), { code: 'totp_required' });
+  assert.equal(submits, 1);
+});
+
+test('控制面只使用近期匹配的密码表单标记，过期、撤销和乱序响应恢复执行器检查', async t => {
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  let release!: () => void, start!: () => void;
+  const slow = new Promise<void>(resolve => { release = resolve; });
+  const received = new Promise<void>(resolve => { start = resolve; });
+  const { base, port } = await listener(t, async (req, res) => {
+    if (req.url === '/') return sendJson(res, 401, { code: 'session' });
+    if (req.url === '/api/ready?slow') { start(); await slow; }
+    sendJson(res, req.url === '/api/ready?down' ? 503 : 200, {}, {
+      [EXECUTION_HEADER]: req.url === '/api/ready?wrongBuild' ? 'wrong' : 'development',
+      [LISTEN_HEADER]: JSON.stringify([req.url === '/api/ready?wrongPort' ? port + 1 : port, null]),
+      ...(req.url === '/api/ready?disabled' ? {} : { [PASSWORD_FORM_HEADER]: '1' }),
+    });
+  });
+  const check = (flag = '') => fetch(base + '/api/ready' + flag).then(res => res.text());
+  const status = async () => (await navigate(base)).status;
+  await check();
+  assert.equal(await status(), 200);
+  now += 30_000;
+  assert.equal(await status(), 401);
+  for (const flag of ['?wrongBuild', '?wrongPort', '?down', '?disabled']) {
+    await check();
+    assert.equal(await status(), 200);
+    await check(flag);
+    assert.equal(await status(), 401, flag);
+  }
+  const late = check('?slow');
+  await received;
+  await check('?disabled');
+  release();
+  await late;
+  assert.equal(await status(), 401);
+});
 
 test('控制面转发交易模式的浏览器特征、会话证明和 Set-Cookie', async t => {
   const marker = 'pa_executor_session_123_trade=fixture; Path=/api/; HttpOnly; SameSite=Strict';

@@ -5,10 +5,10 @@
 import { randomBytes, scrypt, timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import { readPrivateFile } from './live/setup.ts';
+import { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from './login-limits.ts';
 
 export const PASSWORD_FILE = 'login-password';
-export const MIN_PASSWORD_LENGTH = 8;
-export const MAX_PASSWORD_LENGTH = 256;
+export { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH };
 const N = 2 ** 15, R = 8, P = 1, KEY_BYTES = 32, SALT_BYTES = 16;
 /** 128·N·r is 32 MiB for the default; the stored parameters are bounded so a hand-edited file cannot ask for more. */
 const MAX_MEMORY = 64 * 2 ** 20;

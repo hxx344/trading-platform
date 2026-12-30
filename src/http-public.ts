@@ -73,6 +73,12 @@ export function controlRoute(method: string | undefined, pathname: string): 'pag
 /** Instances on different ports of one host share the browser cookie jar, so the name carries the public port. */
 export const sessionCookieName = (port: number): string => `pa_executor_session_${port}`;
 
+/** Loopback by any port (a tunnel may map it), the chosen address by itself or with a port. */
+export function allowedPageHost(value: string, host?: string): boolean {
+  return /^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(value)
+    || (host !== undefined && (value === host || (value.startsWith(`${host}:`) && /^\d{1,5}$/.test(value.slice(host.length + 1)))));
+}
+
 export function sendJson(response: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
   sendJsonText(response, status, JSON.stringify(body), headers);
 }

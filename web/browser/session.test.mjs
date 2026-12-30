@@ -2,11 +2,16 @@ import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
-import { openSessionStore } from '../../src/sessions.ts';
+import { hashPassword, parsePasswordHash } from '../../src/login-password.ts';
+import { openSessionStore, SESSION_IDLE_MS } from '../../src/sessions.ts';
 import { freeze, json, launchBrowser, mobile, nextRequest, openPage, serve, viewport, visibleText } from './fixture.mjs';
 
-let browser;
-before(async () => { browser = await launchBrowser(); });
+const fixturePassword = 'session-test-login-2026';
+let browser, password;
+before(async () => {
+  password = parsePasswordHash(await hashPassword(fixturePassword));
+  browser = await launchBrowser();
+});
 after(() => browser?.close());
 
 const scannerKeys = ['market-monitor:scanner-scope:v1', 'market-monitor:funding-preview:v1'];
@@ -23,6 +28,58 @@ async function logout(page, all) {
 }
 
 describe('session', { concurrency: 2 }, () => {
+for (const size of [viewport, mobile]) {
+  test('到期后重新打开和刷新首页，首份 HTML 即可输入密码并重新登录 ' + size.width, async t => {
+    let now = Date.now();
+    const sessions = openSessionStore({ now: () => now });
+    const site = await serve(t, () => ({ password, sessions }));
+    const page = await openPage(t, browser, site, size);
+    now += SESSION_IDLE_MS;
+    const requests = [];
+    page.on('request', request => requests.push(new URL(request.url()).pathname));
+    const input = page.getByLabel('登录密码');
+    for (const visit of [() => page.goto(site.origin + '/#/settings'), () => page.reload()]) {
+      const response = await visit();
+      assert.equal(response.status(), 200);
+      assert.equal(response.headers()['cache-control'], 'no-store');
+      assert.equal(response.headers()['set-cookie'], undefined);
+      assert.ok(await input.isVisible());
+      assert.ok(await input.isEditable());
+      assert.equal(await page.locator('#root').count(), 0);
+      assert.equal(sessions.count(), 0);
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    }
+    assert.deepEqual(requests, ['/', '/']);
+    assert.equal((await page.request.get(site.origin + '/api/shell')).status(), 401);
+    await input.fill(fixturePassword);
+    const loggedIn = page.waitForResponse(r => new URL(r.url()).pathname === '/api/shell' && r.status() === 200);
+    await page.getByRole('button', { name: '登录', exact: true }).click();
+    await loggedIn;
+    assert.equal(sessions.count(), 1);
+    assert.equal(requests.filter(p => p === '/login').length, 1);
+    await page.getByRole('link', { name: '重新登录' }).waitFor({ state: 'detached' });
+  });
+
+  test('首页与脚本请求之间到期，入口资源仍拒绝，保留无需脚本的登录入口 ' + size.width, async t => {
+    let now = Date.now();
+    const sessions = openSessionStore({ now: () => now });
+    const site = await serve(t, () => ({ password, sessions }));
+    const page = await openPage(t, browser, site, size);
+    const expiredAt = now + SESSION_IDLE_MS;
+    await page.route('**/assets/**', route => { now = expiredAt; return route.continue(); });
+    const denied = page.waitForResponse(r => r.request().resourceType() === 'script' && r.status() === 401);
+    assert.equal((await page.goto(site.origin + '/#/settings')).status(), 200);
+    await denied;
+    const link = page.getByRole('link', { name: '重新登录' });
+    assert.ok(await link.isVisible());
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await link.click();
+    assert.equal(page.url(), site.origin + '/login');
+    await page.getByLabel('登录密码').waitFor();
+    assert.equal(sessions.count(), 0);
+  });
+}
+
 for (const all of [false, true]) for (const first401 of [true, false]) {
   const size = all === first401 ? mobile : viewport;
   test('#85 ' + (all ? '全部' : '单会话') + '注销未落盘，轮询 401 ' + (first401 ? '先到' : '后到') + '，键盘 ' + size.width, async t => {

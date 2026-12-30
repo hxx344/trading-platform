@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { readComponentBuild } from '../component-build.ts';
 import { ContractError, exactKeys } from '../contracts.ts';
-import { APP_HEADERS, ASSET_PATH, CLIENT_ADDRESS_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, MAX_LOGIN_BYTES, boundedHttpServer, closeAfterResponse, controlRoute, listenPublic, readBody, readJson, sendJson, sendWebAsset } from '../http-public.ts';
+import { APP_HEADERS, ASSET_PATH, CLIENT_ADDRESS_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, MAX_LOGIN_BYTES, allowedPageHost, boundedHttpServer, closeAfterResponse, controlRoute, listenPublic, readBody, readJson, sendJson, sendWebAsset, sessionCookieName } from '../http-public.ts';
+import { isHtmlNavigation, PASSWORD_FORM_HEADER, sendPasswordPage } from '../login-page.ts';
 import { readTokenUpdateView } from '../read-token.ts';
 import { parseListenConfig, urlHost } from '../service/listen-config.ts';
 import { createUpdates, readInstalledVersion, updateReadyFile, type UpdateFetch, type UpdateView } from '../service/update.ts';
@@ -19,6 +20,8 @@ import { installCrashGuard } from '../crash-guard.ts';
 
 const CODE_ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const PREVIOUS_ASSETS_TTL_MS = 5 * 60_000;
+// Three local health-check intervals. This hint can only select the public, empty form.
+const PASSWORD_FORM_TTL_MS = 30_000;
 
 function loadRelease(root: string, controlBuild: string) {
   if (readComponentBuild(root, 'control') !== controlBuild) throw new Error('目标版本需要重新启动控制面');
@@ -83,6 +86,8 @@ export function createControl(options: {
   const previousAssetsTtlMs = Math.max(0, options.previousAssetsTtlMs ?? PREVIOUS_ASSETS_TTL_MS);
   const controlBuild = readComponentBuild(CODE_ROOT, 'control');
   let active = loadRelease(realpathSync(options.current), controlBuild);
+  let passwordFormUntil = 0;
+  let lastLocalCheck = 0;
   let previousAssets: typeof active.app.assets | undefined;
   let previousAssetsTimer: ReturnType<typeof setTimeout> | undefined;
   let failedRoot: string | undefined;
@@ -110,6 +115,7 @@ export function createControl(options: {
       previousAssets = active.app.assets;
       schedulePreviousAssetsCleanup();
       active = next;
+      passwordFormUntil = 0;
       updates.setCurrent(next.version);
       failedRoot = undefined;
       log(`页面已切换到 ${next.version.version}`);
@@ -181,6 +187,20 @@ export function createControl(options: {
     // SIGHUP applies an install immediately. Checking the link at the page/update entry points also covers a lost signal.
     if (route || probe) reload();
     const release = active;
+    // No cookie for this port means there's no session to check. Never cache a session decision or
+    // send the app here. A stale cookie still goes to the executor, including after idle expiry.
+    if (route === 'page' && (path === '/' || path.startsWith('/?'))
+        && !failedRoot && performance.now() < passwordFormUntil && isHtmlNavigation(request)
+        && allowedPageHost(request.headers.host, options.host ? urlHost(options.host) : undefined)) {
+      const cookiePrefix = sessionCookieName(request.socket.localPort ?? 0) + '=';
+      if (!request.headers.cookie?.split(';').some(c => c.trim().startsWith(cookiePrefix))) {
+        request.resume();
+        return sendPasswordPage(response);
+      }
+    }
+    const localCheck = readiness && request.socket.remoteAddress === '127.0.0.1' && request.headers.authorization === undefined;
+    const checkId = localCheck ? ++lastLocalCheck : 0;
+    const checkStarted = localCheck ? performance.now() : 0;
     const headers = engineHeaders(request, release.executionBuild, route === null);
     // The control process supplies its own sample on the private hop. No client header is relayed.
     if (readiness && request.socket.remoteAddress === '127.0.0.1') {
@@ -208,6 +228,10 @@ export function createControl(options: {
       if (!route) {
         const matched = upstream.headers[EXECUTION_HEADER] === release.executionBuild;
         const listener = JSON.stringify([request.socket.localPort, options.host ? urlHost(options.host) : null]);
+        if (localCheck && release === active && checkId === lastLocalCheck) {
+          passwordFormUntil = matched && upstream.headers[LISTEN_HEADER] === listener && upstream.statusCode === 200
+            && upstream.headers[PASSWORD_FORM_HEADER] === '1' ? checkStarted + PASSWORD_FORM_TTL_MS : 0;
+        }
         if (readiness && (upstream.statusCode === 200 || upstream.statusCode === 503) && (!matched || upstream.headers[LISTEN_HEADER] !== listener)) {
           upstream.resume(); sendJson(response, 503, { ready: false }); return;
         }
@@ -231,6 +255,11 @@ export function createControl(options: {
         void readLegacyJob(upstream).then(job => serveLocal(route, pathname, request, response, release, job)).catch(error => failure(response, error));
         return;
       }
+      if (route === 'page' && upstream.statusCode === 401 && upstream.headers[PASSWORD_FORM_HEADER] === '1' && isHtmlNavigation(request)) {
+        upstream.resume();
+        request.resume();
+        return sendPasswordPage(response);
+      }
       if (upstream.statusCode === 204 && upstream.headers[CONTROL_HEADER] === '1') {
         upstream.resume();
         void serveLocal(route, pathname, request, response, release).catch(error => failure(response, error));
@@ -244,6 +273,7 @@ export function createControl(options: {
     backend.once('close', () => { upstreamCount--; });
     backend.setTimeout(route ? 10_000 : 180_000, () => backend.destroy(new Error('执行面应答超时')));
     backend.on('error', () => {
+      if (localCheck && release === active && checkId === lastLocalCheck) passwordFormUntil = 0;
       request.resume();
       // An HTTP rejection would make existing browsers discard the request ID even if the executor committed it.
       if (forwardedWrite) response.destroy();

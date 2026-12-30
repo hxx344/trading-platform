@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { openSessionStore } from '../src/sessions.ts';
 import { CLIENT_ADDRESS_HEADER, CONFIG_CHECK_HEADER, CONFIG_MATCH_HEADER, CONTROL_HEADER, EXECUTION_HEADER, LEGACY_UPDATE_HEADER, LISTEN_HEADER, sessionCookieName } from '../src/http-public.ts';
 import { PASSWORD_FILE, hashPassword, loadPasswordHash, parsePasswordHash } from '../src/login-password.ts';
+import { PASSWORD_FORM_HEADER } from '../src/login-page.ts';
 import { runExecutor } from '../src/runtime.ts';
 import { configFingerprint, fingerprintReader } from '../src/service/config-fingerprint.ts';
 import { loadServiceConfig, loadServiceSecrets } from '../src/service/config.ts';
@@ -84,6 +85,7 @@ test('拆分执行器只监听本地套接字，沿用浏览器端口和会话�
     assert.deepEqual(JSON.parse(ready.text), { ready: true });
     assert.equal(ready.headers[EXECUTION_HEADER], build);
     assert.equal(ready.headers[CONTROL_HEADER], undefined);
+    assert.equal(ready.headers[PASSWORD_FORM_HEADER], '1');
     assert.equal(ready.headers[CONFIG_MATCH_HEADER], undefined);
     assert.equal((await call(socketPath, '/api/ready', { ...forwarded, [CONFIG_CHECK_HEADER]: 'short' })).headers[CONFIG_MATCH_HEADER], undefined);
     assert.equal((await call(socketPath, '/api/ready', { ...forwarded, [CONFIG_CHECK_HEADER]: '9'.repeat(64) })).headers[CONFIG_MATCH_HEADER], '0');
@@ -107,6 +109,7 @@ test('拆分执行器只监听本地套接字，沿用浏览器端口和会话�
       const denied = await call(socketPath, path, { ...forwarded, [CONTROL_HEADER]: '1' }, method);
       assert.equal(denied.status, 401, path);
       assert.equal(denied.headers[CONTROL_HEADER], undefined);
+      assert.equal(denied.headers[PASSWORD_FORM_HEADER], path === '/' ? '1' : undefined);
       if (path === '/') assert.match(denied.text, /type="password"/);
       else assert.equal(JSON.parse(denied.text).code, 'session');
       const granted = await call(socketPath, path, method === 'POST' ? write : authorized, method);

@@ -1,6 +1,6 @@
 # Top 100 链上折价与「砸盘 vs 超发」归因监控（`onchainDiscount`）
 
-2026-12-31，R2。首审 `6998803e..eb6852e2`，增量复审 `eb6852e2..8770c4fd`，测试声明顶层化 `bd967489`。范围含 `src/onchain-discount/`、`src/service/onchain-discount.ts`、`web/src/onchain-discount/`、共享装配与只读投影/写路由策略、`test/onchain-discount-*.test.ts`、`web/test/onchain-discount-form.test.mjs`、`web/browser/onchain-discount.test.mjs` 以及 [onchain-discount.md](../onchain-discount.md)、[frontend.md](../frontend.md)、[module-index.md](../module-index.md)。
+2026-12-31，R2。首审 `6998803e..eb6852e2`，增量复审 `eb6852e2..8770c4fd`，测试声明顶层化 `bd967489`，预验修复 `test/service.test.ts` 顺序与停服清理 `f0581fd8`。范围含 `src/onchain-discount/`、`src/service/onchain-discount.ts`、`web/src/onchain-discount/`、共享装配与只读投影/写路由策略、`test/onchain-discount-*.test.ts`、`web/test/onchain-discount-form.test.mjs`、`web/browser/onchain-discount.test.mjs` 以及 [onchain-discount.md](../onchain-discount.md)、[frontend.md](../frontend.md)、[module-index.md](../module-index.md)。
 
 ## 审查
 
@@ -28,7 +28,7 @@
 
 ~~~quality
 {
-  "reviewed": "bd9674897f94a2c88add1709fad4f3357fbaa174",
+  "reviewed": "f0581fd834650d1346051bc4c3c6f0b48bb230cd",
   "findings": [
     {
       "id": "OD-P1-1",

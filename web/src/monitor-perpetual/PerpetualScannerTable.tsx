@@ -126,7 +126,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
   } = props;
 
   const nativeImportOptions: NativeSpreadImportOptions = { connected: nativeSpreadAvailable, now, staleAfterMs, priceMode: filters.priceMode, opportunityKind: fundingSort ? 'funding' : 'spread' };
-  return <CrossExImportScope rows={crossExAvailable && view === 'rank' ? rows : []}
+  return <CrossExImportScope expanded={expanded} rows={crossExAvailable && view === 'rank' ? rows : []}
     options={nativeImportOptions} readNow={readNow} onExpired={props.onExpired}>
     <div className="scanner-rank-list" id="spread-results" tabIndex={-1}>
     {view === 'rank' ? <header className="scanner-rank-head">

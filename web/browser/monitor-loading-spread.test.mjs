@@ -107,12 +107,13 @@ test('Lighter AVNT 缺腿在原列表说明，详情重查恢复后按原方向�
   assert.deepEqual(writes, []);
 });
 
+const ethCatalog = { stale: false, items: ['BINANCE', 'BYBIT'].map(venue =>
+  ({ venue, symbol: venue + '_FUTURE_ETH_USDT', base: 'ETH', quote: 'USDT' })) };
+
 test('合约核验中取消、切换报价口径或改选组合，迟到的成功目录不再跳转', async t => {
   const { page, table } = await openRanking(t, { crossEx: true, shortlist: true });
   const row = table.locator('tbody tr').filter({ hasText: 'ETH' }).first();
   const source = page.url();
-  const catalog = { stale: false, items: ['BINANCE', 'BYBIT'].map(venue =>
-    ({ venue, symbol: venue + '_FUTURE_ETH_USDT', base: 'ETH', quote: 'USDT' })) };
   const entry = row.getByRole('button', { name: /导入CrossEx/ });
   for (const action of ['cancel', 'changeMode', 'switchPair']) {
     const pending = await nextRequest(page, '**/api/crossex/catalog?*');
@@ -126,10 +127,62 @@ test('合约核验中取消、切换报价口径或改选组合，迟到的成�
       await table.getByText(/在售目录未收录 Binance BNB/).waitFor();
     } else await row.getByRole('button', { name: /取消核对CrossEx/ }).click();
     await entry.waitFor();
-    await lateReply(route, catalog);
+    await lateReply(route, ethCatalog);
     await aborted;
     assert.equal(page.url(), source);
   }
+});
+
+test('改看另一组合详情撤销旧核验，已展开详情不阻止主动导入其他行', async t => {
+  const { page, table } = await openRanking(t, { crossEx: true, shortlist: true });
+  const source = page.url();
+  const detail = table.locator('.perp-detail-actions');
+  const eth = table.getByRole('button', { name: /导入CrossEx：ETH/ });
+  const states = [];
+  page.on('request', req => { if (req.url().includes('/api/crossex/state')) states.push(req.url()); });
+  await table.getByRole('button', { name: /展开 ETH，做多/ }).click();
+  const pending = await nextRequest(page, '**/api/crossex/catalog?*');
+  await detail.getByRole('button', { name: /导入CrossEx：ETH/ }).click();
+  const route = await pending.taken;
+  await table.getByRole('button', { name: /展开 BNB，做多/ }).click();
+  await detail.getByRole('button', { name: /导入CrossEx：BNB/ }).waitFor();
+  await lateReply(route, ethCatalog);
+  await eth.waitFor();
+  assert.equal(page.url(), source);
+  await page.route('**/api/crossex/catalog?*', next => next.fulfill({ json: { stale: false, items: [] } }));
+  await eth.click();
+  await table.getByText(/在售目录未收录 Binance ETH/).waitFor();
+  assert.equal(page.url(), source);
+  assert.deepEqual(states, []);
+});
+
+test('等待目录时离开价差列表或冻结报价过期，成功回复也不打开工作台', async t => {
+  const { page, row, table } = await openRanking(t, { crossEx: true });
+  const source = page.url(), states = [];
+  page.on('request', req => { if (req.url().includes('/api/crossex/state')) states.push(req.url()); });
+  const leaving = await nextRequest(page, '**/api/crossex/catalog?*');
+  await row.getByRole('button', { name: /导入CrossEx/ }).click();
+  const old = await leaving.taken;
+  const aborted = page.waitForEvent('requestfailed', request => request === old.request());
+  await page.getByRole('navigation', { name: '合约价差工作区' }).getByRole('button', { name: '资金费率排行' }).click();
+  await lateReply(old, ethCatalog);
+  await aborted;
+  assert.equal(new URL(page.url()).searchParams.get('perpView'), 'funding-ranking');
+  await page.goBack();
+  await row.locator('.perp-expand-cell button').click();
+  const paused = await nextRequest(page, '**/api/crossex/catalog?*');
+  const detail = table.locator('.perp-detail-actions .scanner-crossex');
+  await detail.getByRole('button', { name: /导入CrossEx/ }).click();
+  const stale = await paused.taken;
+  // 只推进报价源时钟，保留真实请求超时。
+  await page.evaluate(() => {
+    const clock = performance.now.bind(performance);
+    performance.now = () => clock() + 120_000;
+  });
+  await lateReply(stale, ethCatalog);
+  await detail.getByText(/报价无效或已过期/).waitFor();
+  assert.equal(page.url(), source);
+  assert.deepEqual(states, []);
 });
 
 test('Hyperliquid 双向导入 CrossEx 交易，价格榜与资金费详情沿用各自方向', async t => {

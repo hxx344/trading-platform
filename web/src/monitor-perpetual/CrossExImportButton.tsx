@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useId, useState, type ReactNode } from 'react';
-import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { useCrossExEntry } from '../crossex/use-crossex-entry.ts';
 import { parseRoute } from '../route-parse.ts';
 import { withoutMonitorLink } from '../monitor/monitor-link.ts';
@@ -18,7 +18,8 @@ const ImportContext = createContext<{
 } | null>(null);
 
 // 全表只核对用户点击的一组。列表与展开行共享结果，换方向、换约或离开列表即放弃旧请求。
-export function CrossExImportScope({ rows, options, readNow, onExpired, children }: {
+export function CrossExImportScope({ rows, expanded, options, readNow, onExpired, children }: {
+  expanded: string | null;
   rows: readonly PerpetualSpread[];
   options: NativeSpreadImportOptions;
   readNow: () => number;
@@ -26,15 +27,23 @@ export function CrossExImportScope({ rows, options, readNow, onExpired, children
   children: ReactNode;
 }) {
   const [request, select] = useState<ImportRequest | null>(null);
+  const previousExpanded = useRef(expanded);
   const row = request && request.priceMode === options.priceMode && request.opportunityKind === options.opportunityKind
     ? rows.find(candidate => rankingKey(candidate) === request.key) : undefined;
   const route = row && request ? parseRoute(request.href) : null;
   const entry = useCrossExEntry(route?.page === 'crossex' ? route.contracts : undefined, onExpired, 'ranking');
 
   useEffect(() => {
+    // 只在改选详情时撤销，允许从已展开的组合旁主动导入另一行。
+    const changed = previousExpanded.current !== expanded;
+    previousExpanded.current = expanded;
     if (!request) return;
-    const current = row && prepareCrossExImport(row, { ...options, now: readNow() });
-    if (location.href !== request.from || !current || current.reason !== null || current.href !== request.href) {
+    if (!row || location.href !== request.from || (changed && expanded !== perpetualSpreadKey(row))) {
+      select(null);
+      return;
+    }
+    const current = prepareCrossExImport(row, { ...options, now: readNow() });
+    if (current.href !== request.href) {
       select(null);
       return;
     }
@@ -44,7 +53,7 @@ export function CrossExImportScope({ rows, options, readNow, onExpired, children
     select(null);
     history.pushState(null, '', url);
     window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-  }, [request, row, options, readNow, entry.pair, entry.loading]);
+  }, [request, row, expanded, options, readNow, entry.pair, entry.loading]);
 
   return <ImportContext.Provider value={{ request, select, entry }}>{children}</ImportContext.Provider>;
 }

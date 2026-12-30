@@ -14,6 +14,14 @@ const total = (a: Account, v: LegacyVenue) =>
 const legs = (job: Job) => ['GATE', job.plan.short] as const;
 const missing = (v: LegacyVenue) => conflict(v + ' 持仓编号或创建时间缺失或变化，请人工核对');
 
+// 撤权和转存同一事务。仅保留未结批次的核仓依据，不复制续跑、自动补齐或回补授权。
+export function revokeJobResume(s: Ledger) {
+  const job = s.job;
+  if (!job) return;
+  if (s.inBatch && job.autoResume?.koruBasis) job.koruPlanBasis = job.autoResume.koruBasis;
+  delete job.autoResume;
+}
+
 // 本组尚无份额时，共享合约仍可能有其他组的仓位。只取分仓前已核实的身份。
 function originalId(a: Account, v: LegacyVenue) {
   if (!new D(a.positions[v]).isZero()) return closePositionId(a, v);
@@ -95,11 +103,17 @@ function openingShort(job: Job, basis: Basis) {
 }
 
 export function observeKoruShort(book: Book, raw: Account, now: number) {
-  const s = book.state, job = s.job, basis = job?.autoResume?.koruBasis;
-  if (!job || !basis?.flatShort || basis.short || basis.action !== 'open' || job.pendingHedge?.manual ||
+  const s = book.state, job = s.job, basis = basisOf(job);
+  if (!job || !basis || basis.action !== 'open' ||
       basis.job !== job.id || basis.binding !== s.bindingVersion || raw.uid !== s.binding?.uid ||
       !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan)) ||
       !Number.isSafeInteger(raw.at) || raw.at > now || now - raw.at >= 6000) return;
+  // 暂停后全户读数可能先见到换仓。旧号随后回流或进程重启，都不能撤销这一反证。
+  if (s.inBatch && job.pendingHedge && !job.pending && !job.ioc && job.status !== 'running' &&
+      basis.gate && !basis.gateRevoked && koruPositionStatus(s, raw, 'GATE') === 'changed') {
+    book.update(next => { basisOf(next.job)!.gateRevoked = true; });
+  }
+  if (!basis.flatShort || basis.short) return;
   const text = openingShort(job, basis);
   if (!text) return;
   const prior = basis.firstShort?.text === text ? basis.firstShort.identity : undefined;
@@ -111,7 +125,7 @@ export function observeKoruShort(book: Book, raw: Account, now: number) {
     Number(row[1]) <= raw.at + 1000 ? digest(JSON.stringify([raw.uid, venue, row])) : null;
   if (prior === id) return;
   book.update(next => {
-    next.job!.autoResume!.koruBasis!.firstShort = { text, identity: prior === undefined ? id : null };
+    basisOf(next.job)!.firstShort = { text, identity: prior === undefined ? id : null };
   });
 }
 
@@ -122,13 +136,13 @@ function matchesFirstShort(source: Basis, id: string) {
 
 // 用查单前的意图和核清后的实成共同证明首次建空。核清后 pendingHedge 或 IOC 意图已清除。
 function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
-  const job = prior.job!, basis = job.autoResume?.koruBasis, source = s.job?.autoResume?.koruBasis;
+  const job = prior.job!, basis = basisOf(job), source = basisOf(s.job);
   const intent = job.ioc ?? job.pending;
   const gate = s.job?.lastOrders.find(o => o.text === basis?.text);
   if (!intent || intent.text !== order.text || intent.side !== 'SELL' || intent.reduceOnly ||
       !basis?.flatShort || basis.short || basis.shortAt || !basis.gate || basis.before !== '0' ||
       basis.done !== job.done || basis.job !== job.id || basis.binding !== s.bindingVersion ||
-      basis.until !== job.validUntil || basis.action !== 'open' || job.pendingHedge?.manual ||
+      basis.until !== job.validUntil || basis.action !== 'open' ||
       !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan)) ||
       !source?.id || !source.filled || source.gateRevoked || source.text !== basis.text ||
       source.shortAt !== order.at || !source.gateAt || !new D(s.owned.GATE).eq(source.filled) ||
@@ -142,36 +156,42 @@ function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
   }
   // 挂单任务的自动补齐也是 FOK，批号取自当时成交的 Gate 原单。
   const maker = makerBatch(source.text, gate.tif);
-  const batch = maker?.prefix === 'koru' && maker.mode === job.plan.mode ? maker.id
+  const gateBatch = maker?.prefix === 'koru' && maker.mode === job.plan.mode ? maker.id
     : isFokMode(job.plan.mode) && (gate.tif === 'FOK' || !gate.tif) ? koruFokBatch(source.text) : undefined;
+  // 人工续补仍核对已知 Gate 批号。只有旧原号没有可解析批号时才用本次确认绑定的批号。
+  const manual = job.pendingHedge?.manual;
+  const batch = gateBatch ?? (manual ? basis.manualBatch : undefined);
+  if (manual && basis.manualBatch !== batch) return;
   if (!batch || job.pendingHedge?.batchId !== batch || intent.tif !== 'FOK' || order.filled !== intent.qty) return;
   const prefix = 'koru-h-' + batch + '-';
   if ((intent.text.startsWith(prefix) && /^[0-9a-f]{16}$/.test(intent.text.slice(prefix.length))) ||
-      (intent.text.startsWith('koru-bh-') && job.autoResume?.koruHedge === intent.text)) return prior.pendingAt;
+      (!manual && intent.text.startsWith('koru-bh-') && job.autoResume?.koruHedge === intent.text)) return prior.pendingAt;
 }
 
 // 此处与原号入账同事务。未决标记已清，不能只靠首次核仓前进程内的意图判断能否恢复。
 export function recordKoruShortCheck(prior: Ledger, s: Ledger, order: Order) {
-  const job = prior.job!, basis = s.job?.autoResume?.koruBasis, intent = job.ioc ?? job.pending;
+  const job = prior.job!, basis = basisOf(s.job), intent = job.ioc ?? job.pending;
   if (!basis || basis.short || !intent || intent.text !== order.text || order.venue !== job.plan.short ||
-      !order.terminal || order.filled === '0' || job.plan.action !== 'open' || job.pendingHedge?.manual ||
-      !job.autoResume || job.autoResume.generic || !new D(prior.owned[job.plan.short]).isZero()) return;
+      !order.terminal || order.filled === '0' || job.plan.action !== 'open' ||
+      job.autoResume?.generic || !new D(prior.owned[job.plan.short]).isZero()) return;
   if (!job.ioc && !(isJobFok(job.plan.mode, intent) && (intent.text.startsWith('koru-h-') ||
-      (koruBalanceKind(intent.text) === 'hedge' && job.autoResume.koruHedge === intent.text)))) return;
+      (koruBalanceKind(intent.text) === 'hedge' && job.autoResume?.koruHedge === intent.text)))) return;
   basis.shortCheck = { text: order.text, id: order.id, gate: basis.text, sentAt: null };
   try { basis.shortCheck.sentAt = firstKoruShortAt(prior, s, order) ?? null; }
   catch { /* 旧账本缺证也须结算真实成交，保留待核，不授予补单权限。 */ }
 }
 
 export function awaitingKoruShort(s: Ledger) {
-  const job = s.job, basis = job?.autoResume?.koruBasis;
-  if (!job || !basis || basis.short || basis.action !== 'open' || job.pendingHedge?.manual) return false;
+  const job = s.job, basis = basisOf(job);
+  if (!job || !basis || basis.short || basis.action !== 'open') return false;
+  // 一键平衡有独立的原号和核仓依据，不能把它当作计划内的首次等价差补空。
+  if (!basis.shortCheck && (job.manualBalance || job.manualResidual)) return false;
   // 旧账本可能只记了首笔建空的成交时间。缺少原号关联时仍应待核，不能按补齐耗尽改走只减。
   return !!basis.shortCheck || !!(basis.flatShort && basis.shortAt && !new D(s.owned[job.plan.short]).isZero());
 }
 
 export function verifyKoruShort(book: Book, account: Account) {
-  const s = book.state, job = s.job!, basis = job.autoResume?.koruBasis, proof = basis?.shortCheck;
+  const s = book.state, job = s.job!, basis = basisOf(job), proof = basis?.shortCheck;
   if (!basis || !proof || !proof.sentAt || !Number.isSafeInteger(proof.sentAt) || proof.sentAt < 0 ||
       basis.text !== proof.gate || !basis.flatShort || basis.until !== job.validUntil ||
       !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan))) return;
@@ -283,7 +303,7 @@ export function rememberKoruPositions(rt: Runtime) {
 export function stopKoruPlan(book: Book, reason: string, at: number) {
   book.update(s => {
     const job = s.job!;
-    delete job.autoResume;
+    revokeJobResume(s);
     if (job.status === 'running') job.status = 'review';
     job.nextAt = null;
     job.message = reason + '，已停止自动恢复，请人工核对后继续';

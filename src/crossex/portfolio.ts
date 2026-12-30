@@ -7,7 +7,7 @@ import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
-import { observeKoruShort, watchKoruVeto } from './koru-basis.ts';
+import { observeKoruShort, revokeJobResume, watchKoruVeto } from './koru-basis.ts';
 import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
 import { conflictSummary, leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
 import { createMarket, type Market } from './market.ts';
@@ -82,7 +82,7 @@ function stoppingChange(s: Ledger, halt: boolean, at: number) {
     if (job.autoResume) delete job.autoResume.restoreClose;
     return;
   }
-  delete job.autoResume;
+  revokeJobResume(s);
   if (job.status !== 'running' && !(halt && job.status === 'paused')) return;
   if (halt) job.stopRequested = true;
   transition(s, halt ? (job.pendingHedge ? 'review' : 'stopped') : 'paused',

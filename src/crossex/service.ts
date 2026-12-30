@@ -57,6 +57,7 @@ import { createBindingCommands, prepareRotation } from './service-setup.ts';
 import { prepareBalance } from './service-balance.ts';
 import { automationRules, prepareRebalanceConfig, prepareAdl, prepareManualRebalance } from './service-rebalance.ts';
 import { prepareStart, resumePolicy } from './service-start.ts';
+import { revokeJobResume } from './koru-basis.ts';
 import { editPausedPlan, pauseRecovery, prepareJobTransition, resumeHedge, closeReviewGuard } from './service-control.ts';
 import { createServicePreviews } from './service-previews.ts';
 
@@ -821,7 +822,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           await acquireRecoveryLock();
           const { change, message, order } = await verifyResolveConflict(runtime, body);
           const receipt = await reads.settle(order.text, () => accept({ message, jobId: job.id }, draft => {
-            delete draft.job!.autoResume;
+            revokeJobResume(draft);
             change(draft);
           }, order));
           automaticCheck = false;
@@ -1010,7 +1011,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     // Never automatically return to the running state, even if storage starts working again.
     book.recover(s => {
       disarmAdl(s, '账本恢复后请人工核查 ADL');
-      if (s.job) delete s.job.autoResume;
+      revokeJobResume(s);
       const jobInFlight = Boolean(s.job && (
         s.job.status === 'running' || s.job.pending || s.job.ioc || s.job.pendingHedge || (s.inBatch && !s.rebalance?.pending)
       ));
@@ -1177,7 +1178,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             delete s.rebalance.authorization;
           }
           if (s.job) {
-            delete s.job.autoResume;
+            revokeJobResume(s);
             if (s.job.status === 'running' || s.job.status === 'paused') {
               s.job.stopRequested = true;
               delete s.job.openRetry;

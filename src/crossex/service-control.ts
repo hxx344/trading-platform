@@ -3,7 +3,7 @@ import { inferPendingHedge, transition } from './execution.ts';
 import { computePairPricing, estimatePairBatchUsd } from './generic-exec.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { D, parsePlan, requireOwned, requirePlan } from './guards.ts';
-import { confirmKoruHedge } from './koru-basis.ts';
+import { confirmKoruHedge, revokeJobResume } from './koru-basis.ts';
 import { conflict, makerCloseReview, type Ledger, type Book } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import { fxRateForCoin, isLegacyExecution, isLegacyKoruPair, ownedSymbolMap, quoteCoinOf, resolvePair, supportsMinSpread } from './pair.ts';
@@ -158,7 +158,7 @@ export function pauseRecovery({ job, accept, now }: JobControl) {
   const message = '已停止自动恢复，请核对委托和两腿后继续';
   return accept({ message, jobId: job.id }, draft => {
     disarmAdl(draft, '任务已暂停或停止，请人工核查 ADL');
-    delete draft.job!.autoResume;
+    revokeJobResume(draft);
     draft.job!.message = message;
     draft.job!.updatedAt = now();
   });
@@ -228,11 +228,7 @@ export function prepareJobTransition(
         if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
       }
       transition(draft, status, message, now());
-      // 撤销续跑不撤销本批已落盘的原仓依据。已发首腿仍须按原号核实，并核对保护价内的即时对冲。
-      if (!resume && draft.inBatch && draft.job!.autoResume?.koruBasis) {
-        draft.job!.koruPlanBasis = draft.job!.autoResume.koruBasis;
-      }
-      delete draft.job!.autoResume;
+      revokeJobResume(draft);
       if (resume) {
         delete draft.job!.openRetry;
         draft.job!.nextAt = now();

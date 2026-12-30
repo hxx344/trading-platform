@@ -401,7 +401,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   checkKoruResidualIdentity(book, account, now(), giveUp);
   requireOwned(book.state, account, now());
   verifyManualBalance(runtime, account, job);
-  const source = book.state.job?.autoResume?.koruBasis;
+  const source = book.state.job?.autoResume?.koruBasis ?? book.state.job?.koruPlanBasis;
   if (entry && sentAt && entry.text === source?.text && entry.venue === 'GATE' &&
       source.flatGate && source.gateAt && source.id && !source.gate && source.binding === book.state.bindingVersion &&
       book.state.job!.lastOrders.some(o => o.text === entry.text && o.id === source.id && o.terminal && o.filled === source.filled)) {
@@ -414,16 +414,16 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     checkPosition(account);
     verifyKoruShort(book, account);
     // 原号已结清，首次空仓归属不能靠后续读数补认，也不应把缺证当作补单失败转入回退。
-    if (giveUp && !book.state.job?.autoResume?.koruBasis?.short) {
+    if (awaitingKoruShort(book.state)) {
       const reason = '首次空腿持仓与本批原号或建仓时间无法核实';
-      giveUp(reason);
+      giveUp?.(reason);
       throw conflict(reason);
     }
   }
   if (!matched(book.state.owned, book.state.job!.plan.short)) {
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');
   }
-  if ((source || book.state.job?.koruPlanBasis?.manualBatch) && giveUp) {
+  if (source && giveUp) {
     checkPosition(account);
     requireKoruHedge(book.state, account);
   }

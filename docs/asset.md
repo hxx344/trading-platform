@@ -13,7 +13,7 @@
   - Bitget 权限分层、估值与充值核验：`src/asset/sources/bitget-deposit.ts`、`src/asset/sources/bitget.ts`（新增）、`src/asset/wallet-deposit-source.ts`、`src/asset/bitget-deposit-proof.ts`。
   - 资产账本与同步：`src/asset/{types,asset-values,views,source-ledger,seed,source-import,ledger-read,sync,store}.ts`。
   - 前端与缓存失效：`web/src/shared/read-view-client.ts`、`web/src/settings/{credential-reuse-form.ts,CredentialReusePanel.tsx}`、`web/src/asset/{asset-connection-form.ts,asset-format.ts,asset.css,AssetPage.tsx,AssetConnections.tsx}`。
-  - 测试与文档：`test/{credential-reuse,asset-bitget-deposit-proof,asset-sync,asset-store,asset-positions-service,global-risk}.test.ts`、`web/test/{credential-reuse-form,asset-connection-form}.test.mjs`、`web/browser/credential-reuse.test.mjs`、`docs/{asset,global-risk,module-index,frontend}.md`。
+  - 测试与文档：`test/{credential-reuse,asset-bitget-deposit-proof,asset-sync,asset-values,asset-http,global-risk}.test.ts`、`web/test/{credential-reuse-form,asset-connection-form}.test.mjs`、`web/browser/credential-reuse.test.mjs`、`docs/{asset,global-risk,module-index,frontend}.md`。
 - **失败路径与有界恢复（L207 / L209）及回滚版本**：
   - **独立连接与复用权限边界**：资产账本独立录入的 Bitget 连接仍强制要求只读 Key（UTA 拒绝 `read-and-write`、经典仅放行只读权限白名单），HTTP 入口无法注入交易密钥放行标记；复用 `native-spread:bitget` 时仅发只读 GET，仍强制核对 `expectedUid`、UTA `uta_mgt` 读权与 `accountMode === 'unified'`（拒绝 `hybrid`/`upgrading`/`switching` 及 `40085`/`25245` 模式错配），绝不跨版本回退。
   - **独立连接优先与 L207 吊销**：独立连接存在时（即使密文损坏或主密钥缺失）绝不静默降级回退到复用源；原生跨所 `bitget-account.json` 删档、轮换、切模式、复用关闭或配置损坏时，即时撤销全部已发充值证明并停止复用同步。
@@ -88,7 +88,7 @@ v0.101.1 起，Gate 路线还使用已保存的 Gate 连接核对目标网络、
 
 v0.101.2 起，Gate 和 OKX 给执行服务的只读模拟提供实际充值地址。OKX 从当前目录对应的账户和网络选取唯一选中地址，核对目录完整合约与充值接口返回的末六位，排除需附言的记录。Gate 仅使用同一份有效充值证明中的链专属地址。地址只留在执行服务内存及所选链的模拟 RPC 请求，签名交易所接口中的其他账户资料不会进入估算或通知。
 
-Bitget 充值核验连接位于「交易所连接」。选择与 API Key 对应的经典账户或统一账户，填写 API Key、Secret、Passphrase。服务端验证权限后加密保存。扫描复用该连接读取指定网络的充值地址，连接变更后重新核验。Bitget 连接仅用于充值核验，不计入资产估值或净值。见[链上折价套利](chain-arb.md)。
+Bitget 连接位于「交易所连接」，支持独立只读连接（选择经典或统一账户，填写 API Key、Secret、Passphrase，服务端验证权限后加密保存）或跨模块只读复用原生跨所 Bitget 账户；自 2026-12-31 起同时承担 Bitget 总资产估值同步（计入资产明细与净值）与链上折价充值地址核验（见上方《Bitget 总资产估值同步与原生跨所账户只读复用》及[链上折价套利](chain-arb.md)）。
 
 ## 当前状态（v0.19.0）
 

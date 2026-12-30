@@ -227,7 +227,7 @@
    - Gate 经典期货账户总权益优先采用 `total + unrealised_pnl`，初始/维持保证金保守取全仓与逐仓/委托保证金较大值，避免逐仓仓位下全仓零值掩盖高保证金占用；Bybit UTA `accountIMRate`/`accountMMRate` 恒按小数比无条件乘以 100 换算百分比。
    - HTTP 429 / 5xx / 网络超时保留上次同版本有效快照，超 90 秒标 `stale: true`（`warn`），并按 60 秒 → 120 秒退避。
 5. **非白名单绑定与风险确认拦截**：
-   - 任意未知消费端、非法源或禁止的策略交易写复用均返回 `400 invalid_reuse_binding`；`asset:gate` 启用交易密钥只读缺少 `confirmTradeKeyRead: true` 返回 `400 confirm_required`；只读令牌访问 `/api/credential-reuse` 一律 `403 read_only`。
+   - 任意未知消费端、非法源或禁止的策略交易写复用均返回 `400 invalid_reuse_binding`；`asset:gate` 或 `asset:bitget` 启用交易密钥只读缺少 `confirmTradeKeyRead: true` 返回 `400 confirm_required`；只读令牌访问 `/api/credential-reuse` 一律 `403 read_only`。
    - 若 `<dataDir>/credential-reuse.json` 损坏、超限或为符号链接，安全降级为全部可选复用关闭（`off`）并在设置页暴露异常提示，不阻塞服务启动。
 6. **无损回滚至 `v0.325.0`**：
    - 直接切换回 `v0.325.0` 即可；数据目录中残留的 `credential-reuse.json` 不被旧版本读取，既无库表迁移也不影响任何已有配置或密钥。

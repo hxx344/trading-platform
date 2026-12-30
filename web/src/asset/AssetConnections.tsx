@@ -9,11 +9,12 @@ import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { insecurePage } from '../page-transport.ts';
 import { newRequestId } from '../shared/request-ids.ts';
-import { useLiveResource } from '../use-live-resource.ts';
+import { invalidateOverviewDisplay, useLiveResource } from '../use-live-resource.ts';
 import {
   canQuickReuseBitget,
   CREDENTIAL_REUSE_PATH,
   CREDENTIAL_REUSE_REFRESH_MS,
+  sameQuickReuseTarget,
   tradeKeyConfirmDialog,
   type CredentialReuseView,
 } from '../settings/credential-reuse-form.ts';
@@ -99,26 +100,55 @@ type Props = {
 
 export function ConnectionsView({ connections, accounts, evmWallets, now, writer, opened, onOpen, onExpired, onVarSessionChanged, onReuseChanged }: Props) {
   const dialog = useDialogGuard();
+  const [reuseBusy, setReuseBusy] = useState(false);
+  const [reuseMissing, setReuseMissing] = useState(false);
   const reuseResource = useLiveResource<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
     intervalMs: CREDENTIAL_REUSE_REFRESH_MS,
+    enabled: (!connections.bitget.configured || reuseBusy) && !reuseMissing,
     onExpired,
   });
+  useEffect(() => {
+    if (reuseResource.status === 'error' && reuseResource.error instanceof ApiError && reuseResource.error.status === 404) {
+      setReuseMissing(true);
+    }
+  }, [reuseResource.status, reuseResource.error]);
   const reuseViewRef = useRef(reuseResource.data);
   reuseViewRef.current = reuseResource.data;
   const connectionsRef = useRef(connections);
   connectionsRef.current = connections;
-  const [reuseBusy, setReuseBusy] = useState(false);
+  const writerBusyRef = useRef(writer.busy);
+  writerBusyRef.current = writer.busy;
   const reuseBusyRef = useRef(false);
-  const [reuseNotice, setReuseNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const reuseControllerRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { reuseControllerRef.current?.abort(); reuseControllerRef.current = null; }, []);
+  const [reuseNotice, setReuseNotice] = useState<{ tone: 'ok' | 'err'; text: string; sinceSync: string | null } | null>(null);
+
+  useEffect(() => {
+    if (!reuseNotice) return;
+    const bg = connections.bitget;
+    if (reuseNotice.tone === 'ok') {
+      if (!bg.reusedFrom && bg.configured) { setReuseNotice(null); return; }
+      if (bg.reusedFrom && (bg.error || bg.lastSync !== reuseNotice.sinceSync)) { setReuseNotice(null); return; }
+      if (!bg.configured && reuseResource.data?.consumers.find(c => c.id === 'asset:bitget')?.selectedChoice === 'off') {
+        setReuseNotice(null);
+      }
+    } else if (bg.configured) {
+      setReuseNotice(null);
+    }
+  }, [reuseNotice, connections.bitget.configured, connections.bitget.reusedFrom, connections.bitget.lastSync, connections.bitget.error, reuseResource.data]);
 
   const enableBitgetReuse = async () => {
-    if (reuseBusyRef.current || writer.busy) return;
+    if (reuseBusyRef.current || writerBusyRef.current) return;
     const currentView = reuseViewRef.current;
-    if (!canQuickReuseBitget(currentView, connectionsRef.current.bitget.configured) || !currentView) return;
+    const quickSnapshot = canQuickReuseBitget(currentView, connectionsRef.current.bitget.configured);
+    if (!quickSnapshot || !currentView) return;
+    if (opened === 'bitget') onOpen(null);
     const confirmSpec = tradeKeyConfirmDialog(currentView, { 'asset:bitget': 'native-spread:bitget' });
     reuseBusyRef.current = true;
     setReuseBusy(true);
     setReuseNotice(null);
+    const controller = new AbortController();
+    reuseControllerRef.current = controller;
     try {
       const ok = await dialog.confirm(
         confirmSpec?.message ?? '启用后，资产账本将在未配置独立只读连接时，借用原生跨所的 Bitget API 仅发送只读 GET 资产估值查询与链上充值地址核验（绝不下单、划转或复制密钥入资产库）。是否仍要启用此复用？',
@@ -128,14 +158,25 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
           tone: 'danger',
         },
       );
-      if (!ok || !dialog.isAlive()) return;
-      if (!canQuickReuseBitget(reuseViewRef.current, connectionsRef.current.bitget.configured)) return;
+      if (!ok || !dialog.isAlive() || writerBusyRef.current) return;
+      const canStillEnable = () =>
+        dialog.isAlive()
+        && !writerBusyRef.current
+        && sameQuickReuseTarget(quickSnapshot, canQuickReuseBitget(reuseViewRef.current, connectionsRef.current.bitget.configured));
+      if (!canStillEnable()) return;
       const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
         body: { bindings: { 'asset:bitget': 'native-spread:bitget' }, confirmTradeKeyRead: true },
+        signal: controller.signal,
+        canReplay: canStillEnable,
       });
       if (!dialog.isAlive()) return;
       reuseResource.commit(updated);
-      setReuseNotice({ tone: 'ok', text: '已开启原生跨所 Bitget 只读复用，正在同步估值与充值核验状态。' });
+      invalidateOverviewDisplay(null, true);
+      setReuseNotice({
+        tone: 'ok',
+        text: '已开启原生跨所 Bitget 只读复用，正在同步估值与充值核验状态。',
+        sinceSync: connectionsRef.current.bitget.lastSync,
+      });
       onReuseChanged?.();
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
@@ -143,10 +184,15 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
         return;
       }
       if (dialog.isAlive()) {
-        setReuseNotice({ tone: 'err', text: error instanceof Error ? error.message : String(error) });
+        setReuseNotice({
+          tone: 'err',
+          text: error instanceof Error ? error.message : String(error),
+          sinceSync: connectionsRef.current.bitget.lastSync,
+        });
         void reuseResource.refresh();
       }
     } finally {
+      reuseControllerRef.current = null;
       reuseBusyRef.current = false;
       if (dialog.isAlive()) setReuseBusy(false);
     }
@@ -157,7 +203,7 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
       ? <SharedVarPanel now={now} onClose={() => onOpen(null)} onExpired={onExpired} onChanged={onVarSessionChanged} />
       : opened && connections[opened]
         ? <ConnectPanel key={opened} exchange={opened} configured={connections[opened].configured && !connections[opened].reusedFrom}
-          accountMode={opened === 'bitget' ? connections.bitget.accountMode : undefined} writer={writer} onClose={() => onOpen(null)} />
+          accountMode={opened === 'bitget' ? connections.bitget.accountMode : undefined} writer={writer} externalBusy={reuseBusy} onClose={() => onOpen(null)} />
         : null}
     {CARD_EXCHANGES.map(name => {
       const connection = connections[name];
@@ -185,7 +231,7 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
         ) : quickBitget ? (
           <p className="help">
             检测到「{quickBitget.providerLabel}」已配置{quickBitget.accountModeHint || quickBitget.maskedIdentity
-              ? `（${[quickBitget.accountModeHint, quickBitget.maskedIdentity ? 'UID ' + quickBitget.maskedIdentity : ''].filter(Boolean).join(' · ')}）`
+              ? `（${[quickBitget.accountModeHint, quickBitget.maskedIdentity].filter(Boolean).join(' · ')}）`
               : ''}，可一键只读复用，无需重复录入；也可在 <a href="#/settings">设置 → 跨模块兼容 API 复用</a> 中统一管理。
           </p>
         ) : !connection.configured && supportsReuse ? (
@@ -246,13 +292,15 @@ function SharedVarPanel({ now, onClose, onExpired, onChanged }: { now: number; o
 }
 
 /** The workbench's 连接 dialog: the fields this exchange needs, sent once to be verified and saved encrypted. */
-function ConnectPanel({ exchange, configured, accountMode: savedMode, writer, onClose }: { exchange: DirectCardExchange; configured: boolean; accountMode?: BitgetMode; writer: Writer; onClose: () => void }) {
+function ConnectPanel({ exchange, configured, accountMode: savedMode, writer, externalBusy = false, onClose }: { exchange: DirectCardExchange; configured: boolean; accountMode?: BitgetMode; writer: Writer; externalBusy?: boolean; onClose: () => void }) {
   const [key, setKey] = useState(''), [secret, setSecret] = useState(''), [passphrase, setPassphrase] = useState('');
   const [accountMode, setAccountMode] = useState<BitgetMode>(savedMode ?? 'uta');
   const [region, setRegion] = useState('global'), [walletAddress, setWalletAddress] = useState('');
   const panel = useRef<HTMLElement | null>(null);
   useEffect(() => { panel.current?.scrollIntoView({ block: 'nearest' }); }, []);
+  const busy = writer.busy || externalBusy;
   const submit = () => {
+    if (busy) return;
     const credentials = connectionCredentials(exchange, { key, secret, passphrase, accountMode, region, walletAddress });
     void writer.run(CONNECTIONS_PATH, credentials, onClose);
   };
@@ -276,9 +324,9 @@ function ConnectPanel({ exchange, configured, accountMode: savedMode, writer, on
       <p className="help">{PANEL_HELP[exchange]}</p>
       {error ? <p className="error-text" role="alert">{error}</p> : null}
       <div className="form-actions">
-        <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
-        {configured ? <button type="button" className="button" disabled={writer.busy} onClick={() => void writer.run(CONNECTIONS_DELETE_PATH, { exchange }, onClose)}>断开并保留估值</button> : null}
-        <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并连接'}</button>
+        <button type="button" className="button" disabled={busy} onClick={onClose}>取消</button>
+        {configured ? <button type="button" className="button" disabled={busy} onClick={() => void writer.run(CONNECTIONS_DELETE_PATH, { exchange }, onClose)}>断开并保留估值</button> : null}
+        <button type="submit" className="button primary" disabled={busy}>{writer.busy ? '验证中…' : '验证并连接'}</button>
       </div>
     </form>
   </section>;

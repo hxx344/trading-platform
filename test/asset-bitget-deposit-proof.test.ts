@@ -10,6 +10,8 @@ import { importLedger } from '../src/asset/import.ts';
 import { COINGECKO_QUOTES } from '../src/asset/sources/quotes.ts';
 import { createAssetStore, type AssetCredentialFallback, type AssetReusedBitgetCredential } from '../src/asset/store.ts';
 import { connectionExchange, parseConnection } from '../src/asset/validation.ts';
+import { BITGET_ACCOUNT_FILE, createBitgetAccount } from '../src/live/bitget-account.ts';
+import { createCredentialReuseManager, hashGateUid } from '../src/service/credential-reuse.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
 
 const initial = Date.parse('2026-11-15T12:00:00Z');
@@ -419,4 +421,247 @@ test('Bitget 跨模块只读复用：支持交易密钥估值与充值核验、�
   assert.equal(store.bitgetDepositConnected(), true);
   unlinkSync(join(dataDir, CREDENTIAL_KEY_FILE));
   assert.equal(store.bitgetDepositConnected(), false, '主密钥缺失时绝不回退到复用源');
+});
+
+test('Bitget 存量库升级兼容：已有独立连接但无 mode=bitget 行或仅有手动 Bitget 行时，sync 自动建行/原位升级并刷新口径', async t => {
+  const { store, db, w } = await setup(t);
+  await store.connect(key);
+  // 模拟 v0.433.1 存量库状态：connections 有 bitget，bitget-status 保留旧 scope，但 assets 无 mode='bitget' 行，仅有一条手动 Bitget 行
+  db.prepare("DELETE FROM assets WHERE json_extract(data, '$.mode') = 'bitget'").run();
+  db.prepare("UPDATE settings SET value=? WHERE key='bitget-status'").bind(
+    JSON.stringify({ configured: true, accountMode: 'uta', lastSync: new Date(w.at).toISOString(), error: null, scope: '统一账户充值核验' }),
+  ).run();
+  db.prepare('INSERT INTO assets(id,data) VALUES(?,?)').bind(
+    'row-legacy-bg',
+    JSON.stringify({ id: 'row-legacy-bg', project: 'Bitget', kind: '资产', quantity: 50, price: 1, value: 50, cell: 'B50', mode: 'manual', updatedAt: '2026-11-01T00:00:00+08:00', status: '手动估值' }),
+  ).run();
+
+  w.at += 35_000;
+  const upgraded = (await store.sync({})).ledger!;
+  assert.equal(upgraded.connections.bitget.error, null);
+  assert.equal(upgraded.connections.bitget.scope, '统一账户净权益 + 资金账户（USD）与充值核验');
+  const upgradedRow = upgraded.assets.find(a => a.id === 'row-legacy-bg');
+  assert.ok(upgradedRow);
+  assert.equal(upgradedRow.mode, 'bitget');
+  assert.equal(upgradedRow.value, 10011.74);
+
+  // 无任何 Bitget 行时，sync 自动新建 mode='bitget' 行
+  db.prepare("DELETE FROM assets WHERE id='row-legacy-bg'").run();
+  w.at += 35_000;
+  const recreated = (await store.sync({})).ledger!;
+  assert.equal(recreated.connections.bitget.error, null);
+  assert.equal(recreated.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
+});
+
+test('Bitget L207/L209 并发交错：onCredentialReuseChange 立即中止在途复用同步且拒绝 off->on 回写与重置前旧缓存', async t => {
+  const baseReused: AssetReusedBitgetCredential = {
+    apiKey: 'native-bg-race-1111',
+    apiSecret: 'native-bg-race-2222',
+    passphrase: 'native-bg-race-3333',
+    accountMode: 'uta',
+    uid: userId,
+    sourceId: 'native-spread:bitget',
+    sourceLabel: '原生跨所 · Bitget 交易 API',
+    revision: 'native-spread:bitget:uta:hash001:1',
+  };
+  let reused: AssetReusedBitgetCredential | null = baseReused;
+  const fallback: AssetCredentialFallback = {
+    gate: () => null,
+    hyperliquid: () => null,
+    bitget: () => reused,
+    revision: () => reused?.revision ?? 'off',
+  };
+  const { store, w } = await setup(t, {
+    credentialFallback: fallback,
+    expectedKey: { apiKey: baseReused.apiKey, apiSecret: baseReused.apiSecret, passphrase: baseReused.passphrase },
+  });
+
+  let assetsStarted!: () => void;
+  const assetsGate = new Promise<void>(resolve => { assetsStarted = resolve; });
+  let releaseAssets!: () => void;
+  const waitRelease = new Promise<void>(resolve => { releaseAssets = resolve; });
+  let abortedInFlight = false;
+
+  w.handle = async (url, at, abort) => {
+    if (url.pathname === info3) return success(tradeRights, at);
+    if (url.pathname === assets3) {
+      assetsStarted();
+      abort.addEventListener('abort', () => { abortedInFlight = true; }, { once: true });
+      await waitRelease;
+      return success({ ...utaAssets, accountEquity: '99999.00' }, at);
+    }
+    return success(fixtures.get(url.pathname), at);
+  };
+
+  w.at += 35_000;
+  const inFlightSync = store.sync({});
+  await assetsGate;
+
+  // 在途期间执行 off -> on（同一 revision），onCredentialReuseChange 须立即中止在途请求并禁止旧值回写
+  w.at += 1_000;
+  const resetAt = w.at;
+  reused = null;
+  store.onCredentialReuseChange?.();
+  assert.equal(abortedInFlight, true, 'onCredentialReuseChange 须立即中止在途复用估值同步');
+  reused = baseReused;
+  releaseAssets();
+  const afterRace = (await inFlightSync).ledger!;
+  assert.equal(afterRace.assets.find(a => a.mode === 'bitget'), undefined, '被中止的撤销前在途请求不得在 off->on 后写回旧数据');
+  assert.equal(afterRace.connections.bitget.error, null, '被抢占中止的在途请求不得向新复用代次写入旧错误');
+
+  // L209：重置后的新一轮同步仍不得接纳 at <= resetAt 的旧缓存响应（且 bypassThrottleOnce 跳过 30s 节流）
+  w.at += 1_000;
+  w.handle = (url, at) => {
+    if (url.pathname === info3) return success(tradeRights, resetAt);
+    return success(fixtures.get(url.pathname), at);
+  };
+  const staleRes = (await store.sync({})).ledger!;
+  assert.equal(staleRes.assets.find(a => a.mode === 'bitget'), undefined, '早于或等于重置时刻的旧缓存不得落盘');
+  assert.match(staleRes.connections.bitget.error ?? '', /Bitget/);
+
+  // 晚于 resetAt 的新鲜响应恢复正常
+  w.at += 35_000;
+  w.handle = (url, at) => success(url.pathname === info3 ? tradeRights : fixtures.get(url.pathname), at);
+  const freshRes = (await store.sync({})).ledger!;
+  assert.equal(freshRes.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
+  assert.equal(freshRes.connections.bitget.error, null);
+});
+
+test('Bitget 端到端 L207 与零明文 UID 落盘：真实 createBitgetAccount + createCredentialReuseManager + createAssetStore', async t => {
+  const nativeKey = { apiKey: 'live-bg-key-9900', apiSecret: 'live-bg-sec-8800', passphrase: 'live-bg-pass-7700' };
+  const root = mkdtempSync(join(tmpdir(), 'tp-bitget-e2e-'));
+  const from = join(root, 'ledger.sqlite'), dataDir = join(root, 'data');
+  writeWorkbenchLedger(from, { now: initial });
+  importLedger({ from, owner: OWNER, dataDir, now: () => initial });
+  writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64), { flag: 'wx', mode: 0o600 });
+
+  let clock = initial;
+  let assetRef: ReturnType<typeof createAssetStore> | null = null;
+  const bgAccount = createBitgetAccount({
+    dir: dataDir,
+    now: () => clock,
+    verify: async () => ({ userId, uta: true, warnings: [] }),
+    onChange: () => { assetRef?.onCredentialReuseChange?.(); },
+  });
+  await bgAccount.update(nativeKey);
+
+  const reuse = createCredentialReuseManager({
+    dir: dataDir,
+    now: () => clock,
+    providers: {
+      nativeBitget: () => {
+        const cred = bgAccount.credentials();
+        if (!cred) return null;
+        const accountMode = cred.uta ? 'uta' : 'classic';
+        return {
+          apiKey: cred.apiKey,
+          apiSecret: cred.apiSecret,
+          passphrase: cred.passphrase,
+          accountMode,
+          uid: cred.userId,
+          revision: `${hashGateUid(cred.userId)?.slice(0, 16) ?? 'anon'}:${cred.credentialVersion}`,
+          accountModeHint: '统一账户（UTA）',
+        };
+      },
+      assetOwnConfigured: () => assetRef?.ownConnectionFlags?.() ?? { gate: false, hyperliquid: false, bitget: false },
+    },
+    onChange: () => { assetRef?.onCredentialReuseChange?.(); },
+  });
+  reuse.update({ bindings: { 'asset:bitget': 'native-spread:bitget' }, confirmTradeKeyRead: true });
+
+  const file = join(dataDir, ASSET_DB_FILE);
+  const store = createAssetStore(file, {
+    now: () => clock,
+    credentialFallback: reuse.assetFallback(),
+    fetch: async (raw) => {
+      const url = new URL(String(raw));
+      if (url.hostname === 'api.frankfurter.dev') return Response.json({ base: 'USD', quote: 'CNY', rate: 7.2, date: '2026-11-15' });
+      if (String(raw) === COINGECKO_QUOTES) {
+        const sec = Math.floor(clock / 1000);
+        return Response.json({ 'virtual-protocol': { usd: 1, last_updated_at: sec }, tether: { usd: 1, last_updated_at: sec }, 'usd-coin': { usd: 1, last_updated_at: sec } });
+      }
+      return success(url.pathname === info3 ? tradeRights : fixtures.get(url.pathname), clock);
+    },
+  });
+  assetRef = store;
+  const db = openAssetDb(file, { mode: 'service' });
+  t.after(() => { bgAccount.stop(); db.close(); store.close(); rmSync(root, { recursive: true, force: true }); });
+
+  clock += 1_000;
+  const proof = await store.bitgetDepositProof('ARB', 'arbitrum', token, signal());
+  assert.equal(store.bitgetDepositCurrent(proof), true);
+
+  // bypassThrottleOnce 允许首轮立即同步（不需等 30 秒）
+  const synced = (await store.sync({})).ledger!;
+  assert.equal(synced.assets.find(a => a.mode === 'bitget')?.value, 10011.74);
+  const rawStatus = db.prepare("SELECT value FROM settings WHERE key='bitget-status'").get<{ value: string }>()?.value ?? '';
+  assert.equal(rawStatus.includes(userId), false, 'asset.sqlite settings 不得落盘明文 Bitget UID');
+
+  // 直接从磁盘删除 bitget-account.json -> L207 即刻失效
+  unlinkSync(join(dataDir, BITGET_ACCOUNT_FILE));
+  assert.equal(reuse.assetFallback().bitget?.(), null);
+  assert.equal(store.bitgetDepositConnected(), false);
+  assert.equal(store.bitgetDepositCurrent(proof), false);
+});
+
+test('Bitget 估值失败路径：CoinGecko 回退 Coinbase、UTA 负余额/重复币种/畸形时间戳、并发优先拒权与 Classic 40014 保留旧值', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'tp-bitget-fallback-'));
+  const from = join(root, 'ledger.sqlite'), dataDir = join(root, 'data');
+  writeWorkbenchLedger(from, { now: initial });
+  importLedger({ from, owner: OWNER, dataDir, now: () => initial });
+  writeFileSync(join(dataDir, CREDENTIAL_KEY_FILE), '1'.repeat(64), { flag: 'wx', mode: 0o600 });
+  let clock = initial;
+  let handler: (url: URL, at: number) => Response = (url, at) => {
+    if (String(url) === COINGECKO_QUOTES) return new Response(null, { status: 503 });
+    if (url.hostname === 'api.coinbase.com') return Response.json({ data: { currency: 'USDT', rates: { USD: '1.002' } } });
+    if (url.hostname === 'api.frankfurter.dev') return Response.json({ base: 'USD', quote: 'CNY', rate: 7.2, date: '2026-11-15' });
+    return success(fixtures.get(url.pathname), at);
+  };
+  const fbStore = createAssetStore(join(dataDir, ASSET_DB_FILE), {
+    now: () => clock,
+    fetch: async raw => handler(new URL(String(raw)), clock),
+  });
+  t.after(() => { fbStore.close(); rmSync(root, { recursive: true, force: true }); });
+
+  // 1. Classic 模式下 CoinGecko 失败回退 Coinbase 成功
+  const classicOk = await fbStore.connect({ ...key, accountMode: 'classic' });
+  assert.equal(Number(classicOk.ledger?.assets.find(a => a.mode === 'bitget')?.value?.toFixed(2)), 10020);
+
+  // 2. Classic 后续同步遇 40014 权限不足：保留旧估值 10020，绝不写假 0
+  clock += 35_000;
+  handler = (url, at) => {
+    if (url.pathname === allBal2) return Response.json({ code: '40014', msg: 'no permission' }, { status: 400 });
+    if (url.hostname === 'api.frankfurter.dev') return Response.json({ base: 'USD', quote: 'CNY', rate: 7.2, date: '2026-11-15' });
+    return success(fixtures.get(url.pathname), at);
+  };
+  const after40014 = (await fbStore.sync({})).ledger!;
+  assert.equal(Number(after40014.assets.find(a => a.mode === 'bitget')?.value?.toFixed(2)), 10020);
+  assert.equal(after40014.assets.find(a => a.mode === 'bitget')?.status, '同步失败 · 保留旧值');
+  assert.match(after40014.connections.bitget.error ?? '', /Bitget/);
+
+  // 3. UTA 资金账户负余额、重复币种、畸形 ticker 时间戳与并发拒权优先于 500
+  await fbStore.disconnect({ exchange: 'bitget' });
+  for (const [desc, override] of [
+    ['负余额', (url: URL, at: number) => url.pathname === funding3 ? success([{ coin: 'USDT', balance: '-10' }], at) : success(fixtures.get(url.pathname), at)],
+    ['重复币种', (url: URL, at: number) => url.pathname === funding3 ? success([{ coin: 'USDT', balance: '1' }, { coin: 'usdt', balance: '2' }], at) : success(fixtures.get(url.pathname), at)],
+    ['畸形 ticker ts', (url: URL, at: number) => {
+      if (url.pathname === funding3) return success([{ coin: 'BGB', balance: '10' }], at);
+      if (url.pathname === tickers3) return success([{ symbol: 'BGBUSDT', lastPrice: '5', ts: 'bad-ts' }], at);
+      if (String(url) === COINGECKO_QUOTES) return Response.json({ tether: { usd: 1, last_updated_at: Math.floor(at / 1000) } });
+      return success(fixtures.get(url.pathname), at);
+    }],
+  ] as const) {
+    clock += 2_000;
+    handler = override;
+    await assert.rejects(fbStore.connect(key), /Bitget/, desc);
+  }
+
+  // 并发：assets 返回 500，funding 返回 403 -> 优先抛出 PositionsPermissionError（含只读提示）
+  clock += 2_000;
+  handler = (url, at) => {
+    if (url.pathname === assets3) return new Response(null, { status: 500 });
+    if (url.pathname === funding3) return new Response(null, { status: 403 });
+    return success(fixtures.get(url.pathname), at);
+  };
+  await assert.rejects(fbStore.connect(key), /只读/);
 });

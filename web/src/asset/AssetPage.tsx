@@ -136,7 +136,7 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
     void state.refresh();
     void refreshLedger();
     void refreshHistory();
-    if (!importOpenRef.current && !gate.held) void sync.current(false);
+    if (!importOpenRef.current && !gate.held) void sync.current(false, { restart: true });
   }, [state.refresh, refreshLedger, refreshHistory, gate]);
 
   const stateError = readFailure(state), ledgerError = readFailure(ledger);
@@ -232,7 +232,7 @@ type LoadedLedger = AssetLedgerView & { ledger: NonNullable<AssetLedgerView['led
 const SAVED_MS = 4_000;
 const isLedgerView = (value: unknown): value is AssetLedgerView => !!value && typeof value === 'object' && 'imported' in value && 'ledger' in value;
 
-type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; autoSyncing: boolean; syncError: string; sync: (manual: boolean) => Promise<void>; stopSync: () => void };
+type PageWriter = Writer & { conflict: string; saved: string; syncing: boolean; autoSyncing: boolean; syncError: string; sync: (manual: boolean, options?: { restart?: boolean }) => Promise<void>; stopSync: () => void };
 
 function useWriter({ generation, onExpired, onLedger, onWritten }: { generation: string; onExpired: () => void; onLedger: (view: AssetLedgerView) => void; onWritten: (committed: boolean) => void }): PageWriter {
   // The error belongs to the form whose path failed, so another open form does not show it too.
@@ -299,9 +299,12 @@ function useWriter({ generation, onExpired, onLedger, onWritten }: { generation:
    * writes meanwhile. An automatic one skips while a write runs and is dropped when the page is hidden; its 409 (the
    * ledger busy with another sync or an import) waits for the next minute instead of showing an error.
    */
-  const sync = useCallback(async (manual: boolean) => {
+  const sync = useCallback(async (manual: boolean, options?: { restart?: boolean }) => {
     if (running.current) return;
-    if (!manual && autoSyncController.current) return;
+    if (!manual && autoSyncController.current) {
+      if (!options?.restart) return;
+      abortAutoSync();
+    }
     if (manual) {
       abortAutoSync();
       running.current = true; setBusy(true); setSyncing(true);

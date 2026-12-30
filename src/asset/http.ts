@@ -3,8 +3,10 @@ import type { ModuleHttp, ModuleRequest, ModuleRoute } from '../module-routes.ts
 import { readTokenAssetPositionsView } from '../read-token.ts';
 import { fillsQueryMarket } from './fills-service.ts';
 import { isPositionsExchangeId, type PositionsExchangeId } from './positions-catalog.ts';
+import { PositionsPermissionError } from './positions-values.ts';
 import { AssetBackupError } from './source-import.ts';
 import { IMPORT_MAX_BYTES } from './source-ledger.ts';
+import { BitgetReadThrottle } from './sources/bitget-deposit.ts';
 import { emptySpotShieldView } from './spot-shield-guardian.ts';
 import type { AssetStore } from './store.ts';
 import { AssetConflict } from './sync-lock.ts';
@@ -23,6 +25,8 @@ function isUnavailable(error: unknown): boolean {
 
 function writeError(error: unknown): ContractError {
   if (error instanceof AssetInputError) return new ContractError(400, 'invalid_input', INPUT_INVALID);
+  if (error instanceof PositionsPermissionError) return new ContractError(400, 'asset_rejected', error.message.slice(0, 200));
+  if (error instanceof BitgetReadThrottle) return new ContractError(429, 'rate_limited', error.message.slice(0, 200));
   if (error instanceof AssetBackupError) return new ContractError(503, 'backup_failed', error.message);
   if (error instanceof AssetConflict) return new ContractError(409, error.code, error.message);
   if (isUnavailable(error)) return new ContractError(503, 'asset_unavailable', '服务暂时不可用，已保留上次数据，请稍后重试');

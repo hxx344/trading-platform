@@ -133,12 +133,17 @@ async function readUsdtQuote(
     }
     return { price: coin.usd, at };
   } catch {
+    if (signal.aborted) throw new Error(QUOTE_FAILED);
     const { data, at } = await fetchPublicJson(COINBASE_USDT, fetcher, signal, now);
     if (!isObject(data.data) || data.data.currency !== 'USDT' || !isObject(data.data.rates)) throw new Error(QUOTE_FAILED);
     const rawRate = data.data.rates.USD;
     if (typeof rawRate !== 'string' || !/^\d+(?:\.\d+)?$/.test(rawRate)) throw new Error(QUOTE_FAILED);
     const price = Number(rawRate);
     if (!Number.isFinite(price) || price <= 0) throw new Error(QUOTE_FAILED);
+    const current = now();
+    if (!Number.isSafeInteger(at) || at <= 0 || current - at > QUOTE_MAX_AGE_MS || at - current > QUOTE_FUTURE_SKEW_MS) {
+      throw new Error(QUOTE_FAILED);
+    }
     return { price, at };
   }
 }
@@ -158,11 +163,15 @@ async function readBitgetSpotUsdtPrice(
   if (!isObject(row)) throw new Error(`Bitget 资金账户币种 ${coin} 缺少现价行情；本次未更新资产数据`);
   const price = parseDecimal(row.lastPrice, QUOTE_FAILED);
   if (price <= 0) throw new Error(QUOTE_FAILED);
-  const rawTs = typeof row.ts === 'string' && /^\d{1,16}$/.test(row.ts)
-    ? Number(row.ts)
-    : typeof data.requestTime === 'number' && Number.isSafeInteger(data.requestTime)
-      ? data.requestTime
-      : receivedAt;
+  let rawTs: number;
+  if (row.ts !== undefined) {
+    if (typeof row.ts !== 'string' || !/^\d{1,16}$/.test(row.ts)) throw new Error(QUOTE_FAILED);
+    rawTs = Number(row.ts);
+  } else if (typeof data.requestTime === 'number' && Number.isSafeInteger(data.requestTime)) {
+    rawTs = data.requestTime;
+  } else {
+    rawTs = receivedAt;
+  }
   const current = now();
   if (!Number.isSafeInteger(rawTs) || rawTs <= 0 || current - rawTs > QUOTE_MAX_AGE_MS || rawTs - current > QUOTE_FUTURE_SKEW_MS) {
     throw new Error(QUOTE_FAILED);
@@ -193,10 +202,22 @@ export async function syncBitget(c: BitgetAuthCredential, options: SyncBitgetOpt
   try {
     const verifiedAt = await verifyBitgetAccount(ctx);
     if (c.accountMode === 'uta') {
-      const [assetsRes, fundingRes] = await Promise.all([
+      const [assetsOutcome, fundingOutcome] = await Promise.allSettled([
         bitgetVerifiedGet(ctx, '/api/v3/account/assets', { maxBytes: MAX_BALANCE_BYTES, invalidError: failIncomplete }),
         bitgetVerifiedGet(ctx, '/api/v3/account/funding-assets', { maxBytes: MAX_BALANCE_BYTES, invalidError: failIncomplete }),
       ]);
+      const rejectedReasons = [assetsOutcome, fundingOutcome]
+        .filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+        .map(item => item.reason);
+      if (rejectedReasons.length > 0) {
+        const permErr = rejectedReasons.find(r => r instanceof PositionsPermissionError);
+        if (permErr) throw permErr;
+        const throttleErr = rejectedReasons.find(r => r instanceof BitgetReadThrottle);
+        if (throttleErr) throw throttleErr;
+        throw rejectedReasons[0];
+      }
+      const assetsRes = (assetsOutcome as PromiseFulfilledResult<{ at: number; data: unknown }>).value;
+      const fundingRes = (fundingOutcome as PromiseFulfilledResult<{ at: number; data: unknown }>).value;
       if (!isObject(assetsRes.data) || !Array.isArray(assetsRes.data.assets) || assetsRes.data.assets.length > 500) {
         throw failIncomplete();
       }
@@ -211,7 +232,9 @@ export async function syncBitget(c: BitgetAuthCredential, options: SyncBitgetOpt
         const quantity = parseDecimal(item.equity, INCOMPLETE);
         const value = parseDecimal(item.usdValue, INCOMPLETE);
         if (quantity === 0 && value === 0) continue;
-        details.push({ coin, account: '统一账户（净权益）', quantity, value, price: quantity === 0 ? 0 : value / quantity });
+        const unitPrice = quantity === 0 ? 0 : value / quantity;
+        if (!Number.isFinite(unitPrice)) throw failIncomplete();
+        details.push({ coin, account: '统一账户（净权益）', quantity, value, price: unitPrice });
       }
 
       const fundingCoins = new Set<string>();
@@ -222,6 +245,7 @@ export async function syncBitget(c: BitgetAuthCredential, options: SyncBitgetOpt
         if (fundingCoins.has(coin)) throw new Error('Bitget 资金账户币种重复，无法确认总额；已保留上次数据');
         fundingCoins.add(coin);
         const quantity = parseDecimal(item.balance, INCOMPLETE);
+        if (quantity < 0) throw new Error('Bitget 资金账户返回负余额，已保留上次数据');
         if (quantity === 0) continue;
         nonZeroFunding.push({ coin, quantity });
       }

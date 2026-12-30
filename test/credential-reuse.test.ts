@@ -235,6 +235,16 @@ test('L207 磁盘损坏、篡改与删档：坏文件安全降级为全部 off�
   assert.equal(partialRecovered.consumers.find(c => c.id === 'overview:gate-crossex')?.selectedChoice, 'off');
   assert.equal(partialRecovered.consumers.find(c => c.id === 'asset:gate')?.selectedChoice, 'off');
   assert.equal(partialRecovered.consumers.find(c => c.id === 'asset:hyperliquid')?.selectedChoice, 'off');
+  assert.equal(partialRecovered.consumers.find(c => c.id === 'asset:bitget')?.selectedChoice, 'off');
+  const partialDisk = JSON.parse(readFileSync(filePath, 'utf8')) as { bindings: Record<string, string> };
+  assert.equal('asset:bitget' in partialDisk.bindings, false);
+
+  // 从坏文件态恢复同时开启 asset:bitget 仍须 confirmTradeKeyRead: true
+  writeFileSync(filePath, 'not-json', { mode: 0o600 });
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:bitget': 'native-spread:bitget' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'confirm_required',
+  );
 
   // 从坏文件态全量以 off 重写恢复
   writeFileSync(filePath, '{ broken', { mode: 0o600 });

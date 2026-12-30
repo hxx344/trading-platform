@@ -119,7 +119,7 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
               deleteWithdrawal: asset.deleteWithdrawal,
               saveCashFlow: asset.saveCashFlow,
               importSource: asset.importSource,
-              sync: async (body, opts) => { clock += 35_000; return asset.sync(body, opts); },
+              sync: async (body, opts) => { clock += 1_000; return asset.sync(body, opts); },
               connect: asset.connect,
               disconnect: asset.disconnect,
               saveAsterAccount: asset.saveAsterAccount,
@@ -307,7 +307,7 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       await reusePanel.getByText('策略间下单交易密钥强制隔离').waitFor();
       await assertCleanLayout(page, `${label}-settings-reuse-expanded`);
 
-      // 8. 资产页 Bitget 卡片一键复用原生跨所账户（取消不发请求 → 确认后切已互通并同步 $10,011.74 入资产明细）
+      // 8. 资产页 Bitget 卡片一键复用原生跨所账户（取消不发请求 → 失败留错重试 → 确认后在 30 秒内跳过节流即时入账 $10,011.74）
       const postsBeforeBitget = postedBodies.length;
       await page.goto(site.origin + '/#/asset/connections');
       const bitgetCard = page.locator('[data-connection-card="bitget"]');
@@ -325,6 +325,13 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       await bgDialog.getByRole('button', { name: '取消' }).click();
       assert.equal(postedBodies.length, postsBeforeBitget, '取消 Bitget 二次确认后不得发送写请求');
 
+      // 首次保存失败显示内联错误，重试后成功切已互通并即时同步（无 35s 假时钟垫片）
+      failNextUpdate = true;
+      await quickBtn.click();
+      await bgDialog.waitFor();
+      await bgDialog.getByRole('button', { name: '确认只读复用' }).click();
+      await bitgetCard.locator('[data-bitget-reuse-message]').getByText('模拟保存失败').waitFor();
+
       await quickBtn.click();
       await bgDialog.waitFor();
       await bgDialog.getByRole('button', { name: '确认只读复用' }).click();
@@ -338,12 +345,15 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       });
       await assertCleanLayout(page, `${label}-asset-bitget-reused`);
 
-      // 切回资产总览验证 Bitget 余额已同步进资产明细
+      // 切回资产总览验证 Bitget 余额已在连续时钟下即时同步进资产明细并可展开明细核对
       await page.getByRole('button', { name: '资产总览' }).click();
       const holdings = page.locator('.holdings');
       await holdings.waitFor();
-      await holdings.getByText('Bitget').waitFor();
-      await holdings.getByText(/10,011\.74/).waitFor();
+      const bitgetRow = holdings.locator('tr', { hasText: 'Bitget' });
+      await bitgetRow.waitFor();
+      await bitgetRow.getByText(/10,011\.74/).waitFor();
+      await bitgetRow.getByRole('button', { name: /查看/ }).click();
+      await holdings.getByText(/统一账户（净权益）/).waitFor();
       await assertCleanLayout(page, `${label}-asset-overview-bitget-synced`);
     });
   }

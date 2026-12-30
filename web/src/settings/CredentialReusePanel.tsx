@@ -1,11 +1,11 @@
 import './credential-reuse.css';
 import { Link2 } from 'lucide-react';
-import { memo, useRef, useState } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from '../api.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
-import { useLiveResource } from '../use-live-resource.ts';
+import { invalidateOverviewDisplay, useLiveResource } from '../use-live-resource.ts';
 import {
   BOUNDARY_LABELS,
   buildCredentialReusePatch,
@@ -42,6 +42,8 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const [message, setMessage] = useState<Message>(null);
+  const saveControllerRef = useRef<AbortController | null>(null);
+  useEffect(() => () => { saveControllerRef.current?.abort(); saveControllerRef.current = null; }, []);
 
   if (!view) {
     if (resource.status === 'error' && resource.error instanceof ApiError && resource.error.status === 404) {
@@ -123,9 +125,23 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
         if (!freshPatch) return;
         patch = freshPatch;
       }
-      const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, { body: patch });
+      const recoveringAtStart = Boolean(viewRef.current?.configError);
+      const controller = new AbortController();
+      saveControllerRef.current = controller;
+      const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
+        body: patch,
+        signal: controller.signal,
+        canReplay: () => {
+          const latest = viewRef.current;
+          return dialog.isAlive()
+            && Boolean(latest)
+            && Boolean(latest?.configError) === recoveringAtStart
+            && canSaveCredentialReuse(latest, draftRef.current);
+        },
+      });
       if (!dialog.isAlive()) return;
       resource.commit(updated);
+      invalidateOverviewDisplay(null, true);
       setDraft({});
       setMessage({ tone: 'ok', text: '已保存跨模块 API 复用配置，资产账本与总览保证金缓存已安排同步更新。' });
     } catch (error) {
@@ -138,6 +154,7 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
         void resource.refresh();
       }
     } finally {
+      saveControllerRef.current = null;
       busyRef.current = false;
       if (dialog.isAlive()) setBusy(false);
     }

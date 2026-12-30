@@ -126,7 +126,7 @@ export interface BitgetQuickReuseInfo {
   maskedIdentity: string | null;
 }
 
-/** 仅当资产账本未配置 Bitget 连接、复用配置正常且原生跨所 Bitget 可用时，允许在资产页 Bitget 卡片直接一键启用复用。 */
+/** 仅当资产账本未配置 Bitget 连接、复用配置正常、尚未开启复用且原生跨所 Bitget 可用时，允许在资产页 Bitget 卡片直接一键启用复用。 */
 export function canQuickReuseBitget(
   view: CredentialReuseView | null | undefined,
   bitgetConfigured: boolean,
@@ -134,12 +134,23 @@ export function canQuickReuseBitget(
   if (bitgetConfigured || !view || view.configError) return null;
   const provider = view.providers.find(item => item.id === 'native-spread:bitget');
   const consumer = view.consumers.find(item => item.id === 'asset:bitget');
-  if (!provider?.available || !consumer || consumer.ownConfigured) return null;
+  if (!provider?.available || !consumer || consumer.ownConfigured || consumer.active || consumer.selectedChoice !== 'off') return null;
   return {
     providerLabel: provider.label,
     accountModeHint: provider.accountModeHint,
     maskedIdentity: provider.maskedIdentity,
   };
+}
+
+/** Step-Up 弹窗等待期间复核原生跨所 Bitget 复用目标未发生切换、下线或模式变更。 */
+export function sameQuickReuseTarget(
+  expected: BitgetQuickReuseInfo | null,
+  current: BitgetQuickReuseInfo | null,
+): boolean {
+  if (!expected || !current) return false;
+  return expected.providerLabel === current.providerLabel
+    && expected.accountModeHint === current.accountModeHint
+    && expected.maskedIdentity === current.maskedIdentity;
 }
 
 export function buildCredentialReusePatch(

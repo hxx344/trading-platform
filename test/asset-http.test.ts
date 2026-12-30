@@ -9,6 +9,9 @@ import type { ServiceViews } from './executor-http-fixture.ts';
 import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore } from '../src/asset/store.ts';
+import { assetHttp } from '../src/asset/http.ts';
+import { PositionsPermissionError } from '../src/asset/positions-values.ts';
+import { BitgetReadThrottle } from '../src/asset/sources/bitget-deposit.ts';
 import { parseServiceConfig } from '../src/service/config.ts';
 import { FakeAster } from './aster-fake.ts';
 import { OWNER, writeWorkbenchLedger } from './asset-fixture.ts';
@@ -92,6 +95,37 @@ test('资产接口：数据库读取失败时返回固定 503 文案', async () 
     assert.deepEqual(await response.json(), { code: 'asset_unavailable', message: '服务暂时不可用，已保留上次数据，请稍后重试' });
     assert.equal((await get('/api/asset/state')).status, 200);
   });
+});
+
+test('资产接口：Bitget 连接权限拒权映射为 400、429 限流映射为 429，不返回 500 内部错误', async () => {
+  const base = createAssetStore(join(tmpdir(), 'tp-asset-http-bg', ASSET_DB_FILE));
+  let mode: 'perm' | 'throttle' = 'perm';
+  const mod = assetHttp({
+    ...base,
+    connect: async () => {
+      if (mode === 'perm') throw new PositionsPermissionError('Bitget 当前账户模式或 API 权限不符合要求，请使用所选账户的只读 API');
+      throw new BitgetReadThrottle(60_000);
+    },
+  });
+  const route = mod.routes.find(r => r.method === 'POST' && r.path === '/api/asset/connections')!;
+  const fakeReq = {
+    method: 'POST',
+    url: new URL('http://127.0.0.1/api/asset/connections'),
+    access: 'session' as const,
+    sessionId: 's1',
+    signal: new AbortController().signal,
+    readJson: async () => ({ exchange: 'bitget', apiKey: 'k12345', apiSecret: 's12345', passphrase: 'p1', generation: 'g1' }),
+    header: () => undefined,
+  };
+  await assert.rejects(
+    () => Promise.resolve(route.handle(fakeReq as never)),
+    (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 400 && (err as { code?: string }).code === 'asset_rejected' && /只读/.test(err.message),
+  );
+  mode = 'throttle';
+  await assert.rejects(
+    () => Promise.resolve(route.handle(fakeReq as never)),
+    (err: unknown) => err instanceof Error && (err as { status?: number; code?: string }).status === 429 && (err as { code?: string }).code === 'rate_limited' && /受限/.test(err.message),
+  );
 });
 
 // The service holds per-account process locks that exist on Linux only (live/setup.ts).

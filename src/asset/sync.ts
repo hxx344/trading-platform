@@ -165,6 +165,8 @@ export interface SyncContext {
   capRewards?: () => EvmCapRewardsRead | null;
   /** Optional cancellation signal (used by background auto-sync on service shutdown). */
   signal?: AbortSignal;
+  /** 跨模块复用变更后的首轮同步允许跳过全局 30 秒节流（仍遵守 Bitget 自身 429 限流）。 */
+  bypassThrottle?: boolean;
 }
 type Run = () => void;
 const iso = (at: number) => new Date(at).toISOString();
@@ -1281,18 +1283,23 @@ async function syncReusedBitgetSource(ctx: SyncContext, ledger: Ledger): Promise
       allowTradeKeyRead: true,
       ...(startFb.uid ? { expectedUid: startFb.uid } : {}),
     };
+    const deniedFloor = () => Math.max(perm?.deniedAt ?? 0, bitgetGuard?.revocationTime(authCred) ?? 0);
     const result = await sources.syncBitget(authCred, {
       signal,
-      deniedAt: perm?.deniedAt ?? 0,
+      deniedAt: deniedFloor(),
       check,
     });
-    if (ctx.signal?.aborted) return;
+    if (ctx.signal?.aborted || (perm && !perm.current()) || storedConnection(database, 'bitget')) return;
+    const curFbBeforeWrite = ctx.credentialFallback?.bitget?.() ?? null;
+    if (!curFbBeforeWrite || curFbBeforeWrite.revision !== startFb.revision) return;
+    const latestDenied = deniedFloor();
+    if (result.verifiedAt <= latestDenied) throw new Error(DATED.bitget.hidden);
     const at = ctx.now(), syncedAt = iso(at);
     lease.write(() => {
       if (storedConnection(database, 'bitget')) return;
       const curFb = ctx.credentialFallback?.bitget?.() ?? null;
       if (!curFb || curFb.revision !== startFb.revision) return;
-      if (perm && (!perm.current() || result.verifiedAt <= perm.deniedAt)) return;
+      if ((perm && !perm.current()) || result.verifiedAt <= Math.max(latestDenied, perm?.deniedAt ?? 0)) return;
       const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
       const currentMatches = live.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
       if (currentMatches.length > 1) {
@@ -1333,11 +1340,125 @@ async function syncReusedBitgetSource(ctx: SyncContext, ledger: Ledger): Promise
     });
   } catch (error) {
     bitgetGuard?.recordThrottle(error);
-    if (error instanceof PositionsPermissionError) perm?.deny();
-    if (ctx.signal?.aborted) return;
+    const wasCurrent = !perm || perm.current();
+    if (error instanceof PositionsPermissionError && wasCurrent) perm?.deny();
+    if (ctx.signal?.aborted || !wasCurrent) return;
     const { prefix, hidden } = DATED.bitget;
     const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
     writeReusedError(err);
+  } finally {
+    stop.abort();
+  }
+}
+
+/** 同步独立 Bitget 连接（兼容 v0.433.1 存量库无 mode='bitget' 行或已有手动 Bitget 行的原位升级，以及 L209 拒权/重置时钟校验）。 */
+async function syncOwnBitgetSource(ctx: SyncContext, ledger: Ledger, row: Stored): Promise<void> {
+  const { database, lease, sources, vault, bitgetGuard } = ctx;
+  const revision = revisionOf(row.encrypted);
+  const permission = storedConnection(database, 'bitget')?.encrypted === row.encrypted
+    ? historyGeneration(() => database, 'bitget', revision, ctx.now)
+    : null;
+  const writeOwnError = (err: string, modeHint?: BitgetCredential['accountMode'], labelHint?: string) => {
+    const at = ctx.now();
+    lease.write(() => {
+      if (storedConnection(database, 'bitget')?.encrypted !== row.encrypted) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const existing = live.assets.find(a => a.mode === 'bitget');
+      if (existing) assetStatement(database, { ...existing, status: '同步失败 · 保留旧值', error: err })();
+      settingStatement(database, 'bitget-status', {
+        ...live.connections.bitget,
+        ...(modeHint ? { accountMode: modeHint, scope: bitgetScope(modeHint) } : {}),
+        ...(labelHint ? { label: labelHint } : {}),
+        configured: true,
+        error: err,
+      })();
+    });
+  };
+  let credentials: BitgetCredential;
+  try {
+    const parsed = parseConnection(vault.unseal(row.encrypted, 'bitget'));
+    if (parsed.exchange !== 'bitget') throw new Error(DATED.bitget.hidden);
+    credentials = parsed;
+  } catch {
+    if (!ctx.signal?.aborted) writeOwnError(DATED.bitget.hidden);
+    return;
+  }
+  const matches = ledger.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
+  if (matches.length > 1) {
+    writeOwnError('已有多条交易所资产，请先合并重复记录', credentials.accountMode, credentials.apiKey.slice(-4));
+    return;
+  }
+  const stop = new AbortController();
+  const signal = anySignal([stop.signal, ctx.signal, permission?.signal]);
+  const deniedFloor = () => Math.max(permission?.deniedAt ?? 0, bitgetGuard?.revocationTime(credentials) ?? 0);
+  const check = () => {
+    signal.throwIfAborted();
+    if (permission && !permission.current()) throw new Error(DATED.bitget.hidden);
+    if (storedConnection(database, 'bitget')?.encrypted !== row.encrypted) throw new Error(DATED.bitget.hidden);
+    const remaining = bitgetGuard?.throttleRemaining() ?? 0;
+    if (remaining > 0) throw new BitgetReadThrottle(remaining);
+  };
+  try {
+    check();
+    const result = await sources.syncBitget(credentials, { signal, deniedAt: deniedFloor(), check });
+    if (ctx.signal?.aborted || (permission && !permission.current()) || storedConnection(database, 'bitget')?.encrypted !== row.encrypted) return;
+    const latestDenied = deniedFloor();
+    if (result.verifiedAt <= latestDenied) {
+      throw new Error(DATED.bitget.hidden);
+    }
+    const at = ctx.now(), syncedAt = iso(at);
+    lease.write(() => {
+      if (storedConnection(database, 'bitget')?.encrypted !== row.encrypted) return;
+      if ((permission && !permission.current()) || result.verifiedAt <= Math.max(latestDenied, permission?.deniedAt ?? 0)) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const currentMatches = live.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
+      if (currentMatches.length > 1) {
+        const err = '已有多条交易所资产，请先合并重复记录';
+        const existing = live.assets.find(a => a.mode === 'bitget');
+        if (existing) assetStatement(database, { ...existing, status: '同步失败 · 保留旧值', error: err })();
+        settingStatement(database, 'bitget-status', {
+          ...live.connections.bitget,
+          configured: true, accountMode: credentials.accountMode, scope: bitgetScope(credentials.accountMode),
+          label: credentials.apiKey.slice(-4), error: err,
+        })();
+        return;
+      }
+      let target = currentMatches[0];
+      if (!target) {
+        const allocated = nextRowAllocation(live.assets);
+        target = { id: allocated.id, project: 'Bitget', kind: '资产', quantity: 0, price: 1, value: 0, cell: allocated.cell, mode: 'bitget', updatedAt: '', status: '' };
+      }
+      const next: Asset = {
+        ...withQuote(target, result),
+        mode: 'bitget',
+        quantity: result.total,
+        price: 1,
+        value: result.total,
+        details: result.details,
+        updatedAt: result.updatedAt,
+        status: DATED.bitget.status,
+        error: undefined,
+      };
+      upsertAsset(database, next)();
+      settingStatement(database, 'bitget-status', {
+        configured: true,
+        accountMode: credentials.accountMode,
+        lastSync: syncedAt,
+        error: null,
+        scope: bitgetScope(credentials.accountMode),
+        label: credentials.apiKey.slice(-4),
+      })();
+    });
+  } catch (error) {
+    bitgetGuard?.recordThrottle(error);
+    const wasCurrent = !permission || permission.current();
+    if (error instanceof PositionsPermissionError && wasCurrent && storedConnection(database, 'bitget')?.encrypted === row.encrypted) {
+      permission?.deny(error);
+    }
+    if (ctx.signal?.aborted || !wasCurrent) return;
+    const { prefix, hidden } = DATED.bitget;
+    const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
+    writeOwnError(err, credentials.accountMode, credentials.apiKey.slice(-4));
   } finally {
     stop.abort();
   }
@@ -1349,7 +1470,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   const { database, lease, sources, vault } = ctx;
   const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession, ctx.credentialFallback);
   const last = database.prepare("SELECT value FROM settings WHERE key = 'last-attempt'").get<{ value: string }>();
-  if (last && ctx.now() - Number(last.value) < SYNC_THROTTLE_MS) return false;
+  if (!ctx.bypassThrottle && last && ctx.now() - Number(last.value) < SYNC_THROTTLE_MS) return false;
   lease.write(() => saveSetting(database, 'last-attempt', String(ctx.now())));
   const stored = database.prepare('SELECT exchange,encrypted FROM connections').rows<Stored>();
   const gateConn = stored.find(item => item.exchange === 'gate');
@@ -1479,47 +1600,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   },
   () => dated('okx', c => sources.syncOkx(c)),
   () => gateConn ? dated('gate', c => sources.syncGate(c)) : syncReusedGateSource(ctx, ledger),
-  () => bitgetConn
-    ? source('bitget', async (row, asset, permission) => {
-        const credentials = parseConnection(vault.unseal(row.encrypted, 'bitget'));
-        if (credentials.exchange !== 'bitget') throw new Error(DATED.bitget.hidden);
-        const stop = new AbortController();
-        const signal = anySignal([stop.signal, ctx.signal, permission?.signal]);
-        const check = () => {
-          signal.throwIfAborted();
-          if (permission && !permission.current()) throw new Error(DATED.bitget.hidden);
-          const remaining = ctx.bitgetGuard?.throttleRemaining() ?? 0;
-          if (remaining > 0) throw new BitgetReadThrottle(remaining);
-        };
-        try {
-          check();
-          const result = await sources.syncBitget(credentials, { signal, deniedAt: permission?.deniedAt ?? 0, check });
-          if (permission && (!permission.current() || result.verifiedAt <= permission.deniedAt)) {
-            throw new Error(DATED.bitget.hidden);
-          }
-          return {
-            asset: {
-              ...withQuote(asset, result),
-              quantity: result.total,
-              price: 1,
-              value: result.total,
-              details: result.details,
-              updatedAt: result.updatedAt,
-              status: DATED.bitget.status,
-              error: undefined,
-            },
-          };
-        } catch (error) {
-          ctx.bitgetGuard?.recordThrottle(error);
-          throw error;
-        } finally {
-          stop.abort();
-        }
-      }, error => {
-        const { prefix, hidden } = DATED.bitget;
-        return prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
-      })
-    : syncReusedBitgetSource(ctx, ledger),
+  () => bitgetConn ? syncOwnBitgetSource(ctx, ledger, bitgetConn) : syncReusedBitgetSource(ctx, ledger),
   () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c, ctx.signal)),
   async () => {
     if (hlConn) {

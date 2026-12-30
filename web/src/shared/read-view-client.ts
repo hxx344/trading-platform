@@ -47,7 +47,7 @@ export function invalidateMutationReads(path: string, finished: boolean): void {
     return;
   }
   if (path === '/api/credential-reuse') {
-    for (const groupPrefix of ['/api/credential-reuse', '/api/asset/', '/api/risk/overview']) {
+    for (const groupPrefix of ['/api/credential-reuse', '/api/asset/']) {
       views.deletePrefix(groupPrefix);
       for (const key of pending.keys()) {
         if (key.startsWith(groupPrefix)) pending.delete(key);

@@ -172,13 +172,14 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
         const cred = venues.bitgetAccount.credentials();
         if (!cred) return null;
         const accountMode = cred.uta ? 'uta' : 'classic';
+        const uidTag = hashGateUid(cred.userId)?.slice(0, 16) ?? 'anon';
         return {
           apiKey: cred.apiKey,
           apiSecret: cred.apiSecret,
           passphrase: cred.passphrase,
           accountMode,
           uid: cred.userId,
-          revision: `${accountMode}:${cred.userId}:${cred.credentialVersion}`,
+          revision: `${uidTag}:${cred.credentialVersion}`,
           accountModeHint: cred.uta ? '统一账户（UTA）' : '经典账户',
         };
       },
@@ -202,6 +203,11 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     : null;
   assetRef = asset;
   if (asset) lifecycle.register('asset.close', () => asset.close());
+  const unsubVenueReuse = venues.onVenueAccountChange?.(venue => {
+    if (venue === 'bitget') assetRef?.onCredentialReuseChange?.();
+    if (venue === 'gate') gateMarginCacheRef?.scheduleRefresh();
+  });
+  if (unsubVenueReuse) lifecycle.register('venues.reuse.unsub', unsubVenueReuse);
 
   const fundingArbEnabled = Boolean(fundingArbOptions && !isDefaultModuleDisabled(config, 'fundingArb'));
   let monitor: MonitorRuntime | null = null;

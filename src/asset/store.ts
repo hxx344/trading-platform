@@ -312,7 +312,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const positionsService = createPositionsService({ now, fetcher: boundSharedFetcher, ...(variationalSession ? { variationalSession } : {}), ...(credentialFallback ? { credentialFallback } : {}), ...positionsOptions });
   const fillsService = createFillsService({ now, fetcher, ...fillsOptions });
   // Other ledger writes only peek. An asset sync refreshes the same cache alongside balance reads.
-  const context = (database: AssetDb, lease: SyncLease, signal?: AbortSignal): SyncContext => ({
+  const context = (database: AssetDb, lease: SyncLease, signal?: AbortSignal, bypassThrottle = false): SyncContext => ({
     database, lease, vault, sources, now, positions: positionsService.peek,
     ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}),
     ...(variationalSession ? { variationalSession } : {}), ...(credentialFallback ? { credentialFallback } : {}),
@@ -323,6 +323,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       watchReconnect: bitgetDeposits.watchReconnect,
       externalPermission: externalBitgetPermission,
     },
+    ...(bypassThrottle ? { bypassThrottle: true } : {}),
     ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}),
     ...(signal ? { signal } : {}),
   });
@@ -348,20 +349,30 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       return { database, importedAt: info.importedAt, encrypted: row.encrypted, keyFile: `${key.dev}:${key.ino}:${key.ctimeNs}` };
     });
   }
-  // 外部复用 Bitget 的有界内存 L209 拒权代次：供 bitgetDeposits 与 syncReusedBitgetSource 共用，任一侧拒权即同步撤销已发证明并更新 deniedAt。
+  // 外部复用 Bitget 的有界 LRU 内存 L209 拒权代次：供 bitgetDeposits 与 syncReusedBitgetSource 共用，任一侧拒权或复用变更即同步撤销已发证明并抬升单调下界。
   type ExternalPermEntry = { data: AbortController; deniedAt: number };
   const externalBitgetPerms = new Map<string, ExternalPermEntry>();
+  let externalBitgetDeniedFloor = 0;
+  let bypassSyncThrottleOnce = false;
   function externalBitgetPermission(revision: string): ExternalWalletPermission {
     let entry = externalBitgetPerms.get(revision);
-    if (!entry) {
+    if (entry) {
+      // LRU：刷新访问顺序，避免活跃 revision 被淘汰。
+      externalBitgetPerms.delete(revision);
+      externalBitgetPerms.set(revision, entry);
+    } else {
       if (externalBitgetPerms.size >= 32) {
         const oldest = externalBitgetPerms.keys().next().value;
         if (oldest !== undefined) {
-          externalBitgetPerms.get(oldest)?.data.abort();
+          const evicted = externalBitgetPerms.get(oldest);
+          if (evicted) {
+            externalBitgetDeniedFloor = Math.max(externalBitgetDeniedFloor, evicted.deniedAt);
+            evicted.data.abort();
+          }
           externalBitgetPerms.delete(oldest);
         }
       }
-      entry = { data: new AbortController(), deniedAt: 0 };
+      entry = { data: new AbortController(), deniedAt: externalBitgetDeniedFloor };
       externalBitgetPerms.set(revision, entry);
     }
     const active = entry;
@@ -369,12 +380,16 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       current: () => externalBitgetPerms.get(revision) === active && !active.data.signal.aborted,
       deny: () => {
         if (externalBitgetPerms.get(revision) !== active || active.data.signal.aborted) return;
-        const next: ExternalPermEntry = { data: new AbortController(), deniedAt: Math.max(now(), active.deniedAt) };
+        const next: ExternalPermEntry = {
+          data: new AbortController(),
+          deniedAt: Math.max(now(), active.deniedAt, externalBitgetDeniedFloor),
+        };
+        externalBitgetPerms.delete(revision);
         externalBitgetPerms.set(revision, next);
         active.data.abort();
       },
       get signal() { return active.data.signal; },
-      get deniedAt() { return active.deniedAt; },
+      get deniedAt() { return Math.max(active.deniedAt, externalBitgetDeniedFloor); },
     };
   }
   function bitgetDepositConnection(): WalletConnection<BitgetAuthCredential> | null {
@@ -932,7 +947,9 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       if (signal?.aborted) return ledger();
       const run = async (database: AssetDb, lease: SyncLease) => {
         if (signal?.aborted) return;
-        await sync.refresh(context(database, lease, signal), () => positionsService.refreshForSnapshot(() => handle, vault.unseal, signal));
+        const bypass = bypassSyncThrottleOnce;
+        bypassSyncThrottleOnce = false;
+        await sync.refresh(context(database, lease, signal, bypass), () => positionsService.refreshForSnapshot(() => handle, vault.unseal, signal));
       };
       await locked(undefined, (database, lease) => (signal ? syncSignal.run(signal, () => run(database, lease)) : run(database, lease)));
       if (autoSyncSpotShield && !signal?.aborted) {
@@ -1242,7 +1259,14 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       }
     },
     onCredentialReuseChange() {
+      const floor = Math.max(externalBitgetDeniedFloor, now());
+      externalBitgetDeniedFloor = floor;
+      for (const [rev, entry] of [...externalBitgetPerms.entries()]) {
+        externalBitgetPerms.set(rev, { data: new AbortController(), deniedAt: Math.max(floor, entry.deniedAt) });
+        entry.data.abort();
+      }
       bitgetDeposits.reset();
+      bypassSyncThrottleOnce = true;
       localWriteSeq++;
       readCache.clear();
     },

@@ -9,8 +9,10 @@ import {
   effectiveChoiceOf,
   hasCredentialReuseChanges,
   requiresTradeKeyConfirmation,
+  sameQuickReuseTarget,
   tradeKeyConfirmDialog,
 } from '../src/settings/credential-reuse-form.ts';
+import { invalidateMutationReads, invalidateReadViews, readDisplayView } from '../src/shared/read-view-client.ts';
 import { formatMarginReuseLabel, formatVenueModeLabel } from '../src/overview/overview-model.ts';
 
 function sampleView() {
@@ -144,16 +146,24 @@ test('credential-reuse-form：草稿变更检测、交易密钥二次确认判�
     },
   });
 
-  // Bitget 二次确认文案、Gate+Bitget 组合确认文案与一键复用资格判定
+  // Bitget 二次确认文案、Gate 单选/切换/关闭/恢复确认文案与一键复用资格判定
   assert.equal(tradeKeyConfirmDialog(view, { 'overview:gate': 'asset:gate' }), null);
+  assert.match(tradeKeyConfirmDialog(view, { 'asset:gate': 'crossex' })?.message ?? '', /Gate API/);
+  assert.equal(tradeKeyConfirmDialog(activeTradeView, { 'asset:gate': 'off' }), null);
+  assert.match(tradeKeyConfirmDialog(activeTradeView, { 'asset:gate': 'native-spread:gate' })?.title ?? '', /交易 API/);
+  assert.equal(tradeKeyConfirmDialog(brokenView, {}), null);
   assert.match(tradeKeyConfirmDialog(view, { 'asset:bitget': 'native-spread:bitget' })?.title ?? '', /Bitget/);
   assert.match(tradeKeyConfirmDialog(view, { 'asset:bitget': 'native-spread:bitget' })?.message ?? '', /充值地址核验/);
   assert.match(tradeKeyConfirmDialog(view, { 'asset:gate': 'crossex', 'asset:bitget': 'native-spread:bitget' })?.title ?? '', /Gate \/ Bitget/);
-  assert.deepEqual(canQuickReuseBitget(view, false), {
+  const quick = canQuickReuseBitget(view, false);
+  assert.deepEqual(quick, {
     providerLabel: '原生跨所 · Bitget 交易 API',
     accountModeHint: '统一账户（UTA）',
     maskedIdentity: '6677…9900',
   });
+  assert.equal(sameQuickReuseTarget(quick, { ...quick }), true);
+  assert.equal(sameQuickReuseTarget(quick, { ...quick, accountModeHint: '经典账户' }), false);
+  assert.equal(sameQuickReuseTarget(quick, null), false);
   assert.equal(canQuickReuseBitget(view, true), null);
   assert.equal(canQuickReuseBitget(brokenView, false), null);
   assert.equal(canQuickReuseBitget({
@@ -163,6 +173,14 @@ test('credential-reuse-form：草稿变更检测、交易密钥二次确认判�
   assert.equal(canQuickReuseBitget({
     ...view,
     consumers: view.consumers.map(c => (c.id === 'asset:bitget' ? { ...c, ownConfigured: true } : c)),
+  }, false), null);
+  assert.equal(canQuickReuseBitget({
+    ...view,
+    consumers: view.consumers.map(c => (c.id === 'asset:bitget' ? { ...c, selectedChoice: 'native-spread:bitget' } : c)),
+  }, false), null);
+  assert.equal(canQuickReuseBitget({
+    ...view,
+    consumers: view.consumers.map(c => (c.id === 'asset:bitget' ? { ...c, active: true } : c)),
   }, false), null);
 
   // 状态摘要覆盖独立优先、已生效、已关闭与待源配置
@@ -175,6 +193,30 @@ test('credential-reuse-form：草稿变更检测、交易密钥二次确认判�
     effectiveProviderId: null,
     effectiveProviderLabel: null,
   }), { tone: 'warn', text: '待源模块配置' });
+});
+
+test('read-view-client：/api/credential-reuse 写失效中止在途资产读且不波及无关模块', async () => {
+  invalidateReadViews();
+  let releaseAsset;
+  const assetWait = new Promise(resolve => { releaseAsset = resolve; });
+  let releaseMonitor;
+  const monitorWait = new Promise(resolve => { releaseMonitor = resolve; });
+  const assetRead = readDisplayView('/api/asset/ledger', async () => {
+    await assetWait;
+    return new Response(JSON.stringify({ ok: 1 }));
+  }, new AbortController().signal);
+  const monitorRead = readDisplayView('/api/monitor/state', async () => {
+    await monitorWait;
+    return new Response(JSON.stringify({ ok: 'monitor' }));
+  }, new AbortController().signal);
+
+  invalidateMutationReads('/api/credential-reuse', false);
+  releaseAsset();
+  releaseMonitor();
+
+  await assert.rejects(assetRead, /数据已更新/);
+  assert.deepEqual(await monitorRead, { ok: 'monitor' });
+  invalidateReadViews();
 });
 
 test('overview-model：Gate 账户模式与复用来源标签格式化', () => {

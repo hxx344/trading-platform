@@ -354,9 +354,13 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     log,
   });
 
+  const venueChangeListeners = new Set<(venue: NativeAccountVenue) => void>();
   const venueAccountChanged = (venue: NativeAccountVenue, target: NativeVenueAccountTarget): void => {
     const exec = getExecutor();
     if (exec) syncNativeVenueAccount(exec, venue, target, () => notifyJobFault(`【原生跨所】已移除 ${VENUE_NAMES[venue]} 账户，但该账户仍有未结束任务，相关任务将转为人工处理`));
+    for (const listener of venueChangeListeners) {
+      try { listener(venue); } catch { /* best effort */ }
+    }
   };
 
   // OKX 页面账户：若 config.oil（含模块开关关闭态）已静态托管 OKX，则保持只读托管以防与原油/海力士/金油冲突；否则启用独立 okx-account.json。
@@ -645,6 +649,10 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     },
     stopAllAccounts,
     rollbackAccountProbes,
+    onVenueAccountChange(listener: (venue: NativeAccountVenue) => void) {
+      venueChangeListeners.add(listener);
+      return () => { venueChangeListeners.delete(listener); };
+    },
   };
 }
 

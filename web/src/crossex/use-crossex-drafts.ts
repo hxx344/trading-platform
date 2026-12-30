@@ -211,8 +211,12 @@ export function useCrossExDrafts(inputs: ReturnType<typeof useCrossExInputs>, re
     resolveMakerLeg(preview.plan) === (isMakerMode(draft.mode) ? draft.makerLeg : 'A') &&
     (preview.plan.hedgeOrderType ?? 'ioc') === (draft.hedgeOrderType === 'market' && canUseGenericMarketHedge(activePair, draft.mode, draft.makerLeg) ? 'market' : 'ioc') ? preview : null;
   const liveBalancePreview = balancePreview?.account.uid === accountId && balancePreview?.revision === state?.revision
+    && balancePreview?.account.positionVersion === account?.positionVersion
     && (!balancePreview?.pair || samePair(balancePreview.pair, activePair))
     ? balancePreview : null;
+  useLayoutEffect(() => {
+    if (balancePreview && !liveBalancePreview) setBalancePreview(null);
+  }, [balancePreview, liveBalancePreview]);
   const liveRebalancePreview = !marketOnly && rebalancePreview && rebalancePreview.revision === state?.revision &&
     samePair(rebalancePreview.metrics.pair, activePair) ? rebalancePreview : null;
   const ownedMap = useMemo(() => state ? ownedSymbolMap(state.owned, state.ownedBySymbol) : {}, [state]);

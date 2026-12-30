@@ -95,6 +95,8 @@ export function orderCommands(commands: CrossExCommands) {
     }
     const normalizedSlippage = new Decimal(trimmed).toFixed();
     const token = revision.current;
+    const { balanceScope } = latest.current;
+    setBalancePreview(null);
     const body = isLegacy
       ? { strategy, slippageBps: normalizedSlippage, short: state.job?.plan.short ?? draft.short, ...pairScope }
       : { strategy, slippageBps: normalizedSlippage, pair: activePair, ...pairScope };
@@ -104,8 +106,9 @@ export function orderCommands(commands: CrossExCommands) {
     });
     if (token !== revision.current || latest.current.unavailable) return;
     const currentState = latest.current.state;
-    if (!response?.previewId || currentState?.bindingVersion !== state.bindingVersion ||
-        response.account.uid !== currentState?.account?.uid ||
+    if (!response?.previewId || latest.current.balanceScope !== balanceScope || currentState?.bindingVersion !== state.bindingVersion ||
+        response.account?.uid !== account.uid || response.account.uid !== currentState?.account?.uid ||
+        response.account.positionVersion !== account.positionVersion || response.account.positionVersion !== currentState.account.positionVersion ||
         response.revision !== currentState?.revision || !Number.isFinite(response.expiresAt) ||
         response.strategy !== strategy || response.reduceOnly !== (strategy === 'reduce') ||
         (!isLegacy && (!response.pair || !samePair(response.pair, activePair) || !response.symbol)) ||
@@ -118,6 +121,14 @@ export function orderCommands(commands: CrossExCommands) {
   const executeBalance = () => perform(async () => {
     const bp = liveBalancePreview;
     if (!bp || !state || !account || unavailable) return;
+    const matchesPosition = () => {
+      const current = latest.current.state?.account;
+      return current?.uid === bp.account.uid && current.positionVersion === bp.account.positionVersion;
+    };
+    if (!matchesPosition() || latest.current.balancePreview?.previewId !== bp.previewId) {
+      setBalancePreview(null);
+      throw new Error('一键平衡预览已失效或持仓已变化，请重新预览');
+    }
     const targetPair = bp.pair ?? activePair;
     const isLegacy = !bp.pair || isLegacyKoruPair(bp.pair);
     const barrier = balanceBarrier(state, serverNow(), bp.strategy, bp.shortVenue, isLegacy ? undefined : targetPair);
@@ -152,7 +163,7 @@ export function orderCommands(commands: CrossExCommands) {
     if (!await dialog.confirm(message, { title: '确认双腿一键平衡', confirmLabel: '确认发送一键平衡委托', tone: 'danger' })) return;
     const current = latest.current;
     if (current.unavailable || !current.state || current.state.bindingVersion !== state.bindingVersion ||
-        current.balancePreview?.previewId !== bp.previewId ||
+        !matchesPosition() || current.balancePreview?.previewId !== bp.previewId ||
         bp.expiresAt <= current.serverNow() || current.state.revision !== bp.revision) {
       setBalancePreview(null);
       throw new Error('一键平衡预览已失效或状态已变化，请重新预览');

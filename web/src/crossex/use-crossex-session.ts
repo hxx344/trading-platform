@@ -84,7 +84,9 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     rebalanceDrafts, pausedDrafts, reviewing, edit, selectPair, activeRow, additionRow, additionDisabled, fillAddition,
     fillClose, livePreview, liveBalancePreview, liveRebalancePreview, estimate, existingQty, deny,
   } = useCrossExDrafts(inputs, read);
-  const currentView = { state, closeBasis: draft.closeBasis, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
+  // 预览在途时曾换仓或失去持仓依据，即使后来恢复原读数也要重新预览。
+  const balanceScope = useMemo(() => ({}), [sessionScope, state?.bindingVersion, activeKey, accountId, account?.positionVersion]);
+  const currentView = { state, closeBasis: draft.closeBasis, activeKey, mainBlocked, tradeScope, deny, preview: livePreview, balanceScope, balancePreview: liveBalancePreview, rebalancePreview: liveRebalancePreview, unavailable, serverNow, path, refresh };
   const latest = useRef(currentView);
   latest.current = currentView;
   // 冲突后恢复到同一合约也须重新确认，旧闭包不能复用恢复后的盘口。

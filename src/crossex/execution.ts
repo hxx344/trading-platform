@@ -33,6 +33,10 @@ const HEDGE_BACKOFF_MS = [2000, 4000, 8000, 15_000, 30_000] as const;
 const MAX_CONSECUTIVE_REJECTS = 10;
 
 export interface Runtime {
+  /** 同绑定全户按合约记录的持仓身份变化次数，初次取得身份不计。 */
+  positionEpoch?: (symbol: string) => number;
+  /** 分仓之前的原始全户读数，保留私有证据，只可用于否决。 */
+  latestAccount?: () => Account | undefined;
   portfolioScope?: string;
   priceRisk?(pricing: import('./pricing.ts').Pricing, market: import('./market.ts').Market, account: import('./types.ts').Account): void;
   checkDividend?: (plan: Job['plan'], market: import('./market.ts').Market, account: Account) => void;

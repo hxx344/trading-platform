@@ -1,4 +1,5 @@
 import { pepeHedge } from './pepe.ts';
+import { makerBase } from './client.ts';
 import { batchBelongsTo, eligibleResumeJob, isPairCleanlyMatched, matchesBatchLead } from './batch-rules.ts';
 import { active, D, isFlat, requireJobWindow } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
@@ -24,6 +25,39 @@ const fresh = (at: number, now: number) => at <= now && at > now - 6000;
 type Amount = InstanceType<typeof D>;
 type Release = (() => void) & { renew?: () => boolean; reservationId?: string };
 interface Snapshot { at: number; margin: Amount; gross: Amount; available: Amount }
+
+type PositionHistory = { binding: string; uid: string; legs: Map<string, { identity: string; epoch: number }> };
+const positionHistory = new WeakMap<LedgerStore, PositionHistory>();
+
+export function positionEpoch(store: LedgerStore, symbol: string): number {
+  const s = store.rows.get('primary')?.state, seen = positionHistory.get(store);
+  return seen && seen.binding === s?.bindingVersion && seen.uid === s.binding?.uid ? seen.legs.get(symbol)?.epoch ?? 0 : 0;
+}
+
+// 同户各组共用原始仓号。数量和价格变化不换代，空仓也不抹去上一仓号。
+// 返回顺序和读取时刻可能不同，已观察到的异号即为反证，不能被迟到的旧号覆盖。
+function observePositions(store: LedgerStore, binding: string, account: Account) {
+  let seen = positionHistory.get(store);
+  if (!seen || seen.binding !== binding || seen.uid !== account.uid) {
+    seen = { binding, uid: account.uid, legs: new Map() };
+    positionHistory.set(store, seen);
+  }
+  const active = new Set<string>();
+  for (const { state } of store.rows.values()) {
+    const pair = currentPair(state);
+    if (pair) for (const leg of legs(pair)) active.add(leg.symbol);
+  }
+  for (const symbol of seen.legs.keys()) if (!active.has(symbol)) seen.legs.delete(symbol);
+  const rows = makerBase(account)?.positionsBySymbol;
+  if (!rows) return;
+  for (const symbol of active) {
+    const row = rows[symbol];
+    if (!row?.[0] || !row[1]) continue;
+    const identity = JSON.stringify(row);
+    const previous = seen.legs.get(symbol);
+    if (previous?.identity !== identity) seen.legs.set(symbol, { identity, epoch: previous ? previous.epoch + 1 : 0 });
+  }
+}
 
 export function portfolioRisk(store: LedgerStore, now: () => number) {
   const prices = new Map<string, Market>();
@@ -59,6 +93,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   };
   function observe(id: string, account: Account) {
     if (account.uid !== primary().binding?.uid || !fresh(account.at, now())) return;
+    observePositions(store, primary().bindingVersion, account);
     balances.set(id, account);
     if (!last || last.at <= account.at) last = account;
   }

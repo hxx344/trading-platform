@@ -1397,3 +1397,64 @@ test('CX-FLAT-PRUNE 未结任务保留已受理的手动平衡回执，已丢失
     assert.equal(status(), 'unknown');
   } finally { db.close(); }
 });
+
+test('CX-MANUAL-LATE 下一笔核仓后才返回的异号仍否决同批余仓，重启不能续减', async t => {
+  for (const mode of ['迟到异号', '迟到异时', '跨两笔异号', '补齐时原腿换号', '原仓续减', '补齐时新腿正常', '全平后新任务']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t, true);
+      const reopen = mode === '全平后新任务', multi = mode === '跨两笔异号';
+      const opening = mode.startsWith('补齐');
+      f.flags.max = reopen ? '3' : multi ? '1' : '2';
+      await f.send((await f.preview('reduce')).previewId);
+      f.pending();
+      let begin!: () => void, release!: () => void;
+      const entered = new Promise<void>(resolve => { begin = resolve; });
+      const held = new Promise<void>(resolve => { release = resolve; });
+      f.flags.delay = async () => { f.flags.delay = async () => {}; begin(); await held; };
+      if (mode === '迟到异时') f.created.GATE = '1700000000100';
+      else if (mode !== '原仓续减' && mode !== '补齐时新腿正常') f.ids.GATE = '99';
+      const earlier = f.observe();
+      await entered;
+      f.ids.GATE = '1';
+      f.created.GATE = '1700000000000';
+      await f.send((await f.preview(opening ? 'hedge' : 'reduce')).previewId, 'second');
+      if (multi) await f.send((await f.preview('reduce')).previewId, 'third');
+      assert.equal(f.state().job!.pending, null);
+      assert.equal(f.state().job!.manualBalance, undefined);
+      if (reopen) {
+        assert.equal(f.state().inBatch, false);
+        assert.deepEqual(f.state().owned, flat());
+        f.flags.max = '50000';
+        f.ids.GATE = '77';
+        await f.reopen();
+        release();
+        await earlier;
+        assert.equal(f.state().job!.status, 'completed');
+        assert.deepEqual(f.orders.map(o => o.filled), ['3', '2', '5', '5']);
+        assert.deepEqual(f.state().owned, { ...flat(), GATE: '5', BINANCE: '-5' });
+        return;
+      }
+      const residual = f.state().job!.manualResidual!;
+      assert.equal(residual.text, f.orders.at(-1)!.text);
+      assert.equal(residual.conflict, undefined);
+      release();
+      await earlier;
+      await f.restart();
+      const retry = async () => f.send((await f.preview(opening ? 'hedge' : 'reduce')).previewId, 'retry');
+      if (mode === '原仓续减' || mode === '补齐时新腿正常') {
+        await retry();
+        assert.deepEqual(f.orders.map(o => o.filled), ['2', '2', '1']);
+        assert.deepEqual(f.state().owned, opening ? { ...flat(), GATE: '3', BINANCE: '-3' } : flat());
+        assert.equal(f.state().inBatch, false);
+      } else {
+        await assert.rejects(retry(), /持仓身份/);
+        await assert.rejects(f.reconcile('recheck'), /持仓身份/);
+        assert.deepEqual(f.orders.map(o => o.filled), multi ? ['1', '1', '1'] : ['2', '2']);
+        assert.equal(f.state().job!.manualResidual!.conflict, true);
+        assert.equal(f.state().owned.GATE, opening ? '3' : multi ? '2' : '1');
+        assert.equal(f.state().inBatch, true);
+      }
+      assert.equal(f.flags.reserved, 0);
+    });
+  }
+});

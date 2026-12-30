@@ -58,6 +58,16 @@ type SettlementRuntime = Observation & Pick<Runtime, 'book' | 'latestAccount' | 
 const starts = new WeakMap<Book, Map<string, ReturnType<typeof balanceEpochs>>>();
 const review = () => conflict('持仓身份已变化，请刷新后重新核实');
 
+// 跨原号的在途读取只存在于当前进程。每组每腿仅保留连续余仓的起点，反证仍写入账本。
+const chains = new WeakMap<Book, { current: ManualBasis; roots: Partial<Record<LegacyVenue, ManualBasis>> }>();
+const same = (proof?: ManualBasis, origin?: ManualBasis) =>
+  proof && origin && proof.text === origin.text && proof.expected === origin.expected;
+
+function residualRoot(book: Book, proof: ManualBasis) {
+  const chain = chains.get(book);
+  return (venue: LegacyVenue) => chain && same(chain.current, proof) ? chain.roots[venue] ?? proof : proof;
+}
+
 // 同一账本至多保留已证余仓和本次意图两个原号。拒绝或核零后仍能回到余仓的原始观察起点。
 function rememberStart(runtime: SettlementRuntime, text: string) {
   const { book } = runtime, job = book.state.job!;
@@ -142,26 +152,29 @@ export function watchManualBalance(book: Book, now: () => number, project: (raw:
   const { job, bindingVersion, binding, inBatch } = book.state;
   const target = job?.manualBalance ?? job?.manualResidual;
   if (!inBatch || !job || !binding || !target?.identities || target.conflict) return;
+  const origin = residualRoot(book, job.manualResidual ?? target);
   return (raw: Account | PositionVeto) => {
     const s = book.state, current = s.job, at = now();
     const partial = 'identity' in raw;
     if ((!partial && !makerBase(raw)) || !s.inBatch || current?.id !== job.id || current.plan.short !== job.plan.short ||
-        current.ioc || bindingVersion !== s.bindingVersion ||
+        current.ioc || current.batches !== job.batches || current.pendingHedge?.batchId !== job.pendingHedge?.batchId ||
+        bindingVersion !== s.bindingVersion ||
         raw.uid !== binding.uid || raw.uid !== s.binding?.uid ||
         !Number.isSafeInteger(raw.at) || raw.at > at || at - raw.at >= 6000) return;
     // 读账期间可能新落了一笔意图，也可能刚核零。原余仓仍在时，迟到反证仍属于该原号。
-    const same = (proof?: ManualBasis, origin?: ManualBasis) =>
-      proof && origin && proof.text === origin.text && proof.expected === origin.expected;
     const active = same(current.manualBalance, target) ? current.manualBalance : undefined;
     const prior = current.manualResidual;
-    const saved = active ?? (same(prior, target) || same(prior, job.manualResidual) ? prior : undefined);
+    const saved = active ?? prior;
     if (!saved?.identities || saved.conflict) return;
+    const successor = !active && !same(prior, target) && !same(prior, job.manualResidual)
+      ? residualRoot(book, saved) : undefined;
     const order = active ? current.pending ?? current.lastOrders[0] : undefined;
     if (active && (!order || order.text !== saved.text || saved.intent !== intentHash(order))) return;
     const complete = !partial && completeAccountLists(raw);
     let firstSeen: ManualBasis['firstSeen'];
     let sawFlat = false;
     const mismatch = (['GATE', current.plan.short] as const).some(venue => {
+      if (successor && !same(origin(venue), successor(venue))) return false;
       const symbol = legacyKoruSymbol(venue), transition = order?.venue === venue && saved.transition;
       const row = saved.identities![venue] ?? (transition === 'open' ? saved.firstSeen : undefined);
       if (partial) {
@@ -292,10 +305,23 @@ export function verifyManualBalance(runtime: SettlementRuntime, account: Account
     if (expected === null ? row !== null : !expected || !row || expected[0] !== row[0] || expected[1] !== row[1]) throw review();
   }
   if (job.manualBalance && !matched(s.owned, job.plan.short)) {
+    const previous = job.manualResidual;
+    const roots: Partial<Record<LegacyVenue, ManualBasis>> = {};
+    if (previous?.identities) {
+      const origin = residualRoot(book, previous);
+      for (const venue of ['GATE', job.plan.short] as const) {
+        const before = previous.identities[venue], after = actual.identities![venue];
+        // 已证归零或从空仓开出新仓时单独切断该腿，不影响另一腿的连续性。
+        if (before === null && after === null || before && after && before[0] === after[0] && before[1] === after[1]) {
+          roots[venue] = origin(venue);
+        }
+      }
+    }
     book.update(draft => {
       draft.job!.manualResidual = actual;
       delete draft.job!.manualBalance;
     });
+    chains.set(book, { current: actual, roots });
     rememberStart(runtime, saved.text);
   }
 }

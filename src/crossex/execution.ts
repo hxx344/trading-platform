@@ -43,6 +43,8 @@ export interface Runtime {
   positionSeen?: (symbol: string) => boolean;
   /** 全户空仓与非空之间的转换次数，首次观察不计，与仓号代次独立。 */
   positionStateEpoch?: (symbol: string) => number;
+  /** 本段首条非空回报的身份代次及完整性。null 为已见空仓，undefined 为尚无观察。 */
+  positionSegment?: (symbol: string) => Readonly<{ epoch: number; complete: boolean }> | null | undefined;
   /** 分仓之前的原始全户读数，保留私有证据，只可用于否决。 */
   latestAccount?: () => Account | undefined;
   portfolioScope?: string;

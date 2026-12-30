@@ -27,7 +27,7 @@ import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
 import { executionReason } from './open-retry.ts';
 import { requireExitOwnership } from './conditional-exit.ts';
-import { positionEpoch, positionSeen, positionStateEpoch } from './portfolio-risk.ts';
+import { positionEpoch, positionSeen, positionSegment, positionStateEpoch } from './portfolio-risk.ts';
 import { conflict, digest, openLedger, type Command, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
@@ -287,6 +287,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     positionEpoch: symbol => positionEpoch(hooks.store, symbol),
     positionSeen: symbol => positionSeen(hooks.store, symbol),
     positionStateEpoch: symbol => positionStateEpoch(hooks.store, symbol),
+    positionSegment: symbol => positionSegment(hooks.store, symbol),
     latestAccount: hooks.latest,
     checkDividend,
     book, market, client, now, reads,

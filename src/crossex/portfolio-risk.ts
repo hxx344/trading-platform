@@ -31,6 +31,7 @@ type PositionObservation = {
   held: boolean;
   stateEpoch: number;
   lastHeld?: [string, string];
+  segment?: Readonly<{ epoch: number; complete: boolean }>;
   epoch: number;
 };
 type PositionHistory = { binding: string; uid: string; legs: Map<string, PositionObservation> };
@@ -51,6 +52,12 @@ export function positionSeen(store: LedgerStore, symbol: string): boolean {
 
 export function positionStateEpoch(store: LedgerStore, symbol: string): number {
   return observedPosition(store, symbol)?.stateEpoch ?? 0;
+}
+
+// undefined 为未观察，null 为已见全户空仓。非空段只保留首次观察的代次与完整性，不作成交证明。
+export function positionSegment(store: LedgerStore, symbol: string) {
+  const leg = observedPosition(store, symbol);
+  return leg && (leg.segment ?? null);
 }
 
 // 同户各组共用原始仓号。数量和价格变化不换代，空仓也不抹去上一仓号。
@@ -79,12 +86,20 @@ function observePositions(store: LedgerStore, binding: string, account: Account)
       leg.held = held;
       leg.stateEpoch++;
     }
-    if (!held) continue;
+    if (!held) {
+      delete leg.segment;
+      continue;
+    }
     // 原仓已知字段的改变或丢失都是反证。首次补齐缺项不算换号，禁止拼接两次读取建立身份。
     const [id, created] = rows?.[symbol] ?? ['', ''];
     const prior = leg.lastHeld;
     if (prior && ((prior[0] && prior[0] !== id) || (prior[1] && prior[1] !== created))) leg.epoch++;
     leg.lastHeld = [id, created];
+    // 先处理跨段换号，再固定新段。即使号码与全平前相同，后续变化也属于本段反证。
+    leg.segment ??= Object.freeze({
+      epoch: leg.epoch,
+      complete: /^[1-9]\d{0,39}$/.test(id) && /^[1-9]\d{12}$/.test(created) && Number(created) <= account.at + 1000,
+    });
   }
 }
 

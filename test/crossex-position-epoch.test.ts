@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { createClient, makerBase } from '../src/crossex/client.ts';
 import { emptyEvidence, flat, ledgerStore, type Ledger } from '../src/crossex/ledger.ts';
 import { legacyKoruPair } from '../src/crossex/pair.ts';
-import { portfolioRisk, positionEpoch, positionSeen, positionStateEpoch, projectBalanceAccount } from '../src/crossex/portfolio-risk.ts';
+import { portfolioRisk, positionEpoch, positionSeen, positionSegment, positionStateEpoch, projectBalanceAccount } from '../src/crossex/portfolio-risk.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 function observations() {
@@ -24,6 +24,30 @@ function observations() {
   };
   return { at, store, state, risk, gate, short, observe };
 }
+
+test('CX-POS-SEGMENT 全平后逐合约固定首个非空回报，后报不得改写起点或补造完整证据', async () => {
+  const old: [string, string] = ['701', '1700000000000'], next: [string, string] = ['731', '1700000000100'];
+  for (const first of [old, next, ['701', ''], ['', next[1]], ['', '']] as [string, string][]) {
+    const { store, state, gate, short, observe } = observations();
+    assert.equal(positionSegment(store, gate), undefined);
+    await observe('4', old);
+    await observe('0', old);
+    assert.equal(positionSegment(store, gate), null);
+    await observe('4', first);
+    const start = { epoch: positionEpoch(store, gate), complete: !!(first[0] && first[1]) };
+    assert.deepEqual(positionSegment(store, gate), start);
+    await observe('4', next);
+    assert.deepEqual(positionSegment(store, gate), start);
+    assert.equal(positionEpoch(store, gate) === start.epoch, !first[0] || first[0] === next[0]);
+    assert.equal(positionStateEpoch(store, gate), 2);
+    assert.deepEqual(positionSegment(store, short), { epoch: 0, complete: true });
+    await observe('0', next);
+    await observe('4', next);
+    assert.deepEqual(positionSegment(store, gate), { epoch: positionEpoch(store, gate), complete: true });
+    state.bindingVersion = 'second';
+    assert.equal(positionSegment(store, gate), undefined);
+  }
+});
 
 test('CX-POS-PARTIAL 仅仓号或仅创建时间的反证不会被同毫秒旧仓回报抹去', async () => {
   const original: [string, string] = ['702', '1700000000000'];

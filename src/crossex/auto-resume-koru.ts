@@ -13,6 +13,7 @@ import type { Quote } from './market.ts';
 import { logCheck } from './open-retry.ts';
 import { closeRestoreGrant, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
+import { autoCloseSource } from './service-balance-position.ts';
 import { usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Plan } from './types.ts';
 
 type Restore = { qty: string; prior: Account };
@@ -79,12 +80,13 @@ function recordKoruIntent(
       auto.reduces = (auto.reduces ?? 0) + 1;
       auto.koruReduction = { text: intent.text, batch: auto.koruBasis!.text, reason: exhausted ? 'exhausted' : 'dust' };
     }
-  }
+  } else s.job!.autoCloseSource = autoCloseSource(s, intent);
 }
 
 function recordKoruRejection(s: Ledger, now: () => number, message: string, intent: Intent) {
   if (s.job?.pending?.text !== intent.text) throw conflict('自动修复原号已变化，请核对');
   rememberCloseZero(s);
+  delete s.job.autoCloseSource;
   settleKoruRepair(s.job, intent, false, now());
   s.job!.pending = null;
   s.pendingAt = null;

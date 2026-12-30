@@ -654,6 +654,66 @@ test('平仓回补人工核单期间新到的核零反证不能被配平快照�
   assert.equal(attempts.length, 2);
 });
 
+test('CX-BALANCE-SOURCE 自动平仓回补撤权后仅核原号，重启区分已成、核零和缺失来源', async t => {
+  for (const mode of ['在途撤权', '已成无未决', '核零', '旧账缺来源', '同量异单']) {
+    await t.test(mode, async t => {
+      const f = await exchange(t, undefined, { pause: async () => {} });
+      const { id, attempts } = await closeGap(f);
+      const pending = mode === '在途撤权' || mode === '核零';
+      let prior!: Row;
+      const late = () => f.push('usertrades', { user_id: '42', symbol: prior.symbol, side: prior.side,
+        text: prior.text, order_id: prior.order_id, price: prior.price, qty: prior.qty,
+        transaction_id: '6789', create_time: String(Date.now()) });
+      f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+      f.flags.onMaker = o => {
+        if (o.text.startsWith('koru-br-')) {
+          prior = o;
+          Object.assign(o, { state: 'REJECT', reason: 'TRADE_ORDER_AMOUNT_MIN_ERROR' });
+          return f.push('order', o);
+        }
+        if (pending) f.flags.missing = 'FOK';
+        else f.hooks.beforeAccount = async () => { f.hooks.beforeAccount = async () => {}; late(); };
+        if (mode === '核零') f.cancel(o);
+        else f.fill(o, o.qty);
+      };
+      await f.service.tick();
+      if (pending) late();
+      const before = f.ledger();
+      assert.equal(attempts.length, 2);
+      assert.equal(before.closeReview, prior.text);
+      assert.equal(before.job!.autoResume, undefined);
+      assert.equal(before.job!.pending?.text, pending ? attempts[1]!.text : undefined);
+      assert.equal(before.owned.GATE, pending ? '10' : '10.2');
+      if (mode === '旧账缺来源') f.mutateLedger(s => { delete s.job!.autoCloseSource; });
+      if (mode === '同量异单') f.mutateLedger(s => { s.job!.lastOrders[0].id = '888888'; });
+      f.flags.missing = '';
+      f.restart();
+      await f.service.tick();
+      assert.equal(f.ledger().closeReview, prior.text);
+      const reconcile = f.service.command('control',
+        { requestId: 'review', confirm: true, jobId: id, action: 'reconcile' }, 'session');
+      const blocked = mode === '旧账缺来源' || mode === '同量异单';
+      if (blocked) await assert.rejects(reconcile, /持仓身份/);
+      else if (mode === '核零') await assert.rejects(reconcile, /残腿/);
+      else await reconcile;
+      const after = f.ledger(), job = after.job!;
+      assert.equal(job.lastOrders[0].text, attempts[1]!.text);
+      assert.equal(job.lastOrders[0].filled, mode === '核零' ? '0' : '0.2');
+      assert.equal(job.pending, null);
+      assert.equal(job.done, '9.8');
+      assert.equal(after.owned.GATE, mode === '核零' ? '10' : '10.2');
+      assert.equal(job.autoResume, undefined);
+      const held = blocked || mode === '核零';
+      assert.equal(after.inBatch, held);
+      assert.equal(after.closeReview, held ? prior.text : undefined);
+      assert.equal(job.status, held ? 'review' : 'paused');
+      if (!blocked) assert.equal(job.autoCloseSource, undefined);
+      await f.service.tick();
+      assert.equal(attempts.length, 2);
+    });
+  }
+});
+
 test('平仓回补重启时钟回拨仍遵守前一轮低额', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);

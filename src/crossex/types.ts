@@ -691,6 +691,8 @@ export interface Job {
   manualBalance?: ManualBalanceProof;
   /** 最近一次已核实的余仓，只用于核仓，不能授予自动交易权限。 */
   manualResidual?: ManualBalanceProof;
+  /** 自动平仓修复原号摘要，全成入账后绑定交易所单号。仅用于核仓，不授予续跑或回补权限。 */
+  autoCloseSource?: string;
   /** 无自动续跑授权的计划内原仓依据。不能作为重启后追加委托的授权。 */
   koruPlanBasis?: NonNullable<Job['autoResume']>['koruBasis'];
   /** 人工全平交接留痕。原号无终态，不能作为已确认成交、拒绝或零成交。 */

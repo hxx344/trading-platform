@@ -9,7 +9,7 @@ import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefu
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { hedgeCloseFence } from './batch-settlement.ts';
-import { observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
+import { autoCloseSource, observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { otherLegResult } from './pair-leverage.ts';
@@ -147,6 +147,13 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 legacy 归属');
   const job = s.job!;
   const filled = new D(order.filled);
+  if (job.autoCloseSource) {
+    // 原意图明确指定 FOK，连接器核实后的旧式 FOK 回报可省略默认的 tif。
+    if (job.pending?.tif === 'FOK' && order.terminal && order.id && filled.gt(0) && filled.eq(order.qty) &&
+        job.autoCloseSource === autoCloseSource(s, job.pending) && job.autoCloseSource === autoCloseSource(s, order)) {
+      job.autoCloseSource = autoCloseSource(s, order, order.id);
+    } else delete job.autoCloseSource;
+  }
   if (filled.isZero()) {
     if (job.manualBalance?.text === order.text) delete job.manualBalance;
     if (isKoruRepair(s)) rememberKoruRefusal(s, order);
@@ -429,6 +436,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     s.inBatch = false;
     delete s.job!.manualBalance;
     delete s.job!.manualResidual;
+    delete s.job!.autoCloseSource;
     if (generic) delete s.job!.genericRepair;
     if (s.job) s.job.pendingHedge = null;
     const repairStop = clearMatchedKoruRepair(s, now());
@@ -1323,6 +1331,7 @@ export async function executeAcceptedBalance(
     book.update(s => {
       delete s.job!.manualBalance;
       delete s.job!.manualResidual;
+      delete s.job!.autoCloseSource;
       s.inBatch = false;
       s.job!.pendingHedge = null;
       clearMatchedKoruRepair(s);

@@ -3,7 +3,7 @@ import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { koruBalanceKind } from './order-identity.ts';
-import { accountPosFor, legacyKoruSymbol } from './pair.ts';
+import { accountPosFor, intentSymbol, isLegacyExecution, legacyKoruSymbol } from './pair.ts';
 import type { Account, Intent, Job, LegacyVenue, ShortVenue } from './types.ts';
 
 const changed = () => conflict('持仓身份缺失或已变化，请重新预览一键平衡');
@@ -83,6 +83,20 @@ function changedField(account: Account, symbol: string, expected: [string, strin
 
 function intentHash(intent: Intent) {
   return digest(JSON.stringify([intent.text, intent.venue, intent.side, new D(intent.qty).toFixed(), intent.reduceOnly]));
+}
+
+// 与人工平衡共用 FOK 前缀。仅由自动平仓路径在发送前记录，撤销续跑权限不改变原号来源。
+export function autoCloseSource(s: Ledger, intent: Intent, orderId?: string) {
+  const { job, binding, bindingVersion } = s;
+  if (!binding?.uid || !bindingVersion || !job || job.plan.action !== 'close' || !isLegacyExecution(job.plan) ||
+      (intent.tif ?? 'FOK') !== 'FOK' || (intent.orderType ?? 'LIMIT') !== 'LIMIT' ||
+      (intent.venue !== 'GATE' && intent.venue !== job.plan.short) ||
+      intentSymbol(intent) !== legacyKoruSymbol(intent.venue)) return;
+  const kind = koruBalanceKind(intent.text);
+  if (intent.reduceOnly ? kind !== 'reduce' || intent.side !== (intent.venue === 'GATE' ? 'SELL' : 'BUY')
+    : kind !== 'hedge' || intent.venue !== 'GATE' || intent.side !== 'BUY') return;
+  return digest(JSON.stringify([binding.uid, bindingVersion, job.id, job.validUntil, job.plan.short,
+    intentHash(intent), new D(intent.price).toFixed(), orderId]));
 }
 
 // 数量归属与原仓身份分开核对。前者允许等待成交入仓，后者发现矛盾须立即留存。
@@ -240,6 +254,10 @@ export function verifyManualBalance(runtime: SettlementRuntime, account: Account
   if (!saved) {
     // 旧版自动修复重启时已撤销授权。缺失原号索引仍需按原路径双读交接，不能仅凭平衡前缀推定为手动单。
     if (s.koruHistoryMissing) throw conflict('本批拒单原号记录缺失，请人工核对并在外部全平后交接');
+    // 仅允许核对已入账的同一笔自动平仓修复。调用方仍须核对迟到反证、原号争议和配平结果。
+    if (settling?.id === job.id && !job.pending && job.autoCloseSource && order?.terminal && order.id &&
+        new D(order.filled).gt(0) && new D(order.filled).eq(order.qty) &&
+        job.autoCloseSource === autoCloseSource(s, order, order.id)) return;
     if (s.inBatch && (!job.autoResume || job.autoResume.generic) && order &&
         koruBalanceKind(order.text) && new D(order.filled).gt(0) && !stoppedAutoReduction(settling, job)) throw review();
     return;

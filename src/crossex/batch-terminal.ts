@@ -23,7 +23,7 @@ export interface OrderEvents {
   live: () => boolean;
   terminal?: Order;
   wake?: () => void;
-  armAssetTimeout?: (until: number, expire: () => void) => void;
+  armAssetTimeout?: (until: number, expire: () => void) => (() => void) | undefined;
 }
 
 export interface PendingOptions {

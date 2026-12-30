@@ -108,13 +108,15 @@ function terminalPolling(runtime: Runtime, client: CrossExClient, watch: Watch, 
   };
 }
 
-function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | undefined, waitMs: number, opts?: PendingOptions) {
+function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | undefined, waitMs: number, opts?: PendingOptions,
+  assetClient?: CrossExClient) {
   const { book, now } = runtime;
+  const binding = book.state.bindingVersion;
+  const bound = (id: string) => id && book.evidence.pendingId === id && !book.evidence.pendingIdentityConflict &&
+    (!assetClient || book.state.bindingVersion === binding) && book.state.job?.id === jobId &&
+    book.state.job?.pending?.text === watch.intent.text && book.state.binding?.uid === watch.uid;
   const tryCancel = async (orderId: string) => {
-    if (!orderId || !runtime.cancelMaker || book.evidence.pendingId !== orderId || book.evidence.pendingIdentityConflict ||
-        book.state.job?.id !== jobId || book.state.job?.pending?.text !== watch.intent.text || book.state.binding?.uid !== watch.uid) {
-      return 'skip' as const;
-    }
+    if (!runtime.cancelMaker || !bound(orderId)) return 'skip' as const;
     try {
       // 冻结首次实际撤查的触发条件。超时后的重撤、迟到推送均不能改写。
       if (opts?.cancelReason && !opts.cancelledFor) {
@@ -143,50 +145,57 @@ function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | unde
   let cancelNextAt = 0;
   let firstCancelAt = Infinity;
   const stopAt = () => Math.min(currentDeadline(), firstCancelAt) + 3000;
+  let notice: { id: string; timer: ReturnType<typeof setTimeout>; expire: () => void } | undefined;
   // 查单与重撤共享首撤起算的三秒，慢响应和后续重撤均不能延长窗口。
   const cancel = async (id: string) => {
     const at = now();
     if (!cancelAttempts) firstCancelAt = at;
     cancelAttempts++;
     cancelNextAt = at + 1000;
+    notice?.expire();
     const status = await tryCancel(id);
     if (status === 'fatal') cancelAttempts = MAX_CANCEL_ATTEMPTS;
     return status;
   };
-  const binding = book.state.bindingVersion;
-  let protectAsset: (() => ReturnType<typeof cancel> | undefined) | undefined;
-  // OPEN 推送可能先于写回执。在途的写、原号查询及读取退避共用同一首撤和计次。
-  // 只在已绑定原号时安装时钟。停等之前先保护仍在场的原号，不能另开一次撤查。
-  async function guardAssetWait<T>(client: CrossExClient, wait: () => Promise<T>) {
-    const events = opts?.events;
-    if (!events || !opts?.checkAsset || cancelAttempts) return wait();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let cancelling: ReturnType<typeof cancel> | undefined;
-    protectAsset = undefined;
+  // 一张原单只有一个撤查窗口。首帧时钟跨越写回执、查询、补读和退避，
+  // 只有对应补读完成、同窗撤单或退出原单时才释放。
+  let cancelling: ReturnType<typeof cancel> | undefined;
+  const events = opts?.events;
+  function protectAsset() {
+    if (!notice || cancelAttempts || !bound(notice.id)) return;
+    const terminal = events?.terminal;
+    if (terminal?.text === watch.intent.text && terminal.id === notice.id && events?.live() &&
+        !book.evidence.pendingConflict && !(assetClient?.readBackoff?.() ?? 0)) return;
+    cancelling = cancel(notice.id).finally(() => { cancelling = undefined; });
+  }
+  if (assetClient && events) {
     events.armAssetTimeout = (until, expire) => {
       const id = book.evidence.pendingId;
-      if (!id || protectAsset) return;
-      protectAsset = () => {
-        const terminal = events.terminal;
-        if (cancelAttempts || !opts.assetPending?.() || book.state.bindingVersion !== binding ||
-            book.evidence.pendingId !== id || book.evidence.pendingIdentityConflict ||
-            (terminal?.text === watch.intent.text && terminal.id === id && events.live() &&
-              !book.evidence.pendingConflict && !(client.readBackoff?.() ?? 0))) return;
-        expire();
-        return cancel(id);
+      if (!id || !bound(id) || notice || cancelAttempts) return;
+      const timer = setTimeout(protectAsset, Math.max(0, Math.min(currentDeadline(), until) - now()));
+      notice = { id, timer, expire };
+      return () => {
+        if (notice?.timer !== timer) return;
+        clearTimeout(timer);
+        notice = undefined;
       };
-      timer = setTimeout(() => { cancelling = protectAsset?.(); }, Math.max(0, Math.min(currentDeadline(), until) - now()));
     };
-    try { return await wait(); }
-    finally {
-      clearTimeout(timer);
-      events.armAssetTimeout = undefined;
-      if (cancelling) await cancelling;
-    }
+  }
+  // 已读取同号终态，等待私有读取排空时不再启动撤单。若结算失败，
+  // finally 仍会按保留的原号和最新身份作保护性核对。
+  function stopAssetTimer() {
+    if (events) events.armAssetTimeout = undefined;
+    if (notice) clearTimeout(notice.timer);
+  }
+  function closeAssets() {
+    stopAssetTimer();
+    protectAsset();
+    notice = undefined;
+    return cancelling;
   }
   return {
-    tryCancel, cancel, hardDeadline, currentDeadline, stopAt, guardAssetWait,
-    get protectAsset() { return protectAsset; },
+    cancel, hardDeadline, currentDeadline, stopAt, protectAsset, stopAssetTimer, closeAssets,
+    get cancelling() { return cancelling; },
     get attempts() { return cancelAttempts; },
     get nextAt() { return cancelNextAt; },
     get liveCancelBy() { return liveCancelBy; },
@@ -209,7 +218,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
   const polling = terminalPolling(runtime, client, watch, opts);
   const { events, pollSleep, canExpedite, terminalSeen, waitForTerminal } = polling;
   const window = placing ?? cancellationWindow(runtime, watch, jobId, waitMs, opts);
-  const { currentDeadline, hardDeadline, cancel, tryCancel, stopAt } = window;
+  const { currentDeadline, hardDeadline, cancel, stopAt } = window;
 
   function checkResting(order: Order, resting: Order | undefined, deferredOpen: boolean) {
     const latest = events?.terminal;
@@ -259,6 +268,11 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
         window.liveCancelBy = Math.min(extended, hardDeadline, maxUntil);
       }
     }
+    if (opts?.assetPending?.() && (opts.shouldStop?.() || runtime.stopping() ||
+        book.evidence.pendingConflict || book.state.job?.stopRequested || book.state.job?.status !== 'running')) {
+      window.protectAsset();
+    }
+    if (window.cancelling) await window.cancelling;
     const deadline = currentDeadline();
     // 成交推送可能领先查询。仅按已绑定的原号撤余，仍等终态核账后才对冲。
     const known = book.evidence.pendingId;
@@ -285,8 +299,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     if (terminalSeen()) polling.consumed = true;
     try {
       try {
-        const lookup = () => client.lookup(watch.intent, watch.orderId, watch);
-        order = opts?.checkAsset ? await window.guardAssetWait(client, lookup) : await lookup();
+        order = await client.lookup(watch.intent, watch.orderId, watch);
       } catch (error) {
         if (error instanceof OrderEvidence) {
           if (!error.unrelated) watch.record([{}]);
@@ -295,11 +308,13 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
         if (error instanceof ContractError) throw error;
         lookupFailed = true;
       }
+      if (window.cancelling) await window.cancelling;
       if (!order && opts?.receipts) opts.receipts.uncertain = true;
       if (order) {
         rememberEvidence(watch, [order]);
         if (order.terminal) {
           const terminal = order;
+          if (placing && terminal.id === watch.orderId && terminal.text === watch.intent.text) placing.stopAssetTimer();
           await runtime.reads.settle(watch.intent.text, () => settleMakerTerminal(book, now, terminal, opts));
           return terminal;
         }
@@ -314,11 +329,10 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     } catch (error) {
       // The fill may have arrived while lookup or settlement was pending.
       // Recheck the current binding and original order before protecting it.
-      if (opts?.assetPending?.() && window.protectAsset) await window.protectAsset();
       const report = events?.terminal;
       if (!window.attempts && report?.status === 'FILLED' && terminalSeen() && (!known || known === report.id) &&
           book.state.job?.id === jobId && book.state.job?.pending?.text === watch.intent.text &&
-          book.state.binding?.uid === watch.uid) await tryCancel(report.id);
+          book.state.binding?.uid === watch.uid) await cancel(report.id);
       throw error;
     }
     const partial = Boolean(streamed && book.evidence.pendingPositive);
@@ -348,13 +362,12 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     const backoff = lookupFailed || !window.attempts ? 500 : 250;
     const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : end) - now()));
     // Stop, network failure and ordinary book noise must not spin the poller (#88).
-    if (lookupFailed && opts?.checkAsset && !stopNow) await window.guardAssetWait(client, () => pollSleep(waitStepMs));
-    else if (lookupFailed) await pollSleep(waitStepMs);
+    if (lookupFailed) await pollSleep(waitStepMs);
     else await waitForTerminal(waitStepMs, stopNow ? pollSleep : interruptibleSleep);
   }
   // 最后一轮等待或慢查期间才取得受理号时，仍按当前身份保护性首撤一次。
   const finalId = book.evidence.pendingId;
-  if (finalId && !window.attempts) await tryCancel(finalId);
+  if (finalId && !window.attempts) await cancel(finalId);
   throw conflict('委托结果未确认，请按原编号核对，未重发');
 }
 
@@ -432,60 +445,64 @@ export async function submitAndWait(
   const watch = watchEvidence(book)!;
   const waitMs = opts?.waitMs ?? 0;
   const placing = opts?.checkAsset && waitMs > 0 && opts.events
-    ? cancellationWindow(runtime, watch, book.state.job?.id, waitMs, opts) : undefined;
+    ? cancellationWindow(runtime, watch, book.state.job?.id, waitMs, opts, readApi) : undefined;
   try {
-    const link = runtime.link;
-    const ws = link && link.job === book.state.job?.id && link.binding === book.state.bindingVersion && link.ws.alive
-      && link.ws.uid === book.state.binding?.uid && !book.state.job?.plan.dividendMandate &&
-      (isMakerTif(intent.tif) || intent.tif === 'IOC') ? link.ws : undefined;
-    // 私有下单回执可能先于订阅帧报告满成。仅本次完整回执可让首次查单排在撤余前。
-    const events = opts?.events;
-    if (ws && events && isMakerTif(intent.tif) && isGenericFirstText(intent.text)) {
-      watch.observeFilledAck = report => {
-        if (!events.terminal && events.live() && !opts.shouldStop?.() && !book.evidence.pendingOrderRegressed &&
-            book.state.pendingAt !== null && report.at >= book.state.pendingAt - 1000 &&
-            report.at <= now() + 1000 && now() - report.at < 6000) events.terminal = report;
-      };
-    }
-    const place = () => placeApi.place(intent, watch, ws, book.state.job?.plan.dividendMandate?.nativeA);
-    const orderId = placing ? await placing.guardAssetWait(readApi, place) : await place();
-    watch.record([{ orderId }]);
-    if (opts?.receipts) {
-      opts.receipts.accepted = orderId;
-      opts.receipts.acceptedAt = now();
-    }
-  } catch (error) {
-    if (error instanceof OrderRejected) {
-      if (opts?.assetPending?.() && placing?.protectAsset) await placing.protectAsset();
-      await runtime.reads.settle(intent.text, () => {
-        if (hasSubmissionEvidence(book.evidence) || hasUnboundPendingCandidate(book.evidence, book.state.pendingAt)) {
-          if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
-          throw conflict('委托拒绝与已见证据不符，保留原号');
-        }
-        book.update(s => {
-          s.job!.pending = null;
-          if (opts?.firstCheck) delete s.job!.hedgeCheck;
-          rejectBatchIntent(s, intent, opts?.start);
-          if (shrinking) {
-            // No verified new exchange order exists to derive another size.
-            // Never silently re-expand to the original amount on the next tick.
-            const j = s.job!;
-            delete j.autoResume;
-            j.status = 'review';
-            j.nextAt = null;
-            j.message = '缩量补差未获受理，已停止自动恢复，请核对原单及持仓';
+    try {
+      const link = runtime.link;
+      const ws = link && link.job === book.state.job?.id && link.binding === book.state.bindingVersion && link.ws.alive
+        && link.ws.uid === book.state.binding?.uid && !book.state.job?.plan.dividendMandate &&
+        (isMakerTif(intent.tif) || intent.tif === 'IOC') ? link.ws : undefined;
+      // 私有下单回执可能先于订阅帧报告满成。仅本次完整回执可让首次查单排在撤余前。
+      const events = opts?.events;
+      if (ws && events && isMakerTif(intent.tif) && isGenericFirstText(intent.text)) {
+        watch.observeFilledAck = report => {
+          if (!events.terminal && events.live() && !opts.shouldStop?.() && !book.evidence.pendingOrderRegressed &&
+              book.state.pendingAt !== null && report.at >= book.state.pendingAt - 1000 &&
+              report.at <= now() + 1000 && now() - report.at < 6000) events.terminal = report;
+        };
+      }
+      const orderId = await placeApi.place(intent, watch, ws, book.state.job?.plan.dividendMandate?.nativeA);
+      watch.record([{ orderId }]);
+      if (opts?.receipts) {
+        opts.receipts.accepted = orderId;
+        opts.receipts.acceptedAt = now();
+      }
+    } catch (error) {
+      if (error instanceof OrderRejected) {
+        placing?.protectAsset();
+        await runtime.reads.settle(intent.text, () => {
+          if (hasSubmissionEvidence(book.evidence) || hasUnboundPendingCandidate(book.evidence, book.state.pendingAt)) {
+            if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
+            throw conflict('委托拒绝与已见证据不符，保留原号');
           }
-          pauseLighterLimit(s.job!, error.code);
-          Object.assign(s, emptyEvidence());
-          s.pendingAt = null;
-          s.job!.updatedAt = now();
+          book.update(s => {
+            s.job!.pending = null;
+            if (opts?.firstCheck) delete s.job!.hedgeCheck;
+            rejectBatchIntent(s, intent, opts?.start);
+            if (shrinking) {
+              // No verified new exchange order exists to derive another size.
+              // Never silently re-expand to the original amount on the next tick.
+              const j = s.job!;
+              delete j.autoResume;
+              j.status = 'review';
+              j.nextAt = null;
+              j.message = '缩量补差未获受理，已停止自动恢复，请核对原单及持仓';
+            }
+            pauseLighterLimit(s.job!, error.code);
+            Object.assign(s, emptyEvidence());
+            s.pendingAt = null;
+            s.job!.updatedAt = now();
+          });
         });
-      });
-      throw error;
+        throw error;
+      }
+      // 结果未知：绝不重发，按原号有界核对
+      if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
     }
-    // 结果未知：绝不重发，按原号有界核对
-    if (error instanceof OrderEvidence && !error.unrelated) watch.record([{}]);
+    if (placing) return await resolveMaker(runtime, readApi, waitMs, opts, placing);
+    return await resolvePendingOrder(runtime, readApi, opts);
+  } finally {
+    const cancelling = placing?.closeAssets();
+    if (cancelling) await cancelling;
   }
-  if (placing) return await resolveMaker(runtime, readApi, waitMs, opts, placing);
-  return await resolvePendingOrder(runtime, readApi, opts);
 }

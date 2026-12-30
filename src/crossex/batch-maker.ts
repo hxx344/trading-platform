@@ -83,7 +83,7 @@ export type MakerReads = ReturnType<typeof bufferMakerReads>;
 interface MakerState {
   streamLost: boolean;
   assetChecks: MakerAssetChecks;
-  assetUntil?: number;
+  asset?: { until: number; release: () => void };
   assetRetryAt?: number;
   reprice?: MakerCancelReason;
   currentAccount: Account;
@@ -137,16 +137,11 @@ export function observeFirstOrder(
     ? makerRefresh(runtime, link, api, job, control, first, state, events, live, ruleRevoked)
     : undefined;
   const checkAsset = (deadline: number, canWake: () => boolean) => {
-    if (state.assetUntil === undefined || !refreshCancelBy) return;
-    const until = Math.min(deadline, state.assetUntil);
+    const notice = state.asset;
+    if (!notice || !refreshCancelBy) return;
+    const until = Math.min(deadline, notice.until);
     return refreshCancelBy(until, canWake, true).then(result => {
-      state.assetUntil = undefined;
-      if (result !== null && now() < until) {
-        countAsset(state, 'refreshed');
-      } else {
-        countAsset(state, 'failed');
-        state.reprice ??= 'asset';
-      }
+      if (state.asset === notice) finishAsset(state, result !== null && now() < until);
     });
   };
   return { state, link, events, positionHint, observing, live, ruleRevoked, refreshCancelBy, checkAsset };
@@ -154,6 +149,14 @@ export function observeFirstOrder(
 
 function countAsset(state: MakerState, key: keyof MakerAssetChecks) {
   state.assetChecks[key] = (state.assetChecks[key] ?? 0) + 1;
+}
+
+function finishAsset(state: MakerState, ok: boolean) {
+  if (!state.asset) return;
+  state.asset.release();
+  state.asset = undefined;
+  countAsset(state, ok ? 'refreshed' : 'failed');
+  if (!ok) state.reprice ??= 'asset';
 }
 
 type Link = NonNullable<Runtime['link']>;
@@ -220,16 +223,18 @@ function privateListener(
               return;
             }
             if (notice === 'refresh' && runtime.market.protectionPair && e.pendingOrderUpdate &&
-                !state.assetUntil && t >= (state.assetRetryAt ?? 0)) {
-              state.assetUntil = t + 350;
-              state.assetRetryAt = t + 1000;
-              events?.armAssetTimeout?.(state.assetUntil, () => {
-                state.assetUntil = undefined;
-                state.reprice ??= 'asset';
-                countAsset(state, 'failed');
+                !state.asset && t >= (state.assetRetryAt ?? 0)) {
+              const until = t + 350;
+              const release = events?.armAssetTimeout?.(until, () => {
+                finishAsset(state, false);
+                wakePending();
               });
-              wakePending();
-              return;
+              if (release) {
+                state.asset = { until, release };
+                state.assetRetryAt = t + 1000;
+                wakePending();
+                return;
+              }
             }
             const meta = makerBase(state.currentAccount);
             countAsset(state, !meta?.genericSingleUsdt && meta?.queueAvailable === undefined ? 'unverified' :
@@ -494,7 +499,7 @@ function extendProtection(
     const required = D.max(pricing.requiredMargin ?? 0, state.currentPricing.requiredMargin ?? 0, nextPricing.requiredMargin);
     if (!meta?.genericSingleUsdt || !primary?.available || !primary.balance || !debit ||
         !nextAcc.maintenanceMargin || new D(nextAcc.maintenanceMargin).gt(nextAcc.initialMargin) ||
-        !state.assetUntil || nextAcc.at < state.assetUntil - 350 ||
+        !state.asset || nextAcc.at < state.asset.until - 350 ||
         now() >= deadline || nextDeadline <= now() ||
         !hasContinuousReprice(book.state.job!) || book.evidence.pendingOrderRegressed ||
         D.min(meta.rawAvailable, primary.available, primary.balance,

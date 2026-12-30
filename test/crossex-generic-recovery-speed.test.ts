@@ -942,6 +942,111 @@ test('CX-ASSET-UNRELATED 缺余额后查到无关行先撤原号并保留待核�
   }
 });
 
+test('CX-ASSET-HANDOFF 回执与首查间连续缺项或断流须先保护原号，查错和撤单在途均不重发', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const mode of ['repeated', 'disconnect', 'unrelated', 'lost', 'in-flight', 'identity'] as const) {
+    const h = queueHarness(t);
+    h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+    delete data.available_balance;
+    let sent = 0, firstLookup = 0, firstCancel = 0, cancels = 0;
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    const cancel = h.runtime.cancelMaker;
+    h.runtime.cancelMaker = async (...args) => {
+      firstCancel ||= Date.now();
+      cancels++;
+      if (mode === 'in-flight') await stalled;
+      await cancel(...args);
+    };
+    const client = h.runtime.client;
+    h.runtime.client = guard => {
+      const api = client(guard);
+      const place = api.place.bind(api), lookup = api.lookup.bind(api);
+      api.place = async (...args) => {
+        const id = await place(...args);
+        const order = h.orders[0]!;
+        h.pushPrivate('order', { ...order });
+        sent = Date.now();
+        h.pushPrivate('asset', data);
+        t.mock.timers.tick(50);
+        if (mode === 'disconnect') h.runtime.link?.lost?.();
+        else if (mode === 'identity') h.pushPrivate('order', { ...order, order_id: '999999' });
+        else h.pushPrivate('asset', data);
+        if (mode === 'lost') throw new Error('receipt lost');
+        return id;
+      };
+      api.lookup = async (...args) => {
+        firstLookup ||= Date.now();
+        if (mode === 'unrelated' || mode === 'identity') throw new OrderEvidence(true);
+        t.mock.timers.tick(900);
+        return lookup(...args);
+      };
+      return api;
+    };
+    const batch = executePairBatch(h.runtime);
+    if (mode === 'in-flight') {
+      await drainCallbacks();
+      t.mock.timers.tick(900);
+      assert.equal(cancels, 1);
+      assert.equal(firstLookup, 0);
+      assert.equal(h.book.state.job?.pending?.text, h.orders[0]!.text);
+      release();
+    }
+    await batch;
+    t.mock.timers.tick(1000);
+    assert.ok(sent && firstLookup, mode);
+    assert.equal(firstCancel, mode === 'identity' ? 0 : sent + 50, mode);
+    assert.equal(cancels, mode === 'identity' ? 0 : 1, mode);
+    assert.equal(h.state.placeCalls, 1, mode);
+    assert.equal(h.book.state.job?.done, '40330', mode);
+    if (mode === 'unrelated' || mode === 'identity') {
+      assert.equal(h.book.state.job?.status, 'review');
+      assert.equal(h.book.state.job?.pending?.text, h.orders[0]!.text);
+    } else assert.equal(h.orders[0]!.state, 'CANCELLED', mode);
+  }
+});
+
+test('CX-ASSET-TIMER 补读与截止竞争只记一次，成功释放后可再次复核且旧时钟不撤单', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const slow of [true, false]) {
+    const h = queueHarness(t);
+    h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+    delete data.available_balance;
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let polls = 0;
+    h.runtime.pause = async ms => {
+      t.mock.timers.tick(ms);
+      const maker = h.orders[0]!;
+      if (maker.state !== 'OPEN') return;
+      h.publishPublic();
+      if (++polls === 1 || polls === 3) {
+        if (slow) h.state.onAccountRead = () => { h.state.onAccountRead = () => {}; return stalled; };
+        h.pushPrivate('asset', data);
+      } else if (polls === 5) h.fillOrder(maker, maker.qty);
+    };
+    const batch = executePairBatch(h.runtime);
+    if (slow) {
+      await drainCallbacks();
+      t.mock.timers.tick(349);
+      assert.equal(h.state.cancelCalls, 0);
+      t.mock.timers.tick(1);
+      await drainCallbacks();
+      assert.equal(h.state.cancelCalls, 1);
+      release();
+    }
+    await batch;
+    t.mock.timers.tick(1100);
+    const checks = h.book.state.job?.makerStats?.assetChecks;
+    assert.equal(checks?.failed ?? 0, slow ? 1 : 0);
+    assert.equal(checks?.refreshed ?? 0, slow ? 0 : 2);
+    assert.equal(h.state.cancelCalls, slow ? 1 : 0);
+    assert.equal(h.state.placeCalls, slow ? 1 : 2);
+  }
+});
+
 test('CX-ASSET-QUEUE 已挂原号核对完整多币抵押回声与缺可用余额通知，显式风险和复核失败仍撤查', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   for (const mode of ['pool', 'aux', 'missing', 'debt', 'equity', 'balance', 'other-coin', 'new-coin', 'missing-low',

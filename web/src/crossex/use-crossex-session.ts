@@ -14,6 +14,7 @@ import { useCrossExInputs, useCrossExDrafts, errorText } from './use-crossex-dra
 import { canDismissReceipt, pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
+const ADL_REARM = '计价方式已变化，请重新开启 ADL 自动只减';
 
 // 账本版本随普通挂撤推进，不能用作回执编号。仅在当前绑定内按组合记住已关闭的成功通知。
 function useReceipts(read: ReturnType<typeof useCrossExRead>, inputs: ReturnType<typeof useCrossExInputs>) {
@@ -21,6 +22,7 @@ function useReceipts(read: ReturnType<typeof useCrossExRead>, inputs: ReturnType
   const { banner, setBanner } = inputs;
   const scope = JSON.stringify([sessionScope, state?.bindingVersion, activeKey]);
   const [dismissed, setDismissed] = useState(() => new Map<string, string>());
+  const [disarmed, setDisarmed] = useState(() => new Map<string, number>());
   const notice = switchingShort ? null : state?.notice ?? null;
   const verified = !!state && verifiedLeverageNotice({ notice, activePair, pendingLeverage: state.pendingLeverage });
   const pairReceipt = verified && pairLeverageReceipt(notice, activePair) ? notice : null;
@@ -32,7 +34,22 @@ function useReceipts(read: ReturnType<typeof useCrossExRead>, inputs: ReturnType
       return next;
     });
   }
-  useLayoutEffect(() => setDismissed(new Map()), [sessionScope, state?.bindingVersion]);
+  useLayoutEffect(() => {
+    setDismissed(new Map());
+    setDisarmed(new Map());
+  }, [sessionScope, state?.bindingVersion]);
+  // 规则写入前的读数仍显示已授权。等本组新版账本核实重新开启或持仓已退出，再清除原因提示。
+  const prior = disarmed.get(scope);
+  const refreshed = prior !== undefined && !!state && !switchingShort && state.revision !== prior;
+  const handled = refreshed && !read.unavailable && (state.adl?.enabled || state.adl?.symbols.length === 0 ||
+    !state.configured || (!!state.ownedPair && !samePair(state.ownedPair, activePair)));
+  useLayoutEffect(() => {
+    if (handled) setDisarmed(current => {
+      const next = new Map(current);
+      next.delete(scope);
+      return next;
+    });
+  }, [scope, handled]);
   useLayoutEffect(() => {
     if (!switchingShort && dismissed.has(scope) && dismissed.get(scope) !== notice) reopen();
   }, [scope, notice, switchingShort, dismissed]);
@@ -40,7 +57,9 @@ function useReceipts(read: ReturnType<typeof useCrossExRead>, inputs: ReturnType
     (banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision) ? banner : null;
   return {
     scope, reopen,
+    rememberDisarmed: (revision: number) => setDisarmed(current => new Map(current).set(scope, revision)),
     feedback: {
+      adlWarning: refreshed && !handled ? ADL_REARM : null,
       banner: visible, verified, pairReceipt: dismissed.get(scope) === pairReceipt ? null : pairReceipt,
       dismissBanner: () => setBanner(current => current === visible ? null : current),
       dismissReceipt: () => {
@@ -68,7 +87,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     canDisarmAdl, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
     switchingShort, loadingHistory, switching, sessionScope, unavailable,
   } = read;
-  const { scope, reopen, feedback } = useReceipts(read, inputs);
+  const { scope, reopen, rememberDisarmed, feedback } = useReceipts(read, inputs);
   // 回执会收起设置抽屉。目标倍数随工作台保留，仅属于本次登录、绑定和所选组合。
   const [leverageInput, setLeverageInput] = useState<{ symbol: string; value: string }>();
   useLayoutEffect(() => setLeverageInput(undefined), [scope]);
@@ -192,6 +211,9 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
         }
         const success = result.state === 'submitted' &&
           canDismissReceipt(operation, text, activePair, result.value.verifiedRebalance, sent);
+        if (operation === 'rebalance-config' && result.state === 'submitted' && state && text.endsWith('，' + ADL_REARM)) {
+          rememberDisarmed(state.revision);
+        }
         setBanner({ tone: success ? 'info' : 'warning', text, scope,
           untilRevisionChanges: result.state === 'submitted' && (operation === 'leverage' || operation === 'settle-leverage' ||
             makerChange || operation === 'rebalance-config') ? state?.revision : undefined });

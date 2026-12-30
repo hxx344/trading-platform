@@ -413,6 +413,7 @@ function DeskNotices({ state, vm }: { state: State; vm: CrossExVM }) {
   return <>
     {banner && !coalesced && <Callout tone={banner.tone}
       action={localInfo ? { label: '关闭提示', onClick: vm.dismissBanner } : undefined}>{banner.text}</Callout>}
+    {vm.adlWarning && <Callout tone="warning">{vm.adlWarning}</Callout>}
     {pairReceipt && <Callout tone="info" action={{ label: '关闭提示', onClick: vm.dismissReceipt }}>{pairReceipt}</Callout>}
     {verified && !pairReceipt && <details className="cx-receipt" key={vm.activeKey + notice}><summary>操作记录</summary><p>{notice}</p></details>}
     {notice && !verified && <Callout tone={notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{notice}</Callout>}

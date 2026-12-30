@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { PAIR_PRESETS, pairKey } from '../../src/crossex/pair.ts';
+import { automationRules, prepareRebalanceConfig } from '../../src/crossex/service-rebalance.ts';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { cxDefaultPair, cxDismiss, cxPick, cxView, layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -205,6 +207,126 @@ test('CX-DRAFT-RETURN 原值草稿只在同一组合恢复，切换绑定或登�
     if (!rotate) await drift.fill('6');
   }
   assert.equal(writes.length, 1);
+  assert.deepEqual(orders, []);
+});
+
+async function adlDesk(t) {
+  const { page, button, writes, orders } = await desk(t, viewport);
+  const pair = PAIR_PRESETS.find(p => p.id === 'bn-koru-gate-ewy-3x');
+  const symbols = [pair.legA.symbol, pair.legB.symbol];
+  const book = { revision: 10 };
+  const scope = {};
+  const ledger = { activePair: pair, adl: { arm: { index: false } },
+    owned: { GATE: '0', BINANCE: '-10', OKX: '0' }, ownedBySymbol: { [symbols[0]]: '-10', [symbols[1]]: '1.5' } };
+  const hazard = '计价方式已变化，请重新开启 ADL 自动只减';
+  const warning = page.locator('.callout.warning', { hasText: hazard });
+  const choose = async () => {
+    await cxPick(page);
+    await button('BN KORU 空 + Gate EWY 多 (1:3)').click();
+    await cxView(page, '风险');
+  };
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    if (pairKey(s.activePair) === pairKey(pair)) {
+      Object.assign(s, { revision: book.revision, ownedPair: pair, notice: null, owned: ledger.owned, ownedBySymbol: ledger.ownedBySymbol }, scope);
+      Object.assign(s.account, { positionVersion: 'held', positions: ledger.owned, positionsBySymbol: ledger.ownedBySymbol });
+      s.adl = { ...s.adl, symbols, checkedAt: s.now, enabled: !!ledger.adl.arm, canArm: !ledger.adl.arm };
+      s.portfolio.pairs = [{ key: pairKey(pair), pair, revision: s.revision, saved: true, ownedA: '-10', ownedB: '1.5',
+        pendingLeverage: false, reservedUsd: '0', exposureUsd: '0', pnlUsd: null, adl: s.adl.enabled, rebalance: false,
+        pending: false, residual: false, spreadBps: null, at: null, notice: null, job: null }];
+      if (ledger.rebalance) s.rebalance.config = ledger.rebalance.config;
+    }
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/write/crossex/rebalance-config', async route => {
+    const body = route.request().postDataJSON();
+    assert.equal(body.portfolioKey, pairKey(pair));
+    assert.equal(body.revision, book.revision);
+    let receipt;
+    if (body.config.adl) {
+      ledger.adl.arm = { index: ledger.rebalance.config.indexTarget };
+      receipt = { message: '已开启当前持仓的 ADL 自动只减' };
+    } else {
+      // 走生产规则写入逻辑，空闲保护解除时没有 incident 和 notice 可供页面兜底。
+      const { nextConfig } = automationRules('rebalance-config', body, ledger, undefined, () => undefined);
+      receipt = prepareRebalanceConfig({ book, hooks: { id: 'primary' }, currentActivePair: () => pair },
+        ledger, body, nextConfig, false).apply((value, mutate) => { mutate(ledger); return value; });
+    }
+    book.revision++;
+    await route.fulfill({ json: receipt });
+  });
+  const changeIndex = async () => {
+    await button('停用 ADL 自动只减').waitFor();
+    await page.locator('summary', { hasText: '调仓规则设置' }).click();
+    await page.getByLabel('按指数价折算目标股数').click();
+    await button('保存规则').click();
+    await button('开启 ADL 自动只减').waitFor();
+    assert.equal(ledger.adl.arm, undefined);
+    assert.equal(ledger.adl.incident, undefined);
+    assert.equal(await warning.count(), 1);
+    assert.equal(await warning.getByRole('button').count(), 0);
+  };
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  await choose();
+  await changeIndex();
+  return { page, button, orders, writes, ledger, warning, scope, book, choose, changeIndex, refresh };
+}
+
+test('CX-ADL-NOTICE 计价变更的重新授权警示随原组合保留，重新开启保护后清除', { timeout: 30000 }, async t => {
+  const { page, button, orders, writes, ledger, warning, choose, book, refresh, scope } = await adlDesk(t);
+  await layout(page, '1280-adl-rearm');
+  await page.locator('summary', { hasText: '调仓规则设置' }).click();
+  await page.getByLabel('最小偏离 (%)').fill('3');
+  await button('保存规则').click();
+  await page.getByText(/有未保存修改/).waitFor({ state: 'hidden' });
+  assert.equal(await page.getByText('已关闭自动调仓', { exact: true }).count(), 0);
+  assert.equal(await warning.count(), 1);
+  // 缺失归属字段不能证明原仓已退出。
+  scope.ownedPair = undefined;
+  await refresh();
+  await button('开启 ADL 自动只减').waitFor({ state: 'hidden' });
+  assert.equal(await warning.count(), 1);
+  delete scope.ownedPair;
+  await cxDefaultPair(page);
+  await warning.waitFor({ state: 'hidden' });
+  await choose();
+  await warning.waitFor();
+  await page.setViewportSize(mobile);
+  await layout(page, '390-adl-rearm');
+  await button('开启 ADL 自动只减').click();
+  await button('取消').click();
+  assert.equal(await warning.count(), 1);
+  await button('开启 ADL 自动只减').click();
+  await button('确认开启实盘保护').click();
+  await button('停用 ADL 自动只减').waitFor();
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(ledger.adl.arm.index, true);
+  delete ledger.adl.arm;
+  book.revision++;
+  await refresh();
+  await button('开启 ADL 自动只减').waitFor();
+  assert.equal(await warning.count(), 0);
+  assert.equal(writes.length, 3);
+  assert.deepEqual(orders, []);
+});
+
+test('CX-ADL-NOTICE 更换账户绑定或登录会话均不沿用原组合的重新授权警示', { timeout: 30000 }, async t => {
+  const { page, button, orders, writes, ledger, warning, scope, book, changeIndex, refresh } = await adlDesk(t);
+  scope.bindingVersion = 'replacement';
+  await refresh();
+  await warning.waitFor({ state: 'hidden' });
+  await cxView(page, '风险');
+  await button('开启 ADL 自动只减').waitFor();
+  ledger.adl.arm = { index: true };
+  book.revision++;
+  await refresh();
+  await changeIndex();
+  scope.sessionScope = 'c'.repeat(64);
+  await refresh();
+  await warning.waitFor({ state: 'hidden' });
+  await cxView(page, '风险');
+  await button('开启 ADL 自动只减').waitFor();
+  assert.equal(writes.length, 2);
   assert.deepEqual(orders, []);
 });
 

@@ -1655,6 +1655,9 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
         const filled = row.state === 'FILLED' ? intent.qty : cumulative;
         const average = usable(() => amount(row.executed_avg_price, 'positive'));
         fact.hedgeTerminal = { status: row.state, ...(filled && { filled }), ...(average && { average }) };
+        if (filled && filled !== '0' && !absent(row.executed_amount)) {
+          fact.hedgeTerminal.executedAmount = usable(() => amount(row.executed_amount, 'positive')) ?? null;
+        }
         if (isGenericHedgeText(intent.text)) fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
       }
     }

@@ -2,7 +2,9 @@ import { D } from './guards.ts';
 import type { EvidenceSlot, PendingEvidence } from './ledger.ts';
 import { isGenericBatchOrder } from './order-identity.ts';
 import type { Intent, Observation } from './types.ts';
-import { Exact, inconsistentTerminal, MAX_ALIASES, sumObservedTrades, timedReport, type PartialReport } from './evidence-facts.ts';
+import {
+  Exact, inconsistentTerminal, MAX_ALIASES, sumObservedTrades, timedReport, tradeAmountConflict, type PartialReport,
+} from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
 function mergePartialReport(reports: Record<string, PartialReport>, row: Observation) {
@@ -120,7 +122,10 @@ export function mergeObservations(
     if (row.hedgeTerminal) {
       if (terminal && inconsistentTerminal(terminal, row.hedgeTerminal)) dispute();
       else if (!terminal || (!terminal.filled && row.hedgeTerminal.filled) ||
-          (!terminal.average && row.hedgeTerminal.average)) terminal = { ...terminal, ...row.hedgeTerminal };
+          (!terminal.average && row.hedgeTerminal.average) ||
+          (terminal.executedAmount === undefined && row.hedgeTerminal.executedAmount !== undefined)) {
+        terminal = { ...terminal, ...row.hedgeTerminal };
+      }
     }
     if (row.routerOutcome && genericRepair) {
       if (routerOutcome && routerOutcome !== row.routerOutcome) dispute();
@@ -172,6 +177,9 @@ export function mergeObservations(
     if (total.gt(limit)) dispute();
     else floor = D.max(floor, total);
   }
+  // 旧记录可能在发现矛盾前中断，即使本次只是同一终态的回声也要补记争议。
+  if (trackPartial && terminal && (changed || rows.some(row => row.hedgeTerminal)) &&
+      tradeAmountConflict(terminal, trades)) dispute();
   const next: PendingEvidence = {
     pendingHedgeTerminal: terminal,
     pendingVetoId: vetoId,

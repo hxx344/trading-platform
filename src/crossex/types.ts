@@ -353,14 +353,14 @@ export interface Account {
 export interface Observation {
   /** 只记录同一行的均价。跨委托、跨时间的均价不能补齐本行。 */
   orderAvg?: string;
-  /** 仅作部分撤单跨通道核对的累计金额，不能作为成交凭证。 */
+  /** 与本行累计量对应的金额，只可核对矛盾，不能作为成交凭证。 */
   orderAmount?: string;
   /** 含 UID、合约、方向、委托和成交编号的完整逐笔，供原号撤单核对。 */
   verifiedTrade?: true;
   /** 不完整或同号带错的记录不可用来解释跨通道时间差。 */
   partialUnsafe?: true;
-  /** 仅否决相互矛盾的通用对冲终态。末笔数量不能替代订单累计。 */
-  hedgeTerminal?: { status: string; filled?: string; average?: string };
+  /** 通用批次终态只提供反证。金额缺省兼容旧记录，null 表示显式坏值。 */
+  hedgeTerminal?: { status: string; filled?: string; average?: string; executedAmount?: string | null };
   /** 跨组原号只用于核对本组随后独立确认的受理号。 */
   vetoId?: string;
   /** 通用对冲终态之间的冲突检查。推送和列表不能授予缩量。 */

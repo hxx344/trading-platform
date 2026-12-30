@@ -1,7 +1,8 @@
+import type Decimal from '../vendor/decimal.mjs';
 import { D } from './guards.ts';
 import type { Ledger, PendingEvidence } from './ledger.ts';
 import { sameOrderContract } from './order-contract.ts';
-import { isGenericFirstText, isMarketOrder } from './order-identity.ts';
+import { isGenericBatchOrder, isGenericFirstText, isMarketOrder } from './order-identity.ts';
 import type { Intent, Job, Observation, Order } from './types.ts';
 
 export const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
@@ -15,13 +16,43 @@ export function timedReport(value: PartialReport): value is Exclude<PartialRepor
 }
 
 type HedgeTerminal = NonNullable<Observation['hedgeTerminal']>;
-export function inconsistentTerminal(a: HedgeTerminal, b: { status: string; filled?: string; average?: string | null }) {
+type FillReport = { filled?: string; average?: string | null; executedAmount?: string | null };
+export function inconsistentTerminal(a: HedgeTerminal, b: FillReport & { status: string }) {
   return a.status !== b.status || (a.filled != null && b.filled != null && !new D(a.filled).eq(b.filled)) ||
-    (a.average != null && b.average != null && !new D(a.average).eq(b.average));
+    (a.average != null && b.average != null && !new D(a.average).eq(b.average)) ||
+    (a.executedAmount !== undefined && b.executedAmount !== undefined &&
+      (a.executedAmount === null || b.executedAmount === null || !new Exact(a.executedAmount).eq(b.executedAmount)));
 }
 
 export function sumObservedTrades(trades: PendingEvidence['pendingTrades']) {
-  return Object.values(trades).reduce((sum, trade) => sum.plus(trade.filled ?? '0'), new D(0));
+  return Object.values(trades).reduce((sum, trade) => sum.plus(trade.filled ?? '0'), new Exact(0));
+}
+
+// 只接受能由逐笔原值四舍五入或截断得到的回报。至少核对 8 位小数和 8 位有效数，
+// 防止低价合约被固定绝对误差吞掉。回报带更多位时按实际精度核对。
+function matchesReported(value: Decimal, reported: string) {
+  const n = new Exact(reported);
+  const places = Math.max(8, 7 - n.e, n.dp());
+  return n.eq(value) || n.eq(value.toDecimalPlaces(places, Exact.ROUND_HALF_UP)) ||
+    n.eq(value.toDecimalPlaces(places, Exact.ROUND_DOWN));
+}
+
+// 输入已经按原单、成交号隔离去重。数量和价格都用本合约的交易单位，
+// 不套配对乘数或计价币汇率。仅作否决，不从逐笔补写订单均价或新增成交。
+export function tradeAmountConflict(report: FillReport, trades: PendingEvidence['pendingTrades']) {
+  if (!report.filled) return false;
+  const qty = sumObservedTrades(trades);
+  if (qty.gt(report.filled)) return true;
+  if (qty.isZero() || !qty.eq(report.filled)) return false;
+  let amount = new Exact(0);
+  for (const trade of Object.values(trades)) {
+    if (!trade.filled || trade.filled === '0') continue;
+    if (!trade.tradePrice) return false;
+    amount = amount.plus(new Exact(trade.filled).times(trade.tradePrice));
+  }
+  return report.average === null || report.executedAmount === null ||
+    (report.average !== undefined && !matchesReported(amount.div(qty), report.average)) ||
+    (report.executedAmount !== undefined && !matchesReported(amount, report.executedAmount));
 }
 
 // 别组的同账户回报只提供反证，不能绑定本单受理号或授予缩量、跨时钟结算资格。
@@ -45,15 +76,16 @@ export function lateEvidence(
 ) {
   const first = isGenericFirstText(order.text);
   const filled = new D(order.filled);
+  const prior = hedgeVeto?.trades?.[order.text] ?? {};
   if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
   if (!trade) {
     if (fact.routerOutcome === 'other' && batch?.routerRejects?.some(r => r.text === order.text)) return true;
     if (fact.hedgeTerminal && inconsistentTerminal(fact.hedgeTerminal, order)) return true;
+    if (fact.hedgeTerminal && tradeAmountConflict({ ...order, ...fact.hedgeTerminal }, prior)) return true;
     if (first && !state) return false; // 仅回显受理号或更新时间，不能据此改判终态。
     return !!(fact.at && fact.at > order.at && state !== order.status);
   }
   // 部分撤单只能回放结清前已经核实的同一笔；新编号、缺项或改量改价仍须停发。
-  const prior = hedgeVeto?.trades?.[order.text] ?? {};
   if (order.status === 'CANCELLED' && fact.at === order.at + 1) {
     const old = fact.tradeId && prior['trade-' + fact.tradeId];
     return !old || !fact.verifiedTrade || fact.orderId !== order.id || old.at !== fact.at ||
@@ -68,12 +100,10 @@ export function lateEvidence(
   if (old) {
     if (!new D(old.filled).eq(fact.filled) || (old.at && fact.at && old.at !== fact.at) ||
         (old.tradePrice && fact.tradePrice && !new D(old.tradePrice).eq(fact.tradePrice))) return true;
-    if ((old.at || !fact.at) && (old.tradePrice || !fact.tradePrice)) return false;
-  } else {
-    const trades = Object.values(prior);
-    if (trades.length >= MAX_ALIASES || trades.reduce((sum, t) => sum.plus(t.filled), new D(fact.filled)).gt(filled)) return true;
-  }
+    if ((old.at || !fact.at) && (old.tradePrice || !fact.tradePrice)) return tradeAmountConflict(order, prior);
+  } else if (Object.keys(prior).length >= MAX_ALIASES) return true;
   const next = { filled: fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
+  if (tradeAmountConflict(order, { ...prior, [key]: next })) return true;
   return { batchId, key, next };
 }
 
@@ -161,7 +191,9 @@ export function reportVerdict(
     !orderRegressed && Number.isSafeInteger(order.at) && new D(order.filled).gte(0));
   const mismatch = (detail: string) => ({ detail });
   if (!intent || !current || blocked) return mismatch('缺少意图、证据或账本不可用');
-  if (!allowConflict && current.pendingConflict) return mismatch('已记录证据冲突');
+  if (!allowConflict && current.pendingConflict) {
+    return mismatch(!timeOk && isGenericBatchOrder(intent.text) ? '已记录证据冲突，' + REPORT_TIME_ERROR : '已记录证据冲突');
+  }
   if (order.terminal && current.pendingHedgeTerminal && inconsistentTerminal(current.pendingHedgeTerminal, order)) {
     return mismatch('终态不一致');
   }
@@ -181,5 +213,12 @@ export function reportVerdict(
       && !current.pendingPositive && order.filled === '0' && order.average === null && Number.isSafeInteger(order.at)
       && current.pendingUpdate > order.at && current.pendingUpdate - order.at <= 1000) return 'reread' as const;
     return mismatch(REPORT_TIME_ERROR);
+  }
+  // 旧账本可能只保存了逐笔，或在发现矛盾前中断。结清仍按当前原号重新核对。
+  if (order.terminal && isGenericBatchOrder(intent.text)) {
+    const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
+    if (tradeAmountConflict({ ...order, executedAmount }, current.pendingTrades)) {
+      return mismatch('逐笔成交与委托数量、均价或累计金额不符');
+    }
   }
 }

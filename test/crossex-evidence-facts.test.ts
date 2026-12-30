@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { rememberEvidence } from '../src/crossex/evidence.ts';
 import { hasSubmissionEvidence, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict } from '../src/crossex/evidence-facts.ts';
 import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
 import { emptyEvidence, type PendingEvidence } from '../src/crossex/ledger.ts';
@@ -94,4 +95,90 @@ test('部分撤单时差 1 毫秒还须核实每段量价，迟到新编号、�
   for (const patch of [{ tradeId: '3' }, { tradePrice: '11' }, { verifiedTrade: undefined }]) {
     assert.equal(lateEvidence(terminal, { ...last, ...patch }, undefined, true, undefined, veto), true);
   }
+});
+
+test('通用原号按交易单位核算加权均价，允许微小舍入，低价合约和高精度已报金额仍能识别冲突', () => {
+  const trades = [
+    { orderId, tradeId: '1', filled: '1', tradePrice: '10', at },
+    { orderId, tradeId: '2', filled: '2', tradePrice: '11', at },
+  ];
+  const order: Order = { ...intent, id: orderId, status: 'CANCELLED', terminal: true,
+    filled: '3', average: '10.66666667', executedAmount: '32', at: at + 1 };
+  const current = merge(emptyEvidence(), [...trades, ...trades])!;
+  assert.equal(reportVerdict(order, intent, current, false), undefined);
+  assert.equal(reportVerdict({ ...order, average: '10.66666666' }, intent, current, false), undefined);
+  for (const patch of [{ average: '10.66666668' }, { executedAmount: '32.00000000000000000000001' }, { average: null }]) {
+    assert.ok(reportVerdict({ ...order, ...patch }, intent, current, false));
+  }
+  const small = merge(emptyEvidence(), [{ ...trades[0], filled: '3', tradePrice: '0.000000001234567891' }])!;
+  const tiny = { ...order, average: '0.0000000012345679', executedAmount: '0.00000000370370367' };
+  assert.equal(reportVerdict(tiny, intent, small, false), undefined);
+  assert.ok(reportVerdict({ ...tiny, average: '0.000000001' }, intent, small, false));
+  assert.ok(reportVerdict({ ...tiny, executedAmount: '0.00000000370370368' }, intent, small, false));
+});
+
+test('终态与分笔到达顺序不影响反证，同号补价后才核金额，缺失价格不作全量', () => {
+  const trade = { orderId, tradeId: '81', filled: '10', at };
+  const terminal = { orderId, filled: '10', orderAvg: '10', at, hedgeTerminal: {
+    status: 'FILLED', filled: '10', average: '10', executedAmount: '99',
+  } };
+  for (const rows of [[trade, terminal], [terminal, trade]]) {
+    const incomplete = merge(emptyEvidence(), rows)!;
+    assert.equal(incomplete.pendingConflict, false);
+    const next = merge(incomplete, [{ ...trade, tradePrice: '10' }])!;
+    assert.equal(next.pendingConflict, true);
+    assert.equal(next.pendingFill, '10');
+    assert.equal(next.pendingIdentityConflict, false);
+    assert.equal(next.pendingMakerRecheck, undefined);
+    assert.equal(merge(next, [terminal]), undefined);
+  }
+});
+
+test('旧账本的完整逐笔仍约束当前原号，跨组证据只能否决，不认领受理号或升级为跨时钟证明', () => {
+  const trade = { orderId, tradeId: '81', filled: '10', tradePrice: '10', verifiedTrade: true, at } as const;
+  const order: Order = { ...intent, id: orderId, terminal: true, at, status: 'FILLED', filled: '10', average: '9' };
+  const prior = { ...emptyEvidence(), pendingId: orderId, pendingFill: '10', pendingTrades: { 'trade-81': trade } };
+  assert.ok(reportVerdict(order, intent, prior, false));
+  assert.equal(reportVerdict({ ...order, average: '10' }, intent, prior, false), undefined);
+  const known = { ...prior, pendingHedgeTerminal: { status: 'FILLED', filled: '10', average: '10', executedAmount: '99' } };
+  assert.ok(reportVerdict({ ...order, average: '10', executedAmount: undefined }, intent, known, false));
+  const replayed = merge(known, [{ orderId, at, filled: '10', orderAvg: '10', hedgeTerminal: known.pendingHedgeTerminal }]);
+  assert.equal(replayed?.pendingConflict, true);
+  const excess = { ...prior, pendingTrades: { ...prior.pendingTrades, 'trade-82': { ...trade, tradeId: '82', filled: '0.00001' } } };
+  assert.ok(reportVerdict({ ...order, average: '10' }, intent, excess, false));
+  const numeric = { ...prior, pendingHedgeTerminal: { ...known.pendingHedgeTerminal, executedAmount: '100' } };
+  assert.equal(reportVerdict({ ...order, average: '10', executedAmount: '100.00' }, intent, numeric, false), undefined);
+  const peer = merge(emptyEvidence(), [peerVeto(trade)])!;
+  assert.equal(peer.pendingId, null);
+  assert.equal(peer.pendingTrades['trade-81'].verifiedTrade, undefined);
+  const bound = merge(peer, [{ orderId, at, filled: '10', orderAvg: '9',
+    hedgeTerminal: { status: 'FILLED', filled: '10', average: '9' } }])!;
+  assert.equal(bound.pendingConflict, true);
+  assert.equal(bound.pendingId, orderId);
+  assert.equal(bound.pendingFill, '10');
+});
+
+test('迟到同号回声重查旧账本已齐逐笔，新增金额、缺项补价和超量都不能洗掉争议', () => {
+  const order: Order = { ...intent, id: orderId, terminal: true, at, status: 'FILLED', filled: '10', average: '9' };
+  const trade = { orderId, tradeId: '81', filled: '10', at, tradePrice: '10' };
+  const veto = { batch, trades: { [intent.text]: { 'trade-81': trade } } };
+  assert.equal(lateEvidence(order, trade, undefined, true, undefined, veto), true);
+  const matching = { ...order, average: '10' };
+  assert.equal(lateEvidence(matching, trade, undefined, true, undefined, veto), false);
+  assert.equal(lateEvidence(matching, { hedgeTerminal: { status: 'FILLED', executedAmount: '99' } },
+    'FILLED', false, undefined, veto), true);
+  assert.equal(lateEvidence(matching, { ...trade, tradeId: '82', filled: '0.00001' }, undefined, true, undefined, veto), true);
+  const incomplete = { batch, trades: { [intent.text]: { 'trade-81': { filled: '10' } } } };
+  assert.equal(lateEvidence(order, trade, undefined, true, undefined, incomplete), true);
+});
+
+test('仅通用批次正成交终态向核单投影状态，零成交、活单与旧 KORU 不从投影认定终态', () => {
+  const order: Order = { ...intent, id: orderId, terminal: true, at, status: 'FILLED', filled: '10', average: '9' };
+  const rows: Array<{ state?: string }> = [];
+  rememberEvidence({ uid: '1001', record() {}, openOrdersDone() {}, capture(data, trade) {
+    if (!trade && Array.isArray(data)) rows.push(...data);
+  } }, [order, { ...order, status: 'CANCELLED', filled: '0', average: null },
+    { ...order, terminal: false, status: 'PARTIALLY_FILLED', filled: '1' },
+    { ...order, text: 'koru-m-' + batch }, { ...order, text: 'cx-i-' + batch + '-123456789abcdef0', tif: 'IOC' }]);
+  assert.deepEqual(rows.map(row => row.state), ['FILLED', undefined, undefined, undefined, 'FILLED']);
 });

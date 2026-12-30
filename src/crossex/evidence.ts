@@ -197,6 +197,9 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
     text: o.text, order_id: o.id, side: o.side, exchange_type: o.venue, reduce_only: String(o.reduceOnly),
     symbol: intentSymbol(o),
     type: o.orderType ?? 'LIMIT',
+    // 通用正成交终态参与逐笔核对。零成交不得由投影推断路由拒绝。
+    ...(o.terminal && (o.status === 'FILLED' || o.status === 'CANCELLED') && o.filled !== '0' &&
+      (isGenericFirstText(o.text) || isGenericChildOrder(o.text)) && { state: o.status }),
     time_in_force: o.orderType === 'MARKET' ? (o.tif ?? 'UNVERIFIED') : o.tif,
     qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, executed_amount: o.executedAmount, update_time: String(o.at),
   }));

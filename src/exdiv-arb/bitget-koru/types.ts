@@ -786,6 +786,8 @@ export interface BitgetKoruEngineOptions {
   dataDir: string;
   store?: BitgetKoruStore;
   now?: () => number;
+  /** 统一账户核仓的单调时钟，默认使用 performance.now()。 */
+  monotonic?: () => number;
   fetch?: FetchLike;
   assertWriter?: () => void;
   notifyOnce?: (key: string, category: 'exdiv-arb-fault' | 'exdiv-arb-progress', text: string) => boolean | void;

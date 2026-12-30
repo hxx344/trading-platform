@@ -433,7 +433,9 @@ function parseBitgetEnvelope(reply: HttpReply): { code: string | null; msg: stri
 }
 
 /** Bitget 私有客户端（受控白名单 KORUUSDT / SKHYNIXUSDT / SKHYUSDT，单向全仓）。 */
-export function createBitgetClient(options: VenueClientOptions = {}): VenuePrivateClient {
+export function createBitgetClient(options: VenueClientOptions & {
+  readUtaPositions?: (creds: LiveCredentials, signal: AbortSignal) => Promise<ReturnType<typeof utaPositions>>;
+} = {}): VenuePrivateClient {
   const currentRule = options.currentMarketRule;
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now;
@@ -630,9 +632,11 @@ export function createBitgetClient(options: VenueClientOptions = {}): VenuePriva
 
     async readPositions(creds, posMode, signal): Promise<RemotePositionInfo[]> {
       if (posMode !== 'one-way') throw new ShapeError('Bitget 只支持单向持仓');
-      const rows = creds.bitgetUtaUid
-        ? utaPositions(await signedGet(creds, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal))
-        : list(await signedGet(creds, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), 'Bitget 持仓', 200);
+      // 仅引擎能复核当前账户池的原绑定。无绑定守卫的独立调用仍要求明确的持仓列表。
+      const rows = !creds.bitgetUtaUid
+        ? list(await signedGet(creds, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), 'Bitget 持仓', 200)
+        : options.readUtaPositions ? await options.readUtaPositions(creds, signal)
+        : utaPositions(await signedGet(creds, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal));
       const out: RemotePositionInfo[] = [];
       for (const item of rows) {
         const row = record(item, 'Bitget 持仓行');

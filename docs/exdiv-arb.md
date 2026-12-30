@@ -54,6 +54,8 @@
 
 ## Bitget 统一账户（R3，回滚 v0.376.0）
 
+- 2026-12-31 交易核仓（R3）。`src/exdiv-arb/bitget-koru/clients.ts` 与 `engine.ts` 按[原生跨所的证据要求](native-spread.md#bitget-统一账户交易核仓2026-12-31r3)核实空仓，绑定原账户，首次读取统一账户仓位或对时失效时独立校时，仅在两种空结构下补读资产。并发取得的余额不能代替补读。证据不足时阻止放行，未决继续核对。保持外仓归属、同 UID 锁、双读交接和原号保护。无委托、存储和凭据格式变更。回退前暂停新增、核清原单及持仓，再退回 `v0.430.7`。
+
 - 2026-12-31 更新（R3）。[当前策略单](native-spread.md#bitget-统一账户当前策略单2026-12-31r3)与原生跨所共用 `src/live/bitget-uta.ts`。替身使用官方数组响应，目标合约有策略挂单时继续拦截，读取不完整不得放行。无策略、下单或持仓归属变更。本次回退前暂停新增并按原号核清两组在途委托，回滚至 `v0.430.5`。
 
 - 四腿导入交易账户和独立录入均支持 UTA。通过 `src/service/domain-assembly.ts`、`src/exdiv-arb/bitget-koru/{accounts,types,engine,clients,order-runner,store,execution,market}.ts` 传递已核实的账户类型，复用原生跨所的 V3 适配，覆盖核实、余额、持仓、挂单、下撤查单、逐笔和流水。

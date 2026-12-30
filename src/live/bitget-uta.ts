@@ -55,8 +55,11 @@ function futuresRow(item: unknown): Row {
 }
 
 export function utaPositions(data: unknown): Row[] {
+  const body = record(data, '统一账户持仓');
+  // 当前仓位按类别一次返回，带续页标志的结果不能证明读全。
+  if (body.cursor != null && body.cursor !== '') throw new ShapeError('Bitget 统一账户持仓仍有分页游标');
   const seen = new Set<string>();
-  return list(record(data, '统一账户持仓').list, '持仓列表', 2000).map(item => {
+  return list(body.list, '持仓列表', 2000).map(item => {
     const row = futuresRow(item);
     if (row.marginCoin !== 'USDT' || row.holdMode !== 'one_way_mode' || (row.posSide !== 'long' && row.posSide !== 'short')
       || (row.marginMode !== 'crossed' && row.marginMode !== 'isolated')) throw new ShapeError('Bitget 统一账户持仓模式、方向或币种不符');

@@ -16,6 +16,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { add, cmp, floorToStep, fromUnits, isZero, min as decMin, mul, sub } from '../../decimal.ts';
 import { anySignal } from '../../any-signal.mjs';
 import { singleFlight } from '../../legs/single-flight.ts';
+import { createBitgetUtaPositionLookup } from '../../live/bitget.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { createBitgetKoruAccounts, maskUid, type ResolvedAccountCredentials } from './accounts.ts';
 import {
@@ -219,7 +220,18 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     timeoutMs: settleTimeoutMs,
   });
 
+  const utaPositions = createBitgetUtaPositionLookup({ fetchImpl: options.fetch, now, monotonic: options.monotonic, timeoutMs: settleTimeoutMs });
   const bitgetClient = createBitgetClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs,
+    async readUtaPositions(creds, signal) {
+      const current = resolvePoolRecord(getBitgetPoolRecord());
+      const stamp = bindingStamp(current);
+      if (!current || !stamp || !creds.bitgetUtaUid || current.uid !== creds.bitgetUtaUid || !creds.passphrase
+        || current.credentials.bitgetUtaUid !== creds.bitgetUtaUid || current.credentials.apiKey !== creds.apiKey
+        || current.credentials.apiSecret !== creds.apiSecret || current.credentials.passphrase !== creds.passphrase) {
+        throw new Error('Bitget 统一账户持仓读取时账户已变化');
+      }
+      return utaPositions({ ...creds, passphrase: creds.passphrase }, stamp, signal, () => assertOriginalAccount(current));
+    },
     currentMarketRule: symbol => findLegQuote(marketState, 'bitget', symbol)?.spec ?? null });
   const binanceClient = createBinanceClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs,
     currentMarketRule: symbol => findLegQuote(marketState, 'binance', symbol)?.spec ?? null });

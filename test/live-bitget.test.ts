@@ -843,19 +843,177 @@ test('Bitget UTA 实仓请求中墙钟跳变，按单调经过时间隔离，等
   }
 });
 
-test('Bitget UTA 执行快照、指定标的和 V2 经典账户仍拒绝缺失持仓列表', async () => {
-  const { venue, connector } = utaSetup();
+function queueUtaAccount(venue: FakeBitget, positions: unknown, assets?: unknown, plans: unknown[] = []) {
   venue.queue('/api/v3/account/settings', () => venue.ok(utaSettings));
   venue.queue('/api/v3/trade/unfilled-orders', () => venue.ok({ list: [] }));
-  venue.queue(utaPlansPath, () => venue.ok([]));
+  venue.queue(utaPlansPath, () => venue.ok(plans));
+  venue.queue(utaPositionPath, () => venue.ok(positions));
+  if (assets !== undefined) venue.queue(utaAssetPath, () => venue.ok(assets));
+}
+
+test('Bitget UTA 执行与指定标的核仓只接受后读资产明确核零，不能跳过策略挂单或按坏包放行', async () => {
+  const { venue, connector } = utaSetup();
+  const read = () => connector.account(binding(), ['ETHUSDT'], send());
+  const started = venue.clock;
+  venue.step = 2;
+  queueUtaAccount(venue, {}, flatAssets, [{ ...utaContract, orderId: '123' }]);
+  const snap = await read();
+  assert.deepEqual(snap.positions, []);
+  assert.deepEqual(snap.openOrders, [{ symbol: 'ETHUSDT', remoteId: 'plan-123', clientOrderId: null }]);
+  assert.equal(snap.receivedAt, started);
+  assert.deepEqual(venue.calls.filter(c => c.path.startsWith('/api/v3/')).map(c => c.path),
+    ['/api/v3/account/settings', '/api/v3/trade/unfilled-orders', utaPlansPath, utaPositionPath, utaAssetPath]);
   venue.queue(utaPositionPath, () => venue.ok({ list: null }));
-  await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /持仓列表/));
-  venue.queue(utaPositionPath, () => venue.ok({}));
-  await assert.rejects(connector.nativePositions!(binding(), { ...send(), symbols: ['ETHUSDT'] }), kind('read-failed', /持仓列表/));
-  assert.equal(venue.count(utaAssetPath), 0);
+  venue.queue(utaAssetPath, () => venue.ok(flatAssets));
+  assert.deepEqual((await connector.nativePositions!(binding(), { ...send(), symbols: ['ETHUSDT'] })).positions, []);
+  for (const changes of [{ positionValue: '1E-12' }, { mmr: '0.01' }, { imr: null }, { unrealisedPnl: '1' }]) {
+    queueUtaAccount(venue, { list: null }, { ...flatAssets, ...changes });
+    await assert.rejects(read(), kind('read-failed', /空仓复核|无法确认空仓/));
+  }
+  const calls = venue.count(utaAssetPath);
+  for (const data of [{ list: null, cursor: 'next' }, { list: [], cursor: 'next' }, { list: {} }, { positions: [] }, null, []]) {
+    queueUtaAccount(venue, data);
+    await assert.rejects(read(), kind('read-failed'));
+  }
+  queueUtaAccount(venue, { list: [] });
+  assert.deepEqual((await read()).positions, []);
+  assert.equal(venue.count(utaAssetPath), calls);
+  assert.ok(venue.calls.every(c => c.method === 'GET'));
   const classic = setup();
   classic.venue.queue('/api/v2/mix/position/all-position', () => classic.venue.ok(null));
   await assert.rejects(classic.connector.nativePositions!(binding(), send()), kind('read-failed', /持仓列表/));
+});
+
+test('Bitget UTA 分时开仓预览复核无仓，策略单或非零保证金拦截且两腿零发单', async () => {
+  const { createExecutor } = await import('../src/executor.ts');
+  const { createNativeRules } = await import('../src/native-spread/rules.ts');
+  const { openStore } = await import('../src/store.ts');
+  const { createBybitConnector } = await import('../src/live/bybit.ts');
+  const by = await import('./live-fake-bybit.ts');
+  const { venue, connector } = utaSetup();
+  const peer = new by.FakeBybit(), symbol = 'MAGMAUSDT', now = () => venue.clock;
+  peer.instruments = [by.instrumentRow({ symbol, symbolType: '', isPreListing: false, deliveryTime: '0' })];
+  const bybit = createBybitConnector({ nativeSpreads: true, fetchImpl: peer.fetch, now, credentials: () => ({ apiKey: by.KEY, apiSecret: by.SECRET }) });
+  venue.contracts.push(contractRow({ symbol, baseCoin: 'MAGMA', pricePlace: '2', volumePlace: '0', sizeMultiplier: '1', minTradeNum: '1' }));
+  venue.books[symbol] = { bids: [['68.49', '100']], asks: [['68.50', '100']] };
+  const dir = mkdtempSync(join(tmpdir(), 'bitget-native-preview-'));
+  const store = openStore(join(dir, 'executor.sqlite'));
+  const ex = createExecutor({ store, environment: 'mainnet', nativeRules: createNativeRules, connectors: [connector, bybit], now });
+  const session = 'test-session-0001';
+  const preview = () => ex.nativePreview({
+    symbol, longVenue: 'bitget', shortVenue: 'bybit', action: 'open', slippageBps: 10, quantity: '0',
+    automation: { timed: { totalQuantity: '4', maxQuantity: '2', intervalSec: 5, spreadPercent: '1', maxLegUsdt: '300' } },
+  }, session);
+  try {
+    assert.equal(ex.acquire(), true);
+    ex.registerAccount(binding());
+    ex.registerAccount(by.binding());
+    queueUtaAccount(venue, {}, flatAssets);
+    const plan = await preview();
+    assert.equal(plan.legs[0]!.venue, 'bitget');
+    queueUtaAccount(venue, { list: null }, flatAssets, [{ ...utaContract, symbol, orderId: '42' }]);
+    await assert.rejects(preview(), { code: 'external_orders' });
+    queueUtaAccount(venue, {}, { ...flatAssets, imr: '0.000001' });
+    await assert.rejects(preview(), { code: 'venue_read_failed', message: /imr/ });
+    queueUtaAccount(venue, { list: null }, flatAssets);
+    const valid = await preview();
+    ex.startNative({ previewId: valid.id, requestId: crypto.randomUUID(), confirmLive: true }, session);
+    queueUtaAccount(venue, {}, { ...flatAssets, mmr: '0.001' });
+    await ex.tickNative();
+    assert.equal(venue.count(utaAssetPath), 5);
+    assert.equal(ex.nativeState().jobs.length, 0);
+    assert.ok([...venue.calls, ...peer.calls].every(call => call.method === 'GET'));
+  } finally {
+    ex.close();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Bitget UTA 执行核仓不以跨入口迟到的空仓覆盖新实仓，拒绝失效绑定和取消', async () => {
+  const { venue, connector } = utaSetup();
+  const held = { list: [{ ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode', marginMode: 'crossed', posSide: 'short', total: '2' }] };
+  queueUtaAccount(venue, held);
+  const account = () => connector.account(binding(), ['BTCUSDT'], send());
+  assert.deepEqual((await account()).positions, []);
+  venue.queue(utaPositionPath, () => venue.ok({}));
+  venue.queue(utaAssetPath, () => venue.ok(flatAssets));
+  await assert.rejects(connector.nativePositions!(binding(), send()), kind('read-failed', /未晚于/));
+  venue.clock += 100;
+  queueUtaAccount(venue, {});
+  venue.queue(utaAssetPath, async () => {
+    venue.clock += 1;
+    venue.queue(utaPositionPath, () => venue.ok(held));
+    await connector.nativePositions!(binding(), send());
+    return venue.ok(flatAssets);
+  });
+  await assert.rejects(account(), kind('read-failed', /未晚于/));
+  const controller = new AbortController();
+  venue.clock += 100;
+  queueUtaAccount(venue, {});
+  venue.queue(utaAssetPath, () => { controller.abort(); return venue.ok(flatAssets); });
+  await assert.rejects(connector.account(binding(), ['ETHUSDT'], { signal: controller.signal }), kind('read-failed'));
+  let version = 1;
+  const changed = setup(() => key({ uta: true, credentialVersion: version }));
+  queueUtaAccount(changed.venue, {});
+  changed.venue.queue(utaAssetPath, () => { version++; return changed.venue.ok(flatAssets); });
+  await assert.rejects(changed.connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /更换/));
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('Bitget UTA 等待合约目录期间收到较新实仓，先前已核零的结果不能交付', async () => {
+  const { venue, connector } = utaSetup();
+  const catalog = deferred<Response>(), checked = deferred<void>();
+  venue.queue('/api/v2/mix/market/contracts', () => catalog.promise);
+  venue.queue(utaPositionPath, () => venue.ok({}));
+  venue.queue(utaAssetPath, () => { checked.resolve(); return venue.ok(flatAssets); });
+  const old = connector.nativePositions!(binding(), send());
+  await checked.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  venue.clock += 10;
+  queueUtaAccount(venue, { list: [{ ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode',
+    marginMode: 'crossed', posSide: 'short', total: '2' }] });
+  const newer = await connector.account(binding(), ['ETHUSDT'], send());
+  assert.equal(newer.positions.length, 1);
+  catalog.resolve(venue.ok(venue.contracts));
+  await assert.rejects(old, kind('read-failed', /未晚于/));
+  venue.clock += 10;
+  queueUtaAccount(venue, { list: [{ ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode',
+    marginMode: 'crossed', posSide: 'short', total: '2' }, null] });
+  await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed'));
+  venue.queue(utaPositionPath, () => venue.ok({}));
+  venue.queue(utaAssetPath, () => venue.ok(flatAssets));
+  await assert.rejects(connector.nativePositions!(binding(), send()), kind('read-failed', /未晚于/));
+});
+
+test('Bitget UTA 旧绑定的迟到实仓不能替换新绑定记录，失效后不再签发持仓请求', async () => {
+  let version = 1;
+  const { venue, connector } = setup(() => key({ uta: true, credentialVersion: version }));
+  const held = { list: [{ ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode',
+    marginMode: 'crossed', posSide: 'short', total: '2' }] };
+  const waiting = deferred<void>(), response = deferred<Response>();
+  venue.queue(utaPositionPath, () => { waiting.resolve(); return response.promise; });
+  const old = connector.nativePositions!(binding(), send());
+  await waiting.promise;
+  const fresh = binding({ credentialVersion: ++version });
+  queueUtaAccount(venue, held);
+  await connector.account(fresh, ['ETHUSDT'], send());
+  response.resolve(venue.ok(held));
+  await assert.rejects(old, kind('read-failed', /已更换/));
+  venue.queue(utaPositionPath, () => venue.ok({}));
+  venue.queue(utaAssetPath, () => venue.ok(flatAssets));
+  await assert.rejects(connector.nativePositions!(fresh, send()), kind('read-failed', /未晚于/));
+  const before = venue.count(utaPositionPath);
+  venue.clock += 100;
+  queueUtaAccount(venue, {});
+  venue.replies.set(utaPlansPath, [() => { version++; return venue.ok([]); }]);
+  await assert.rejects(connector.account(fresh, ['ETHUSDT'], send()), kind('read-failed', /已更换/));
+  assert.equal(venue.count(utaPositionPath), before);
 });
 
 test('Bitget UTA 原生持仓异常保留实仓与时间，复核空仓后总览清除异常并保留权益', async () => {

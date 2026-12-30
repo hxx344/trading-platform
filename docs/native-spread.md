@@ -1,5 +1,11 @@
 # 合约价差原生跨所套利
 
+## Bitget 统一账户交易核仓（2026-12-31，R3）
+
+- 原生详情、分时与普通预览、发送前复核、指定合约持仓和全账户查询共用同一套空仓证据。Bitget V3 [当前仓位](https://www.bitget.com/zh-CN/docs/catalog/trading/position-management)以 `data.list` 返回仓位。只有成功应答的 `data` 恰为 `{}` 或 `{list: null}` 时才补查一次同户的[账户资产](https://www.bitget.com/legacy-docs/uta/account/Get-Account)。两种结构来自[历史离线复现](reviews/2026-12-25-bitget-empty-positions.md)。持仓价值、初始及维持保证金、未实现盈亏必须明确为零。普通列表直接校验，有续页游标则拒绝。原有活动委托和持仓模式检查不变。先核实 USDT 合约的全部仓位，再按标的筛选。
+- `src/live/bitget.ts`、`bitget-positions.ts`、`bitget-uta.ts`、`src/exdiv-arb/bitget-koru` 的客户端与引擎、离线替身和回归测试受影响。沿用原请求开始时间，分别核对两次回报的交易所时间、先后、绑定与已见实仓。签名读取前和返回后核对绑定，等合约目录期间出现的新仓位也能否决旧空仓。换绑、撤权、取消、数据矛盾或无法确定时间时继续拒绝。持仓核验不替代原号核单，也不消除挂单、手动仓、未决或跨模块占用。
+- 本次不改变经典账户、委托与成交解析、下单授权、限额、锁、策略、数据库和配置。回退前暂停新增，核清原单、两腿及四腿仓位并保留待核记录，再退回 `v0.430.7`。旧版交易核仓遇缺失列表会重新报错。
+
 ## Bitget 统一账户当前策略单（2026-12-31，R3）
 
 - 原生跨所详情与交易前核仓先查挂单，再读持仓。Bitget 的[当前策略单](https://www.bitget.com/zh-CN/docs/catalog/trading/strategy-trading)按合约类别返回数组。[普通挂单](https://www.bitget.com/zh-CN/docs/catalog/trading/order-management)仍按列表和游标翻页。策略单数组为空时继续核实持仓，有单时仍按合约计入外部委托。
@@ -364,6 +370,8 @@ Var 仅在备用规格的询价回显、数量、价格和数量限制均通过�
 - 浏览器（`node scripts/dev-var-screener.ts --port 4735` 替身，1280 与 390 宽度）：账户卡片展开、格式不合提示、授权被拒提示、保存成功后场所由「未绑定」变为可选且已绑定账户数加一、到期前提醒、移除确认框与移除后恢复未配置；`#/native-spread/BTCUSDT/binance/hyperliquid` 与 `#/native-spread/ETHUSDT/hyperliquid/variational` 直开能带入两腿；两个宽度下整页无横向溢出，控制台只有替身未提供的 `/api/update`、`/api/host`、`/api/read-token` 404。替身筛选数据里没有 Hyperliquid 外所费率行，筛选页到 Hyperliquid 的跳转方向由 `web/test/native-spread-form.test.mjs` 覆盖。
 
 ## Bitget 统一账户空仓复核（R3，回滚 v0.379.1）
+
+以下为原先只用于全账户展示的范围。后续适用入口及失败条件见[交易核仓](#bitget-统一账户交易核仓2026-12-31r3)。
 
 - 原生跨所与总览遇到 Bitget UTA [当前仓位](https://www.bitget.com/zh-CN/docs/catalog/trading/position-management) 成功返回空对象或仅含 `list: null` 的对象时，向同一账户补查一次[账户资产](https://www.bitget.com/legacy-docs/uta/account/Get-Account)。只有新回报明确给出零持仓价值、零初始和维持保证金，且浮动盈亏无反证时才显示空仓。正常列表不增加请求，权益仍按 USDT 展示，缺失的保证金比例不补零。
 - 改动限于 `src/live/bitget.ts` 的读取与校时辅助逻辑、原生全账户查询和 `test/live-bitget.test.ts`。复核沿用同一次读取的取消信号和起始时间，按实际校时往返分别核对两份回报时间。资产时间不得早于持仓时间，空仓回报须晚于同一 UID 和凭据版本已见的非空持仓。此快照还供手动标记清理、海力士关联持仓和风险汇总使用，故缺少证据、出现矛盾、绑定变化或请求失败时继续报错，保留旧持仓及原时间。

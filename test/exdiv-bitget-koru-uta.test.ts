@@ -28,7 +28,7 @@ async function fixture(t: TestContext, makerVenue: Maker, hynixRatio = 1.5, chas
   };
   const create = () => {
     const store = openBitgetKoruStore(dir, h.now);
-    const engine = createBitgetKoruEngine({ dataDir: dir, now: h.now, store, fetch, chaseWaitMs, maxChaseAttempts: 1, handoffMinGapMs: 5 });
+    const engine = createBitgetKoruEngine({ dataDir: dir, now: h.now, monotonic: h.now, store, fetch, chaseWaitMs, maxChaseAttempts: 1, handoffMinGapMs: 5 });
     return { store, engine };
   };
   let ctx = create();
@@ -73,6 +73,48 @@ async function fixture(t: TestContext, makerVenue: Maker, hynixRatio = 1.5, chas
   };
   return { h, bg, calls, net, prepare, restart, get engine() { return ctx.engine; }, get store() { return ctx.store; } };
 }
+
+test('Bitget UTA 四腿开仓复核只认后读的同户零资产证据，非零或过期时两组均不发单', async t => {
+  const f = await fixture(t, 'bitget');
+  const positionPath = '/api/v3/position/current-position', assetsPath = '/api/v3/account/assets';
+  const responses: string[] = [];
+  let imr = '0', age = 0;
+  let positions: unknown = {};
+  f.net.fetch = async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === positionPath || path === assetsPath) {
+      responses.push(path);
+      const followUp = path === assetsPath && responses.at(-2) === positionPath;
+      const data = path === positionPath ? positions : {
+        effEquity: '30000', imr: followUp ? imr : '0', mmr: '0', unrealisedPnl: '0', positionValue: '0',
+      };
+      return Response.json({ code: '00000', requestTime: f.h.now() - (followUp ? age : 0), data });
+    }
+    return f.h.fetch(url, init);
+  };
+  const preview = async () => {
+    responses.length = 0;
+    f.h.advance(100);
+    await f.engine.refreshMarket({ force: true });
+    return f.engine.previewOpen({ targetKoruUsd: 1001 });
+  };
+  const pre = await preview();
+  assert.equal(pre.ok, true, pre.blockers.join());
+  assert.deepEqual(responses.slice(-3), [assetsPath, positionPath, assetsPath]);
+  positions = { list: null };
+  imr = '0.0001';
+  assert.equal((await preview()).ok, false);
+  assert.deepEqual(responses.slice(-3), [assetsPath, positionPath, assetsPath]);
+  imr = '0';
+  age = 100;
+  assert.equal((await preview()).ok, false);
+  age = 0;
+  assert.equal((await preview()).ok, true);
+  positions = { list: [] };
+  assert.equal((await preview()).ok, true);
+  assert.deepEqual(responses.slice(-2), [assetsPath, positionPath]);
+  assert.equal(f.h.placedRequests.length, 0);
+});
 
 for (const maker of ['binance', 'bitget'] as const) {
   test(`Bitget UTA 由 ${maker} 挂单，三合约开平同股反向，V3 只减、逐笔和委托类型与预览一致`, async t => {

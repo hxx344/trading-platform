@@ -355,6 +355,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
     // ─── Bitget ───
     if (url.hostname === 'api.bitget.com') {
       const p = url.pathname;
+      if (p === '/api/v2/public/time') return jsonResp(200, { code: '00000', data: { serverTime: String(currentNow) } });
       if (p === '/api/v3/market/instruments') {
         const category = url.searchParams.get('category');
         if (category !== 'USDT-FUTURES') return jsonResp(400, { code: '25200' });
@@ -407,7 +408,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
       }
       if (venues.bitget.uta && p.startsWith('/api/v3/')) {
         const cfg = venues.bitget;
-        const ok = (data: unknown) => jsonResp(200, { code: '00000', data });
+        const ok = (data: unknown) => jsonResp(200, { code: '00000', data, requestTime: currentNow });
         const category = 'USDT-FUTURES';
         if (p === '/api/v3/account/info') return ok({ userId: cfg.uid, ips: '1.2.3.4', permissions: ['uta_mgt', 'uta_trade'],
           permType: cfg.readOnly ? 'readonly' : 'read-and-write' });

@@ -1,6 +1,7 @@
 import type { Book, Quote } from '../../../src/crossex/market.ts';
 import { canUseGenericMarketHedge, closeOrderSide, fxRateForCoin, hasLimitOnlyLeg, limitOnlyVenue, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf, samePair } from '../../../src/crossex/pair.ts';
-import { pepeHedge, pepeOpeningIssue } from '../../../src/crossex/pepe.ts';
+import { pepeOpeningIssue } from '../../../src/crossex/pepe.ts';
+import { historyIdentity } from '../../../src/crossex/price-identity.ts';
 import { computePairPricing, D, walkBook } from '../../../src/crossex/pair-pricing.ts';
 import { onlyMarketIssues, pricePlan, type Pricing } from '../../../src/crossex/pricing.ts';
 import { ACCOUNT_FEE_TTL, FEE_SAMPLE_TTL, type Account, type MakerLeg, type PairConfig, type Plan, type State } from '../../../src/crossex/types.ts';
@@ -182,8 +183,10 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
 
 // 只在试算副本中去掉当前价差对挂单价的夹紧，避免把用户填的门槛反推成建议。
 export function quickSpread(books: MakerBooks | null, pair: PairConfig, draft: Draft, state: State) {
-  if (!books || !samePair(activePairOfDraft(draft), pair) || draft.exit || pair.ratioMode !== 'qty' ||
-      pair.legA.side === pair.legB.side || pepeOpeningIssue(pair)) return null;
+  if (!books || !samePair(activePairOfDraft(draft), pair) || draft.exit || pepeOpeningIssue(pair)) return null;
+  // 沿用价差图的同标的、同单位判定，实时折算仍使用试算时可用的账户汇率。
+  const identity = historyIdentity(pair);
+  if (!identity) return null;
   const market = costMarket(books, pair, state);
   const { account, owned, ownedBySymbol } = state;
   const now = books.time;
@@ -200,7 +203,7 @@ export function quickSpread(books: MakerBooks | null, pair: PairConfig, draft: D
     };
     const first = price(plan.spreadBps);
     if (first.errors.length || !(first.expiresAt > now)) return null;
-    const units = pepeHedge(pair);
+    const units = identity.sizes;
     const maker = plan.mode === 'maker' || plan.mode === 'rpi';
     const side = plan.action === 'open' ? openOrderSide : closeOrderSide;
     const px = (isA: boolean) => {

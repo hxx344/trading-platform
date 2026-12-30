@@ -247,6 +247,9 @@ test('快速成交建议按首批末档向下取整，原门槛不污染建议�
   const value = (patch = {}, books = {}, source = state) =>
     quickSpread({ a, b, time, ...books }, pair, { ...inputs, ...patch }, source)?.bps;
   assert.equal(value(), '1');
+  const unrelated = { ...pair, legB: { ...pair.legB, symbol: 'GATE_FUTURE_ETH_USDT' } };
+  assert.equal(quickSpread({ a, b, time }, unrelated, { ...inputs, pair: unrelated },
+    { ...state, market: { ...market, short: quote(unrelated.legB, b) } }), null);
   assert.equal(value({ spreadBps: '-80' }), '1');
   assert.equal(value({}, { b: { ...b, bids: [['99.99', '9'], ['99.96', '40']] } }), '-2.01');
   assert.equal(value({ mode: 'fok' }), '-3');

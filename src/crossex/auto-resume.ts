@@ -709,6 +709,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         if (resolvingFirst && book.state.job?.genericRepair?.first) {
           book.update(s => {
             const a = s.job!.autoResume!;
+            // A 腿入账已推进进度。同步计次基准，避免下一次复查抹掉本轮失败。
+            if (a.done !== s.job!.done) Object.assign(a, { done: s.job!.done, attempts: 1, reduces: 0 });
             a.tries = 0;
             a.residual = residualKey(s);
             a.residualAt = now();
@@ -766,6 +768,19 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     const settled = book.state.job!;
     if (settled.status === 'completed' || settled.status === 'stopped') return;
     if (settled.status !== 'paused' || book.state.inBatch) throw conflict('委托或两腿仍待核对');
+    // 原号迟到结算或记账后重启，可能没有经历同步修复的等待分支。
+    // 仅在核实两腿配平后拦截重开，不能拖慢在途查单和剩余单腿只减。
+    const grant = settled.autoResume!;
+    if (plan.action === 'open' && grant.lastReductionAt !== undefined) {
+      const deadline = grant.lastReductionAt + REOPEN_WAIT_MS * (grant.reduces ?? 1);
+      if (now() < deadline) {
+        book.update(s => {
+          s.job!.autoResume!.nextAt = Math.min(grant.until, deadline);
+          s.job!.message = '已只减本批多出的一腿，等待自动复核';
+        });
+        return;
+      }
+    }
     if (plan.action === 'open' && (settled.autoResume?.reduces ?? 0) >= MAX_REDUCES) {
       return giveUp('同一进度已连续 ' + MAX_REDUCES + ' 次补齐失败并减仓');
     }
@@ -780,6 +795,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (plan.action === 'open') guardL205(plan.short, null, false, resolvePair(plan));
     book.update(s => {
       delete s.job!.openRetry;
+      delete s.job!.autoResume!.lastReductionAt;
       transition(s, 'running', '已自动核清委托和两腿持仓，继续执行', now());
     });
   } catch (error) {

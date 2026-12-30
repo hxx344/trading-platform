@@ -14,7 +14,7 @@ import { HL_MAX_NOTIONAL } from '../src/crossex/limit-orders.ts';
 import { computeLegATargetQty, computePairPricing } from '../src/crossex/pair-pricing.ts';
 import { PAIR_PRESETS, isLegacyExecution, isLegacyKoruPair, ownedQtyFor, pairKey, residualInfoForPair, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
-import { verifyResolveConflict } from '../src/crossex/execution.ts';
+import { markRestart, verifyResolveConflict } from '../src/crossex/execution.ts';
 import { usesMarketHedge } from '../src/crossex/types.ts';
 import {
   DEFAULT_REBALANCE_CONFIG,
@@ -3046,18 +3046,20 @@ test('R3 复核补测：runAutoResume 驱动 partial_hedged/partial_reduced 与�
   assert.match(book.state.job!.message, /分片次数已达上限/);
 });
 
-test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回退有界，保护价按新盘滑点', async t => {
+test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回退有界，迟到只减与核仓重启保留冷却', async t => {
   const bn = 'BINANCE_FUTURE_1000PEPE_USDT', ok = 'OKX_FUTURE_PEPE_USDT';
   const pair: PairConfig = { id: 'spread', ratio: '1000', ratioMode: 'qty',
     legA: { venue: 'BINANCE', symbol: bn, side: 'LONG' },
     legB: { venue: 'OKX', symbol: ok, side: 'SHORT' } };
-  for (const depthReturns of [false, true]) {
+  for (const mode of ['normal', 'deep', 'late', 'restart', 'A'] as const) {
+    const depthReturns = mode === 'deep', aFirst = mode === 'A';
+    let late = mode === 'late', interrupted = mode === 'restart';
     let clock = 1798623224427;
     const until = clock + 86_400_000;
     const dir = mkdtempSync(join(tmpdir(), 'cx-pepe-recovery-'));
     let book = openLedger(dir, () => {}, undefined, () => clock);
     t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
-    const plan = parsePlan({ action: 'open', short: 'OKX', mode: 'maker', makerLeg: 'B', pair, qty: '8000000',
+    const plan = parsePlan({ action: 'open', short: 'OKX', mode: 'maker', makerLeg: aFirst ? 'A' : 'B', pair, qty: '8000000',
       slice: '50000', spreadBps: '2', slippageBps: '10', intervalSec: 2, feeBps: '5', dividend: '0',
       capital: '100000', gateLeverage: '5', shortLeverage: '5', ...(depthReturns && { hedgeOrderType: 'market' }) });
     const positions = { [bn]: '2000000', [ok]: '-2000000000' };
@@ -3069,7 +3071,7 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
       const short = quoteOf('OKX', ok, '0.0000038468', clock, ruleOf({ step: '1000000', min: '1000000', tick: '0.0000000001', maxLimit: '100000000', maxMarket: '100000000' }));
       return {
         gate: { ...gate, bid: '0.0038468', ask: '0.0038469', bids: [['0.0038468', '100000']], asks: [['0.0038469', deep ? '100000' : '1']] },
-        short: { ...short, bid: '0.0000038467', ask: '0.0000038468', bids: [['0.0000038467', '50000000']], asks: [['0.0000038468', '50000000']] },
+        short: { ...short, bid: '0.0000038467', ask: '0.0000038468', bids: [['0.0000038467', aFirst ? '1' : '50000000']], asks: [['0.0000038468', '50000000']] },
       };
     };
     const runtime = (): Parameters<typeof executePairBatch>[0] => ({
@@ -3077,9 +3079,15 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
       market: { read, readPair: read }, reads: privateReads(book), checkL205BeforeOpen: () => () => {},
       async cancelMaker() { assert.fail('已核清终态'); },
       client: guard => ({
-        async account() { return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [bn]: '5', [ok]: '5' } }); },
+        async account() {
+          if (interrupted && placed.length && !book.state.job?.pending) throw new Error('模拟终态已入账、核仓中断');
+          return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [bn]: '5', [ok]: '5' } });
+        },
         async history() { return { orders: [], trades: [] }; },
-        async lookup(i) { return orders.get(i.text) ?? null; },
+        async lookup(i) {
+          if (late && i.text.startsWith('cx-br-')) return null;
+          return orders.get(i.text) ?? null;
+        },
         async place(i) {
           guard!();
           assert.equal(book.state.job?.pending?.text, i.text);
@@ -3087,7 +3095,7 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
           placed.push(i);
           const id = String(1000 + placed.length);
           orders.set(i.text, { ...i, filled: i.qty, average: i.price, status: 'FILLED', id, at: clock, terminal: true });
-          if (i.venue === 'BINANCE') positions[bn] = new D(positions[bn]).plus(i.qty).toFixed();
+          if (i.venue === 'BINANCE') positions[bn] = new D(positions[bn]).plus(i.side === 'BUY' ? i.qty : '-' + i.qty).toFixed();
           else positions[ok] = new D(positions[ok]).plus(i.qty).toFixed();
           return id;
         },
@@ -3109,10 +3117,13 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
     });
     for (let round = 0; round < 3; round++) {
       const batch = '12345678-1234-4123-8123-123456789ab' + round;
-      const id = String(101 + round), filled = round ? '50000000' : '35000000';
+      const id = String(101 + round), filled = aFirst ? '35000' : round ? '50000000' : '35000000';
       const intent: Intent = { text: 'cx-m-' + batch, venue: 'OKX', symbol: ok, side: 'SELL', reduceOnly: false,
         orderType: 'LIMIT', tif: 'POC', qty: '50000000', price: '0.0000038468' };
-      positions[ok] = new D(positions[ok]).minus(filled).toFixed();
+      if (aFirst) {
+        Object.assign(intent, { venue: 'BINANCE', symbol: bn, side: 'BUY', qty: '50000', price: '0.0038468' });
+        positions[bn] = new D(positions[bn]).plus(filled).toFixed();
+      } else positions[ok] = new D(positions[ok]).minus(filled).toFixed();
       orders.set(intent.text, { ...intent, id, filled, average: intent.price, at: clock, terminal: true, status: round ? 'FILLED' : 'CANCELLED' });
       book.update(s => {
         s.inBatch = true;
@@ -3130,6 +3141,21 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
       const first = book.state.job!;
       assert.equal(first.autoResume?.tries, 1, first.message);
       assert.equal(first.autoResume?.residualAt, since);
+      if (aFirst) {
+        assert.equal(first.done, '35000');
+        clock += 3100;
+        await resume();
+        assert.equal(book.state.job!.autoResume?.tries, 2);
+        await resume();
+        assert.equal(book.state.job!.autoResume?.tries, 3);
+        assert.equal(placed.length, 0);
+        await resume();
+        assert.equal(placed.length, 1);
+        assert.equal(placed[0]!.reduceOnly, true);
+        assert.equal(placed[0]!.symbol, bn);
+        assert.equal(book.state.job!.done, '0');
+        break;
+      }
       assert.equal(first.pushChecks?.[0]?.depth?.fillable, '1');
       assert.equal(first.pushChecks?.[0]?.depth?.limit, '0.0038507');
       assert.equal(autoResumeAt(book.state), clock + 100);
@@ -3153,8 +3179,37 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
       assert.equal(sent.symbol, ok);
       assert.equal(sent.qty, filled);
       assert.equal(sent.reduceOnly, true);
+      if (late) {
+        assert.equal(book.state.job!.pending?.text, sent.text);
+        book.update(s => {
+          s.job!.genericRepair!.pendingChecks = 8;
+          s.job!.autoResume!.nextAt = clock + 20000;
+        });
+        book.close();
+        book = openLedger(dir, () => {}, undefined, () => clock);
+        markRestart(book, clock);
+        assert.equal(autoResumeAt(book.state), clock);
+        await resume();
+        assert.equal(book.state.job!.genericRepair!.pendingChecks, 9);
+        assert.equal(autoResumeAt(book.state), clock + 30000);
+        late = false;
+        await resume();
+        assert.equal(book.state.job!.pending, null);
+      }
+      const settledAt = clock;
+      if (interrupted) {
+        assert.equal(book.state.inBatch, true);
+        assert.equal(book.state.job!.pending, null);
+        interrupted = false;
+        book.close();
+        clock += 1000;
+        book = openLedger(dir, () => {}, undefined, () => clock);
+        markRestart(book, clock);
+        await resume();
+      }
+      assert.equal(placed.length, round + 1);
       assert.equal(book.state.job!.autoResume?.reduces, round + 1);
-      assert.equal(autoResumeAt(book.state), clock + 15000 * (round + 1));
+      assert.equal(autoResumeAt(book.state), settledAt + 15000 * (round + 1), mode + ' ' + book.state.job!.message);
       await resume();
       assert.equal(book.state.job!.status, round === 2 ? 'paused' : 'running', book.state.job!.message);
       if (round === 2) assert.equal(book.state.job!.autoResume, undefined);

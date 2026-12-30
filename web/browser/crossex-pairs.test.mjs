@@ -771,7 +771,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   assert.deepEqual(writes, []);
 });
 
-test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认与不支持场所禁用，1280 / 390', async t => {
+test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认与切换组合后重选，1280 / 390', async t => {
   const { site, service, flags } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'mk-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,

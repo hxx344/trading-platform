@@ -605,6 +605,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     if (rollback && job.autoResume) {
       job.autoResume.done = job.done;
       job.autoResume.reduces = repair!.priorReductions + 1;
+      job.autoResume.lastReductionAt = now;
     }
     if (isGenericHedgeText(order.text) && (!repair || new D(repair.hedged).eq(filled))) {
       job.batches += 1;

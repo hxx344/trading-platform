@@ -44,7 +44,7 @@ const ORDER_REF_FIELDS = new Set([
   'hedgeorderid', 'entryorderid', 'exitorderid', 'pendingid', 'iocid', 'pendingtrades', 'txhash', 'approvetxhash',
 ]);
 // Order-bench and scalp diagnostics also reach service logs and queued notifications outside the DEX routes.
-const CLIENT_NUMBER_TEXT = /(已核清委托\s+|委托编号[\s:：=#]*|订单号[\s:：=#]*|原号[\s:：=#]*|自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
+const CLIENT_NUMBER_TEXT = /((?:已核清|调仓)委托\s+|委托编号[\s:：=#]*|订单号[\s:：=#]*|原号[\s:：=#]*|自编号[\s:：=#]*|待核对起号\s+|未决单\s*#|clientId\s*[:=]\s*|orderbench:(?:pending|save):)(\d+)\b/gi;
 // CrossEx recovery/conflict messages embed client order IDs (koru-* / cx-*) and leverage request UUIDs (L215).
 const CROSSEX_ORDER_TEXT = /(?<![a-z0-9-])(?:koru-(?:(?:[a-z]{1,2}-)?[0-9a-f]{8}(?:-[0-9a-f]{4,}){0,5}|(?:f|m|r|i|h|br|bh)-[a-z0-9-]{4,})|cx-(?:(?:f|m|r|br|bh|adl|reb|reb-adl)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:-[0-9a-f]{16})?|(?:i|h)-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}-[0-9a-f]{16}))(?![a-z0-9-])/gi;
 const CROSSEX_LEVERAGE_REQ_TEXT = /(杠杆请求\s+)([0-9a-f-]{8,})(?![0-9a-f-])/gi;

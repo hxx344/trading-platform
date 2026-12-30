@@ -18,6 +18,7 @@ const a = 'BYBIT_FUTURE_MAGMA_USDT', b = 'BINANCE_FUTURE_MAGMA_USDT';
 const uid = '1001';
 type Fill = [id: string, qty: string | undefined, price: string | undefined];
 type Progress = [filled: string, average: string, offset?: number];
+type FullFrame = { average: string; qty?: string; last?: string; amount?: string; time?: 'missing' | 'invalid' };
 type Scenario = {
   mode?: 'maker' | 'fok';
   average: string;
@@ -28,6 +29,8 @@ type Scenario = {
   late?: Fill[];
   progress?: Progress[];
   lateProgress?: Progress[];
+  fullFrames?: FullFrame[];
+  oldTerminal?: 'only' | 'mixed';
   legacyAverages?: { echo?: Progress };
   amountReport?: { at: 'pending' | 'settled' | 'last'; value?: string; average?: string; progress?: string; lastOnly?: string };
   missingPosition?: boolean;
@@ -96,6 +99,14 @@ async function replay(t: TestContext, scenario: Scenario) {
         update_time: offset === undefined ? undefined : String(first.at + offset) }, false);
     } finally { read.finish(); }
   }
+  function fullFrame({ average, qty, last, amount, time }: FullFrame) {
+    const first = sent[0], read = reads.begin()!;
+    try {
+      read.watch.capture({ user_id: uid, symbol: a, exchange_type: first.venue, text: first.text, order_id: first.id,
+        side: first.side, state: 'FILLED', executed_qty: qty, last_executed_qty: last, executed_avg_price: average,
+        executed_amount: amount, update_time: time === 'missing' ? undefined : time === 'invalid' ? 'bad' : String(first.at) }, false);
+    } finally { read.finish(); }
+  }
   function report(at: NonNullable<Scenario['amountReport']>['at']) {
     if (scenario.amountReport?.at !== at) return;
     const first = sent[0];
@@ -157,6 +168,7 @@ async function replay(t: TestContext, scenario: Scenario) {
         if (sent.length === 1) {
           observe(scenario.trades, mode === 'fok');
           scenario.progress?.forEach(progress);
+          scenario.fullFrames?.forEach(fullFrame);
           if (scenario.legacyAverages && !scenario.lostLookup) {
             saveLegacyAverages();
             if (scenario.legacyAverages.echo) progress(scenario.legacyAverages.echo);
@@ -183,6 +195,14 @@ async function replay(t: TestContext, scenario: Scenario) {
   });
   await executePairBatch(runtime());
   if (scenario.legacyAverages && scenario.lostLookup) saveLegacyAverages();
+  if (scenario.oldTerminal) {
+    assert.equal(book.evidence.pendingHedgeTerminal?.average, '0.5');
+    book.update(s => {
+      delete s.pendingAverageChecks;
+      if (scenario.oldTerminal === 'only') delete s.pendingAverages;
+      else s.pendingAverages = { 100: '0.499999995' };
+    });
+  }
   if (scenario.late || scenario.lateProgress || scenario.legacy?.stage === 'dispatch') assert.ok(delivered, book.state.job!.message);
   if (scenario.legacy && scenario.legacy.stage !== 'dispatch') {
     assert.deepEqual(sent.map(o => o.filled), ['100', '0'], book.state.job!.message);
@@ -193,12 +213,63 @@ async function replay(t: TestContext, scenario: Scenario) {
   book = open();
   restarted = true;
   reads = privateReads(book, now);
-  return { book, sent, now, progress, recheck: () => reconcileGenericPending(runtime()), history: (fills: Fill[]) => observe(fills, true),
+  return { book, sent, now, progress, fullFrame, recheck: () => reconcileGenericPending(runtime()), history: (fills: Fill[]) => observe(fills, true),
     repair: () => repairGenericResidual(runtime(), () => {}, false, 3) };
 }
 
 const full: Fill = ['81', '100', '0.5'];
 const history: Fill[] = [['81', '50', '0.5001'], ['82', '50', '0.5003']];
+
+test('CX-AMOUNT-TERMINAL 普通 Maker 与 FOK 满成省略累计量仍按全部均价核单，两序及合法舍入对照', async t => {
+  for (const mode of ['maker', 'fok'] as const) for (const reverse of [false, true]) {
+    for (const average of ['0.4999999949', '0.4999999951']) await t.test([mode, reverse, average].join(' '), async t => {
+      const frames: FullFrame[] = [{ average: '0.499999995', qty: '100' }, { average: '0.5' }];
+      const { book, sent } = await replay(t, { mode, average, trades: [], fullFrames: reverse ? frames.reverse() : frames });
+      const disputed = average === '0.4999999949';
+      assert.deepEqual(sent.map(o => o.qty), disputed ? ['100'] : ['100', '99'], book.state.job!.message);
+      assert.equal(ownedQtyFor(book.state, a), disputed ? '0' : '100');
+      assert.equal(ownedQtyFor(book.state, b), disputed ? '0' : '-99');
+      if (disputed) {
+        assert.equal(book.state.job!.status, 'review');
+        assert.equal(book.state.job!.pending?.text, sent[0].text);
+        assert.deepEqual(book.currentExecutions(3), []);
+      } else assert.equal(book.state.job!.status, 'completed');
+    });
+  }
+});
+
+test('CX-AMOUNT-TERMINAL 缺时标或只报末笔量的满成均价交接后仍约束迟到逐笔和补差', async t => {
+  for (const frame of [
+    { average: '0.5', time: 'missing' }, { average: '0.5', time: 'invalid', last: '4' },
+    { average: '0.5', last: '4', amount: '49.99999949' },
+  ] satisfies FullFrame[]) await t.test(JSON.stringify(frame), async t => {
+    const f = await replay(t, { average: '0.499999995', markA: '0.499999995', trades: [], legacy: { stage: 'resume' },
+      fullFrames: [{ average: '0.499999995', qty: '100' }, frame] });
+    const first = f.sent[0];
+    assert.equal(f.book.hedgeDisputed(first.text), false);
+    f.history([['81', '100', '0.4999999949']]);
+    assert.equal(f.book.hedgeDisputed(first.text), true);
+    assert.equal(await f.repair(), undefined);
+    assert.deepEqual(f.sent.map(o => o.filled), ['100', '0']);
+    assert.equal(f.book.currentExecutions(3)[0].average, '0.499999995');
+  });
+});
+
+test('CX-AMOUNT-TERMINAL 旧库单独或混合保存的满成均价重启后不能被补金额的回报覆盖', async t => {
+  for (const oldTerminal of ['only', 'mixed'] as const) await t.test(oldTerminal, async t => {
+    const f = await replay(t, { average: '0.4999999949', trades: [], mode: 'fok', lostLookup: true, oldTerminal,
+      fullFrames: [{ average: '0.5', time: 'missing' }, { average: '0.499999995', qty: '100' }] });
+    assert.equal(f.book.evidence.pendingConflict, false);
+    assert.equal(f.book.evidence.pendingHedgeTerminal?.average, '0.5');
+    assert.deepEqual(f.book.currentExecutions(3), []);
+    f.fullFrame({ average: '0.499999995', qty: '100', amount: '49.99999949' });
+    await assert.rejects(f.recheck(), /冲突|不符/);
+    assert.equal(f.book.evidence.pendingConflict, true);
+    assert.equal(f.book.state.job!.pending?.text, f.sent[0].text);
+    assert.deepEqual(f.book.currentExecutions(3), []);
+    assert.equal(f.sent.length, 1);
+  });
+});
 
 test('CX-AMOUNT-LEGACY 旧库中间累计金额可证的改价在部分撤余前后都阻止对冲，同价及合法舍入仍入账一次', async t => {
   for (const late of [false, true]) for (const avg of ['0.49', '0.5', '0.499999999']) {

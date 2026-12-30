@@ -15,7 +15,7 @@ import { exchange } from './crossex-ws-fixture.ts';
 const uid = '42', gate = 'GATE_FUTURE_KORU_USDT', short = 'BINANCE_FUTURE_KORU_USDT';
 
 // Gate 确认后空腿买一降至 9.98。按 10 的均价应等待 9.99，错误采用 9.97 会立即卖出。
-type Echo = { stage: 'pending' | 'guard'; average: string; amount?: string; projected?: boolean;
+type Echo = { stage: 'pending' | 'guard'; average: string; amount?: string; projected?: boolean; omitQty?: boolean;
   time?: 'missing' | 'invalid'; progress?: string };
 type Delivery = 'quote' | 'guard' | 'early-amount' | Echo;
 async function fok(t: TestContext, average: string, traded = '10', amount?: string, delivery?: Delivery) {
@@ -50,7 +50,9 @@ async function fok(t: TestContext, average: string, traded = '10', amount?: stri
     parsedAverage = parsed.average;
     const read = reads.begin()!;
     try {
-      if (delivery.time) read.watch.capture({ ...raw, update_time: delivery.time === 'missing' ? undefined : 'invalid',
+      if (delivery.omitQty) read.watch.capture({ ...raw, executed_qty: undefined, last_executed_qty: '4',
+        ...(delivery.time === 'missing' && { update_time: undefined }) }, false);
+      else if (delivery.time) read.watch.capture({ ...raw, update_time: delivery.time === 'missing' ? undefined : 'invalid',
         ...(delivery.progress && { state: 'PARTIALLY_FILLED', executed_qty: delivery.progress }) }, false);
       else if (delivery.projected) rememberEvidence(read.watch, [parsed]);
       else read.watch.capture(raw, false);
@@ -137,6 +139,25 @@ async function fok(t: TestContext, average: string, traded = '10', amount?: stri
   markRestart(book, at);
   return { sends, book, first: orders.get('1')! };
 }
+
+test('CX-AMOUNT-TERMINAL Gate 仅给末笔量的满成原始回报按委托满量核对，不能按末笔量或争议均价开空', async t => {
+  for (const stage of ['pending', 'guard'] as const) for (const echo of [
+    { average: '10' }, { average: '10', amount: '100', time: 'missing' }, { average: '9.97' },
+  ] as const) await t.test(stage + JSON.stringify(echo), async t => {
+    const { sends, book, first } = await fok(t, '9.97', '4', undefined, { stage, omitQty: true, ...echo });
+    const disputed = echo.average === '10';
+    assert.deepEqual(sends, disputed ? ['BUY 10 10.01'] : ['BUY 10 10.01', 'SELL 10 9.971'], book.state.job!.message);
+    assert.equal(book.state.owned.BINANCE, disputed ? '0' : '-10');
+    if (disputed) {
+      assert.equal(book.state.job!.status, 'review');
+      if (stage === 'pending') {
+        assert.equal(book.state.job!.pending?.text, first.text);
+        assert.equal(book.state.owned.GATE, '0');
+        assert.deepEqual(book.currentExecutions(3), []);
+      } else assert.equal(book.hedgeDisputed(String(first.text)), true);
+    }
+  });
+});
 
 test('CX-AMOUNT-UNTIMED Gate 同量矛盾均价缺失或带错时间，核单前及临发前都不得按争议价卖出', async t => {
   for (const stage of ['pending', 'guard'] as const) for (const time of ['missing', 'invalid'] as const) {

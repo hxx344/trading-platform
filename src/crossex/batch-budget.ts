@@ -81,7 +81,7 @@ export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
   const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
     tradeId && (filled || tradePrice) ? [[id, { filled, tradePrice, at }]] : []);
   const amount = order.executedAmount === undefined ? s.pendingHedgeTerminal?.executedAmount : undefined;
-  const prices = averageEvidence(s);
+  const { prices } = averageEvidence(s, order.qty);
   const { preciseAverage, averageChecks } = reportAverages(order, prices);
   const progress = Object.entries(prices.pendingAverages ?? {}).filter(([qty]) => qty !== order.filled);
   if (trades.length || amount !== undefined || preciseAverage || progress.length || averageChecks) {

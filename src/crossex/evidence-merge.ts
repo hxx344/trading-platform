@@ -3,8 +3,8 @@ import type { EvidenceSlot, PendingEvidence } from './ledger.ts';
 import { isGenericBatchOrder } from './order-identity.ts';
 import type { Intent, Observation } from './types.ts';
 import {
-  averageEvidence, averageUpdate, conflictingAverages, Exact, finerAverage, inconsistentTerminal, MAX_ALIASES,
-  reportAverages, sumObservedTrades, timedReport, tradeAmountConflict, type PartialReport,
+  averageEvidence, conflictingAverages, Exact, finerAverage, inconsistentTerminal, MAX_ALIASES,
+  sumObservedTrades, terminalAmountConflict, timedReport, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -105,28 +105,8 @@ export function mergeObservations(
     disputed = true;
   }
   // 必须在处理新回报前恢复旧进度。新回报可能恰好是矛盾一方。
-  const saved = checkAverage ? averageEvidence(old) : undefined;
-  if (saved?.invalid) dispute();
-  let averages = saved?.pendingAverages, checks = saved?.pendingAverageChecks;
-  let averageCount: number | undefined;
-  function rememberAverage(row: Observation) {
-    if (!row.filled || !row.orderAvg) return;
-    const update = averageUpdate(averages, row.filled, row.orderAvg, checks?.[row.filled], averageCount);
-    if (update === 'conflict') {
-      partialUnsafe = true;
-      dispute(slot === 'pending' && row.makerReportConflict === true && row.filled === latestOrderFill &&
-        !!latestOrderAvg && conflictingAverages(latestOrderAvg, row.orderAvg));
-    } else if (update) {
-      if (!averages || averages === old.pendingAverages) averages = { ...averages };
-      // 整页读取只在首次增加进度时计数，重复回声不复制、不触发写盘。
-      if (!averages[update.filled]) averageCount = (averageCount ?? Object.keys(averages).length) + 1;
-      averages[update.filled] = update.average;
-      if (update.checks) {
-        if (!checks || checks === old.pendingAverageChecks) checks = { ...checks };
-        checks[update.filled] = update.checks;
-      }
-    }
-  }
+  const saved = checkAverage ? averageEvidence(old, intent.qty) : undefined;
+  if (saved?.prices.invalid) dispute();
   // Two plausible exchange IDs in the first window cannot be resolved by picking
   // whichever one later returns a cancellation. Neither can supply a trusted size.
   const vetoId = old.pendingVetoId ?? rows.find(o => o.vetoId)?.vetoId;
@@ -164,7 +144,11 @@ export function mergeObservations(
     if (!row.tradeId) {
       if (row.at && Number.isSafeInteger(row.at)) nonTrade = Math.max(nonTrade, row.at);
       if (row.filled) floor = D.max(floor, row.filled);
-      if (checkAverage) rememberAverage(row);
+      if (saved?.record(row) === 'conflict') {
+        partialUnsafe = true;
+        dispute(slot === 'pending' && row.makerReportConflict === true && row.filled === latestOrderFill &&
+          !!latestOrderAvg && !!row.orderAvg && conflictingAverages(latestOrderAvg, row.orderAvg));
+      }
       // 并行读取的临时占位没有回报字段，收齐原始行后再逐行核实。
       if (trackPartial && !partialUnsafe && !provisional) {
         const result = mergePartialReport(partialAmounts, row);
@@ -213,9 +197,9 @@ export function mergeObservations(
     else floor = D.max(floor, total);
   }
   // 旧记录可能在发现矛盾前中断，即使本次只是同一终态的回声也要补记争议。
+  const { pendingAverages: averages, pendingAverageChecks: checks } = saved?.prices ?? {};
   if (terminal && (changed || averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
-    const prices = reportAverages(terminal, { pendingAverages: averages, pendingAverageChecks: checks });
-    if (tradeAmountConflict({ ...terminal, ...prices }, trades)) dispute();
+    if (terminalAmountConflict(terminal, intent.qty, saved?.prices ?? {}, trades)) dispute();
   }
   const next: PendingEvidence = {
     pendingHedgeTerminal: terminal,

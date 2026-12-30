@@ -1681,16 +1681,16 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     // 末笔量也能抬高成交下限，但不能把这一行的均价挂到恰好相等的旧累计量上。
     const cumulative = !trade && !absent(row.executed_qty) ? usable(() => amount(row.executed_qty, 'nonnegative')) : undefined;
     // 缺失或无效的时间不能授予结算，但同一行的明确累计量与均价仍可否决。
-    if (cumulative && cumulative === fact.filled && !absent(row.executed_avg_price)) {
-      const avg = usable(() => amount(row.executed_avg_price, 'positive'));
-      if (avg) fact.orderAvg = avg;
-    }
+    const average = !trade && !absent(row.executed_avg_price) ? usable(() => amount(row.executed_avg_price, 'positive')) : undefined;
+    if (cumulative && cumulative === fact.filled && average) fact.orderAvg = average;
     // KORU 不由投影推断终态。原始终态已报的累计金额不能被后续省略该项的查单擦除。
-    if (!trade && intent.text.startsWith('koru-') && (row.state === 'FILLED' || row.state === 'CANCELLED') &&
-        !absent(row.executed_amount)) {
-      const executedAmount = usable(() => amount(row.executed_amount, 'positive'));
-      if (cumulative && cumulative !== '0' && executedAmount) {
-        fact.hedgeTerminal = { status: row.state, filled: cumulative, executedAmount, ...(fact.orderAvg && { average: fact.orderAvg }) };
+    if (!trade && intent.text.startsWith('koru-') && (row.state === 'FILLED' || row.state === 'CANCELLED')) {
+      const executedAmount = !absent(row.executed_amount) ? usable(() => amount(row.executed_amount, 'positive')) : undefined;
+      // 原始满成即使只报末笔量，也能核对满量的均价。不能借此补写有时标的委托进度。
+      const full = row.state === 'FILLED' && absent(row.executed_qty);
+      const filled = full ? intent.qty : cumulative;
+      if (filled && filled !== '0' && (executedAmount || (full && average))) {
+        fact.hedgeTerminal = { status: row.state, filled, ...(executedAmount && { executedAmount }), ...(average && { average }) };
       }
     }
     if (trade && (child || first) && fact.orderId && fact.tradeId && fact.at && fact.tradePrice &&
@@ -1724,8 +1724,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
           fact.filled = intent.qty;
         }
         const filled = row.state === 'FILLED' ? intent.qty : cumulative;
-        const average = usable(() => amount(row.executed_avg_price, 'positive'));
-        fact.hedgeTerminal = { status: row.state, ...(filled && { filled }), ...(average && { average }) };
+        fact.hedgeTerminal = { status: row.state, ...(filled && { filled }), ...(filled && average && { average }) };
         if (filled && filled !== '0' && !absent(row.executed_amount)) {
           fact.hedgeTerminal.executedAmount = usable(() => amount(row.executed_amount, 'positive')) ?? null;
         }

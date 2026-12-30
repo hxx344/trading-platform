@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { retainFillEvidence } from '../src/crossex/batch-budget.ts';
+import { classify } from '../src/crossex/client.ts';
 import { rememberEvidence } from '../src/crossex/evidence.ts';
 import { hasSubmissionEvidence, lateEvidence, MAX_ALIASES, partialCancelMatchesTrades, peerVeto, reportVerdict, tradeAmountConflict } from '../src/crossex/evidence-facts.ts';
 import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
@@ -20,6 +21,48 @@ const context: Parameters<typeof mergeObservations>[3] = {
 function merge(old: PendingEvidence, rows: Observation[], options: Partial<typeof context> = {}) {
   return mergeObservations(old, intent, identifyObservations(old.pendingId, rows), { ...context, ...options });
 }
+
+test('CX-AMOUNT-TERMINAL 均价只绑定显式累计量或满量，活单与撤余末笔不提供累计量证明', () => {
+  for (const state of ['PARTIALLY_FILLED', 'CANCELLED', 'FILLED']) for (const qty of [undefined, state === 'FILLED' ? '10' : '6']) {
+    const row = { order_id: orderId, text: intent.text, user_id: '42', symbol: intent.symbol, side: intent.side,
+      state, executed_qty: qty, last_executed_qty: '4', executed_avg_price: '9', update_time: String(at) };
+    const { seen } = classify({ uid: '42', intent, orderId, record() {} }, [{ row, trade: false }]);
+    const evidence = merge(emptyEvidence(), seen)!;
+    assert.equal(evidence.pendingAverages?.['4'], undefined);
+    assert.deepEqual(evidence.pendingAverages, qty || state === 'FILLED' ? { [qty ?? '10']: '9' } : undefined);
+    assert.equal(evidence.pendingOrderAvg, qty ? '9' : null);
+    if (!qty) {
+      assert.equal(evidence.pendingPartialUnsafe, true);
+      assert.equal(evidence.pendingPartialAmounts, undefined);
+    }
+    assert.equal(evidence.pendingConflict, false);
+  }
+});
+
+test('CX-AMOUNT-TERMINAL 旧满成终态直接核号和结清都保留表外均价，不能授权或改写结算价', () => {
+  const order: Order = { ...intent, id: orderId, filled: '10', average: '0.499999995', status: 'FILLED', terminal: true, at };
+  for (const filled of [undefined, '10']) for (const price of ['0.4999999949', '0.4999999951']) {
+    const ledger: Ledger = {
+      ...emptyEvidence(), owned: flat(), ownedBySymbol: {}, inBatch: true, pendingAt: at - 100,
+      binding: { uid: '42', fingerprint: 'fixture' }, bindingVersion: 'old', leverage: null, notice: null, job: null,
+      pendingId: orderId, pendingFill: '10', pendingPositive: true, orderEvidence: true,
+      pendingAverages: { 10: '0.499999995' }, pendingHedgeTerminal: { status: 'FILLED', filled, average: '0.5' },
+    };
+    const trade = { orderId, tradeId: '1', filled: '10', tradePrice: price, at };
+    const withTrades = { ...ledger, pendingTrades: { 'trade-1': trade } };
+    const disputed = price === '0.4999999949';
+    assert.equal(merge(ledger, [trade])!.pendingConflict, disputed);
+    assert.equal(!!reportVerdict(order, intent, withTrades, false), disputed);
+    assert.equal(reportVerdict(order, intent, ledger, false), undefined);
+    retainFillEvidence(ledger, order, batch);
+    const late = lateEvidence(order, trade, undefined, true, undefined, ledger.hedgeVeto);
+    assert.equal(late === true, disputed);
+    assert.equal(order.average, '0.499999995');
+    assert.equal(ledger.pendingOrderAvg, null);
+    assert.equal(ledger.pendingUpdate, 0);
+    assert.deepEqual(ledger.owned, flat());
+  }
+});
 
 test('CX-AMOUNT-LEGACY 旧库直接结算也交接可精确还原的中间均价，无时标金额与损坏记录不能补证', () => {
   const terminal: Order = { ...intent, id: orderId, filled: '5', average: '9.8', status: 'CANCELLED', terminal: true, at };

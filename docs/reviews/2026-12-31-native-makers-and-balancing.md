@@ -2,7 +2,7 @@
 
 2026-12-31，R3。[原生跨所](../native-spread.md)与[执行器](../executor.md)。起始基线及已核对可回滚版 `6998803e`（`v0.430.8`），首审 `6998803e..21b28205`，增量复审 `21b28205..98733a3e` 与 `98733a3e..90f19aac`。回退前停用新增规则、按原号核清在途委托和已对冲量、处理两侧仓位并备份账本。旧版无法接管 Bitget 挂单。未读生产凭据、运行实盘或升级服务器。
 
-主线随后前进到 `f71dde93`（`v0.431.0`）。`git range-diff` 核实 4 个本地提交在对齐前后补丁逐一相等（`21b28205` → `7fafbbef`、`98733a3e` → `23e911dd`、`90f19aac` → `44c0f9ef`、`1ab7e4ed` → `a17280d0`）。正式范围为 `f71dde93..a17280d0`，最后一轮独立复审为 `44c0f9ef..a17280d0`。
+主线随后前进到 `f71dde93`（`v0.431.0`）。`git range-diff` 核实 4 个本地提交在对齐前后补丁逐一相等（`21b28205` → `7fafbbef`、`98733a3e` → `23e911dd`、`90f19aac` → `44c0f9ef`、`1ab7e4ed` → `a17280d0`）。对齐后复审 `44c0f9ef..a17280d0`，候选验证后增量范围 `4ad422a4..388e7fa7`。正式功能范围为 `f71dde93..388e7fa7`。
 
 ## 范围与审查
 
@@ -31,12 +31,20 @@
 ## 验证
 
 - Windows 原生检查。`pnpm quality:plan --risk R3`、`pnpm check`、`pnpm lint:ts`、`git diff --check`、`pnpm build:web` 通过。第一次增量后 `pnpm quality:test --risk R3` 通过，另跑执行器、故障组合和快速推进 133 项全过。第二次增量后五个浏览器文件（含 1280 / 390 的选边、调平、仅回执及再次交接）32 项全过。`node --test` 定向执行器、HTTP、Bitget、单腿和分时共 233 通过，Windows 缺 POSIX 权限的 5 项和未提供旧源码的 2 项交 CI。同户凭据轮换追加断言复跑通过。第二次 `pnpm quality:test --risk R3` 通过。最后一轮单腿、分时和原生快速推进 107 项及单腿浏览器 4 项全过。对齐主线后，定向单测文件清单相同，复用以上定向结果。重新运行类型、静态检查、网页构建与五个浏览器文件，32 项通过。
-- Linux 全量、安装和巡检交仓库候选 CI。未使用 WSL，未做实盘测试。
+- [初次候选](https://github.com/hxx344/trading-platform/actions/runs/52834868913) 的单测分片 4 发现两项兼容问题。P1，持仓刷新途中写入权被接管，新增的交接复核抛出失锁异常，导致已读到的持仓也无法显示。`388e7fa7` 只在该处捕获失锁并立即返回只读结果，后续写命令继续拒绝。P2，Variational 无编号原单的旧用例未带核对标识。增加无标识仍锁定、有标识才交接且绝不重发的断言。两项均在 `test/native-spread.test.ts` 加强失败路径验证。复跑 `pnpm check`、`pnpm lint:ts`、两个场景及子用例 15 项、原生跨所与单腿、分时、快速执行四个文件共 226 项通过。未改回放路径和页面，复用 `a17280d0` 的离线对照与浏览器结果。
+- `4ad422a4..388e7fa7` 独立增量复审核实失锁提前返回，其他异常继续外抛。人工交接从当前任务取核对标识，界面、HTTP 与事务校验一致。无遗留 P0、P1、P2。Linux 全量、安装和巡检交新候选 CI。未使用 WSL，未做实盘测试。
 
 ~~~quality
 {
-  "reviewed": "a17280d0c2f3ecf1f7c9ed2d25589b39f868fbc4",
+  "reviewed": "388e7fa7d1b3f183da800aab6af0e7d80e5854aa",
   "findings": [
+    {
+      "id": "NATIVE-REFRESH-LEASE",
+      "severity": "P1",
+      "cause": "native-handoff-refresh-writer-loss",
+      "file": "test/native-spread.test.ts",
+      "title": "原生手动持仓边界：不完整快照禁止新标但可取消、余量归零清理、活跃单腿规则拒标、失锁不越权、建表失败不拖垮规则"
+    },
     {
       "id": "BG-UTA-EMPTY-TAIL",
       "severity": "P1",

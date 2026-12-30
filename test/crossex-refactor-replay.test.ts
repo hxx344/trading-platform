@@ -68,7 +68,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
   const sends: Intent[] = [], cancels: [string, string][] = [], queries: string[] = [];
   const atSend: { pending: Intent | null; done: string; settled: string[] }[] = [];
   const hedgeFills: string[] = [];
-  const fault = { timeout: false, hideHedge: false, hideCancelled: false };
+  const fault = { timeout: false, hideFirst: false, hideHedge: false, hideCancelled: false };
   let missingAfterCancel = false;
   const rawAccount = (): Account => ({
     uid, at, equity: '50000', initialMargin: '100', available: '40000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
@@ -120,22 +120,24 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
       async account() { return projectAccount(await withPositionEvidence(rawAccount()), scope); },
       async place(i, watch, ws) {
         if (!transport) {
-          // 普通异常不提供未发证明，执行器须按结果未知处理。
+          // 自定义适配器未将守卫错误分类为明确未发，执行器须按结果未知处理。
           guard!();
           return receive(i);
         }
         // 复用生产客户端的拒绝分类，仅替换网络。WS 不可写时由客户端回退 REST。
-        const ack = (via: 'WS' | 'REST') => {
+        const ack = async (via: 'WS' | 'REST') => {
           receivedVia.push(via);
-          return { text: i.text, order_id: receive(i) };
+          const order_id = receive(i);
+          if (fault.timeout) throw new Error('交易所收单后断线');
+          return { text: i.text, order_id };
         };
-        const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json(ack('REST')), guard, uid);
+        const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json(await ack('REST')), guard, uid);
         return api.place(i, watch, ws && {
           ...ws,
           request(_channel, _payload, beforeSend) {
             if (transport === 'REST') return;
             beforeSend();
-            return Promise.resolve({ result: { code: '100000' }, payload: ack('WS') });
+            return ack('WS').then(payload => ({ result: { code: '100000' }, payload }));
           },
         });
       },
@@ -143,6 +145,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
         queries.push(i.text);
         if (missingAfterCancel) { missingAfterCancel = false; return null; }
         const order = orders.get(i.text);
+        if (fault.hideFirst && i.tif === 'POC') return null;
         if (fault.hideHedge && i.tif === 'IOC') return null;
         if (fault.hideCancelled && order?.status === 'CANCELLED') return null;
         return order ?? null;
@@ -228,6 +231,49 @@ test('首腿临发盘口仍有效，WS 和 REST 均在意图落盘后收单并�
   }
 });
 
+test('WS 和 REST 首腿收单后断线且持续查无，保留 606 美元预扣，重启只查原号不重发', async t => {
+  for (const transport of ['WS', 'REST'] as const) {
+    const { r, runtime, quota, checks } = firstGuard(t, transport, true);
+    r.fault.timeout = r.fault.hideFirst = true;
+    await executePairBatch(runtime);
+    const [first] = r.sends;
+    assert.ok(first);
+    assert.match(first.text, /^cx-m-/);
+    assert.deepEqual(checks, [null, first.text]);
+    assert.deepEqual(r.atSend, [{ pending: first, done: '0', settled: [] }]);
+    assert.equal(r.orders.get(first.text)?.filled, '2');
+    assert.equal(r.positions[a], '2');
+    function assertUnresolved() {
+      assert.deepEqual(r.receivedVia, [transport]);
+      assert.deepEqual(r.sends, [first]);
+      assert.deepEqual(r.cancels, []);
+      assert.deepEqual(quota, [606]);
+      assert.deepEqual(r.job.pending, first);
+      assert.equal(r.book.state.pendingId, null);
+      assert.equal(r.job.genericRepair?.batch, first.text.slice(5));
+      assert.deepEqual(r.progress(), ['review', '0', 0, '0', '0'], r.job.message);
+      assert.deepEqual(r.book.currentExecutions(10), []);
+      assert.ok(r.queries.length && r.queries.every(text => text === first.text));
+    }
+    assertUnresolved();
+    const previous = r.queries.length;
+    r.restart();
+    assertUnresolved();
+    // 连接已恢复，交易所仍未返回原号。后续若误发，替身会正常收单。
+    r.fault.timeout = false;
+    const restored = r.runtime(transport);
+    restored.checkL205BeforeOpen = runtime.checkL205BeforeOpen;
+    assert.equal(autoResumeAt(r.book.state), r.now());
+    await runAutoResume({
+      runtime: restored, lock: async () => {}, checkLock() {},
+      guardL205: (_short, usd, reserve) => restored.checkL205BeforeOpen!(r.job.plan, usd, reserve),
+    });
+    assert.ok(r.queries.length > previous);
+    assertUnresolved();
+  }
+});
+
+// 仅覆盖自定义适配器直接抛出未分类异常的保守处理。生产客户端的明确未发另测。
 test('首腿意图落盘后临发盘口失效，模拟交易所收单为零，重启仍能核对原号', async t => {
   const { r, runtime, quota, checks } = firstGuard(t);
   await executePairBatch(runtime);

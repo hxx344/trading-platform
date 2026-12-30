@@ -1269,6 +1269,13 @@ test('持仓唤醒保留三秒预算内最后一次复查，慢读和限频不�
     { first: 2100, early: 300, sync: 2800, limit: 2950, expected: [0, 2110, 2950, 2950] },
     { first: 2100, early: 300, sync: 2800, limit: 3010, expected: [0, 2110] },
     { first: 2100, early: 900, sync: 2800, limit: 0, expected: [0, 2110] },
+    // 抢读耗时只挤掉第三轮。第二轮能在三秒内发起，仍要保留原定 2900ms 的末轮。
+    { first: 1400, early: 300, sync: 2800, limit: 0, expected: [0, 1410, 2450, 2900, 2900] },
+    { first: 1400, early: 300, sync: 2800, limit: 2600, expected: [0, 1410, 2600, 2900, 2900] },
+    { first: 1400, early: 300, sync: 3020, limit: 0, expected: [0, 1410, 2450, 2900] },
+    // 一个实际查询已覆盖两个原定时点时，不再连续抢查同一仓位。
+    { first: 1400, early: 1500, sync: 3020, limit: 0, expected: [0, 1410, 2910] },
+    { first: 1400, early: 300, sync: 3020, limit: 2950, expected: [0, 1410, 2950] },
   ];
   const actual = [];
   for (const { first, early, sync, limit } of cases) {
@@ -1314,14 +1321,61 @@ test('持仓唤醒保留三秒预算内最后一次复查，慢读和限频不�
     t.mock.timers.tick(Math.max(0, first + 250 - elapsed()));
     release();
     await batch;
-    const result = { first, early, limit, reads, status: h.book.state.job!.status, places: h.state.placeCalls };
+    const result = { first, early, sync, limit, reads, status: h.book.state.job!.status, places: h.state.placeCalls };
     t.diagnostic(JSON.stringify(result));
     actual.push(result);
   }
-  for (const [i, { expected }] of cases.entries()) {
+  for (const [i, { sync, expected }] of cases.entries()) {
+    const matched = expected.at(-1)! >= sync;
     assert.deepEqual(actual[i].reads, expected);
-    assert.equal(actual[i].places, expected.length > 2 ? 2 : 1);
-    assert.equal(actual[i].status, expected.length > 2 ? 'running' : 'review');
+    assert.equal(actual[i].places, matched ? 2 : 1);
+    assert.equal(actual[i].status, matched ? 'running' : 'review');
+  }
+});
+
+test('首腿满成下单回执先查原号，查无仍撤余，矛盾终态待核，残缺或停发不延后撤单', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_189_000 });
+  for (const mode of ['full', 'missing', 'conflict', 'partial', 'incomplete', 'expired', 'limited', 'stop'] as const) {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    const calls: string[] = [];
+    h.state.onPlaceOrder = o => {
+      h.fillOrder(o, o.time_in_force === 'POC' && mode === 'partial' ? '4000' : o.qty);
+      if (o.time_in_force !== 'POC') return;
+      if (mode === 'incomplete') delete o.attribute;
+      if (mode === 'missing') h.state.hideOrders = true;
+      if (mode === 'expired') t.mock.timers.tick(6000);
+      if (mode === 'limited') h.state.readBackoffMs = 100;
+      if (mode === 'stop') h.book.update(s => { s.job!.stopRequested = true; });
+    };
+    const client = h.runtime.client;
+    h.runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup.bind(api);
+      api.lookup = async (...args) => {
+        if (args[0].tif === 'POC') {
+          calls.push('lookup');
+          if (mode === 'conflict') h.orders[0]!.state = 'CANCELLED';
+        }
+        return lookup(...args);
+      };
+      return api;
+    };
+    const cancel = h.runtime.cancelMaker!;
+    h.runtime.cancelMaker = async (...args) => { calls.push('cancel'); return cancel(...args); };
+    await executePairBatch(h.runtime);
+    const job = h.book.state.job!;
+    if (mode === 'full') {
+      assert.deepEqual(calls, ['lookup']);
+      assert.equal(h.state.placeCalls, 2);
+      assert.equal(job.status, 'running');
+    } else if (mode === 'missing' || mode === 'conflict') {
+      assert.deepEqual(calls.slice(0, 2), ['lookup', 'cancel'], mode);
+      assert.equal(job.status, 'review');
+      assert.equal(job.pending?.text, h.orders[0]!.text);
+      assert.equal(job.done, '40330');
+      assert.equal(h.state.placeCalls, 1);
+      if (mode === 'conflict') assert.equal(h.book.state.pendingConflict, true);
+    } else assert.equal(calls[0], 'cancel', mode);
   }
 });
 
@@ -1370,6 +1424,7 @@ test('持仓滞后等待只由有效本腿推送提前一次，仍按实际持�
     release();
     await batch;
     const stats = { mode, reads, hedgeAt, places: h.state.placeCalls, status: h.book.state.job!.status };
+    assert.equal(h.state.cancelCalls, 0, mode);
     t.diagnostic(JSON.stringify(stats));
     cases.push(stats);
   }

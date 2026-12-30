@@ -2302,21 +2302,60 @@ test('首腿已结后收到满成反证，临发前拦住对冲，已发则保�
   }
 });
 
+test('二腿同量核清不能覆盖本批首腿争议，重启和无在途复查都保留人工核对', async t => {
+  for (const mode of ['auto', 'single', 'complete'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    if (mode !== 'auto') f.a.book.update(s => { delete s.job!.autoResume; s.job!.plan.qty = '10'; });
+    f.flags.fill = o => mode === 'complete' ? o.qty : '2';
+    f.flags.onPlace = () => { if (f.orders.length === 2) f.flags.hidden = true; };
+    await executePairBatch(f.a.runtime);
+    const [first, second] = f.orders;
+    assert.ok(first && second);
+    assert.equal(f.a.book.state.job!.pending?.text, second.text);
+    f.b.runtime.reads.routerVeto({ ...orderFrame(first),
+      state: mode === 'complete' ? 'CANCELLED' : 'FILLED', executed_qty: mode === 'complete' ? '2' : '10' }, false);
+    assert.equal(f.a.book.hedgeDisputed(first.text), true);
+    f.flags.hidden = false;
+    for (const restart of [false, true]) {
+      if (restart || mode === 'single') {
+        f.restart();
+        markRestart(f.a.book, f.a.runtime.now());
+        assert.match(f.a.book.state.job!.message, /首腿.*人工核对/);
+      }
+      await assert.rejects(reconcileGenericPending(f.a.runtime), /首腿.*人工核对/);
+      const { book } = f.a, job = book.state.job!;
+      assert.equal(job.pending, null);
+      assert.equal(job.status, 'review');
+      assert.equal(job.autoResume, undefined);
+      assert.match(job.message, /首腿.*人工核对/);
+      assert.equal(book.hedgeDisputed(first.text), true);
+      assert.equal(book.currentExecutions(10).length, 2);
+      if (mode === 'auto') assert.equal(job.genericRepair?.first?.text, first.text);
+      assert.equal(autoResumeAt(book.state), null);
+      assert.equal(f.orders.length, 2);
+    }
+  }
+});
+
 test('双 FOK 首腿定向回报缺账户或同号错向纳入持久冲突，后到较少成交的终态不能结清', async t => {
-  for (const mode of ['missing', 'side', 'unknown', 'other-uid'] as const) {
+  for (const mode of ['missing', 'empty', 'invalid', 'number', 'alias', 'side', 'unknown', 'other-uid'] as const) {
     const f = fixture(t);
     f.generic('A');
     f.a.book.update(s => { s.job!.plan.mode = 'fok'; });
     f.flags.fill = () => '2';
-    f.flags.onPlace = () => { if (mode === 'unknown') throw new Error('lost'); };
+    const unknown = mode === 'unknown' || mode === 'alias';
+    f.flags.onPlace = () => { if (unknown) throw new Error('lost'); };
     f.flags.detail = o => ({ ...orderFrame(o), state: 'FILLED', executed_qty: undefined, last_executed_qty: '2',
-      user_id: mode === 'side' ? uid : mode === 'other-uid' ? '888' : undefined,
+      ...(mode === 'alias' && { text: undefined }),
+      user_id: mode === 'side' ? uid : mode === 'other-uid' ? '888' : mode === 'number' ? 888
+        : mode === 'invalid' ? '00' : mode === 'empty' || mode === 'alias' ? '' : undefined,
       side: mode === 'side' ? 'SELL' : o.side });
     await executePairBatch(f.a.runtime);
     const first = f.orders[0]!;
     assert.equal(f.a.book.state.job!.pending?.text, first.text);
-    assert.equal(f.a.book.state.pendingId, mode === 'unknown' ? null : first.id);
-    assert.equal(f.a.book.state.pendingIdentityConflict, mode !== 'other-uid', mode);
+    assert.equal(f.a.book.state.pendingId, unknown ? null : first.id);
+    assert.equal(f.a.book.state.pendingIdentityConflict, mode !== 'other-uid' && mode !== 'alias', mode);
     f.flags.detail = orderFrame;
     f.restart();
     if (mode === 'other-uid') {
@@ -2324,6 +2363,7 @@ test('双 FOK 首腿定向回报缺账户或同号错向纳入持久冲突，后
       assert.equal(f.a.book.currentMakerExecution('text', first.text)?.filled, '2');
     } else {
       await assert.rejects(reconcileGenericPending(f.a.runtime));
+      assert.equal(f.a.book.state.pendingIdentityConflict, true, mode);
       assert.equal(f.a.book.state.job!.pending?.text, first.text);
       assert.equal(f.a.book.currentExecutions(10).length, 0);
     }

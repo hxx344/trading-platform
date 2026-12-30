@@ -2,7 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
+import { disputedFirstMessage, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
@@ -72,6 +72,7 @@ export function markRestart(book: Book, now: number, autoResume = true) {
     job.status === 'running' || job.pending || job.ioc || job.pendingHedge || (inBatch && !rebalance?.pending)
   ));
   if (jobInFlight) {
+    const firstDispute = disputedFirstMessage(book);
     const valid = Number.isSafeInteger(job!.validUntil) && now < job!.validUntil && now >= job!.validUntil - 86_400_000;
     const interrupted = job!.autoResume?.checkingConflict;
     const auto = autoResume && valid && !interrupted && !job!.stopRequested && canAutoResume(job!.plan) &&
@@ -80,6 +81,11 @@ export function markRestart(book: Book, now: number, autoResume = true) {
       if (s.closeReview) {
         delete s.job!.autoResume;
         transition(s, 'review', '平仓修复原号 ' + s.closeReview + ' 存在迟到推送冲突，请人工核对原单及持仓', now);
+        return;
+      }
+      if (firstDispute) {
+        delete s.job!.autoResume;
+        transition(s, s.job!.status === 'stopped' && !s.job!.pending ? 'stopped' : 'review', firstDispute, now);
         return;
       }
       if (auto) s.job!.autoResume = { attempts: 0, ...s.job!.autoResume, until: s.job!.validUntil, nextAt: now };

@@ -240,6 +240,12 @@ function settledFirst({ job, inBatch, bindingVersion, hedgeVeto }: Book['state']
   return first;
 }
 
+const FIRST_DISPUTE = '首腿原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+export function disputedFirstMessage(book: Book) {
+  const first = settledFirst(book.state);
+  if (first && book.hedgeDisputed(first.text)) return FIRST_DISPUTE;
+}
+
 // 一笔普通撤单或部分成交也会决定下一单的数量。只验证反证，绝不据此改写原账。
 function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>, trade: boolean) {
   const { binding, job, hedgeVeto } = book.state;
@@ -298,12 +304,12 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   book.update(s => {
     const j = s.job!;
     markDisputedHedge(s, prior);
-    if (!j.autoResume?.generic && !(firstConflict && j.status === 'running')) return;
+    if (!j.autoResume?.generic && !(firstConflict && (j.status === 'running' || j.status === 'review'))) return;
     delete j.autoResume;
     j.status = 'review';
     j.nextAt = null;
     j.updatedAt = now;
-    j.message = (firstConflict ? '首腿' : '对冲') + '原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+    j.message = firstConflict ? FIRST_DISPUTE : '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
   });
 }
 

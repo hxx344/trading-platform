@@ -14,7 +14,7 @@ import { executionRead, InvalidOpenProtection, type Quote, type Tier } from './m
 import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
-import { capturePush, hasPrivateRead, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { capturePush, disputedFirstMessage, hasPrivateRead, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, matchedPairPositions, requireCurrent, requireJobWindow, requireOwned, requirePlan, requireTradingPair } from './guards.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
@@ -471,8 +471,7 @@ export async function readAccountAfterGenericSettled(
   const deadline = now() + deadlineMs;
   let account = await readAccountAfterSettled(runtime, api, settled);
   const expectedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-  let expedited = false;
-  let nextAfterWake: { due: number; saved: number } | undefined;
+  let afterWake: { planned: number; saved: number; readAt: number } | undefined;
   const canWake = () => hint?.live() && !runtime.stopping() && !(api.readBackoff?.() ?? 0);
   for (const [i, delay] of delays.entries()) {
     const current = now();
@@ -483,13 +482,20 @@ export async function readAccountAfterGenericSettled(
       || sameSymbolPositions(account, expectedMap)) {
       break;
     }
-    // 仅在下一次原定补读也能放进剩余窗口时抢读。若抢读本身过慢，
-    // 不能把耗时再叠加到原定时点上，导致最后一次可行复查被跳过。
-    const scheduled = current + delay + (nextAfterWake?.saved ?? 0);
-    const due = nextAfterWake && scheduled > deadline ? Math.max(current, nextAfterWake.due) : scheduled;
+    // 抢读省下的等待只补一次，原定复查时点则逐轮保留到末次。
+    // 后续读取或限频造成越窗时，已发起的补读可以覆盖较早的时点。
+    let due = current + delay;
+    if (afterWake) {
+      afterWake.planned += delay;
+      due += afterWake.saved;
+      afterWake.saved = 0;
+      if (due > deadline) {
+        if (afterWake.readAt >= afterWake.planned) continue;
+        due = Math.max(current, afterWake.planned);
+      }
+    }
     if (due > deadline || runtime.stopping()) break;
-    nextAfterWake = undefined;
-    if (hint && !expedited && i + 1 < delays.length && due + delays[i + 1] <= deadline && canWake()) {
+    if (hint && !afterWake && i + 1 < delays.length && due + delays[i + 1] <= deadline && canWake()) {
       if (!hint.ready) {
         await new Promise<void>((resolve, reject) => {
           hint.wake = () => { if (canWake()) resolve(); };
@@ -497,8 +503,8 @@ export async function readAccountAfterGenericSettled(
         }).finally(() => { hint.wake = undefined; });
       }
       if (hint.ready && canWake()) {
-        expedited = true;
-        nextAfterWake = { due: due + delays[i + 1], saved: Math.max(0, due - now()) };
+        const at = now();
+        afterWake = { planned: due, saved: Math.max(0, due - at), readAt: at };
       } else if (hint.ready && now() < due) await pause(due - now());
     } else if (due > current) await pause(due - current);
     if (hint) {
@@ -506,7 +512,9 @@ export async function readAccountAfterGenericSettled(
       const backoff = api.readBackoff?.() ?? 0;
       if (runtime.stopping() || now() + backoff > deadline) break;
       if (backoff > 0) await pause(backoff);
-      if (now() > deadline || (api.readBackoff?.() ?? 0) > 0) break;
+      const readAt = now();
+      if (readAt > deadline || (api.readBackoff?.() ?? 0) > 0) break;
+      if (afterWake) afterWake.readAt = readAt;
     }
     if (runtime.stopping()) break;
     account = await readAccountAfterSettled(runtime, api, settled);
@@ -1011,6 +1019,15 @@ async function submitAndWait(
     const ws = link && link.job === book.state.job?.id && link.binding === book.state.bindingVersion && link.ws.alive
       && link.ws.uid === book.state.binding?.uid && !book.state.job?.plan.dividendMandate &&
       (isMakerTif(intent.tif) || intent.tif === 'IOC') ? link.ws : undefined;
+    // 私有下单回执可能先于订阅帧报告满成。仅本次完整回执可让首次查单排在撤余前。
+    const events = opts?.events;
+    if (ws && events && isMakerTif(intent.tif) && isGenericFirstText(intent.text)) {
+      watch.observeFilledAck = report => {
+        if (!events.terminal && events.live() && !opts.shouldStop?.() && !book.evidence.pendingOrderRegressed &&
+            book.state.pendingAt !== null && report.at >= book.state.pendingAt - 1000 &&
+            report.at <= now() + 1000 && now() - report.at < 6000) events.terminal = report;
+      };
+    }
     const orderId = await placeApi.place(intent, watch, ws, book.state.job?.plan.dividendMandate?.nativeA);
     watch.record([{ orderId }]);
     if (opts?.receipts) {
@@ -2384,11 +2401,12 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     });
     return book.state.job?.status === 'running' ? { retryAfterMs: job.plan.intervalSec * 1000 } : {};
   } catch (error) {
+    const firstDispute = disputedFirstMessage(book);
     book.update(s => {
       // P2-21: 首腿已成交后对冲腿遇 OrderRejected 不得误清 inBatch，须经对账核清残腿
       if (error instanceof OrderRejected && !s.job?.pending && !firstLegFilled) s.inBatch = false;
       s.job!.status = 'review';
-      s.job!.message = executionReason(error, '执行出现异常，请核对订单与持仓');
+      s.job!.message = firstDispute ?? executionReason(error, '执行出现异常，请核对订单与持仓');
       logCheck(s.job!, now(), s.job!.message, '本批待核，核清前不重发');
       s.job!.nextAt = null;
       s.job!.updatedAt = now();
@@ -2799,6 +2817,13 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
   return (await reconcileGenericAccount(runtime)).message;
 }
 
+// 允许原号核清二腿，但仓位相等不能消除本批首腿已存的争议。
+function checkRecoveredBatch(book: Book, fence: ReturnType<typeof hedgeCloseFence>) {
+  const message = disputedFirstMessage(book);
+  if (message) throw conflict(message);
+  fence?.check();
+}
+
 // Only this reconciliation pass may use the post-settlement account to
 // transition back to running. Every actual order gets a fresh preflight.
 export async function reconcileGenericAccount(runtime: Runtime) {
@@ -2822,7 +2847,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     const fence = hedgeCloseFence(book, wasGranted);
     if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
-    fence?.check();
+    checkRecoveredBatch(book, fence);
     requireOwned(book.state, acc, now());
     const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
     const isMatched = !pair || isPairCleanlyMatched(book.state, pair, order);
@@ -2854,7 +2879,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
   const fence = hedgeCloseFence(book, wasGranted);
   if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
   const acc = await api.account();
-  fence?.check();
+  checkRecoveredBatch(book, fence);
   requireOwned(book.state, acc, now());
   const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
   const isMatched = !pair || isPairCleanlyMatched(book.state, pair);

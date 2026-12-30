@@ -1562,6 +1562,12 @@ export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
   return (Array.isArray(data) ? data : [data]).filter(isRecord).map(row => ({ row, trade }));
 }
 
+// 通用首腿按原号查询时，只有有效的其他 UID 才能排除该行。未知身份只可否决。
+function foreignUid(row: Row, watch: EvidenceWatch, kind?: 'detail' | 'exact') {
+  return row.user_id != null && row.user_id !== watch.uid &&
+    (kind !== 'detail' || !isGenericFirstText(watch.intent.text) || usable(() => id(row.user_id)) !== undefined);
+}
+
 // The identity of an order and the plausibility of its executions are different checks.
 // Both parsed reads and partially malformed exchange pages go through these two passes.
 export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'detail' | 'exact', fallbackId: string | null = null) {
@@ -1569,10 +1575,9 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
   const seen: Observation[] = [];
   let other = false, conflict = false;
   const byText = (row: Row) => row.text === intent.text || row.client_order_id === intent.text;
-  const sameUid = (row: Row) => row.user_id == null || row.user_id === uid;
   const candidates = new Set<string>();
   if (!orderId) for (const { row, trade } of lines) {
-    if (!sameUid(row) || !byText(row) || (kind === 'detail' && row.user_id == null) ||
+    if (foreignUid(row, watch, kind) || !byText(row) || (kind === 'detail' && row.user_id !== uid) ||
         paramConflict(row, intent, trade)) continue;
     const candidate = usable(() => id(row.order_id));
     if (candidate) candidates.add(candidate);
@@ -1582,7 +1587,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
   const first = isGenericFirstText(intent.text);
   const strict = isIncrementalOrder(intent) || child || first;
   for (const { row, trade } of lines) {
-    if (!sameUid(row)) { other = true; continue; }
+    if (foreignUid(row, watch, kind)) { other = true; continue; }
     if (!byText(row) && (!known || row.order_id !== known)) {
       if (kind && (row.text || row.client_order_id || row.order_id)) other = true;
       continue;
@@ -1597,7 +1602,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
           (row.exchange_type == null || row.exchange_type === otherContract.venue) &&
           (row.business_type == null || row.business_type === 'FUTURE')) continue;
     }
-    if ((kind === 'detail' && row.user_id == null) || paramConflict(row, intent, trade)) {
+    if ((kind === 'detail' && row.user_id !== uid) || paramConflict(row, intent, trade)) {
       seen.push(strict ? { conflict: true, identityConflict: true } : {});
       conflict = true;
       continue;
@@ -1673,7 +1678,7 @@ export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceR
   const inc = isIncrementalOrder(watch.intent) || watch.intent.text.startsWith('cx-h-') || isGenericFirstText(watch.intent.text);
   for (const line of lines) {
     const { row, trade } = line;
-    if ((row.user_id != null && row.user_id !== watch.uid) ||
+    if (foreignUid(row, watch, kind) ||
         row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
     const orderId = usable(() => id(row.order_id));
     if (!orderId) continue;
@@ -2506,7 +2511,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const result = await (sent ?? post('orders', { ...payload, reduce_only: String(reduceOnly) }, watch));
       try {
         check(isRecord(result) && result.text === text && absent(result.label) && absent(result.error));
-        return id(result.order_id);
+        const orderId = id(result.order_id);
+        if (sent && watch?.observeFilledAck && result.state === 'FILLED' && watch.orderId === orderId) {
+          const report = usable(() => pushedOrder(result, watch));
+          if (report && cleanMakerReport(report)) watch.observeFilledAck(report);
+        }
+        return orderId;
       } catch { throw new OrderEvidence(); }
     },
     async cancel(intent, orderId, watch, ws) {

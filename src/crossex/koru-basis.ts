@@ -102,8 +102,8 @@ function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
   return actual === expected ? 'same' : 'changed';
 }
 
-type Observer = Pick<Runtime, 'book' | 'positionEpoch' | 'positionStateEpoch' | 'positionSeen' | 'latestAccount'>;
-type Origin = { epoch: number; state: number; held: boolean; seen: boolean };
+type Observer = Pick<Runtime, 'book' | 'positionEpoch' | 'positionStateEpoch' | 'positionSegment' | 'latestAccount'>;
+type Origin = { epoch: number; state: number; held: boolean };
 type Window = { job: string; binding: string; text?: string; legs: Map<LegacyVenue, Origin> };
 const observed = new WeakMap<Book, Window>();
 
@@ -121,7 +121,6 @@ function startWindow(rt: Observer, first: boolean) {
       epoch: restart ? 0 : rt.positionEpoch?.(symbol) ?? 0,
       state: restart ? 0 : rt.positionStateEpoch?.(symbol) ?? 0,
       held: restart ? !new D(book.state.owned[v]).isZero() : latest ? accountPosFor(latest, symbol) !== '0' : false,
-      seen: !restart && !!rt.positionSeen?.(symbol),
     });
   }
   observed.set(book, window);
@@ -155,15 +154,20 @@ function revokeGate(book: Book) {
   });
 }
 
-// 只允许已入账成交对应的首次建仓或归零。曾有仓号的全户归零重开可产生一次新号。
+// 只允许已入账成交对应的首次建仓或归零。换号只能发生在空转非空的第一条回报内。
 function changed(rt: Observer, v: LegacyVenue, origin: Origin, source: Basis | undefined) {
   const symbol = legacyKoruSymbol(v);
   const state = rt.positionStateEpoch?.(symbol) ?? 0, epoch = rt.positionEpoch?.(symbol) ?? 0;
   const entry = source?.action === 'open' && !origin.held && (v === 'GATE' ? source.flatGate && source.gateAt : source.flatShort && source.shortAt);
   const exit = origin.held && new D(rt.book.state.owned[v]).isZero() && (v === 'GATE' ? source?.gateAt : source?.shortAt);
-  const transition = state === origin.state + 1 && (entry || exit);
-  return (state !== origin.state && !transition) ||
-    (epoch !== origin.epoch && !(transition && entry && origin.seen && epoch === origin.epoch + 1));
+  if (state !== origin.state && (state !== origin.state + 1 || !(entry || exit))) return true;
+  if (entry && rt.positionSegment) {
+    const first = rt.positionSegment(symbol);
+    // 重启后首读可能直接非空，转换次数仍为零。缺证不能靠之后读数补齐。
+    if (first && (!first.complete || first.epoch !== epoch)) return true;
+    if (state !== origin.state) return !first;
+  }
+  return epoch !== origin.epoch;
 }
 
 // 计划与自动修复共同核对实际合约和全户数量。私有快速对冲已有推送守卫，全户读数只可否决。

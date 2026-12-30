@@ -194,6 +194,97 @@ test('CX-KORU-WAIT 空仓首成交等待核仓时换号，不得按最后读数�
   });
 });
 
+test('已有配对持仓在平仓首读缺号，核实前不发首腿，重启后也不追认新号', async t => {
+  const f = await exchange(t);
+  await f.start({ qty: '20', slice: '20' });
+  await f.service.tick();
+  const before = f.orders.length;
+  assert.deepEqual(f.ledger().owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+  await f.start({ action: 'close', qty: '20', slice: '10' }, false);
+  f.hooks.omitId = true;
+  await f.service.tick();
+  const stopped = f.ledger().job!;
+  assert.equal(f.orders.length, before, stopped.message);
+  assert.equal(stopped.status, 'review');
+  assert.equal(stopped.autoResume, undefined);
+  assert.match(stopped.message, /持仓编号或创建时间/);
+  f.hooks.omitId = false;
+  f.ids.BINANCE = '731';
+  f.restart();
+  await f.service.tick();
+  assert.equal(f.orders.length, before);
+  assert.equal(f.ledger().job!.done, '0');
+  assert.deepEqual(f.ledger().owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+});
+
+test('CX-KORU-SEGMENT 全平重开逐腿固定首次非空回报，首见旧号后换仓或补证不得放行', async t => {
+  for (const scene of ['同毫秒换仓', '跨毫秒换仓', '关闭自动续跑', '空腿换仓', '缺仓号', '缺创建时间',
+    '二次归零', '合法新号', '合法沿用原号']) await t.test(scene, async t => {
+    const target = scene === '空腿换仓' ? 'BINANCE' : 'GATE';
+    const valid = scene.startsWith('合法');
+    let waiting = false, observed = false, created = '';
+    const f = await fok(t, scene !== '关闭自动续跑', async ms => {
+      if (!waiting || ms !== 250 || observed) return;
+      const quantity = target === 'GATE' ? '15' : '-15';
+      f.qty[target] = quantity;
+      const fresh = scene === '合法新号' || scene.startsWith('缺');
+      f.hooks.restPosition = row => {
+        if (!row.symbol.startsWith(target)) return row;
+        if (fresh || (observed && scene !== '合法沿用原号')) {
+          row.position_id = '731';
+          row.create_time = created;
+        }
+        if (!observed && scene === '缺仓号') delete row.position_id;
+        if (!observed && scene === '缺创建时间') delete row.create_time;
+        return row;
+      };
+      await f.state();
+      observed = true;
+      if (scene === '跨毫秒换仓') t.mock.timers.tick(8);
+      if (scene === '二次归零') {
+        f.qty[target] = '0';
+        await f.state();
+        f.qty[target] = quantity;
+      }
+    });
+    f.ids[target] = '701';
+    await paired(f);
+    await f.start({ mode: 'fok', action: 'close', qty: '45', slice: '45' });
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'completed');
+    assert.equal(f.qty[target], '0');
+    const previous = f.orders.length, fill = f.flags.onMaker;
+    await f.start({ mode: 'fok', qty: '30', slice: '15' });
+    f.flags.onMaker = order => {
+      fill(order);
+      if (order.exchange_type !== target || waiting) return;
+      created = order.update_time;
+      f.qty[target] = '0';
+      waiting = true;
+    };
+    await f.service.tick();
+    const first = f.ledger().job!;
+    assert.ok(observed, first.message);
+    const pairedFirst = valid || target === 'BINANCE';
+    assert.equal(f.orders.length - previous, pairedFirst ? 2 : 1, first.message);
+    assert.equal(first.done, pairedFirst ? '15' : '0');
+    if (valid) {
+      assert.ok(first.autoResume?.koruBasis?.gate);
+      assert.ok(first.autoResume.koruBasis.short);
+    } else {
+      assert.equal(first.autoResume, undefined, first.message);
+      f.hooks.restPosition = row => row;
+      f.restart();
+    }
+    t.mock.timers.tick(4000);
+    await f.service.tick();
+    const after = f.ledger();
+    assert.equal(f.orders.length - previous, valid ? 4 : pairedFirst ? 2 : 1, after.job!.message);
+    assert.equal(after.owned.GATE, valid ? '30' : '15');
+    assert.equal(after.owned.BINANCE, valid ? '-30' : pairedFirst ? '-15' : '0');
+  });
+});
+
 test('CX-KORU-WAIT 第五次核仓成功即保存首仓，随后刷新盘口失败或过期可按原仓恢复', async t => {
   for (const kind of ['失败', '过期', '正常']) await t.test(kind, async t => {
     let elapsed = 0;
@@ -232,7 +323,7 @@ test('CX-KORU-WAIT 第五次核仓成功即保存首仓，随后刷新盘口失�
 });
 
 test('CX-KORU-WAIT 待核首腿重启只在原号成交与首仓时间相符时恢复，不得凭重启现场追认新仓', async t => {
-  for (const issue of ['原仓', '新仓', '无下单前空仓依据', '缺创建时间']) await t.test(issue, async t => {
+  for (const issue of ['原仓', '新仓', '无下单前空仓依据', '缺创建时间', '重启首读缺号', '重启首读异号']) await t.test(issue, async t => {
     const f = await fok(t);
     await f.start({ mode: 'fok', qty: '30', slice: '15' });
     f.flags.missing = 'FOK';
@@ -251,6 +342,17 @@ test('CX-KORU-WAIT 待核首腿重启只在原号成交与首仓时间相符时�
       return o;
     };
     f.restart();
+    if (issue === '重启首读缺号' || issue === '重启首读异号') {
+      const position = f.hooks.restPosition;
+      f.hooks.restPosition = row => {
+        if (issue === '重启首读缺号') delete row.position_id;
+        return position(row);
+      };
+      f.ids.GATE = '701';
+      await f.state();
+      f.hooks.restPosition = position;
+      f.ids.GATE = '731';
+    }
     for (let i = 0; i < 6; i++) {
       t.mock.timers.tick(1500);
       await f.service.tick();

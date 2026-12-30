@@ -321,15 +321,17 @@ export function rememberKoruPositions(rt: Runtime) {
   startWindow(rt, true);
 }
 
+function stopPlan(s: Ledger, reason: string, at: number) {
+  const job = s.job!;
+  revokeJobResume(s);
+  if (job.status === 'running') job.status = 'review';
+  job.nextAt = null;
+  job.message = reason + '，已停止自动恢复，请人工核对后继续';
+  job.updatedAt = at;
+}
+
 export function stopKoruPlan(book: Book, reason: string, at: number) {
-  book.update(s => {
-    const job = s.job!;
-    revokeJobResume(s);
-    if (job.status === 'running') job.status = 'review';
-    job.nextAt = null;
-    job.message = reason + '，已停止自动恢复，请人工核对后继续';
-    job.updatedAt = at;
-  });
+  book.update(s => stopPlan(s, reason, at));
 }
 
 function revokeGate(book: Book) {
@@ -521,6 +523,12 @@ export function watchKoruVeto(book: Book, now: () => number) {
     book.update(draft => {
       const basis = basisOf(draft.job)!;
       (basis.positionVeto ??= {})[v] = changed ? null : [fields[0] || saved?.[0] || '', fields[1] || saved?.[1] || ''];
+      // 此次写入本身会改变临发版本，不能等版本检查通过后才撤权。已发与否仍由原号流程确认。
+      const hedge = draft.job!.autoResume?.koruHedge;
+      if (changed && v === 'GATE' && draft.inBatch && basis.action === 'open' &&
+          hedge && draft.job!.pending?.text === hedge) {
+        stopPlan(draft, 'GATE 持仓编号或创建时间已变化', at);
+      }
     });
   };
 }

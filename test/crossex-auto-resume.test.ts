@@ -2053,6 +2053,53 @@ test('CX-KORU-GUARD 对冲和补空意图落盘后复核全户，换号撤权，
   }
 });
 
+test('CX-KORU-GUARD-AUTO 自动补空临发或在途见 Gate 换号即撤权，旧号回流只核已发原单', async t => {
+  for (const sent of [false, true]) await t.test(sent ? '已发待核' : '临发拦截', async t => {
+    const f = await fixture(t), symbol = legacyKoruSymbol('GATE');
+    f.flags.place = i => i.text.startsWith('koru-h-') ? REFUSED : undefined;
+    f.flags.onPlaced = o => {
+      f.flags.identities[legacyKoruSymbol(o.venue as LegacyVenue)] = [o.id, String(o.at)];
+      if (o.text.startsWith('koru-bh-')) f.flags.hidden = f.flags.lost = true;
+    };
+    await f.start({ mode: 'fok' });
+    await f.service.tick();
+    const before = f.sent, original = f.flags.identities[symbol], gate = f.ledger().job!.autoResume!.koruBasis!.text;
+    let text = '';
+    const replace = async () => {
+      f.flags.identities[symbol] = ['989', original[1]];
+      await f.state();
+      f.flags.identities[symbol] = original;
+      await f.state();
+    };
+    f.flags.beforePlace = async i => {
+      if (!i.text.startsWith('koru-bh-')) return;
+      text = i.text;
+      if (!sent) await replace();
+    };
+    await f.run(3, async () => !!text);
+    if (sent) await replace();
+    const held = f.ledger().job!;
+    assert.equal(held.autoResume, undefined);
+    assert.equal(held.koruPlanBasis?.text, gate);
+    assert.equal(held.koruPlanBasis?.positionVeto?.GATE, null);
+    assert.equal(held.pending?.text, sent ? text : undefined);
+    if (sent) assert.equal(held.koruPlanBasis?.pausedHedge?.text, text);
+    f.flags.hidden = f.flags.lost = false;
+    f.restart();
+    await f.run(10);
+    if (!sent) await assert.rejects(f.control('resume-hedge', {
+      uid: '42', residualQty: '15', mode: 'fok', revision: (await f.state()).revision,
+    }), /持仓编号|持仓归属/);
+    const after = f.ledger();
+    assert.equal(after.job!.pending, null);
+    assert.equal(after.job!.done, sent ? '15' : '0');
+    assert.equal(after.job!.autoResume, undefined);
+    assert.equal(after.job!.status, 'review');
+    assert.equal(after.inBatch, true);
+    assert.equal(f.sent, before + Number(sent));
+  });
+});
+
 test('双 FOK 正常归零后新仓使用新编号，首读与次批加仓都不误撤权', async t => {
   const f = await fixture(t);
   await f.start({ qty: '30' });

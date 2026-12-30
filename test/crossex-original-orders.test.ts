@@ -18,6 +18,8 @@ const credentials = { key: 'fixture-key', secret: 'fixture-secret' };
 const pair: PairConfig = { id: 'custom', ratioMode: 'qty', ratio: '1',
   legA: { venue: 'GATE', symbol: 'GATE_FUTURE_ETH_USDT', side: 'LONG' },
   legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'SHORT' } };
+const other: PairConfig = { ...pair, legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' } };
+const peerOwned = { [other.legA.symbol]: '10', [other.legB.symbol]: '-10' };
 const maker: Intent = { text: 'cx-m-' + batch, venue: 'GATE', symbol: pair.legA.symbol, price: '11',
   side: 'BUY', tif: 'POC', qty: '10000', reduceOnly: false };
 const first: Order = { ...maker, id: '11', status: 'CANCELLED', terminal: true, filled: '3000', average: '10', at: start };
@@ -65,14 +67,47 @@ function emptyAccount(): Account {
     available: '10000', equity: '10000', initialMargin: '0', leverage: flat(), risks: {}, openBlocked: null };
 }
 
-function service(t: TestContext, mode = 'ok') {
+function service(t: TestContext, mode = 'ok', multi = false) {
   const f = isolated(t), urls: URL[] = [];
+  if (multi) {
+    f.book.update(s => Object.assign(s, original(), { inBatch: false, pendingAt: null, activePair: other, ownedBySymbol: peerOwned,
+      job: { ...original().job!, id: 'peer', status: 'completed', plan: { ...original().job!.plan, pair: other },
+        done: '10', lastOrders: [], pending: null } }));
+    const target = openLedger(f.dir, () => {}, undefined, Date.now, undefined, f.store, digest(pairKey(pair)), pair);
+    try { target.update(s => Object.assign(s, original())); }
+    finally { target.close(); }
+  }
+  let release!: () => void, startPage!: () => void;
+  const page = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { startPage = resolve; });
   let accounts = 0, queries = 0, sends = 0, proofs = 0;
   const fetchMock: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
     urls.push(url);
     if (init?.method !== 'GET') { sends++; throw new Error('unexpected write'); }
     const path = url.pathname.split('/crossex/')[1];
+    if (url.searchParams.get('symbol') && url.searchParams.has('page') && !url.searchParams.has('from') &&
+        !url.searchParams.has('text') && path?.startsWith('history_')) {
+      const unrelated = mode === 'unrelated';
+      if (path !== 'history_trades' || url.searchParams.get('symbol') !== (unrelated ? maker.symbol : ioc.symbol)) return Response.json([]);
+      startPage();
+      await page;
+      if (mode === 'failure' || mode === 'early-failure') throw new Error('history unavailable');
+      return Response.json([unrelated ? { ...trade, order_id: '78', text: 'cx-other' } : { ...trade, order_id: '78', text: ioc.text,
+        side: ioc.side, symbol: ioc.symbol, exchange_type: ioc.venue, business_type: 'FUTURE' }]);
+    }
+    if (path === 'accounts') return Response.json({ user_id: uid, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE',
+      maintenance_margin: '0', initial_margin: '0', initial_margin_rate: '0', maintenance_margin_rate: '0',
+      margin_balance: '100000', available_margin: '100000' });
+    if (path === 'open_orders') return Response.json([]);
+    if (path === 'positions') return Response.json(Object.entries(peerOwned).map(([symbol, position_qty], i) => ({
+      user_id: uid, symbol, position_side: 'NONE', position_qty, margin_mode: 'CROSS',
+      ...(mode !== 'missing-all' && !(mode === 'missing-one' && i === 0) && {
+        position_id: mode === 'bad-id' && i === 1 ? ' ' : mode === 'no-id' && i === 1 ? undefined
+          : String((accounts === 2 && mode === 'replace' ? 9 : 5) + i),
+        create_time: mode === 'no-time' && i === 1 ? undefined : String(start),
+      }),
+    })));
     if (path === 'orders/' + ioc.text) {
       if (mode === 'timeout') throw new Error('timeout');
       if (mode === 'auth') return Response.json({}, { status: 401 });
@@ -97,13 +132,22 @@ function service(t: TestContext, mode = 'ok') {
   const options: ServiceOptions = { dir: f.dir, assertWriter() {}, autoResume: false,
     holdLocks: async () => ({ release() {} }), now: () => Date.now(),
     market: { read: async () => assert.fail() },
-    pause: async ms => t.mock.timers.tick(mode === 'short' ? ms - 1 : ms),
+    pause: async ms => {
+      if (mode === 'early-failure') {
+        release();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      t.mock.timers.tick(mode === 'short' ? ms - 1 : ms);
+    },
     clientFactory: (creds, _, guard, expected) => {
       const api = createClient(creds, fetchMock, guard, expected);
+      const readAccount = api.account;
       api.account = async (watch, _, options) => {
         accounts++;
         assert.ok(options?.requireComplete);
+        if (multi) return readAccount(watch, _, { ...options, skipLeverage: true });
         const account = emptyAccount();
+        if (mode === 'no-version') delete account.positionVersion;
         if (accounts === 2) {
           if (mode === 'uid') account.uid = '9999';
           if (mode === 'stale') account.at -= 6000;
@@ -129,6 +173,7 @@ function service(t: TestContext, mode = 'ok') {
   const resume = () => svc.command('control', { requestId: 'resume-original', action: 'resume', confirm: true,
     jobId: 'original', uid, portfolioKey: pairKey(pair), revision: state().revision, remaining: '17000', mode: 'maker' }, 'test');
   return { state, send, urls, resume, stats: () => ({ queries, proofs, accounts, sends }),
+    history: () => svc.history(), started, release,
     restart() { svc.close(); svc = openCrossEx(options); } };
 }
 
@@ -224,12 +269,11 @@ test('IOC 严格区分在途槽、交易所号、逐笔与候选，双读后并�
 
 test('单批未决 IOC 交接仅释放本组，其他组读取在途的同号反证必须在提交前否决', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: start + 200000 });
-  const other: PairConfig = { ...pair, legB: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' } };
   for (const late of [false, true]) {
     const { book, dir, store } = isolated(t);
     const peer = openLedger(dir, () => {}, undefined, () => Date.now(), undefined, store, digest(pairKey(other)), other);
     try {
-      const owned = { [other.legA.symbol]: '10', [other.legB.symbol]: '-10' };
+      const owned = peerOwned;
       peer.update(s => Object.assign(s, original(), { inBatch: false, pendingAt: null, activePair: other, ownedBySymbol: owned,
         job: { ...original().job!, id: 'peer', status: 'completed', plan: { ...original().job!.plan, pair: other },
           done: '10', lastOrders: [], pending: null } }));
@@ -260,6 +304,107 @@ test('单批未决 IOC 交接仅释放本组，其他组读取在途的同号反
       }
       assert.deepEqual(peer.state.ownedBySymbol, owned);
     } finally { peer.close(); }
+  }
+});
+
+test('单批 IOC 在 running 时同户别组已见活单或逐笔，转待核并重启仍不可交接', t => {
+  for (const fill of [false, true]) {
+    const f = isolated(t);
+    f.book.update(s => { s.job!.status = 'running'; });
+    const peer = openLedger(f.dir, () => {}, undefined, Date.now, undefined, f.store, digest(pairKey(other)), other);
+    try {
+      privateReads(f.book);
+      const read = privateReads(peer, Date.now, undefined, () => [f.book]).begin()!;
+      const row = { user_id: uid, order_id: '78', text: ioc.text, symbol: ioc.symbol, side: ioc.side };
+      read.watch.capture(fill ? { ...trade, ...row, qty: '2' } : { ...row, state: 'OPEN', executed_qty: '0' }, fill);
+      read.finish();
+      assert.equal(f.book.state.pendingId, null);
+      assert.equal(f.book.state.pendingVetoId, '78');
+      f.book.update(s => { s.job!.status = 'review'; });
+    } finally { peer.close(); }
+    const { state } = f.reopen();
+    assert.equal(unknownIocHandoffAfter(state), null);
+    assert.equal(state.pendingFill, fill ? '2' : '0');
+    assert.equal(state.job!.done, first.filled);
+  }
+});
+
+test('IOC 交接提交等在途历史分页，本组和同绑定跨组迟到逐笔可否决，失败保留原号，无关行可交接', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 200000 });
+  for (const multi of [false, true]) for (const mode of ['late', 'failure', 'unrelated']) {
+    const f = service(t, mode, multi);
+    const history = f.history();
+    await f.started;
+    let finished = false;
+    const handoff = f.send().then(() => true, () => false).finally(() => { finished = true; });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const wasWaiting = !finished && f.stats().accounts === 2 && f.state().job!.pending?.text === ioc.text;
+    f.release();
+    await history;
+    const accepted = await handoff;
+    assert.ok(wasWaiting, mode);
+    assert.equal(accepted, mode === 'unrelated');
+    f.restart();
+    if (mode === 'unrelated') assert.equal(f.state().job!.status, 'stopped');
+    else {
+      assert.equal(f.state().job!.pending?.text, ioc.text);
+      if (mode === 'late') assert.equal(f.state().unknownIocHandoffAfter, null);
+    }
+  }
+});
+
+test('IOC 交接等待分页至多 6 秒，第二轮核仓前已失败也拒绝，普通结算不等分页', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start + 200000 });
+  for (const mode of ['early-failure', 'late']) {
+    const f = service(t, mode);
+    const history = f.history();
+    await f.started;
+    const rejected = assert.rejects(f.send(), mode === 'late' ? /私有读取尚未结束/ : /变化/);
+    if (mode === 'late') {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      t.mock.timers.tick(6000);
+    }
+    await rejected;
+    f.release();
+    await history;
+    assert.equal(f.stats().accounts, 2);
+    assert.equal(f.state().job!.pending?.text, ioc.text);
+    assert.equal(f.state().job!.unknownIocHandoff, undefined);
+  }
+  const { book } = isolated(t, maker);
+  book.historyPages.pending.add(new Promise<void>(() => {}));
+  const reads = privateReads(book);
+  assert.equal(await reads.settleJob('original', () => true), true);
+  assert.equal(await reads.settle(maker.text, () => true), true);
+});
+
+test('IOC 交接投影前逐腿核对共享及同伴仓位身份，缺一、全缺、坏号和同量换号均拒绝，全户全空可无版本', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 200000 });
+  await service(t, 'no-version').send();
+  await service(t, 'complete', true).send();
+  for (const mode of ['missing-all', 'missing-one', 'bad-id', 'no-id', 'no-time', 'replace']) {
+    const f = service(t, mode, true);
+    await assert.rejects(f.send(), /变化|持仓/, mode);
+    assert.equal(f.state().job!.pending?.text, ioc.text);
+  }
+});
+
+test('部分撤单仅差 1 毫秒也拒绝早前累计金额、坏值及同量均价冲突，重启与空均价不能抹去反证', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: start + 1000 });
+  for (const mode of ['amount', 'bad-amount', 'bad-avg', 'avg-gap']) {
+    const f = isolated(t, maker);
+    capturePush(f.book, trade, true);
+    if (mode === 'avg-gap') {
+      capturePush(f.book, [{ ...terminal, state: 'PARTIALLY_FILLED', update_time: String(start - 3),
+        executed_avg_price: '9', executed_amount: '27000' },
+      { ...terminal, state: 'PARTIALLY_FILLED', update_time: String(start - 1),
+        executed_avg_price: '', executed_amount: undefined }], false);
+    } else capturePush(f.book, { ...terminal, executed_amount: mode === 'amount' ? '29999' : mode === 'bad-amount' ? 'bad' : '30000',
+      executed_avg_price: mode === 'bad-avg' ? 'bad' : '10' }, false);
+    const book = f.reopen();
+    const api = createClient(credentials, async () => Response.json(terminal), undefined, uid);
+    const order = (await api.lookup(maker, first.id, watchEvidence(book)))!;
+    assert.throws(() => validateReport(book, order), /回执时间/, mode);
   }
 });
 

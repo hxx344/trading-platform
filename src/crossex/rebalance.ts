@@ -600,8 +600,23 @@ export function assertRebalancePreviewReady(metrics: RebalanceMetrics, hasPendin
 // 首笔已成交就落盘当天标记。只有本写者在原号、账户均核清后才能持有本轮余量。
 // 进程重启或账本修订后不从 lastResult 猜测剩余授权，也不持锁等待冷却。
 const closeRemainders = new WeakMap<Book, {
-  revision: number; binding: string; job?: string; orderId: string; slices: number; ceiling: RebalanceMetrics;
+  revision: number; binding: string; job?: string; orderId: string; slices: number; ceiling: RebalanceMetrics; positions: string;
 }>();
+
+// positionVersion 即使只有一腿或单个字段也会生成。须另核实两个原始身份，数量由 requireOwned 单独核对。
+function closePositions(account: Account, pair: PairConfig) {
+  const ids = makerBase(account)?.positionsBySymbol;
+  const a = ids?.[pair.legA.symbol], b = ids?.[pair.legB.symbol];
+  const parts = [account.positionVersion, a?.[0], a?.[1], b?.[0], b?.[1]];
+  return parts.every(p => typeof p === 'string' && p.trim()) ? JSON.stringify(parts) : null;
+}
+
+export function observeClosePositions(book: Book, account: Account) {
+  const rest = closeRemainders.get(book);
+  if (rest && (book.state.binding?.uid !== account.uid || closePositions(account, rest.ceiling.pair) !== rest.positions)) {
+    closeRemainders.delete(book);
+  }
+}
 
 export function hasCloseRemainder(book: Book, pair: PairConfig, day: string, now: number, metrics?: RebalanceMetrics) {
   const rest = closeRemainders.get(book);
@@ -1039,7 +1054,11 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
 
 export async function resolvePendingRebalance(
   runtime: Runtime,
-  opts?: { keepArmForAdl?: boolean; onSettled?: (order: Order, at: number) => void },
+  opts?: {
+    keepArmForAdl?: boolean;
+    onSettled?: (order: Order, at: number) => void;
+    onVerified?: (order: Order, account: Account) => void;
+  },
 ): Promise<string> {
   const { book, client, now, pause } = runtime;
   const initial = book.state.rebalance?.pending;
@@ -1069,12 +1088,12 @@ export async function resolvePendingRebalance(
       }
       return pending;
     };
-    const { latest, beforeOwned, settledAt } = await runtime.reads.settle(initial.intent.text, () => {
+    const { latest, beforeOwned, settledAt, revision } = await runtime.reads.settle(initial.intent.text, () => {
       const latest = validate();
       const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
       const at = now();
       book.update(s => finalizePendingDraft(s, latest, order, at, Boolean(latest.auto), Boolean(opts?.keepArmForAdl)));
-      return { latest, beforeOwned, settledAt: at };
+      return { latest, beforeOwned, settledAt: at, revision: book.revision };
     });
     opts?.onSettled?.(order, settledAt);
     if (latest.adlOrderId && opts?.keepArmForAdl && book.state.adl?.incident?.status === 'checking' && book.state.adl.arm) {
@@ -1082,6 +1101,7 @@ export async function resolvePendingRebalance(
     }
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt }], beforeOwned);
     requireOwned(book.state, acc, now());
+    if (book.revision === revision && !book.blocked) opts?.onVerified?.(order, acc);
     if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
       const state = book.state;
       const flat = [latest.pair.legA, latest.pair.legB].every(leg => new D(ownedQtyFor(state, leg.symbol)).isZero());
@@ -1305,6 +1325,7 @@ export async function executeRebalance(
     if (previewRemainingQty && previewRemainingQty.lte(0)) break;
 
     const [freshMarket, account] = await Promise.all([readPairMarket(), api.account()]);
+    if (rest) observeClosePositions(book, account);
     requireCurrent(account, now());
     requireOwned(book.state, account, now());
     if (preview && rebalancePositionVersion(account, pair) !== opts.positionVersion) {
@@ -1445,6 +1466,23 @@ export async function executeRebalance(
       auto,
     };
 
+    const positions = close && closePositions(account, pair);
+    // 正常回执和回执丢失均须在本次调用内按原号核清并重读实仓。后台核清没有此回调。
+    const resolveSlice = (ack?: string) => resolvePendingRebalance(runtime, !positions ? undefined : {
+      onVerified(order, after) {
+        const reb = book.state.rebalance, result = reb?.lastResult;
+        const slices = (rest?.slices ?? 0) + 1;
+        if (order.text !== intent.text || !order.id || (ack !== undefined && ack !== order.id) ||
+            !result?.auto || result.status !== 'partial' || result.orderId !== order.id || result.filledQty !== order.filled ||
+            slices >= MAX_REBALANCE_SLICES || !new D(order.filled).gt(0) || !new D(order.filled).lt(orderQtyStr) ||
+            !reb?.config.enabled || reb.config.mode !== 'close' || reb.authorization !== pairKey(pair) ||
+            book.state.bindingVersion !== start.bindingVersion || book.state.job?.id !== start.job?.id ||
+            runtime.stopping() || closePositions(after, pair) !== positions) return;
+        closeRemainders.set(book, { revision: book.revision, binding: start.bindingVersion, job: start.job?.id,
+          orderId: order.id, slices, positions,
+          ceiling: { ...metrics, orderQty: new D(orderQtyStr).minus(order.filled).toFixed(), limitPrice: limitPriceStr } });
+      },
+    });
     let acknowledged = false;
     try {
       opts.assertCanSend?.();
@@ -1525,17 +1563,8 @@ export async function executeRebalance(
       anySent = true;
       opts.onDispatched?.();
       watch.record([{ orderId }]);
-      lastMessage = await resolvePendingRebalance(runtime);
-      const result = book.state.rebalance?.lastResult;
-      const filledThisSlice = result?.filledQty;
-      const slices = (rest?.slices ?? 0) + 1;
-      if (close && slices < MAX_REBALANCE_SLICES && result?.auto && result.status === 'partial' &&
-          result.orderId === orderId && filledThisSlice && new D(filledThisSlice).gt(0) && new D(filledThisSlice).lt(orderQtyStr) &&
-          book.state.rebalance?.config.enabled && book.state.rebalance.authorization === pairKey(pair) &&
-          book.state.bindingVersion === start.bindingVersion && book.state.job?.id === start.job?.id && !runtime.stopping()) {
-        closeRemainders.set(book, { revision: book.revision, binding: start.bindingVersion, job: start.job?.id, orderId, slices,
-          ceiling: { ...metrics, orderQty: new D(orderQtyStr).minus(filledThisSlice).toFixed(), limitPrice: limitPriceStr } });
-      }
+      lastMessage = await resolveSlice(orderId);
+      const filledThisSlice = book.state.rebalance?.lastResult?.filledQty;
       if (previewRemainingQty && filledThisSlice) {
         previewRemainingQty = D.max(0, previewRemainingQty.minus(filledThisSlice));
       }
@@ -1611,7 +1640,7 @@ export async function executeRebalance(
           }
         });
       }
-      return await resolvePendingRebalance(runtime);
+      return await resolveSlice();
     } finally {
       if (releaseQuota && !book.state.rebalance?.pending) {
         try { releaseQuota(); } catch { /* best effort */ }

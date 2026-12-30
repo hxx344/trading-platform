@@ -3236,7 +3236,7 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
   let book = openLedger(dir, () => {}, undefined, now);
   t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
   const orders = new Map<string, Order>(), attempts: Intent[] = [];
-  const options = { place: 'fill', fill: '10000', hidden: false, limited: false, stale: false, minA: '1', accounts: 0 };
+  const options = { place: 'fill', fill: '10000', hidden: false, stale: false, minA: '1', accounts: 0 };
   const read = async (): Promise<Market> => ({
     gate: { ...quoteOf('BINANCE', a, '0.0038469', at, ruleOf({ step: '1', min: options.minA, tick: '0.0000001', maxLimit: '500000' })),
       bid: '0.0038468', ask: '0.0038469', bids: [['0.0038468', '500000']], asks: [['0.0038469', '500000']] },
@@ -3253,7 +3253,6 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
         options.accounts++;
         return accountOf(at, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' } });
       },
-      readBackoff: () => options.limited ? 5000 : 0,
       async history() { return { orders: [], trades: [] }; },
       async lookup(i) { return options.hidden ? null : orders.get(i.text) ?? null; },
       async place(i, watch) {
@@ -3456,38 +3455,82 @@ test('通用修复预算 · 已配平末批不足最小量时暂停保留实际�
   }
 });
 
+async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002' | '100005' | 'conflict' | 'limited' | 'settled',
+  { cancelMs = 0, limitedMs = 0, renew = false, slowLookup = false } = {}) {
+  const f = repairReplay(t, true);
+  f.seed(0, 0);
+  const start = f.now(), attempts: number[] = [], lookups: number[] = [];
+  const intent: Intent = { text: 'cx-m-12345678-1234-4123-8123-123456789ab0', venue: 'OKX', symbol: f.b, side: 'SELL',
+    qty: '50000000', price: '0.0000038468', tif: 'POC', reduceOnly: false, orderType: 'LIMIT' };
+  const live: Order = { ...intent, id: '811', at: start, filled: '0', average: null, terminal: false, status: 'OPEN' };
+  f.orders.set(intent.text, live);
+  f.book.update(s => {
+    s.job!.status = 'review'; s.job!.pending = intent; s.inBatch = true; s.pendingAt = start; s.pendingId = live.id;
+  });
+  const runtime = f.runtime(), client = runtime.client;
+  let limitedUntil = 0;
+  runtime.client = guard => {
+    const api = client(guard), lookup = api.lookup;
+    api.readBackoff = () => {
+      if (renew && limitedUntil && f.now() >= limitedUntil) limitedUntil = start + 5000;
+      return Math.max(0, limitedUntil - f.now());
+    };
+    api.lookup = async (...args) => {
+      lookups.push(f.now() - start);
+      if (slowLookup && attempts.length === 2) await runtime.pause(2000);
+      return lookup(...args);
+    };
+    return api;
+  };
+  const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => assert.fail('禁止 REST 撤单'), () => {}, '1001');
+  runtime.cancelMaker = async (i, id) => api.cancel!(i, id, watchEvidence(f.book), {
+    uid: '1001', alive: true, close() {},
+    async request(channel, payload, check) {
+      check();
+      assert.equal(channel, 'cancel_order');
+      assert.equal(payload, live.id);
+      attempts.push(f.now() - start);
+      await runtime.pause(cancelMs);
+      if (mode === 'conflict') f.orders.set(i.text, { ...live, id: '812' });
+      limitedUntil = f.now() + (mode === 'limited' ? 5000 : limitedMs);
+      if (mode === 'settled') f.orders.set(i.text, { ...live, terminal: true, status: 'CANCELLED', at: f.now() + 1 });
+      return { result: { code: mode.startsWith('1') ? mode : '100004',
+        ...(mode === '100005' && { label: 'TRADE_ORDER_NOT_FOUND_ERROR' }) }, payload: '' };
+    },
+  });
+  if (mode === 'settled') await reconcileGenericPending(runtime);
+  else await assert.rejects(reconcileGenericPending(runtime));
+  assert.equal(f.job.pending?.text, mode === 'settled' ? undefined : intent.text);
+  assert.equal(f.attempts.length, 0);
+  return { attempts, lookups, elapsed: f.now() - start };
+}
+
 test('通用修复预算 · WS 撤单超时与网络错误每秒只重试原号，鉴权、查无、冲突、限频不重撤', async t => {
   for (const mode of ['100004', '100007', '100002', '100005', 'conflict', 'limited', 'settled'] as const) {
-    const f = repairReplay(t, true);
-    f.seed(0, 0);
-    const start = f.now(), attempts: number[] = [];
-    const intent: Intent = { text: 'cx-m-12345678-1234-4123-8123-123456789ab0', venue: 'OKX', symbol: f.b, side: 'SELL',
-      qty: '50000000', price: '0.0000038468', tif: 'POC', reduceOnly: false, orderType: 'LIMIT' };
-    const live: Order = { ...intent, id: '811', at: start, filled: '0', average: null, terminal: false, status: 'OPEN' };
-    f.orders.set(intent.text, live);
-    f.book.update(s => {
-      s.job!.status = 'review'; s.job!.pending = intent; s.inBatch = true; s.pendingAt = start; s.pendingId = live.id;
-    });
-    const runtime = f.runtime();
-    const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => assert.fail('禁止 REST 撤单'), () => {}, '1001');
-    runtime.cancelMaker = async (i, id) => api.cancel!(i, id, watchEvidence(f.book), {
-      uid: '1001', alive: true, close() {},
-      async request(channel, payload, check) {
-        check();
-        assert.equal(channel, 'cancel_order');
-        assert.equal(payload, live.id);
-        attempts.push(f.now() - start);
-        if (mode === 'conflict') f.orders.set(i.text, { ...live, id: '812' });
-        if (mode === 'limited') f.options.limited = true;
-        if (mode === 'settled') f.orders.set(i.text, { ...live, terminal: true, status: 'CANCELLED', at: f.now() + 1 });
-        return { result: { code: mode.startsWith('1') ? mode : '100004',
-          ...(mode === '100005' && { label: 'TRADE_ORDER_NOT_FOUND_ERROR' }) }, payload: '' };
-      },
-    });
-    if (mode === 'settled') await reconcileGenericPending(runtime);
-    else await assert.rejects(reconcileGenericPending(runtime));
+    const { attempts } = await cancelReplay(t, mode);
     assert.deepEqual(attempts, mode === '100004' || mode === '100007' ? [0, 1000, 2000] : [0], mode);
-    assert.equal(f.job.pending?.text, mode === 'settled' ? undefined : intent.text);
-    assert.equal(f.attempts.length, 0);
   }
+});
+
+test('通用撤余窗口 · 重撤不能延长首撤三秒截止，慢响应后不越窗查撤', async t => {
+  const slow = await cancelReplay(t, '100004', { cancelMs: 1250 });
+  assert.deepEqual(slow, { attempts: [0, 1500], lookups: [0, 1500], elapsed: 3000 });
+  // 窗内已发请求允许返回，不能再查或重撤。
+  const late = await cancelReplay(t, '100007', { cancelMs: 1500 });
+  assert.deepEqual(late, { attempts: [0, 1750], lookups: [0, 1750], elapsed: 3250 });
+  const lookup = await cancelReplay(t, '100004', { slowLookup: true });
+  assert.deepEqual(lookup, { attempts: [0, 1000], lookups: [0, 250, 500, 750, 1000, 1250], elapsed: 3250 });
+});
+
+test('通用撤余窗口 · 限频跨窗保留原号，窗内解限才可查单，延长限频后停止', async t => {
+  const blocked = await cancelReplay(t, 'limited');
+  assert.deepEqual(blocked.lookups, [0]);
+  assert.deepEqual(blocked.attempts, [0]);
+  const recovered = await cancelReplay(t, 'settled', { limitedMs: 1250 });
+  assert.deepEqual(recovered, { attempts: [0], lookups: [0, 1250], elapsed: 1250 });
+  const renewed = await cancelReplay(t, '100004', { limitedMs: 1250, renew: true });
+  assert.deepEqual(renewed, { attempts: [0], lookups: [0], elapsed: 1250 });
+  const boundary = await cancelReplay(t, '100004', { limitedMs: 3000 });
+  assert.deepEqual(boundary.lookups, [0]);
+  assert.deepEqual(boundary.attempts, [0]);
 });

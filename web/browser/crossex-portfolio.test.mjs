@@ -153,7 +153,7 @@ async function desk(t, leverage) {
     openWorkbench: () => page.goto(site.origin + '/#/crossex') };
 }
 
-test('CrossEx 对冲结果未知时确认全平交接，核对中有新证据须重新确认，1280 / 390', { timeout: 30000 }, async t => {
+test('CrossEx 对冲结果未知时确认全平交接，新证据须重新确认，二次校验取消或密码错误不交接、不封存，1280 / 390', { timeout: 30000 }, async t => {
   const { page, button, confirm, open, orders } = await desk(t);
   const text = 'cx-i-11111111-1111-4111-8111-111111111111-1234567890abcdef';
   const after = Date.now() - 10000, writes = [], attempts = [];
@@ -186,7 +186,7 @@ test('CrossEx 对冲结果未知时确认全平交接，核对中有新证据须
     verified = request.scope === 'standard' && !request.tradingMode && request.password === 'fixture';
     await route.fulfill(verified
       ? { json: { token: 'fixture-standard', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 } }
-      : { status: 403, json: { code: 'forbidden' } });
+      : { status: 401, json: { code: 'step_up_failed', message: '密码无效' } });
   });
   await page.route('**/api/trade-requests/v1/write/crossex/*', async route => {
     const request = route.request();
@@ -222,11 +222,27 @@ test('CrossEx 对冲结果未知时确认全平交接，核对中有新证据须
   assert.doesNotMatch(await stepUp.innerText(), /交易模式/);
   assert.equal(attempts.length, 1);
   assert.equal(writes.length, 0);
+  await stepUp.locator('[data-stepup-modal-input]').fill('incorrect');
+  await stepUp.locator('[data-stepup-modal-submit]').click();
+  await stepUp.locator('[data-stepup-modal-error]').waitFor();
+  assert.equal(verified, false);
+  assert.equal(attempts.length, 1);
+  assert.equal(writes.length, 0);
+  await stepUp.locator('[data-stepup-modal-cancel]').click();
+  await stepUp.waitFor({ state: 'hidden' });
+  await apply.click();
+  assert.equal(attempts.length, 1);
+  assert.equal(writes.length, 0);
+  await confirm('确认全平并永久停止');
+  await stepUp.waitFor();
+  assert.equal(attempts.length, 2);
+  assert.equal(writes.length, 0);
   await stepUp.locator('[data-stepup-modal-input]').fill('fixture');
   await stepUp.locator('[data-stepup-modal-submit]').click();
   await page.getByText('已确认结果未知交接', { exact: true }).waitFor();
-  assert.equal(attempts.length, 2);
-  assert.equal(attempts[1], attempts[0]);
+  assert.equal(attempts.length, 3);
+  assert.equal(attempts[2], attempts[1]);
+  assert.ok(attempts.every(raw => JSON.parse(raw).action === 'handoff-conflict'));
   assert.equal(writes.length, 1);
   assert.partialDeepStrictEqual(writes[0], { action: 'handoff-conflict', unknownIoc: true, jobId: 'unknown',
     uid: '31415', pendingText: text, portfolioKey: pairKey(binance), version: 23 });

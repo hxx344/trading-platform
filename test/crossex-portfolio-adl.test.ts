@@ -2806,18 +2806,21 @@ test('持续追价先撤已验证的活单，核零后扣除已挂时长，遇�
     f.flags.onPlace = o => Object.assign(o, { status: 'OPEN', terminal: false });
     const advance = runtime.pause, start = runtime.now(), client = runtime.client;
     const timeline: string[] = [];
-    let limited = 0;
+    let limitedUntil = 0;
     runtime.client = guard => {
       const api = client(guard), lookup = api.lookup;
-      api.readBackoff = () => limited;
-      api.lookup = async (...args) => { timeline.push('lookup'); return lookup(...args); };
+      api.readBackoff = () => Math.max(0, limitedUntil - runtime.now());
+      api.lookup = async (...args) => {
+        timeline.push(runtime.now() < limitedUntil ? 'limited-lookup' : 'lookup');
+        return lookup(...args);
+      };
       return api;
     };
     const cancel = runtime.cancelMaker;
     runtime.cancelMaker = async (...args) => {
       timeline.push('cancel');
       await cancel(...args);
-      if (mode === 'limited') limited = 1100;
+      if (mode === 'limited') limitedUntil = runtime.now() + 1100;
     };
     runtime.pause = async ms => {
       if (ms !== 500) return advance(ms);

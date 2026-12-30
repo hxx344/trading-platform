@@ -384,6 +384,8 @@ export interface Account {
 export interface Observation {
   /** 只记录同一行的均价。跨委托、跨时间的均价不能补齐本行。 */
   orderAvg?: string;
+  /** 仅作部分撤单跨通道核对的累计金额，不能作为成交凭证。 */
+  orderAmount?: string;
   /** 含 UID、合约、方向、委托和成交编号的完整逐笔，供原号撤单核对。 */
   verifiedTrade?: true;
   /** 不完整或同号带错的记录不可用来解释跨通道时间差。 */

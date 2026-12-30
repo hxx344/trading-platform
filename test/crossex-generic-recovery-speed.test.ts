@@ -1095,7 +1095,7 @@ async function replayRefresh(t: TestContext, event: 'fill' | 'partial' | 'stop' 
   if (event === 'authorization') h.book.update(s => { s.job!.validUntil = start + 4500; });
   let release!: () => void;
   const stalled = new Promise<void>(resolve => { release = resolve; });
-  let refreshAt = 0, lookupAt = 0, hedgeAt = 0, cancelAt = 0;
+  let refreshAt = 0, lookupAt = 0, hedgeAt = 0, cancelAt = 0, limitedUntil = 0;
   const pause = h.runtime.pause;
   h.runtime.pause = async ms => {
     await pause(ms);
@@ -1105,6 +1105,7 @@ async function replayRefresh(t: TestContext, event: 'fill' | 'partial' | 'stop' 
   h.runtime.client = guard => {
     const api = originalClient(guard);
     const lookup = api.lookup.bind(api);
+    if (limited) api.readBackoff = () => Math.max(0, limitedUntil - Date.now());
     api.lookup = async (...args) => {
       if (refreshAt && !lookupAt) {
         t.mock.timers.tick(5);
@@ -1155,7 +1156,7 @@ async function replayRefresh(t: TestContext, event: 'fill' | 'partial' | 'stop' 
   t.mock.timers.tick(10);
   const published = Date.now();
   const maker = h.orders[0]!;
-  if (limited) h.state.readBackoffMs = 100;
+  if (limited) limitedUntil = published + 100;
   if (event === 'fill' || event === 'partial' || event === 'missing' || event === 'depth') {
     h.fillOrder(maker, event === 'partial' ? '4000' : maker.qty);
     if (event === 'missing') h.state.hideOrders = true;
@@ -1178,7 +1179,6 @@ async function replayRefresh(t: TestContext, event: 'fill' | 'partial' | 'stop' 
   }
   const beforeRelease = h.book.revision;
   t.mock.timers.tick(Math.max(0, refreshAt + slowMs - Date.now()));
-  if (limited) h.state.readBackoffMs = 0;
   h.publishPublic();
   release();
   await batch;
@@ -1367,7 +1367,7 @@ test('保活中收到满成推送但原号查无，须保留待核且不得按�
   assert.equal(job.done, '40330');
 });
 
-test('保活期间新到限频只禁零成终态抢查，正成交和保护撤单仍可中断', async t => {
+test('保活期间新到限频禁止抢查，正成交保护撤单仍可中断，解限后按原号核实', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_180_000 });
   const normal = await replayRefresh(t, 'zero', 120);
   const limited = await replayRefresh(t, 'zero', 120, true);
@@ -1377,7 +1377,7 @@ test('保活期间新到限频只禁零成终态抢查，正成交和保护撤�
   assert.equal(limited.stats.pending, false);
   const partial = await replayRefresh(t, 'partial', 120, true);
   assert.equal(partial.stats.cancelMs, 4010);
-  assert.equal(partial.stats.lookupMs, 5);
+  assert.equal(partial.stats.lookupMs, 105, '正成交先撤余，等 100ms 限频结束再查原号');
   assert.equal(partial.stats.hedged, '4000000');
   for (const event of ['stop', 'move', 'expired'] as const) {
     const { stats } = await replayRefresh(t, event, 2500, true);
@@ -1718,6 +1718,14 @@ test('通用开仓 Maker 跨过 6 秒原地保活刷新（不撤单、不丢排�
     if (mode !== 'open-empty') {
       assert.equal(h.state.cancelCalls, 1, `${mode} 必须撤单`);
     }
+    if (mode === 'rate-limited') {
+      assert.equal(h.book.state.job!.pending?.text, h.orders[0]!.text);
+      assert.equal(h.book.evidence.pendingId, h.orders[0]!.order_id);
+      t.mock.timers.tick(h.state.readBackoffMs);
+      h.state.readBackoffMs = 0;
+      await reconcileGenericAccount(h.runtime);
+      assert.equal(h.state.cancelCalls, 1, '解限后先按原号查单，不重复撤单');
+    }
     assert.equal(h.book.state.job!.pending, null, mode);
     assert.equal(h.orders.length, 1, mode);
   }
@@ -2020,7 +2028,6 @@ test('reconcileGenericAccount 复用存活 WS 单次提前唤醒，限频/断线
       s.pendingId = orderId;
     });
 
-    if (mode === 'limited') h.state.readBackoffMs = 200;
     if (mode === 'disconnected') h.privateWs.close(1006);
     // 模拟真实滞后撤单：cancel_order 回执尚未落终态，随后终态经 WS 或稍后 REST 到达
     h.state.onCancelOrder = () => {};
@@ -2031,6 +2038,7 @@ test('reconcileGenericAccount 复用存活 WS 单次提前唤醒，限频/断线
     let lookupCount = 0;
     h.runtime.client = guard => {
       const api = baseClient(guard);
+      if (mode === 'limited') api.readBackoff = () => Math.max(0, start + 200 - Date.now());
       const origLookup = api.lookup.bind(api);
       api.lookup = async (...args) => {
         lookupTimes.push(Date.now() - start);
@@ -2107,6 +2115,9 @@ test('reconcileGenericAccount 复用存活 WS 单次提前唤醒，限频/断线
       assert.deepEqual(lookupTimes, [0, 0, 0], 'WS 终态应 0ms 唤醒复查');
     } else if (mode === 'repeat-once') {
       assert.deepEqual(lookupTimes, [0, 0, 0, 250], '重复推送只唤醒一次，后续仍走 250ms 退避');
+    } else if (mode === 'limited') {
+      assert.deepEqual(lookupTimes, [0, 250], '限频期间不能由撤单回执或推送抢查');
+      assert.equal(h.state.cancelCalls, 1);
     } else {
       assert.ok(lookupTimes.at(-1)! >= 250, `${mode} 必须回退到 250ms 轮询，实际 ${JSON.stringify(lookupTimes)}`);
     }

@@ -797,7 +797,17 @@ async function resolvePendingOrder(
     const currentDeadline = () => Math.min(hardDeadline, liveCancelBy, authorizedUntil);
     let cancelAttempts = 0;
     let cancelNextAt = 0;
-    let lastCancelAt = 0;
+    let cancelDeadline = Infinity;
+    // 查单与重撤共享首撤起算的三秒，慢响应和后续重撤均不能延长窗口。
+    const cancel = async (id: string) => {
+      const at = now();
+      if (!cancelAttempts) cancelDeadline = Math.min(currentDeadline(), at) + 3000;
+      cancelAttempts++;
+      cancelNextAt = at + 1000;
+      const status = await tryCancel(id);
+      if (status === 'fatal') cancelAttempts = MAX_CANCEL_ATTEMPTS;
+      return status;
+    };
     let nextRefreshAt = 0;
     let resting: Order | undefined;
     let deferredOpen = false;
@@ -827,10 +837,16 @@ async function resolvePendingOrder(
       if (streamed && known && !book.evidence.pendingIdentityConflict && !cancelAttempts &&
           (now() >= deadline || (!full && (book.evidence.pendingPositive ||
             (resting?.id === known && opts?.shouldStop?.() && (checkedRefresh || canExpedite())))))) {
-        cancelAttempts++;
-        lastCancelAt = now();
-        cancelNextAt = lastCancelAt + 1000;
-        if (await tryCancel(known) === 'fatal') cancelAttempts = MAX_CANCEL_ATTEMPTS;
+        await cancel(known);
+      }
+      if (cancelAttempts) {
+        const limited = client.readBackoff?.() ?? 0;
+        if (now() + limited >= cancelDeadline) break;
+        if (limited > 0) {
+          // 私有推送不能提前解除限频。等待后再次核实截止和最新退避。
+          await pollSleep(limited);
+          continue;
+        }
       }
       let order: Order | null = null;
       let lookupFailed = false, staleCopy = false;
@@ -903,15 +919,10 @@ async function resolvePendingOrder(
         || now() >= deadline;
       const knownId = order?.id ?? book.evidence.pendingId;
       if (stopNow && !staleCopy && knownId && cancelAttempts < MAX_CANCEL_ATTEMPTS && now() >= cancelNextAt &&
-          (!cancelAttempts || (!(client.readBackoff?.() ?? 0) && now() < Math.min(deadline, lastCancelAt) + 3000)) &&
+          (!cancelAttempts || (!(client.readBackoff?.() ?? 0) && now() < cancelDeadline)) &&
           book.evidence.pendingId === knownId && !book.evidence.pendingIdentityConflict) {
-        cancelAttempts++;
-        lastCancelAt = now();
-        cancelNextAt = lastCancelAt + 1000;
-        const cancelRes = await tryCancel(knownId);
-        if (cancelRes === 'fatal') {
-          cancelAttempts = MAX_CANCEL_ATTEMPTS;
-        } else if (cancelRes === 'sent' && cancelAttempts === 1 && order && now() < Math.min(deadline, lastCancelAt + 3000) &&
+        const cancelRes = await cancel(knownId);
+        if (cancelRes === 'sent' && cancelAttempts === 1 && order && now() < Math.min(deadline, cancelDeadline) &&
             (canExpedite() || (opts?.cancelNow && !runtime.stopping() && !book.state.job?.stopRequested &&
               !(client.readBackoff?.() ?? 0)))) {
           // One immediate REST confirmation after cancelling a verified live
@@ -919,8 +930,8 @@ async function resolvePendingOrder(
           continue;
         }
       }
-      const timedOut = (lastCancelAt > 0 && now() >= lastCancelAt + 3000) || now() >= deadline + 3000;
-      if (timedOut) {
+      const stopAt = Math.min(deadline + 3000, cancelDeadline);
+      if (now() >= stopAt) {
         // 超时前若已知挂单号且尚未尝试撤单，必补一次撤单避免留裸挂单
         const finalId = book.evidence.pendingId;
         if (finalId && cancelAttempts === 0 && !book.evidence.pendingIdentityConflict) {
@@ -929,8 +940,8 @@ async function resolvePendingOrder(
         }
         break;
       }
-      const backoff = lookupFailed ? 500 : (lastCancelAt > 0 ? 250 : 500);
-      const waitStepMs = streamed && !stopNow ? Math.min(backoff, Math.max(0, deadline - now())) : backoff;
+      const backoff = lookupFailed || !cancelAttempts ? 500 : 250;
+      const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : stopAt) - now()));
       // Stop, network failure and ordinary book noise must not spin the poller (#88).
       if (lookupFailed) await pollSleep(waitStepMs);
       else await waitForTerminal(waitStepMs, stopNow ? pollSleep : interruptibleSleep);

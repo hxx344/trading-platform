@@ -34,6 +34,8 @@ export interface PendingEvidence {
   /** 含缺少累计量的委托推送。旧账本无法分辨来源时按已有最大时间保护。 */
   pendingNonTradeUpdate?: number;
   pendingPartialUnsafe?: boolean;
+  /** 按本单累计量记住已见金额（含均价折算），空均价不能抹掉同量反证。 */
+  pendingPartialAmounts?: Record<string, string>;
   pendingOrderUpdate?: number;
   pendingOrderFill?: string;
   pendingOrderAvg?: string | null;
@@ -57,6 +59,7 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingHedgeTerminal: undefined,
   pendingVetoId: undefined,
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingNonTradeUpdate: 0, pendingPartialUnsafe: false,
+  pendingPartialAmounts: undefined,
   pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
@@ -163,6 +166,8 @@ interface StoredRoot extends Ledger {
   _rebalanceBudgets?: DailyBudgets;
 }
 type ChangeAll = (groups: Record<string, Ledger>) => void;
+// 同绑定各组共用，只有结果未知的人工交接需要等待分页。换绑时旧请求仍归旧代次。
+const historyPages = () => ({ pending: new Set<Promise<void>>(), failures: 0 });
 /** 所有组合共用一个 sqlite 连接，只有根版本参与跨写者 CAS。 */
 export function ledgerStore() {
   return {
@@ -172,6 +177,7 @@ export function ledgerStore() {
     rows: new Map<string, Entry>(),
     // 同一账户所有近期私有读取的等待句柄。独立于发起读取的组合生命周期，不持久化。
     accountReads: new Map<Promise<void>, { uid: string; bindingVersion: string }>(),
+    historyPages: historyPages(),
     listeners: new Map<string, (entry: Entry) => void>(),
     notify: undefined as CrossExNotify | undefined,
     blocked: new Map<string, () => boolean>(),
@@ -557,6 +563,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       handle.exec('COMMIT');
       for (const row of next.values()) joblessExecs.delete(row.state);
       store.portfolioActive = !!saved._portfolio;
+      if (bindingChanged) store.historyPages = historyPages();
       store.budgets = budgets;
       if (order || dispute || extraExecs.length || bindingChanged || (commits + 1) % 64 === 0) store.recent = undefined;
       store.sequence++;
@@ -871,6 +878,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     rebalanceDaily(pair: PairConfig) { return readBudget(store.budgets, state.binding?.uid, pair, nyDateYmd(now())); },
     get state() { return state; }, get revision() { return revision; },
     accountReads: store.accountReads,
+    get historyPages() { return store.historyPages; },
     performanceOrders() {
       assertOpen();
       const owned = ownedSymbolMap(state.owned, state.ownedBySymbol);

@@ -393,7 +393,7 @@ export function unknownIocHandoffAfter(s: Ledger): number | null {
       s.leverage || s.rebalance?.pending || s.closeReview || job.pendingHedge ||
       ['checking', 'pending', 'review'].includes(s.adl?.incident?.status ?? '') ||
       s.pendingId !== null || s.pendingFill !== '0' || s.pendingUpdate !== 0 || s.pendingOrderUpdate ||
-      s.pendingNonTradeUpdate || s.pendingPartialUnsafe || s.pendingOrderAvg ||
+      s.pendingNonTradeUpdate || s.pendingPartialUnsafe || s.pendingPartialAmounts || s.pendingOrderAvg ||
       (s.pendingOrderFill !== undefined && s.pendingOrderFill !== '0') ||
       s.orderEvidence !== false || s.pendingPositive || s.pendingConflict || s.pendingIdentityConflict ||
       s.pendingOrderRegressed || s.pendingVetoId || s.pendingHedgeTerminal || s.pendingRouterOutcome ||
@@ -627,6 +627,9 @@ export async function verifyHandoffConflict(runtime: Runtime, input: Record<stri
     if (snapshot.uid !== binding.uid) throw conflict('账户身份不符');
     if (unknown) {
       checkUnknown();
+      if (!snapshot.positionVersion && Object.values(snapshot.peerPositionsBySymbol ?? {}).some(q => !new D(q).isZero())) {
+        throw conflict('持仓身份已变化，请刷新后重新核实');
+      }
       if (snapshot.at < start || !snapshot.positionsBySymbol || !isFlat(snapshot.positions)) {
         throw conflict('未取得核单后的完整空仓现场，请重新核对');
       }

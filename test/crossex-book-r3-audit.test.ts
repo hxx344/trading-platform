@@ -361,18 +361,18 @@ test('P1-4: rebalance 同步 OrderRejected 在 auto 下指数退避、满 5 次�
   await assert.rejects(executeRebalance(rt, genericEthPair, { auto: true }), /今日调仓尝试已达上限/);
 });
 
-test('普通收盘部分成交后按原方向和限价冷却续调，过窗、改向、死区、重启与未决均不能重下', async t => {
-  for (const mode of ['more', 'reverse', 'aligned', 'restart', 'pending', 'deadline', 'max', 'daily', 'stop']) {
+async function closeRemainderCases(modes: string[]) {
+  for (const mode of modes) {
     const dir = mkdtempSync(join(tmpdir(), 'cx-close-rest-'));
     const creds = { key: 'fixture-key', secret: 'fixture-secret' };
     saveCredentials(dir, creds);
     const clock = Date.parse('2026-12-24T17:50:00Z'); // 美东半日市
-    let now = clock, anchor = '100', missing = mode === 'pending';
+    let now = clock, anchor = '100', missing = mode === 'pending' || mode === 'background', nextReads = 0;
     const pair: PairConfig = { ...genericEthPair, ratioMode: 'notional' };
     const positions = { [pair.legA.symbol]: '10', [pair.legB.symbol]: '-6' };
     const mkt = () => ({
       gate: quoteOf('GATE', pair.legA.symbol, anchor, anchor, anchor, now),
-      short: quoteOf('BINANCE', pair.legB.symbol, '100', '100.1', '100', now),
+      short: quoteOf('BINANCE', pair.legB.symbol, now > clock ? '99.9' : '100', '100.1', '100', now),
     });
     const book = openLedger(dir, () => {}, undefined, () => now);
     book.update(s => {
@@ -387,13 +387,49 @@ test('普通收盘部分成交后按原方向和限价冷却续调，过窗、�
     });
     book.close();
     const sent: Order[] = [];
+    let change = '', postReads = 0;
+    const source = createClient(creds, async url => {
+      const path = new URL(String(url)).pathname.split('crossex/')[1];
+      const rows = [pair.legA, pair.legB].map((leg, i) => ({
+        user_id: '1001', symbol: leg.symbol, margin_mode: 'CROSS', position_side: leg.side, position_qty: positions[leg.symbol],
+        position_id: i && change === 'missing-id' ? '' : String(701 + i + (i && change === 'replace' ? 10 : 0)),
+        create_time: !i && change === 'missing-created' ? '' : String(clock - 120000 + (!i && change === 'created' ? 1 : 0)),
+        update_time: String(now), leverage: '10', max_leverage: '25',
+      }));
+      return Response.json(path === 'positions/leverage' ? accountOf(now).leverageBySymbol : path === 'positions' ? rows :
+        path === 'accounts' ? { user_id: '1001', account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+          initial_margin: '500', maintenance_margin: '100', maintenance_margin_rate: '50', initial_margin_rate: '10',
+          available_margin: '40000', margin_balance: '50000' } : []);
+    }, undefined, '1001', undefined, () => Object.keys(positions));
+    const readAccount = async () => {
+      change = '';
+      if (!sent.length && mode === 'no-first-id') change = 'missing-id';
+      if (sent.length && postReads++ === 0) {
+        if (mode === 'changed-post' || mode === 'lost-replaced') change = 'replace';
+        if (mode === 'no-post-id') change = 'missing-created';
+        if (mode === 'lost-unread') throw new Error('account unavailable');
+      }
+      if (mode === 'cooldown' && now === clock + 10_000) change = 'replace';
+      if (now === clock + 60_000) {
+        nextReads++;
+        change = mode;
+        if (mode === 'preflight' && nextReads === 1) change = 'replace';
+        if (mode === 'dispatch' && nextReads === 2) change = 'missing-created';
+      }
+      const account = await source.account();
+      account.at = now;
+      if (change === 'version') account.positionVersion = 'other';
+      if (change === 'no-version') delete account.positionVersion;
+      if (change === 'no-identity') return structuredClone(account);
+      return account;
+    };
     const create = () => openCrossEx({
       dir, now: () => now, assertWriter() {}, pause: async ms => { now += ms; }, holdLocks: async () => ({ release() {} }),
       market: { read: async () => mkt(), readPair: async () => mkt() },
       clientFactory: (_c, _f, guard) => ({
-        account: async () => accountOf(now, { positionsBySymbol: { ...positions } }),
+        account: readAccount,
         history: async () => ({ orders: [], trades: [] }), adlOrders: async () => [], adlRank: async () => null,
-        async place(intent) {
+        async place(intent, watch) {
           if (mode === 'deadline' && sent.length) now = clock + 8 * 60_000 + 1;
           guard!();
           assert.equal(intent.side, 'SELL');
@@ -402,6 +438,8 @@ test('普通收盘部分成交后按原方向和限价冷却续调，过窗、�
           sent.push({ ...intent, id, filled, status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
             terminal: true, average: '100', at: now });
           positions[intent.symbol!] = new D(positions[intent.symbol!]!).minus(filled).toFixed();
+          if (mode === 'lost-conflict') watch?.record([{ orderId: '999' }]);
+          if (mode.startsWith('lost') || mode === 'background') throw new Error('lost ack');
           return id;
         },
         async lookup(intent) { return missing ? null : sent.find(order => order.text === intent.text) ?? null; },
@@ -427,17 +465,33 @@ test('普通收盘部分成交后按原方向和限价冷却续调，过窗、�
       if (mode === 'aligned') anchor = '70';
       if (mode === 'more') anchor = '160';
       await svc.pollAdl();
+      if (mode === 'cooldown') now = clock + 10_000;
       await svc.state('BINANCE');
+      if (mode === 'background') missing = false;
       now = clock + 30_000;
       await svc.tick();
       assert.equal(sent.length, 1, '冷却内不续调');
+      if (mode === 'cached') {
+        now = clock + 59_000;
+        await svc.state('BINANCE');
+      }
       for (let i = 1; i <= 6; i++) {
         now = clock + i * 60_000;
         await svc.tick();
         if (mode === 'reverse' || mode === 'aligned') anchor = '100';
       }
-      assert.deepEqual(sent.map(o => o.qty), mode === 'more' ? ['4', '3'] :
+      const shouldContinue = ['more', 'lost', 'cached'].includes(mode);
+      assert.deepEqual(sent.map(o => o.qty), shouldContinue ? ['4', '3'] :
         mode === 'max' ? ['4', '3.9', '3.8', '3.7', '3.6'] : ['4'], mode);
+      if (shouldContinue) {
+        assert.equal(sent[1]!.price, sent[0]!.price, '空腿买一回落时须保留首笔卖价下限');
+        assert.notEqual(sent[1]!.text, sent[0]!.text);
+      }
+      if (mode === 'lost-conflict') {
+        assert.equal(svc.readonlyState().rebalance?.pending?.clientOrderId, sent[0]!.text);
+        assert.equal(svc.readonlyState().rebalance?.pending?.conflict, true);
+        continue;
+      }
       assert.equal(svc.readonlyState().rebalance?.lastAutoNyDate, '2026-12-24');
       assert.equal(svc.readonlyState().rebalance?.pending, null);
     } finally {
@@ -445,6 +499,19 @@ test('普通收盘部分成交后按原方向和限价冷却续调，过窗、�
       rmSync(dir, { recursive: true, force: true });
     }
   }
+}
+
+test('普通收盘部分成交后按原方向和限价冷却续调，过窗、改向、死区、重启与未决均不能重下', async () => {
+  await closeRemainderCases(['more', 'reverse', 'aligned', 'restart', 'pending', 'deadline', 'max', 'daily', 'stop']);
+});
+
+test('收盘续调须绑定首发、成交后与续片时两腿持仓身份和版本，同量换仓或缺失后恢复原号也不能续调', async () => {
+  await closeRemainderCases(['replace', 'created', 'version', 'no-version', 'missing-id', 'missing-created',
+    'no-identity', 'no-first-id', 'changed-post', 'no-post-id', 'preflight', 'dispatch', 'cooldown', 'cached']);
+});
+
+test('收盘续调回执丢失后仅当场按原号和实仓核清部分成交才保留余量，后台核清不能续调', async () => {
+  await closeRemainderCases(['lost', 'lost-replaced', 'lost-unread', 'lost-conflict', 'background']);
 });
 
 test('手动调仓终态零成交不累计自动调仓零成熔断，也不清除已有退避', async t => {

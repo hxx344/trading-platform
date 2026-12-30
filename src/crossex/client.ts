@@ -1634,6 +1634,17 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     if (!trade && (child || first)) {
       const cumulative = usable(() => amount(row.executed_qty, 'nonnegative'));
       const last = usable(() => amount(row.last_executed_qty, 'nonnegative'));
+      // 金额和均价只能与本行累计量对应。显式坏值不能被后续正常查单洗掉。
+      if ((!absent(row.executed_qty) && cumulative === undefined) || (!absent(row.last_executed_qty) && last === undefined)) {
+        fact.partialUnsafe = true;
+      }
+      for (const key of ['executed_avg_price', 'executed_amount'] as const) {
+        if (absent(row[key])) continue;
+        const value = usable(() => amount(row[key], 'nonnegative'));
+        if (value === undefined || ((value !== '0') !== !!(cumulative && cumulative !== '0')) ||
+            (value !== '0' && !fact.at)) fact.partialUnsafe = true;
+        else if (key === 'executed_amount' && value !== '0') fact.orderAmount = value;
+      }
       if (cumulative && last && cmp(last, cumulative) > 0) fact.conflict = conflict = true;
       if (typeof row.state === 'string' && FINISHED.has(row.state)) {
         // 全成即使仅有末笔量，也不能让后到的较少成交通过原号核对。

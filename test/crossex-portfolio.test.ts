@@ -55,7 +55,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   const orders: Order[] = [];
   const flags = { locked: false, calls: 0, lockCount: 0, before: undefined as undefined | ((symbol: string) => Promise<void>),
-    adlEvents: [] as AdlOrder[], wrongDetail: false, adlDetails: 0, fills: [] as string[],
+    adlEvents: [] as AdlOrder[], wrongDetail: false, adlDetails: 0, fills: [] as string[], ticking: false,
     adjust: undefined as CrossExClient['setLeverage'] | undefined, readAccount: undefined as CrossExClient['account'] | undefined,
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
@@ -65,7 +65,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     openMaker: undefined as CrossExClient['openMaker'], resting: undefined as undefined | ((o: Order) => void),
     loseQuota: false, renewals: 0, released: 0, fee: undefined as string | undefined };
   const opts: ServiceOptions = {
-    dir, now: () => a.at, assertWriter() {}, holdLocks: async () => {
+    dir, now: () => flags.ticking ? ++a.at : a.at, assertWriter() {}, holdLocks: async () => {
       assert.equal(flags.locked, false); flags.lockCount++; flags.locked = true;
       return { release() { flags.locked = false; } };
     },
@@ -1444,6 +1444,47 @@ async function armedGroup(t: TestContext, p = btc, read = async () => {}) {
     assert.equal((await f.state(p)).adl?.incident?.status, 'checking');
   } };
 }
+
+async function pairLeverageDuringAdl(t: TestContext, leg: 'A' | 'B', duringRead: boolean) {
+  const { f, observe } = await armedGroup(t);
+  const payload = await maxRequest(f, btc);
+  const target = leg === 'A' ? btc.legA.symbol : btc.legB.symbol;
+  const requestId = 'max-' + leg + '-adl';
+  const adjusted = leg === 'A' ? [btc.legA.symbol] : [btc.legA.symbol, btc.legB.symbol];
+  f.flags.ticking = true;
+  f.flags.adjust = async (_venue, value, symbol) => {
+    f.a.leverageBySymbol![symbol!] = value;
+    if (symbol !== target) return;
+    if (!duringRead) throw new Error('lost reply');
+    f.flags.readAccount = async () => {
+      const stale = structuredClone(f.a);
+      f.flags.readAccount = undefined;
+      await observe();
+      return stale;
+    };
+  };
+  await f.command('leverage', payload, requestId);
+  assert.deepEqual(f.flags.targets, adjusted);
+  assert.equal(f.svc.readonlyState().pendingLeverage?.requestId, requestId, 'ADL 到达后旧仓回读不能核销杠杆');
+  if (!duringRead) await observe();
+  await f.svc.tick();
+  const state = await f.state(btc);
+  assert.equal(state.adl?.incident?.status, 'done', JSON.stringify(state.adl?.incident));
+  assert.equal(state.pendingLeverage, null);
+  assert.ok(f.flags.adlDetails >= 2);
+  assert.deepEqual(f.flags.targets, adjusted);
+  assert.equal(f.orders.length, 3);
+  assert.equal(f.orders[2]!.qty, '4');
+  assert.equal(f.orders[2]!.reduceOnly, true);
+}
+
+test('两腿上限杠杆首腿或末腿丢失回执，递增时钟下 ADL 仍按原请求双读核清且不再派发杠杆', async t => {
+  for (const leg of ['A', 'B'] as const) await pairLeverageDuringAdl(t, leg, false);
+});
+
+test('两腿上限杠杆首腿或末腿回读中发生 ADL，旧仓快照不得清除原请求或派发下一腿', async t => {
+  for (const leg of ['A', 'B'] as const) await pairLeverageDuringAdl(t, leg, true);
+});
 
 test('同组 ADL 遇未决杠杆先核原号、历史与两份归属实仓，目标未生效或读取失败不发保护单', async t => {
   for (const mode of ['ok', 'wait', 'failed', 'wrong', 'deadline', 'stop']) {

@@ -88,7 +88,7 @@ import {
   assertRebalancePreviewReady,
   buildRebalanceView,
   computeRebalanceMetrics,
-  closeWindow, emptyRebalanceState, hasCloseRemainder,
+  closeWindow, emptyRebalanceState, hasCloseRemainder, observeClosePositions,
   executeRebalance,
   isDueAutoRebalance,
   MAX_CONSECUTIVE_ZERO_FILLS,
@@ -492,6 +492,18 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (hooks.store.rows.size === 1) return client().account(watch, undefined, options);
       assertActive();
       const raw = await clientFactory(connected(), undefined, undefined, book.state.binding!.uid, undefined, () => ['*']).account(watch, undefined, options);
+      if (requireComplete) {
+        // 版本可能只覆盖部分仓位。扣除别组之前逐腿确认原始编号和创建时间均参与了版本计算。
+        const identities = makerBase(raw)?.positionsBySymbol;
+        for (const [symbol, qty] of Object.entries(ownedSymbolMap(raw.positions, raw.positionsBySymbol))) {
+          if (qty === '0') continue;
+          const identity = identities?.[symbol];
+          if (!raw.positionVersion || !identity || !/^[1-9]\d{0,39}$/.test(identity[0]) ||
+              !/^[1-9]\d{12}$/.test(identity[1]) || Number(identity[1]) > raw.at + 1000) {
+            throw conflict('持仓身份已变化，请刷新后重新核实');
+          }
+        }
+      }
       const states = new Map([...hooks.store.rows].map(([id, r]) => [id, r.state]));
       return conflictAccount(raw, states, hooks.id, now());
     },
@@ -788,6 +800,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
                   && book.state.binding?.fingerprint === binding.fingerprint
                   && (!latestAccountCache || latestAccountCache.bindingFingerprint !== binding.fingerprint || value.at >= latestAccountCache.updatedAt)
                 ) {
+                  observeClosePositions(book, value);
                   latestAccountCache = { account: structuredClone(value), bindingFingerprint: binding.fingerprint, updatedAt: value.at };
                 }
               }
@@ -1343,14 +1356,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     };
     let accepted: Receipt | undefined;
     let alreadyRecorded = false;
-    const accept = (receipt: Receipt, change: (s: Ledger) => void, order?: Order) => {
+    const accept = (receipt: Receipt, change: (s: Ledger, at: number) => void, order?: Order) => {
       assertActive();
       assertNotPreempted();
       if (action === 'handoff-conflict' && (body.version !== undefined || hooks.store.rows.size > 1) &&
           conflictVersion !== hooks.store.sequence) {
         throw conflict('账户或任务状态已变化，请刷新后重新确认');
       }
-      book.update(change, { ...cmd, at: now(), receipt, rejection: null }, order);
+      const at = now();
+      book.update(draft => change(draft, at), { ...cmd, at, receipt, rejection: null }, order);
       accepted = receipt;
       wake();
       return receipt;
@@ -1611,12 +1625,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         if (action === 'handoff-conflict') {
           if (working || job.status === 'running') throw conflict('请先暂停，等待当前批次完成');
+          const historyFailures = body.unknownIoc === true ? book.historyPages.failures : undefined;
           await acquireRecoveryLock();
           const { change, message } = await verifyHandoffConflict(runtime, body);
           const receipt = await reads.settleJob(job.id, () => {
             if (body.unknownIoc) connected();
             return accept({ message, jobId: job.id }, change);
-          });
+          }, historyFailures);
           automaticCheck = false;
           return receipt;
         }
@@ -2359,10 +2374,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       }
       const levLabel = isLegacyLev ? venue : requestedSymbol;
       const notice = levLabel + ' 调整至 ' + target + ' 倍已受理，结果待核对。未调整其他合约';
-      const receipt = accept({ message: notice }, draft => {
+      const receipt = accept({ message: notice }, (draft, at) => {
         if (!draft.activePair && !draft.job && body.portfolioKey !== undefined) draft.activePair = hooks.selection();
         draft.leverage = { venue, ...(isLegacyLev ? {} : { symbol: requestedSymbol }), target, additionalMargin,
-          requestedAt: now(), requestId: cmd.requestId };
+          requestedAt: at, requestId: cmd.requestId };
         draft.notice = notice;
       });
       try { await client(() => checkLeverage(true)).setLeverage(venue, target, requestedSymbol); }
@@ -2589,6 +2604,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               ? validCache.account
               : null;
             const acc = cachedAcc ?? await autoRuntime.client().account();
+            // 缓存只保留展示字段，原始账户在写入缓存前已核对持仓身份。
+            if (!cachedAcc) observeClosePositions(book, acc);
             const mkt = !isLegacyKoruPair(autoPair) && market.readPair
               ? await market.readPair(autoPair, true)
               : await market.read(autoPair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
@@ -3249,9 +3266,16 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             }
             const pageNum = stream.nextPage;
             let reply;
+            const pages = book.historyPages;
+            let finish!: () => void;
+            const wait = new Promise<void>(resolve => { finish = resolve; });
+            pages.pending.add(wait);
+            let captured = false;
             try {
               reply = await api.historyPage!(stream.kind, stream.venue, pageNum, stream.symbol, raw => {
-                if (book.state.bindingVersion === currentBindingVersion) reads.routerVeto(raw, stream.kind === 'trades', true);
+                if (book.state.bindingVersion !== currentBindingVersion || book.state.binding?.uid !== binding.uid) return;
+                reads.routerVeto(raw, stream.kind === 'trades', true);
+                captured = true;
               });
             } catch (error) {
               if (staleRun()) return;
@@ -3267,6 +3291,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               stream.truncatedReason = 'error';
               stream.error = msg;
               return;
+            } finally {
+              // 分页早于第二轮核仓结束也不能漏掉失败，页面自身仍按原有规则展示已取回的部分。
+              if (!reply || !captured) pages.failures++;
+              pages.pending.delete(wait);
+              finish();
             }
             if (staleRun()) return;
             totalSuccessPages++;

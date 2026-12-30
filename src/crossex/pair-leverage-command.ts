@@ -17,7 +17,7 @@ interface Context {
   now(): number;
   client(guard?: () => void, symbols?: readonly string[]): CrossExClient;
   checkActive(): void;
-  accept(receipt: Receipt, change: (s: Ledger) => void): Receipt;
+  accept(receipt: Receipt, change: (s: Ledger, at: number) => void): Receipt;
   progress(receipt: Receipt): void;
   reject(message: string, notice: string): never;
 }
@@ -83,11 +83,14 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
       status: other.expectedLeverage === other.leverage ? 'skipped' : index ? 'verified' : 'unsent' };
     const otherResult = pairProgress.status === 'unsent' ? other.symbol + ' 未派发'
       : '本腿派发前 ' + otherLegResult(pairProgress, snapshot.account) + '，当前倍数请复核';
-    const pending: Pending = { venue, symbol, target, requestId, requestedAt: now(), additionalMargin: '0', pairProgress };
+    const pending = (requestedAt: number): Pending => ({
+      venue, symbol, target, requestId, requestedAt, additionalMargin: '0', pairProgress,
+    });
     const message = describe(leg) + ' 待核实，' + otherResult;
-    const receipt = index ? progress(message, pending) : ctx.accept({ message }, draft => {
+    // 首腿与命令受理共用同一落盘时刻，后续腿才有各自较晚的请求时间。
+    const receipt = index ? progress(message, pending(now())) : ctx.accept({ message }, (draft, at) => {
       if (!draft.activePair && !draft.job) draft.activePair = pair;
-      draft.leverage = pending;
+      draft.leverage = pending(at);
       draft.notice = message;
     });
     try {
@@ -108,9 +111,12 @@ export async function executePairLeverage(ctx: Context, body: Record<string, unk
     const next = changes[index + 1];
     const refreshed = next ? await readMarket().catch(() => null) : null;
     const after = await readAccount();
+    // 旧仓快照可能先于 ADL 到达。保留原请求交给事件投影双读，不能清除末腿或再派发。
+    if (book.state.adl?.incident?.status === 'checking') return receipt;
     requireLeverageReady(book.state, after, now());
-    if (after.at < pending.requestedAt || accountLevFor(after, symbol) !== target ||
-        book.state.leverage?.requestId !== requestId || book.state.leverage.symbol !== symbol) return receipt;
+    const current = book.state.leverage;
+    if (current?.requestId !== requestId || current.symbol !== symbol ||
+        after.at < current.requestedAt || accountLevFor(after, symbol) !== target) return receipt;
     const verified = describe(leg) + ' 已核实';
     if (!next) {
       const both = plan.every(p => accountLevFor(after, p.symbol) === p.leverage);

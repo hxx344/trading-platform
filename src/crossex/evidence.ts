@@ -45,7 +45,8 @@ function inconsistentTerminal(a: HedgeTerminal, b: { status: string; filled?: st
 function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta = 0, aliases: readonly Observation[] = []) {
   if (!rows.length && !readDelta && !aliases.length) return;
   const old = evidence(book, slot)!;
-  const limit = new D(intentFor(book, slot)!.qty);
+  const intent = intentFor(book, slot)!;
+  const limit = new D(intent.qty);
   const ids = new Set(rows.flatMap(row => row.orderId ?? []));
   const pendingId = old.pendingId ?? (ids.size === 1 ? [...ids][0] : null);
   const buffered = [...old.pendingAliases ?? []];
@@ -68,6 +69,8 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   const trades = { ...old.pendingTrades };
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let nonTrade = old.pendingNonTradeUpdate ?? old.pendingUpdate, partialUnsafe = !!old.pendingPartialUnsafe;
+  const partialAmounts = { ...old.pendingPartialAmounts };
+  const trackPartial = slot === 'pending' && (isGenericFirstText(intent.text) || isGenericChildOrder(intent.text));
   let latestOrder = old.pendingOrderUpdate ?? 0, latestOrderFill = old.pendingOrderFill ?? '0';
   let latestOrderAvg = old.pendingOrderAvg ?? null, orderRegressed = Boolean(old.pendingOrderRegressed);
   let positive = old.pendingPositive, disputed = old.pendingConflict, changed = false;
@@ -119,6 +122,16 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
       if (row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
         const fill = new D(row.filled);
         const rowAvg = row.orderAvg;
+        if (trackPartial && !partialUnsafe && fill.gt(0) && (row.orderAmount || rowAvg)) {
+          const key = fill.toFixed();
+          const amount = rowAvg ? new Exact(key).times(rowAvg).toFixed() : row.orderAmount!;
+          if ((row.orderAmount && amount !== row.orderAmount) || (partialAmounts[key] && partialAmounts[key] !== amount)) {
+            partialUnsafe = true;
+          } else if (!partialAmounts[key]) {
+            if (Object.keys(partialAmounts).length >= MAX_ALIASES) partialUnsafe = true;
+            else { partialAmounts[key] = amount; changed = true; }
+          }
+        }
         const avgMismatch = (row.at === latestOrder || fill.eq(latestOrderFill)) && latestOrderAvg !== null &&
           rowAvg !== undefined && !new D(rowAvg).eq(latestOrderAvg);
         if (avgMismatch) partialUnsafe = true;
@@ -163,6 +176,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
     pendingRouterOutcome: routerOutcome,
     pendingId, pendingFill: floor.toFixed(), pendingUpdate: latest,
     pendingNonTradeUpdate: nonTrade, pendingPartialUnsafe: partialUnsafe,
+    pendingPartialAmounts: Object.keys(partialAmounts).length ? partialAmounts : undefined,
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
@@ -356,7 +370,7 @@ export function rememberEvidence(watch: ReadWatch | undefined, orders: readonly 
     symbol: intentSymbol(o),
     type: o.orderType ?? 'LIMIT',
     time_in_force: o.orderType === 'MARKET' ? (o.tif ?? 'UNVERIFIED') : o.tif,
-    qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, update_time: String(o.at),
+    qty: o.qty, price: o.price, executed_qty: o.filled, executed_avg_price: o.average, executed_amount: o.executedAmount, update_time: String(o.at),
   }));
   const fills = (alreadyCaptured(watch, trades) ? [] : trades).map(t => ({
     text: t.text, order_id: t.orderId, side: t.side, exchange_type: t.venue,
@@ -389,8 +403,9 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       if (settledFirst(book.state)) {
         for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
       }
+      // 单批 IOC 落盘后即须接收反证，不能等 POST 失败转入待核再开始观察。
       if (!job.pending || (!isGenericFirstText(job.pending.text) &&
-          !(job.status === 'review' && isGenericLimitIoc(job.pending)) &&
+          !(book.state.inBatch && isGenericLimitIoc(job.pending)) &&
           !(job.genericRepair && isGenericChildOrder(job.pending.text, job.genericRepair.batch)))) return;
       const target = watchEvidence(book);
       if (!target) return;
@@ -583,7 +598,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       closing = false;
     }
   }
-  async function settleJob<T>(jobId: string, commit: () => T): Promise<T> {
+  async function settleJob<T>(jobId: string, commit: () => T, historyFailures?: number): Promise<T> {
     const { job } = book.state;
     if (closing || !job || job.id !== jobId) throw conflict('任务已变化，请刷新');
     closing = true;
@@ -591,6 +606,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     try {
       const pending = [...active].filter(([, read]) => read.jobId === jobId).map(([wait]) => wait);
       pending.push(...routerReads(book));
+      if (historyFailures !== undefined) pending.push(...book.historyPages.pending);
       if (pending.length) await Promise.race([
         Promise.all(pending),
         new Promise<never>((_, reject) => {
@@ -598,6 +614,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
         }),
       ]);
       if (book.blocked || book.evidence.pendingReads || book.iocEvidence?.pendingReads || book.state.job?.id !== jobId ||
+          (historyFailures !== undefined && (book.historyPages.pending.size || book.historyPages.failures !== historyFailures)) ||
           routerReads(book).length) {
         throw conflict('未决委托或账本已变化，请重新核对');
       }

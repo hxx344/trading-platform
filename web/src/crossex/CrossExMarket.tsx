@@ -73,14 +73,21 @@ function useQuoteSource(short: ShortVenue, now: number, enabled: boolean, market
   const a = gate.book?.at ?? 0, b = hedge.book?.at ?? 0;
   const regressedA = a > 0 && a < (latest.current.get(symA) ?? 0);
   const regressedB = b > 0 && b < (latest.current.get(symB) ?? 0);
+  const [{ displayDepth }, changeDepth] = useListFilters('crossex.depth', { displayDepth: [3, 1, 5] });
+  const books = switching || !enabled || status === '已暂停' ? null : { a: regressedA ? null : gate.book, b: regressedB ? null : hedge.book, time };
   useLayoutEffect(() => {
     if (a && !regressedA) latest.current.set(symA, a);
     if (b && !regressedB) latest.current.set(symB, b);
   }, [a, b, symA, symB, regressedA, regressedB]);
-  return { isLegacy, legAVenue, legBVenue, symA, symB, gate, hedge, rpi, switching, frame, time, status, specs, regressedA, regressedB };
+  return { isLegacy, legAVenue, legBVenue, symA, symB, gate, hedge, rpi, switching, frame, time, status, specs,
+    regressedA, regressedB, books, displayDepth, changeDepth };
 }
 
 const BookContext = createContext<ReturnType<typeof useQuoteSource> | null>(null);
+
+export function useWorkbenchBooks() {
+  return useContext(BookContext)!;
+}
 
 export function QuoteSource({ short, now, enabled, market, pair, children }: {
   short: ShortVenue; now: number; enabled: boolean; market: Market; pair: PairConfig; children: ReactNode;
@@ -89,14 +96,14 @@ export function QuoteSource({ short, now, enabled, market, pair, children }: {
   return <BookContext.Provider value={value}>{children}</BookContext.Provider>;
 }
 
-export const Quotes = memo(function Quotes({ market, pricing, short, feeBps, retired, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, children, liveHost }: {
+export const Quotes = memo(function Quotes({ market, pricing, short, feeBps, preview, pair, emptyAmount, marketOnly, mainSymbol, onMainConflict, children, liveHost }: {
   liveHost?: HTMLDivElement | null;
   children?: ReactNode;
   emptyAmount: boolean; marketOnly: boolean; mainSymbol?: string; onMainConflict: (blocked: boolean) => void;
-  market: Market; pricing: Pricing | null; short: ShortVenue; feeBps?: string; retired: boolean; preview: Preview | null; pair?: PairConfig;
+  market: Market; pricing: Pricing | null; short: ShortVenue; feeBps?: string; preview: Preview | null; pair?: PairConfig;
 }) {
-  const { isLegacy, legAVenue, legBVenue, symA, symB, gate, hedge, rpi, switching, frame, time, status, specs, regressedA, regressedB } = useContext(BookContext)!;
-  const [{ displayDepth }, changeDepth] = useListFilters('crossex.depth', { displayDepth: [3, 1, 5] });
+  const { isLegacy, legAVenue, legBVenue, symA, symB, gate, hedge, rpi, switching, frame, time, status, specs,
+    regressedA, regressedB, books, displayDepth, changeDepth } = useWorkbenchBooks();
   const levels = marketOnly ? 5 : displayDepth;
   const expired = pricing && time >= pricing.expiresAt;
   const previewMatches = Boolean(preview && preview.expiresAt > time && (
@@ -167,7 +174,6 @@ export const Quotes = memo(function Quotes({ market, pricing, short, feeBps, ret
     <QuoteCard quote={market.short} now={time} long={!isLegacy && pair?.legB.side === 'LONG'} label={!isLegacy ? legBTitle : undefined} />
   </div>;
   // 只向委托区的建议组件传递已核实的普通盘。推送不触发整张委托表单重新试算。
-  const books = switching || retired || status === '已暂停' ? null : { a: regressedA ? null : gate.book, b: regressedB ? null : hedge.book, time };
   // 一档独立于输入数量和批量滑点试算。两腿时间、原生标识或规格未核实时不合成价差。
   const valid = mainBooks && identity && books?.a && books.b && Math.abs(books.a.at - books.b.at) <= 2000;
   const long = identity?.reverse ? books?.b : books?.a, shortBook = identity?.reverse ? books?.a : books?.b;

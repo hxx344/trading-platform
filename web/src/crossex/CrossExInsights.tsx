@@ -170,7 +170,7 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         <small className={waiting || row.residual ? 'cx-warn' : 'muted'}>{balance}</small></h3>
       <small>本组 · USD</small>
     </div>
-    {active && <div className="cx-line">
+    {active && <div className="cx-line cxw-net">
       <span>本轮综合净收益 <b className={tone(income?.net)}>{income?.net ? money(income.net, true, 4) : '待核'}</b> USD</span>
       <small>{income?.net
         ? '自 ' + stamp(income.from) + ' · 本轮毛盈亏 ' + money(income.gross, true, 4) + '　实收手续费 ' + money(income.fees, false, 4)

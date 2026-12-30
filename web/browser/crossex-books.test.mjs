@@ -3,6 +3,131 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { hidden, launchBrowser, mobile, nextRequest, openPage } from './fixture.mjs';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
+import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
+
+test('CrossEx 双侧订单簿区分拟挂与本组实挂，逐档估算并共用订阅，1280 / 390 / 横屏', { timeout: 35000 }, async t => {
+  let page;
+  t.after(async () => { await page?.unrouteAll({ behavior: 'wait' }); });
+  const { site, service, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'ladder-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  page = await openPage(t, browser, site, { width: 1280, height: 800 });
+  const pair = legacyKoruPair('BINANCE');
+  let live = false, conflict = false, streams = 0;
+  const writes = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/crossex/books') streams++;
+    if (request.method() === 'POST') writes.push(request.url());
+  });
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const now = s.now;
+    const levels = (px, quantities, step) => quantities.map((size, i) => [((px + step * i) / 100).toFixed(2), String(size)]);
+    for (const [q, p, sizes] of [[s.market.gate, 10000, [86, 45, 68, 32, 52]], [s.market.short, 10012, [8, 12, 20, 44, 63]]]) {
+      const bids = levels(p, sizes, -1), asks = levels(p + 1, [38, 24, 62, 48, 76], 1);
+      Object.assign(q, { bids, asks, at: now, markAt: now, ruleAt: now, mark: bids[0][0], bid: bids[0][0], ask: asks[0][0] });
+      q.rule.tick = '0.01';
+    }
+    s.account.at = now;
+    if (live) {
+      const pending = { text: 'koru-m-123', venue: 'GATE', tif: 'POC', side: 'BUY', price: '100', qty: '30', reduceOnly: false };
+      const plan = { short: 'BINANCE', action: 'open', qty: '150', slice: '30', mode: 'maker', intervalSec: 5,
+        capital: '50000', gateLeverage: '25', shortLeverage: '20', spreadBps: '8', slippageBps: '5', feeBps: '7.5', dividend: '0' };
+      s.job = { id: 'ladder', status: 'running', message: 'Gate 普通 Maker 挂单，按已成交股数对冲',
+        plan, pending, done: '60', batches: 2, updatedAt: now, createdAt: now - 16000, validUntil: now + 60000,
+        lastOrders: [], nextAt: null };
+      s.ownedPair = s.activePair = pair;
+      s.pendingId = '314159';
+      s.pendingConflict = conflict;
+      s.pendingPositive = false;
+      s.pendingFill = '0';
+      s.owned = s.account.positions = { GATE: '60', BINANCE: '-60', OKX: '0' };
+      s.ownedBySymbol = s.account.positionsBySymbol = { [pair.legA.symbol]: '60', [pair.legB.symbol]: '-60' };
+      s.account.openOrders = [{ ...pending, id: s.pendingId, status: 'OPEN', at: now, filled: '0', terminal: false, average: null }];
+      s.portfolio.pairs = [{ pair, key: pairKey(pair), saved: true, ownedA: '60', ownedB: '-60', revision: s.revision,
+        pending: true, job: s.job, residual: false, reservedUsd: '0', exposureUsd: '12007.20', pnlUsd: '4.8',
+        adl: false, rebalance: false, at: now, spreadBps: '11' }];
+    }
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/crossex/price-history?*', async route => {
+    const data = await (await route.fetch()).json();
+    for (const leg of [data.a, data.b]) leg.points.forEach(point => { point.close *= 10; });
+    await route.fulfill({ json: data });
+  });
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  await page.goto(site.origin + '/#/crossex');
+  const ticket = page.locator('.cx-ticket');
+  await ticket.getByRole('button', { name: /普通 Maker 挂单/ }).click();
+  await ticket.getByRole('button', { name: '按股数' }).click();
+  await ticket.getByLabel('每腿总股数').fill('150');
+  await ticket.getByLabel('每批上限').fill('30');
+  const picker = page.getByRole('combobox', { name: '双腿订单簿档位' });
+  const chart = page.locator('.cxw-chart');
+  const inspect = async label => {
+    await layout(page, label);
+    if (process.env.TP_CROSSEX_LADDER_DIR) {
+      await page.screenshot({ path: process.env.TP_CROSSEX_LADDER_DIR + '/' + label + '.png', caret: 'initial' });
+    }
+  };
+  const takes = chart.locator('[data-order=take] td:last-child');
+  await chart.locator('[data-order=draft]').waitFor({ timeout: 4000 });
+  assert.deepEqual(await takes.allTextContents(), ['8', '12', '10']);
+  await inspect('ladder-draft');
+  await picker.selectOption('1');
+  assert.deepEqual(await takes.allTextContents(), ['8']);
+  assert.match(await chart.locator('.cxl-sweep').innerText(), /100.*100.1[\s\S]*含档外/);
+  await cxDepth(page);
+  const depth = page.locator('.cxw-depth');
+  assert.equal(await depth.locator('.cx-bids').count(), 1);
+  await depth.getByText('3 档', { exact: true }).click();
+  assert.equal(await picker.inputValue(), '3');
+  assert.equal(await ticket.getByLabel('每批上限').inputValue(), '30');
+  assert.equal(streams, 1);
+  live = true;
+  await refresh();
+  await chart.locator('[data-order=live]').waitFor({ timeout: 4000 });
+  await chart.locator('.cxh-legend').waitFor();
+  assert.equal(await chart.locator('[data-order=draft]').count(), 0);
+  assert.deepEqual(await takes.allTextContents(), ['8', '12', '10']);
+  const boxes = async () => Promise.all(['[data-leg=A]', '.cxh-plot', '[data-leg=B]'].map(selector =>
+    chart.locator(selector).boundingBox()));
+  const [left, plot, right] = await boxes();
+  assert.ok(left.x < plot.x && plot.x < right.x && left.y === right.y && left.y === plot.y);
+  const details = page.locator('.cxw-task-details');
+  if (await details.evaluate(el => el.open)) await details.locator('summary').click();
+  await page.locator('.cxw-controls').waitFor();
+  await inspect('ladder-live-1280');
+  await page.setViewportSize({ width: 1680, height: 1080 });
+  await picker.selectOption('5');
+  await inspect('ladder-live-1680');
+  await picker.selectOption('3');
+  await page.setViewportSize(mobile);
+  await cxView(page, '总览');
+  await inspect('ladder-live-390');
+  const [ma, mp, mb] = await boxes();
+  assert.ok(ma.y > mp.y && ma.y === mb.y && ma.x < mb.x);
+  await cxView(page, '任务');
+  await page.locator('.cxl-summary .cxl-sweep').waitFor();
+  await inspect('ladder-task-390');
+  await cxView(page, '总览');
+  await chart.getByRole('button', { name: '放大图表' }).click();
+  await page.setViewportSize({ width: 844, height: 390 });
+  await chart.locator('dialog[open] [data-order=live]').waitFor();
+  await inspect('ladder-landscape');
+  await page.keyboard.press('Escape');
+  conflict = true;
+  await refresh();
+  await chart.getByText('挂单待核').waitFor({ timeout: 4000 });
+  assert.equal(await chart.locator('[data-order]').count(), 0);
+  assert.equal(streams, 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
 
 test('CrossEx AAVE 跨币四小时按同期现货折算，汇率中断保留两腿原币图', async t => {
   const { site, flags, orders } = await tradingSite(t);

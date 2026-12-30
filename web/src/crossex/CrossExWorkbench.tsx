@@ -11,6 +11,7 @@ import { LazyBoundary } from '../LazyBoundary.tsx';
 import { PairEarnings, PairFundingSummary } from './CrossExInsights.tsx';
 import { entryBasisView } from './desk-insights.ts';
 import { WorkbenchTrend } from './WorkbenchTrend.tsx';
+import { WorkbenchBooks } from './WorkbenchBooks.tsx';
 import { WorkbenchRecords, type RecordTab } from './WorkbenchRecords.tsx';
 import './workbench.css';
 import { useListFilters } from '../shared/use-list-filters.ts';
@@ -354,7 +355,9 @@ export function CrossExWorkbench(props: Props) {
           </>}
         </div> : overview && <>
           {showChart ? <LazyBoundary key={vm.activeKey} what="成交行情" className="panel-note err">
-            <WorkbenchTrend pair={pair} onExpired={onExpired} />
+            <WorkbenchTrend pair={pair} onExpired={onExpired}>
+              <WorkbenchBooks vm={vm} state={state} />
+            </WorkbenchTrend>
           </LazyBoundary> : <div className="cxw-empty" role="status">{vm.mainBlocked ? '合约规格待确认' : '等待所选组合的行情与持仓…'}</div>}
           <div className="cxw-balance">
             <div><small>持仓浮盈{position?.pnlNote && ' · ' + position.pnlNote}</small>
@@ -377,6 +380,8 @@ export function CrossExWorkbench(props: Props) {
           <div hidden={tool !== 'task'} className="cxw-task">
             {!ready ? <small>核对本组任务…</small> : !state.job ? <div className="cxw-empty">暂无进行中任务</div> : <>
               {active && <div className="cxw-active" ref={props.setTaskHost} />}
+            {compact && active && tool === 'task' && ready && !vm.mainBlocked &&
+              <WorkbenchBooks vm={vm} state={state} summary />}
               {!active && <small className="muted">暂无进行中任务</small>}
               <details ref={taskDetails} key={state.job.id} className="cxw-task-details">
                 <summary>任务记录与执行详情</summary>

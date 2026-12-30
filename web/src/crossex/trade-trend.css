@@ -1,5 +1,6 @@
 /* CrossEx 成交历史，沿用工作台令牌和共用 SvgPlot 的交互。 */
-.cxw-chart,.cxh-dialog{min-width:0;container:cxh / inline-size}
+.cxw-chart,.cxh-dialog{min-width:0;container:cx-stage / inline-size}
+.cxh-plot{min-width:0;container:cxh / inline-size}
 .cxh-panel{
   --cxh-rule:1px solid color-mix(in srgb,var(--surface-5) 60%,var(--border));
   display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1.5fr) auto minmax(0,1fr) auto;
@@ -64,7 +65,7 @@ body:has(.cxh-dialog[open]){overflow:hidden}
   .cxh-tag{display:none}
 }
 @container cxh (max-width:435px){
-  .cxw-chart>.cxh-panel{height:320px;grid-template-rows:auto auto minmax(0,1.12fr) auto minmax(0,1fr) auto}
+  .cxw-chart .cxh-plot>.cxh-panel{grid-template-rows:auto auto minmax(0,1.12fr) auto minmax(0,1fr) auto}
   .cxh-head{display:grid;grid-template-columns:1fr auto;row-gap:0;padding-block:0 var(--space-xs)}
   .cxh-head [role=group]{grid-row:2;grid-column:1/-1;justify-content:space-between}
   .cxh-head [role=group] button{flex:1}

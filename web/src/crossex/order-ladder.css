@@ -1,0 +1,133 @@
+/* 价格与价差沿用自己的容器断点。两簿按腿排在图旁，窄屏把图移到上行。 */
+.cxh-frame{
+  display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
+  grid-template-areas:"plot plot" "a b";align-items:stretch
+}
+.cxh-plot{grid-area:plot}
+.cxl-book[data-leg=A]{grid-area:a}
+.cxl-book[data-leg=B]{grid-area:b;border-left:var(--rule)}
+.cxl-book{
+  min-width:0;display:flex;flex-direction:column;container:cxl / inline-size;
+  border-top:var(--rule);overflow-wrap:anywhere;background:var(--surface-1)
+}
+.cxl-book header,.cxl-meta,.cxl-title,.cxl-maker>span,.cxl-sweep>span{
+  display:flex;gap:var(--space-xs);align-items:center;min-width:0
+}
+.cxl-book header,.cxl-meta{justify-content:space-between;padding-inline:var(--space-sm)}
+.cxl-book header{min-height:2.3rem;padding-block:2px}
+.cxl-title{font-weight:650;font-size:clamp(.8125rem,7.2cqi,1.0625rem)}
+.cxl-title .cx-mark{flex-shrink:0;width:1.2em;height:1.2em}
+.cx-workbench .cxl-book select{
+  width:auto;min-width:3rem;min-height:2rem;height:2rem;font:inherit;font-size:.75rem;
+  padding:0 var(--space-xs);background:var(--surface-2);border:var(--rule);border-radius:var(--radius-sm);
+  color:var(--text-secondary);cursor:pointer
+}
+.cxl-meta{font-size:.75rem;color:var(--text-tertiary);padding-bottom:var(--space-xs)}
+.cxl-book table{
+  width:100%;border-spacing:0;border-collapse:separate;table-layout:fixed;flex:1 1 auto;
+  font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-size:clamp(.75rem,6.5cqi,.98rem)
+}
+.cxl-book :is(th,td){padding:2px;text-align:right;border:0;white-space:normal;line-height:1.28;vertical-align:middle}
+.cxl-book th{font:500 .75rem var(--font-sans);color:var(--text-secondary)}
+.cxl-book thead th{background:var(--surface-2);height:1.55rem;border-block:var(--rule)}
+.cxl-book thead th:first-child{width:2.2rem;text-align:center}
+.cxl-book thead th:nth-child(2){width:36%}
+.cxl-book thead th:nth-child(4){width:21%}
+.cxl-book tbody th{text-align:center;color:var(--text-tertiary)}
+.cxl-book :is(td,th):last-child{padding-right:var(--space-xs)}
+.cxl-book tr[data-side]{--tone:var(--up);height:1.32rem}
+.cxl-book tr[data-side=asks]{--tone:var(--down)}
+.cxl-book tr[data-side] td:nth-child(2){color:var(--tone);font-weight:650}
+.cxl-book td:nth-child(3){position:relative}
+.cxl-book td:nth-child(3) span{position:relative}
+.cxl-book progress{
+  position:absolute;inset:14% 0;width:100%;height:72%;border:0;appearance:none;
+  background:transparent;opacity:.23;direction:rtl;pointer-events:none
+}
+.cxl-book progress::-webkit-progress-bar{background:transparent}
+.cxl-book progress::-webkit-progress-value{background:var(--tone)}
+.cxl-book progress::-moz-progress-bar{background:var(--tone)}
+.cxl-book .cxl-gap td{background:var(--surface-3);color:var(--text-secondary);text-align:center;font-size:.78rem;height:1.7rem}
+.cxl-gap b{color:var(--text-primary);margin-left:var(--space-xs)}
+.cxl-book tr[data-order=take]{background:color-mix(in srgb,var(--warning) 15%,var(--surface-1))}
+.cxl-book tr[data-order=take] th{box-shadow:inset 3px 0 var(--warning);color:var(--warning)}
+.cxl-book tr[data-order=take]:not(tr[data-order=take]+tr) th{
+  background:linear-gradient(var(--warning),var(--warning)) left top / 9px 2px no-repeat
+}
+.cxl-book tr[data-order=take]:not(:has(+tr[data-order=take])) th{
+  background:linear-gradient(var(--warning),var(--warning)) left bottom / 9px 2px no-repeat
+}
+.cxl-book tr[data-order=take] td:last-child{color:var(--warning);font-weight:700}
+.cxl-book tr:is([data-order=live],[data-order=draft]){
+  outline:2px solid var(--accent);outline-offset:-2px;background:var(--accent-subtle)
+}
+.cxl-book tr[data-order=draft]{outline-style:dashed}
+.cxl-book tr[data-order=live] b{color:var(--surface-0);background:var(--accent);border-radius:var(--radius-sm);padding-inline:2px}
+.cxl-book tr[data-order=draft] b{color:var(--accent-dim)}
+.cxl-book footer{border-top:var(--rule);padding:var(--space-sm);font-size:clamp(.75rem,6.3cqi,.9rem)}
+.cxl-book footer,.cxl-book footer>div,.cxl-summary{display:grid;gap:var(--space-xs)}
+.cxh-frame:has(.cxl-maker) .cxl-book footer{min-height:5rem;align-content:center}
+.cxl-maker>span,.cxl-sweep>span{font-weight:550}
+.cxl-maker>span svg,.cxl-sweep>span svg{flex-shrink:0}
+.cxl-maker>b,.cxl-sweep>b{font-size:clamp(.875rem,8.25cqi,1.4rem);line-height:1.25}
+.cxl-maker svg,.cxl-maker>b{color:var(--accent)}
+.cxl-sweep svg,.cxl-sweep>b{color:var(--warning)}
+.cxl-summary{gap:var(--space-sm);border-block:var(--rule);padding:var(--space-sm)}
+.cxl-summary>div{display:flex;flex-wrap:wrap;gap:var(--space-xs);justify-content:space-between}
+.cxl-summary>div>div{display:grid;gap:var(--space-xs);text-align:right;font-size:.875rem}
+.cxl-summary>div>div>span{justify-content:flex-end}
+.cxl-summary>div>div>b{font-size:1.05rem}
+.cxh-dialog .cxh-frame{height:100%;grid-template-rows:minmax(0,1fr)}
+.cxh-dialog .cxh-panel{min-height:320px}
+@container cx-stage (min-width:595px){
+  .cxh-frame{grid-template-columns:26% minmax(0,1fr) 26%;grid-template-areas:"a plot b"}
+  .cxl-book{border-top:0}
+  .cxl-book[data-leg=A]{border-right:var(--rule)}
+  .cxh-frame .cxh-panel{min-height:100%}
+  .cxh-dialog .cxh-frame{grid-template-columns:max(26%,min(175px,28%)) minmax(0,1fr) max(26%,min(175px,28%))}
+}
+@container cx-stage (max-width:594px){
+  .cxh-frame{grid-template-rows:auto auto}
+  .cxh-dialog .cxh-frame{height:auto}
+  .cxw-chart .cxh-frame .cxh-panel{height:clamp(230px,27dvh,290px)}
+  .cxh-dialog .cxh-frame .cxh-panel{height:max(340px,48dvh)}
+  .cxl-book footer{padding:var(--space-xs) var(--space-sm);gap:0}
+  .cxl-book header{min-height:2rem}
+  .cxl-book thead th{height:1.32rem}
+  .cxl-book .cxl-gap td{height:1.42rem}
+  .cxl-book tr[data-side]{height:1.26rem}
+  .cxl-book footer>div{gap:0}
+  .cxh-frame:has(.cxl-maker) .cxl-book footer{min-height:4rem}
+}
+@container cxl (max-width:184px){
+  .cxl-book header,.cxl-meta,.cxl-book footer{padding-inline:var(--space-xs)}
+  .cxl-book thead th:first-child{width:1.9rem}
+  .cxl-book :is(th,td){padding-inline:1px}
+  .cxl-book header .cx-mark{width:1em;height:1em}
+}
+@container cxh (max-width:435px){
+  .cxh-plot .cxh-prices,.cxh-plot .cxh-spread{padding-left:4.6rem}
+  .cxh-plot .cxh-head [role=group]{gap:0}
+  .cxh-plot .cxh-head [role=group] button{min-width:0;padding-inline:2px}
+  .cxh-plot .cxh-head{grid-column:1;grid-row:1}
+  .cxh-plot .cxh-tools{
+    grid-row:1;grid-column:1;justify-self:end;align-self:start;gap:0;
+    margin:0 40px 0 0;padding:0;z-index:1;border:0
+  }
+  .cxh-plot .cxh-tools button{border:0}
+  .cxh-plot .cxh-tools span{font-size:.92em}
+  .cxh-plot .cxh-tools:has(button:nth-of-type(4))>span{display:none}
+  .cxh-dialog .cxh-tools>span{display:none}
+  .cxh-plot .cxh-panel:has(.cxh-tools) .cxh-head h3{margin-right:190px}
+  .cxh-dialog .cxh-plot .cxh-panel:has(.cxh-tools) .cxh-head h3{margin-right:150px}
+  .cxh-plot .cxh-panel:has(.cxh-fx,.cxh-difference strong){min-height:295px}
+}
+@container cxh (max-width:295px){
+  .cxh-plot .cxh-tools>span{display:none}
+  .cxh-plot .cxh-panel:has(.cxh-tools) .cxh-head h3{margin-right:132px}
+  .cxh-plot .cxh-tools button{min-width:1.6rem}
+}
+@media (max-height:480px) and (orientation:landscape){
+  .cxh-dialog .cxl-book footer{padding-block:var(--space-xs)}
+  .cxh-dialog .cxl-book tr[data-side]{height:1.19rem}
+}

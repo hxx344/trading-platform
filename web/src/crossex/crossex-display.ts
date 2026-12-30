@@ -122,7 +122,7 @@ export function accountWindow(previous: AccountWindow | null, state: State, key:
   return { scope, until, changing };
 }
 
-function sameMaker(a: Intent, b: Intent) {
+export function sameMaker(a: Intent, b: Intent) {
   try {
     return a.text === b.text && a.venue === b.venue && intentSymbol(a) === intentSymbol(b) &&
       a.side === b.side && a.tif === b.tif && !isMarketOrder(b) && a.reduceOnly === b.reduceOnly &&

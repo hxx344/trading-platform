@@ -461,7 +461,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
         mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict}
         marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()}
         market={state.market} pricing={pricing} preview={vm.preview} short={vm.draft.short}
-        feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair}>
+        feeBps={vm.estimate?.plan?.feeBps} pair={vm.activePair}>
         {ticket}
         {!vm.marketOnly && !vm.switchingShort && <PairFundingSummary vm={vm} state={state}
           row={state.portfolio?.pairs.find(row => row.key === vm.activeKey)} />}

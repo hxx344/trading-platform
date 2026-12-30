@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, LocateFixed, Maximize, Minus, Plus, X } from 'lucide-react';
-import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { historyIdentity } from '../../../src/crossex/price-identity.ts';
 import { PRICE_WINDOWS, type PriceWindow } from '../../../src/crossex/price-window.ts';
 import type { PairConfig } from '../../../src/crossex/types.ts';
@@ -198,7 +198,7 @@ function useTrendBody(path: string, identity: TradeIdentity | null, minutes: Pri
   return <Inspection key={path} data={data} pair={identity} retry={refresh} />;
 }
 
-export function WorkbenchTrend({ pair, onExpired }: { pair: PairConfig; onExpired: () => void }) {
+export function WorkbenchTrend({ pair, onExpired, children }: { pair: PairConfig; onExpired: () => void; children: ReactNode }) {
   const [{ minutes }, change] = useListFilters('crossex.workbench.trend', { minutes: [60, 15, 240, 1440, 10080, 43200] });
   const [expanded, setExpanded] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -222,7 +222,8 @@ export function WorkbenchTrend({ pair, onExpired }: { pair: PairConfig; onExpire
     </div>
     {body}
   </div>;
+  const frame = <div className="cxh-frame"><div className="cxh-plot">{panel}</div>{children}</div>;
   return <section className="cxw-chart" aria-label="价格与价差">
-    {expanded ? <dialog className="cxh-dialog" ref={dialog} aria-label="放大价格与价差" onClose={() => setExpanded(false)}>{panel}</dialog> : panel}
+    {expanded ? <dialog className="cxh-dialog" ref={dialog} aria-label="放大价格与价差" onClose={() => setExpanded(false)}>{frame}</dialog> : frame}
   </section>;
 }

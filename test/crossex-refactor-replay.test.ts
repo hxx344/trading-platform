@@ -103,8 +103,8 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     client: guard => ({
       async account() { return account(); },
       async place(i) {
-        sends.push(i);
         guard!();
+        sends.push(i);
         const job = book.state.job!;
         atSend.push({ pending: job.pending, done: job.done, settled: book.currentExecutions(10).map(o => o.text) });
         const id = String(100 + sends.length);
@@ -146,6 +146,23 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
   return { get book() { return book; }, get job() { return book.state.job!; }, get store() { return store; },
     runtime, restart, resume, progress, now, account, peer, positions, orders, sends, atSend, cancels, queries, hedgeFills, fault };
 }
+
+test('首腿意图落盘后临发盘口失效，模拟交易所收单为零，重启仍能核对原号', async t => {
+  const r = replay(t), runtime = r.runtime();
+  // 预检通过，只有在本批意图写入之后才让临发检查失败。
+  runtime.market.isBookCurrent = () => !r.job.pending;
+  await executePairBatch(runtime);
+  assert.equal(r.sends.length, 0);
+  assert.equal(r.orders.size, 0);
+  assert.deepEqual(r.atSend, []);
+  const pending = r.job.pending;
+  assert.ok(pending);
+  assert.match(pending.text, /^cx-m-/);
+  assert.ok(r.queries.length && r.queries.every(text => text === pending.text));
+  r.restart();
+  assert.deepEqual(r.job.pending, pending);
+  assert.deepEqual(r.book.currentExecutions(10), []);
+});
 
 for (const mode of ['maker', 'rpi'] as const) {
   test(`通用 ${mode === 'maker' ? 'Maker' : 'RPI'} 撤余时又成交 2，查无后只按原号累计量对冲，重启不重复记账`, async t => {

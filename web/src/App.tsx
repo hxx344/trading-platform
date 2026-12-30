@@ -23,7 +23,7 @@ import { readAccessDenied, type ResourceSnapshot } from './live-resource.ts';
 import { ApiError } from './api.ts';
 import { attachStepUpHost, failStepUp, StepUpUnavailableError, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
 import { StepUpModal } from './shared/StepUpModal.tsx';
-import { watchTradingActivity } from './shared/trading-activity.ts';
+import { TradingModeTopbar } from './shared/TradingModeTopbar.tsx';
 import { TradeRequestsPanel } from './shared/TradeRequestsPanel.tsx';
 import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
 
@@ -96,6 +96,7 @@ export function sameShellView(a: ShellView, b: ShellView): boolean {
     && a.retired === b.retired
     && a.transport === b.transport
     && a.tickerTape === b.tickerTape
+    && a.security === b.security
     && samePlainFlags(a.modules as Record<string, unknown>, b.modules as Record<string, unknown>)
     && sameMonitorScopes(a.monitor, b.monitor);
 }
@@ -200,7 +201,6 @@ const StepUpModalHost = memo(function StepUpModalHost() {
   const [prompt, setPrompt] = useState<ActiveStepUpPrompt | null>(null);
 
   useEffect(() => attachStepUpHost(setPrompt), []);
-  useEffect(watchTradingActivity, []);
 
   const handleBoundaryFailure = useCallback((failedPromptId: number) => {
     failStepUp(new StepUpUnavailableError(STEP_UP_RENDER_ERROR), failedPromptId);
@@ -440,8 +440,12 @@ export function App() {
     />
   ), [state, serviceTone, serviceLabel, clockText, stale, status, errorMessage, failed, changed, onExpired]);
 
+  const tradingModeBar = useMemo(() => (
+    <TradingModeTopbar enabled={Boolean(state?.security)} onExpired={onExpired} />
+  ), [state?.security, onExpired]);
+
   return <NativeTabContext value={nativeTab}>
-    <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} statusBar={statusBar}>
+    <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} tradingModeBar={tradingModeBar} statusBar={statusBar}>
       <main className="app-content">
         <div className="app-content-inner">
           {expired ? <Callout tone="warning" action={{ label: '刷新页面', onClick: () => location.reload() }}>会话已失效，请刷新页面重新登录（或用数据目录 access-url 里的登录链接）。</Callout> : null}

@@ -2,10 +2,42 @@
 // - 仅在 JS 内存中保存短期 x-pa-stepup-token 与过期时间（严禁写入 localStorage / sessionStorage / cookie）；
 // - 单飞弹窗协调：多个并发写请求同时命中 403 step_up_required 时只弹出一个验证窗，验证成功后统一唤醒原号重放；
 // - 用户取消抛出 StepUpCancelledError（无数字 status，不继承 ApiError），使 RequestIds 保留原 requestId（L229 幂等红线）。
-import type { StepUpIssueReply, StepUpMethod, StepUpTokenReply } from '../../../src/security/types.ts';
-import { isStepUpScope, singleUse, type StepUpScope, type StepUpTokenScope, type TradingSetupScope } from '../../../src/security/step-up-scope.ts';
+import type { StepUpMethod } from '../../../src/security/types.ts';
+import { isStepUpScope, singleUse, type StepUpScope, type StepUpTokenScope } from '../../../src/security/step-up-scope.ts';
 
 export type StepUpFactor = 'totp' | 'password';
+/** 仅存非敏感页签偏好（'totp' | 'password'），严禁写入凭据、令牌或浏览器证明。 */
+export const STEP_UP_METHOD_PREF_KEY = 'tp:stepup-method:v1';
+
+export function readPreferredStepUpMethod(storage?: Pick<Storage, 'getItem'> | null): StepUpFactor | null {
+  try {
+    const target = storage === undefined
+      ? (typeof globalThis !== 'undefined' && 'localStorage' in globalThis ? globalThis.localStorage : null)
+      : storage;
+    const raw = target?.getItem(STEP_UP_METHOD_PREF_KEY);
+    return raw === 'totp' || raw === 'password' ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function savePreferredStepUpMethod(method: StepUpFactor, storage?: Pick<Storage, 'setItem'> | null): void {
+  try {
+    const target = storage === undefined
+      ? (typeof globalThis !== 'undefined' && 'localStorage' in globalThis ? globalThis.localStorage : null)
+      : storage;
+    target?.setItem(STEP_UP_METHOD_PREF_KEY, method);
+  } catch { /* 存储不可用时仅当次生效 */ }
+}
+
+/** 严格服从服务端 methods 限制：仅在偏好属于本次允许方式时采用，否则回退 TOTP 优先。 */
+export function resolveInitialStepUpMethod(
+  methods: readonly StepUpFactor[],
+  preferred: StepUpFactor | null = readPreferredStepUpMethod(),
+): StepUpFactor {
+  if (preferred && methods.includes(preferred)) return preferred;
+  return methods.includes('totp') ? 'totp' : 'password';
+}
 
 export interface StepUpTokenRecord {
   readonly token: string;
@@ -15,7 +47,6 @@ export interface StepUpTokenRecord {
 
 export interface StepUpChallenge {
   readonly scope?: StepUpScope;
-  readonly setupScope?: TradingSetupScope;
   readonly category?: string;
   readonly label?: string;
   readonly methods: readonly StepUpFactor[];
@@ -24,7 +55,6 @@ export interface StepUpChallenge {
 
 export interface ActiveStepUpPrompt {
   readonly scope: StepUpScope;
-  readonly setupScope?: TradingSetupScope;
   readonly id: number;
   readonly category: string | null;
   readonly labels: readonly string[];
@@ -136,7 +166,6 @@ interface StepUpWaiter {
 interface ActiveFlight {
   readonly id: number;
   readonly scope: StepUpScope;
-  readonly setupScope?: TradingSetupScope;
   category: string | null;
   labels: string[];
   methods: StepUpFactor[];
@@ -170,7 +199,6 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     return {
       id: flight.id,
       scope: flight.scope,
-      setupScope: flight.setupScope,
       category: flight.category,
       labels: [...flight.labels],
       methods: [...flight.methods],
@@ -259,7 +287,7 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
 
     const requiredMethods: StepUpFactor[] = challenge.methods.length > 0 ? [...challenge.methods] : ['totp', 'password'];
     const scope = challenge.scope ?? 'standard';
-    if (activeFlight && (scope !== activeFlight.scope || challenge.setupScope !== activeFlight.setupScope || singleUse(scope))) {
+    if (activeFlight && (scope !== activeFlight.scope || singleUse(scope))) {
       return Promise.reject(new StepUpUnavailableError('另一项操作正在验证，本次请求未发送。请完成验证后重新操作。'));
     }
 
@@ -283,7 +311,6 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
         activeFlight = {
           id: ++nextFlightId,
           scope,
-          setupScope: challenge.setupScope,
           category: challenge.category ?? null,
           labels: challenge.label ? [challenge.label] : [],
           methods: requiredMethods,
@@ -321,35 +348,6 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     activeFlight = null;
     emitHost();
     if (flight) settleAll(flight, { ok: true, record });
-    return true;
-  }
-
-  function completeTradingSetup(issued: StepUpIssueReply, expectedFlightId: number, tradingMode: boolean): boolean {
-    const flight = activeFlight;
-    if (!flight || flight.id !== expectedFlightId || !flight.setupScope) return false;
-    const extra = issued.tradingSetup;
-    const valid = (item: StepUpTokenReply, cookie = false) =>
-      (cookie ? item?.token === '' : typeof item?.token === 'string' && item.token.length > 0) &&
-      Number.isFinite(item.ttlMs) && item.ttlMs > 0;
-    if (!extra || !valid(issued, tradingMode) || (issued.tradingMode === true) !== tradingMode ||
-        !valid(extra.leverage) || !valid(extra.strategy) ||
-        new Set([issued.token, extra.leverage.token, extra.strategy.token]).size !== 3 ||
-        !['totp', 'recovery', 'password'].includes(issued.method) || !methodSatisfies(issued.method, flight.methods)) {
-      failStepUp(new StepUpUnavailableError('交易验证结果不完整，未重发请求，请重新验证'), expectedFlightId);
-      return false;
-    }
-    const at = now();
-    const record = (item: StepUpTokenReply): StepUpTokenRecord =>
-      ({ token: item.token, expiresAt: resolveStepUpExpiresAt(item, at), method: issued.method });
-    const records = { trade: record(issued), leverage: record(extra.leverage), strategy: record(extra.strategy) };
-    // 不能把当前操作的定向令牌写入 standard/risk，也不能让迟到的签发结果唤醒新弹窗。
-    if (tradingMode) cache.delete('trade');
-    else cache.set('trade', records.trade);
-    cache.set('leverage', records.leverage);
-    cache.set('strategy', records.strategy);
-    activeFlight = null;
-    emitHost();
-    settleAll(flight, { ok: true, record: records[flight.setupScope] });
     return true;
   }
 
@@ -394,7 +392,6 @@ export function createStepUpClient(options: StepUpClientOptions = {}) {
     attachStepUpHost,
     requestStepUp,
     completeStepUp,
-    completeTradingSetup,
     cancelStepUp,
     failStepUp,
     invalidateStepUpSession,
@@ -411,7 +408,6 @@ export const subscribeStepUpToken = defaultClient.subscribeStepUpToken;
 export const attachStepUpHost = defaultClient.attachStepUpHost;
 export const requestStepUp = defaultClient.requestStepUp;
 export const completeStepUp = defaultClient.completeStepUp;
-export const completeTradingSetup = defaultClient.completeTradingSetup;
 export const cancelStepUp = defaultClient.cancelStepUp;
 export const failStepUp = defaultClient.failStepUp;
 export const invalidateStepUpSession = defaultClient.invalidateStepUpSession;

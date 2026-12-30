@@ -1,5 +1,24 @@
 # 安全加固：TOTP 2FA、持久化防爆破、高危二次校验、不可篡改审计与密钥轮换
 
+## 24 小时持久交易模式、覆盖调杠杆与策略参数及顶栏锁定（2026-12-30，R3）
+
+- **用户可见行为**：
+  - 交易模式有效期延长至 **24 小时**，取消 30 分钟无操作自动锁定，授权摘要持久化至独立安全库 `security-audit.sqlite` 的 `trading_grants` 表；服务正常升级或重启、浏览器刷新后在剩余 24 小时内继续有效，使用不续期。
+  - 交易模式（以及主动取消勾选后的 5 分钟本页内存 `trade` 令牌）统一覆盖 **日常交易 + 调杠杆 + 策略参数修改**，取消原有冗余的「同时验证交易、调杠杆和改策略」双复选框与三令牌机制：
+    - 纳入 `trade` 范围（直连与 `/api/trade-requests/v1/write/*` 规范路径一致）：既有全部日常交易写操作、`/api/crossex/leverage`（精确路径）、`/api/crossex/control` 的 `pause`/`stop`/`resume`/`resume-hedge`/`edit-plan`、`/api/crossex/rebalance-config`、`/api/native-spread/rule-preview` 与 `/api/native-spread/rule-control`、`/api/oil/rules/:id/update`、`/api/exdiv-arb/{settings,auto-rules,koru-rebalance/config,bitget-koru/config}`（Bitget 四腿派息条款仍受后端版本与核实强门禁保护）、`/api/apyx/exec/config`、`/api/varlighter/` 7 组策略配置（直连与 `commands/v1/*` 14 条路径）以及 `/api/options/auto-open`。
+    - 严格排除在交易模式之外、继续独立验证：凭据/钱包/金库/RPC/安全策略/备用告警通道、`disable`/`regenerate`（60 秒单次且仅 TOTP/恢复码）、系统更新（独立 24 小时 `_update` Cookie）、L205 配额与当日亏损熔断及杠杆未决核清（`risk` 30 分钟）、`/api/crossex/control` 其余人工核清/交接/冲突动作与未知动作、`/api/crossex/portfolio`（含全户配额与人工交接平仓）、`/api/apyx/flash-loop/config`（含 RPC 与 Builder 端点）、`/api/mev/settings`（含 Builder 与提交模式）、`/api/mev/tokens`（链上 ERC-20 执行白名单）、熔断基线重置及全部删除/人工核清/交接入口。
+  - 弹窗交互简化：命中 `trade` 范围时默认勾选「开启交易模式（24 小时）」，非 `trade` 范围不展示也不勾选；仅在浏览器 `localStorage`（`tp:stepup-method:v1`）保存非敏感的校验方式偏好（`totp` / `password`），遇到仅允许 TOTP 的操作时严格遵守服务端 `methods` 限制且不覆盖已存偏好。
+  - 顶栏直观显示交易模式状态与剩余时长，并支持一键退出锁定（桌面端显示状态与锁定按钮，移动端开启态显示紧凑锁定胶囊、未开启态保持简洁），开启、退出或跨标签变更时即时同步，无高频后台轮询。
+- **影响面与待改文件**：
+  - 后端：`src/security/types.ts`、`src/security/update-grants.ts`（抽象持久化授权表引擎，共用支撑 `update_grants` 与 `trading_grants`）、`src/security/step-up-scope.ts`、`src/security/step-up.ts`、`src/security/http.ts`、`src/security/write-route-policy.ts`、`src/service/security-wiring.ts`（将登录密码指纹并入共享因子代次）、`src/module-routes.ts`、`src/http.ts`（`_trade` Cookie 携带 `Max-Age=86400`，`/api/shell` 会话响应新增 `security: true` 门控）、`src/shell-view.ts`。
+  - 前端：移除 `web/src/shared/trading-activity.ts`，新增 `web/src/shared/trading-mode-state.ts`；更新 `web/src/shared/step-up-client.ts`、`web/src/api.ts`、`web/src/shared/StepUpModal.tsx`、`web/src/shared/step-up-modal.css`、`web/src/TerminalShell.tsx`、`web/src/shell.css`、`web/src/App.tsx`、`web/src/settings/SecuritySettingsPanel.tsx`、`web/src/settings/security-audit-form.ts`。
+  - 测试与文档：`test/security-audit.test.ts`、`test/native-rule-control.test.ts`、`test/exdiv-bitget-koru-wiring.test.ts`、`test/control-transport.test.ts`、`web/test/api.test.mjs`、`web/browser/security-audit.test.mjs`、`docs/security-audit.md`、`docs/module-index.md`、`docs/frontend.md`。
+- **失败路径与回滚版本**：
+  - `trading_grants` 仅存单向 SHA-256 摘要（绝不落盘明文证明或会话值），使用墙钟与单调时钟双校验防系统校时延期；写入失败返回 `503 trading_grant_failed` 且不发 Cookie；跨会话、缺/错 `_trade` Cookie、更换 User-Agent 立即拒绝并撤权（不影响独立 `_update` 授权）；在途异步验证遇登出/退出/策略变更抛 `step_up_revoked`；修改登录密码、2FA 绑定/关闭、重置恢复码、外部删改/损坏 `totp.json` 或切换 `requireWithout2fa` 均推进共享因子代次，即使旧表行删除失败也在本进程与重启后 fail-closed 拒绝。
+  - 无 `config.json` 或业务状态库迁移；核清在途操作后可直接无损回滚至已核实正式版 **`v0.429.1`**（旧版忽略 `trading_grants` 表，自动恢复原 6 小时内存交易模式）。
+- **范围外事项**：
+  - 不改动登录会话 30 天 / 7 天规则、2FA 绑定与恢复码算法、防爆破限速算法、只读令牌权限边界、交易业务确认与实盘风控、部署脚本及服务器升级方式；不向任何客户端存储写入凭据、令牌或浏览器证明。
+
 ## 到期后重新打开登录页（2026-12-30，R3）
 
 - **用户可见行为**　重新打开或刷新首页时，已失效且设有密码的浏览器直接收到完整的登录表单，不依赖交易页面的脚本、样式或轮询。若会话在首页获准后、入口资源下载前失效，首屏仍有可用的「重新登录」链接。

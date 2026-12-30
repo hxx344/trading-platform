@@ -9,9 +9,9 @@ import { tradeRequestOriginalWritePath } from '../trade-request.ts';
 import type { PersistentLoginThrottle } from './login-throttle.ts';
 import type { TotpManager } from './totp.ts';
 import type { StepUpBrowser } from '../module-routes.ts';
-import { singleUse, stepUpScope, tradingSetupScope, UPDATE_LABEL, UPDATE_PATH, type StepUpScope, type StepUpTokenScope } from './step-up-scope.ts';
-import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_IDLE_MS, TRADING_MODE_MS, UPDATE_TTL_MS, type SecurityHttpBridge, type StepUpIssueReply, type StepUpMethod, type StepUpStatusView } from './types.ts';
-import { createUpdateGrants } from './update-grants.ts';
+import { isStrategyConfigPath, singleUse, stepUpScope, UPDATE_LABEL, UPDATE_PATH, type StepUpScope, type StepUpTokenScope } from './step-up-scope.ts';
+import { RISK_TTL_MS, STEP_UP_TTL_MS, TRADING_MODE_MS, UPDATE_TTL_MS, type SecurityHttpBridge, type StepUpIssueReply, type StepUpMethod, type StepUpStatusView } from './types.ts';
+import { createTradingGrants, createUpdateGrants } from './update-grants.ts';
 
 const SETTING_REQUIRE_WITHOUT_2FA = 'step_up_require_without_2fa';
 const UPDATE_FACTOR_EPOCH = 'update_factor_epoch';
@@ -434,12 +434,6 @@ interface ActiveStepUpToken extends Deadline {
 }
 
 type BrowserProof = { userAgent?: string; proof?: string };
-interface TradingGrant {
-  proofHash: string;
-  agentHash: string;
-  absolute: Deadline;
-  idle: Deadline;
-}
 
 const digestToken = (token: string) => createHash('sha256').update(`stepup:${token}`).digest('hex');
 
@@ -449,6 +443,8 @@ export interface StepUpManagerOptions {
   throttle: PersistentLoginThrottle;
   verifyLoginPassword?: (password: string) => Promise<boolean>;
   hasLoginPassword?: () => boolean;
+  /** 单向登录密码代次指纹：修改、设置或移除登录密码后立即使持久化授权失效。 */
+  passwordEpoch?: () => string;
   now?: () => number;
   monotonicNow?: () => number;
   log?: (line: string) => void;
@@ -460,12 +456,11 @@ export interface StepUpManager extends NonNullable<SecurityHttpBridge['stepUp']>
   policyChanged(): void;
   beginIssueRead(sessionId: string): () => void;
   status(sessionId: string, browser?: BrowserProof): StepUpStatusView;
-  recordActivity(sessionId: string, browser?: BrowserProof): boolean;
   isActive(): boolean;
   setRequireWithout2fa(enabled: boolean): StepUpStatusView;
   issue(input: {
     sessionId: string; ipKey: string; code?: string; password?: string; scope?: StepUpScope;
-    tradingMode?: boolean; tradingSetup?: boolean; browser?: StepUpBrowser;
+    tradingMode?: boolean; browser?: StepUpBrowser;
   }): Promise<StepUpIssueReply>;
 }
 
@@ -475,6 +470,7 @@ export function createStepUpManager({
   throttle,
   verifyLoginPassword,
   hasLoginPassword = () => Boolean(verifyLoginPassword),
+  passwordEpoch,
   now = Date.now,
   monotonicNow = () => performance.now(),
   log = line => process.stderr.write(`${line}\n`),
@@ -495,34 +491,46 @@ export function createStepUpManager({
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = MAX(updated_at + 1, excluded.updated_at)
   `);
 
-  const tokens = new Map<string, ActiveStepUpToken>();
-  const grants = new Map<string, TradingGrant>();
-  const updates = createUpdateGrants(db, { wall: now(), steady: monotonicNow() }, () => {
+  const readPasswordEpoch = passwordEpoch ?? (() => hasLoginPassword() ? 'configured' : 'none');
+  const factorEpoch = (): string | null => {
     const factor = totp.authorizationEpoch();
     const setting = selectSetting.get(SETTING_REQUIRE_WITHOUT_2FA);
     if (factor === null || (factor === 'disabled' && setting?.value !== '1')) return null;
     const generation = selectSetting.get(UPDATE_FACTOR_EPOCH)?.value;
-    return digestToken(JSON.stringify([factor, generation, setting?.value, setting?.updated_at]));
-  }, log);
+    return digestToken(JSON.stringify([factor, generation, setting?.value, setting?.updated_at, readPasswordEpoch()]));
+  };
+
+  const boot = { wall: now(), steady: monotonicNow() };
+  const tokens = new Map<string, ActiveStepUpToken>();
+  const updates = createUpdateGrants(db, boot, factorEpoch, log);
+  const tradingGrants = createTradingGrants(db, boot, factorEpoch, log);
   // 撤销同时使尚在异步核验中的请求失效，迟到结果不得重建授权。
   const pending = new Set<{ sessionId: string }>();
   function clearSessionVolatile(sessionId: string): void {
     for (const attempt of pending) if (attempt.sessionId === sessionId) pending.delete(attempt);
     for (const [key, entry] of tokens) if (entry.sessionId === sessionId) tokens.delete(key);
-    grants.delete(sessionId);
+  }
+  function revokeTradingSession(sessionId: string): void {
+    clearSessionVolatile(sessionId);
+    try { tradingGrants.revoke(sessionId); } catch { /* 内存 steadyEnds 已先撤销 */ }
   }
   function revokeSession(sessionId: string): void {
     clearSessionVolatile(sessionId);
-    updates.revoke(sessionId);
+    let firstError: unknown = null;
+    try { tradingGrants.revoke(sessionId); } catch (error) { firstError = error; }
+    try { updates.revoke(sessionId); } catch (error) { firstError ??= error; }
+    if (firstError !== null) throw firstError;
   }
   function clearVolatile(): void {
     pending.clear();
     tokens.clear();
-    grants.clear();
   }
   function revokeAll(): void {
     clearVolatile();
-    updates.revokeAll();
+    let firstError: unknown = null;
+    try { tradingGrants.revokeAll(); } catch (error) { firstError = error; }
+    try { updates.revokeAll(); } catch (error) { firstError ??= error; }
+    if (firstError !== null) throw firstError;
   }
 
   let factorRevision = totp.authorizationRevision();
@@ -530,7 +538,7 @@ export function createStepUpManager({
   function policyChanged(): void {
     factorRevision = totp.authorizationRevision();
     try { revokeAll(); }
-    catch { log('安全设置已生效，旧系统更新授权已失效，但未能清理安全库中的旧记录'); }
+    catch { log('安全设置已生效，旧持久化二次校验授权已失效，但未能清理安全库中的旧记录'); }
   }
   function syncFactor(): void {
     if (factorRevision !== totp.authorizationRevision()) policyChanged();
@@ -546,24 +554,23 @@ export function createStepUpManager({
     for (const [key, entry] of tokens) {
       if (remaining(entry, at) <= 0) tokens.delete(key);
     }
-    for (const [sid, grant] of grants) {
-      if (remaining(grant.absolute, at) <= 0 || remaining(grant.idle, at) <= 0) grants.delete(sid);
-    }
     return at;
   }
 
-  function currentGrant(sessionId: string, browser?: BrowserProof): { at: ClockSample; grant?: TradingGrant } {
+  function checkTradingGrant(sessionId: string, browser?: BrowserProof): { at: ClockSample; remainingMs: number | null } {
     syncFactor();
     const at = pruneExpired();
-    const grant = grants.get(sessionId);
-    if (!grant || !browser) return { at };
-    if (!browser.proof || !browser.userAgent || grant.proofHash !== digestToken(browser.proof) ||
-        grant.agentHash !== digestToken(browser.userAgent) || totp.loadError() !== null || !isActive()) {
-      // 交易模式使用会话 Cookie。关闭浏览器后丢失该 Cookie 不影响独立的更新证明。
-      clearSessionVolatile(sessionId);
-      return { at };
+    if (!browser || !tradingGrants.has(sessionId)) return { at, remainingMs: null };
+    if (totp.loadError() !== null || !isActive()) {
+      revokeTradingSession(sessionId);
+      return { at, remainingMs: null };
     }
-    return { at, grant };
+    const left = tradingGrants.remainingMs(sessionId, browser.userAgent, browser.proof, at, { revokeOnMismatch: true });
+    if (left === null) {
+      // 交易模式 Cookie 缺失或设备不符仅撤销交易授权与本会话短时内存令牌，不影响独立的系统更新证明。
+      clearSessionVolatile(sessionId);
+    }
+    return { at, remainingMs: left };
   }
 
   function availableMethods(requireTotpOnly = false): ('totp' | 'password')[] {
@@ -587,7 +594,7 @@ export function createStepUpManager({
   }
 
   function status(sessionId: string, browser?: BrowserProof): StepUpStatusView {
-    const { at, grant } = currentGrant(sessionId, browser);
+    const { remainingMs } = checkTradingGrant(sessionId, browser);
     const latest = latestForSession(sessionId);
     const requireWithout2fa = readRequireWithout2fa();
     return {
@@ -596,10 +603,7 @@ export function createStepUpManager({
       hasPassword: hasLoginPassword(),
       sessionStepUpExpiresAt: latest?.expiresAt ?? null,
       sessionStepUpMethod: latest?.method ?? null,
-      tradingMode: grant ? {
-        remainingMs: Math.floor(remaining(grant.absolute, at)),
-        idleRemainingMs: Math.floor(Math.min(remaining(grant.absolute, at), remaining(grant.idle, at))),
-      } : null,
+      tradingMode: remainingMs !== null ? { remainingMs } : null,
       ttlMs,
       highRiskCategories: HIGH_RISK_CATEGORIES,
     };
@@ -621,12 +625,6 @@ export function createStepUpManager({
         if (!pending.delete(reading)) throw new ContractError(403, 'step_up_revoked', '会话或安全设置已变化，请重新验证');
       };
     },
-    recordActivity(sessionId, browser) {
-      const { grant, at } = currentGrant(sessionId, browser);
-      if (!grant) return false;
-      grant.idle = deadline(at, TRADING_IDLE_MS);
-      return true;
-    },
 
     setRequireWithout2fa(enabled: boolean): StepUpStatusView {
       const totpErr = totp.loadError();
@@ -641,7 +639,7 @@ export function createStepUpManager({
       return status('');
     },
 
-    async issue({ sessionId, ipKey, code, password, scope = 'standard', tradingMode = false, tradingSetup = false, browser }) {
+    async issue({ sessionId, ipKey, code, password, scope = 'standard', tradingMode = false, browser }) {
       syncFactor();
       const waitMs = throttle.stepUpWaitMs(ipKey);
       if (waitMs > 0) {
@@ -655,9 +653,6 @@ export function createStepUpManager({
 
       const hasCode = typeof code === 'string' && code.trim().length > 0;
       const hasPass = typeof password === 'string' && password.length > 0;
-      if (tradingSetup && (scope !== 'trade' || !isActive())) {
-        throw new ContractError(400, 'trading_setup_unavailable', '仅可在已启用二次校验时一起验证交易、杠杆和策略参数');
-      }
       if (tradingMode && (scope !== 'trade' || !browser?.userAgent || !isActive())) {
         throw new ContractError(400, 'trading_mode_unavailable', '请先启用二次校验并在当前浏览器验证交易模式');
       }
@@ -733,6 +728,11 @@ export function createStepUpManager({
         browser.setUpdateProof(proof, UPDATE_TTL_MS / 1000);
         return { token: '', expiresAt: at.wall + UPDATE_TTL_MS, ttlMs: UPDATE_TTL_MS, method: verifiedMethod };
       }
+      if (tradingMode && browser) {
+        const proof = tradingGrants.issue(sessionId, browser.userAgent, at);
+        browser.setProof(proof, TRADING_MODE_MS / 1000);
+        return { token: '', tradingMode: true, expiresAt: at.wall + TRADING_MODE_MS, ttlMs: TRADING_MODE_MS, method: verifiedMethod };
+      }
       const mint = (purpose: StepUpTokenScope, duration: number) => {
         const token = `tps_${randomBytes(32).toString('base64url')}`;
         const end = deadline(at, duration);
@@ -740,35 +740,23 @@ export function createStepUpManager({
         tokens.set(digestToken(token), { sessionId, scope: purpose, method: verifiedMethod, ...end });
         return { token, expiresAt: end.expiresAt, ttlMs: duration };
       };
-      const extras = tradingSetup
-        ? { tradingSetup: { leverage: mint('leverage', RISK_TTL_MS), strategy: mint('strategy', ttlMs) } }
-        : {};
-      if (tradingMode && browser) {
-        const proof = randomBytes(32).toString('base64url');
-        const absolute = deadline(at, TRADING_MODE_MS);
-        if (!grants.has(sessionId) && grants.size >= MAX_ACTIVE_TOKENS) grants.delete(grants.keys().next().value!);
-        browser.setProof(proof);
-        grants.set(sessionId, {
-          proofHash: digestToken(proof), agentHash: digestToken(browser.userAgent), absolute, idle: deadline(at, TRADING_IDLE_MS),
-        });
-        return { token: '', tradingMode: true, expiresAt: absolute.expiresAt, ttlMs: TRADING_MODE_MS, method: verifiedMethod, ...extras };
-      }
       const duration = scope === 'risk' ? RISK_TTL_MS : singleUse(scope) ? Math.min(ttlMs, 60_000) : ttlMs;
-      return { ...mint(scope, duration), method: verifiedMethod, ...extras };
+      return { ...mint(scope, duration), method: verifiedMethod };
     },
 
     checkWrite({ method, path, sessionId, token, userAgent, proof, updateProof, controlAction }) {
       const matched = classifyHighRiskWrite(method, path);
       if (!matched) return { ok: true as const };
       const scope = stepUpScope(matched.canonicalPath, controlAction);
-      const setupScope = tradingSetupScope(scope, matched.canonicalPath, controlAction);
-      const label = setupScope === 'strategy' ? '修改策略参数' : matched.canonicalPath === '/api/crossex/control'
-        ? scope === 'trade' ? 'CrossEx 任务控制' : 'CrossEx 计划变更或人工处理'
-        : matched.label;
+      const label = isStrategyConfigPath(matched.canonicalPath, controlAction)
+        ? '修改策略参数'
+        : matched.canonicalPath === '/api/crossex/control'
+          ? scope === 'trade' ? 'CrossEx 任务控制' : 'CrossEx 计划变更或人工处理'
+          : matched.label;
       // Fail-closed（D4）：totp.json 存在但损坏/权限过宽/为符号链接时，拒绝放行任何高危写接口（含关闭 2FA）。
       const totpErr = totp.loadError();
       if (totpErr !== null) {
-        revokeAll();
+        try { revokeAll(); } catch { /* 内存授权已清空 */ }
         return {
           ok: false as const,
           scope,
@@ -780,14 +768,21 @@ export function createStepUpManager({
       }
       if (!isActive()) return { ok: true as const };
 
-      const { grant, at } = currentGrant(sessionId, { userAgent, proof });
-      if (scope === 'update' && method === 'POST' && updates.valid(sessionId, userAgent, updateProof, at)) return { ok: true as const };
-      if (scope === 'trade' && grant) return { ok: true as const };
+      if (scope === 'trade') {
+        const { remainingMs } = checkTradingGrant(sessionId, { userAgent, proof });
+        if (remainingMs !== null) return { ok: true as const };
+      } else {
+        syncFactor();
+        const at = pruneExpired();
+        if (scope === 'update' && method === 'POST' && updates.valid(sessionId, userAgent, updateProof, at)) {
+          return { ok: true as const };
+        }
+      }
       const requireTotpOnly = matched.requireTotpWhen2fa && totp.isEnabled();
       const methods = availableMethods(requireTotpOnly);
       if (scope !== 'update' && typeof token === 'string' && TOKEN_PATTERN.test(token)) {
         const entry = tokens.get(digestToken(token));
-        if (entry && entry.sessionId === sessionId && (entry.scope === scope || entry.scope === setupScope)) {
+        if (entry && entry.sessionId === sessionId && entry.scope === scope) {
           if (!requireTotpOnly || entry.method === 'totp' || entry.method === 'recovery') {
             if (singleUse(scope)) tokens.delete(digestToken(token));
             return { ok: true as const };

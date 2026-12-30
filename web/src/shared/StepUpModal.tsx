@@ -3,27 +3,24 @@ import { LoaderCircle, ShieldCheck, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { StepUpIssueReply } from '../../../src/security/types.ts';
-import { acceptTradingSetup, api, ApiError } from '../api.ts';
+import { api, ApiError } from '../api.ts';
 import { Callout } from '../StateViews.tsx';
 import {
   cancelStepUp,
   completeStepUp,
   failStepUp,
   parseStepUpLockSeconds,
+  resolveInitialStepUpMethod,
   resolveStepUpExpiresAt,
+  savePreferredStepUpMethod,
   type ActiveStepUpPrompt,
   type StepUpFactor,
 } from './step-up-client.ts';
 import { startCoarseClock } from '../use-live-resource.ts';
-import { trackTradingActivity } from './trading-activity.ts';
 import { singleUse } from '../../../src/security/step-up-scope.ts';
 
 interface StepUpModalProps {
   readonly prompt: ActiveStepUpPrompt;
-}
-
-function preferredMode(methods: readonly StepUpFactor[]): StepUpFactor {
-  return methods.includes('totp') ? 'totp' : 'password';
 }
 
 export function StepUpModal({ prompt }: StepUpModalProps) {
@@ -34,11 +31,11 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
 
   const canTotp = prompt.methods.includes('totp');
   const canPassword = prompt.methods.includes('password');
+  const allowTradingMode = prompt.scope === 'trade';
 
-  const [mode, setMode] = useState<StepUpFactor>(() => preferredMode(prompt.methods));
+  const [mode, setMode] = useState<StepUpFactor>(() => resolveInitialStepUpMethod(prompt.methods));
   const [credential, setCredential] = useState('');
-  const [tradingMode, setTradingMode] = useState(false);
-  const [tradingSetup, setTradingSetup] = useState(false);
+  const [tradingMode, setTradingMode] = useState(() => allowTradingMode);
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [lockUntilMs, setLockUntilMs] = useState<number | null>(null);
@@ -54,7 +51,8 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
     const node = dialogRef.current;
     if (!node) return;
     if (!node.open) node.showModal();
-    setMode(preferredMode(prompt.methods));
+    setMode(resolveInitialStepUpMethod(prompt.methods));
+    setTradingMode(prompt.scope === 'trade');
     setCredential('');
     setErrorMessage(null);
     setLockUntilMs(null);
@@ -62,10 +60,10 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
     return () => { if (node.open) node.close(); };
   }, [prompt.id]);
 
-  // 并发更严格请求收窄允许方式时，自动切换到剩余允许的方式。
+  // 并发更严格请求收窄允许方式时，自动切换到剩余允许的方式，不覆盖已保存的用户偏好。
   useEffect(() => {
     if (!prompt.methods.includes(mode)) {
-      setMode(preferredMode(prompt.methods));
+      setMode(resolveInitialStepUpMethod(prompt.methods));
       setCredential('');
       inputRef.current?.focus();
     }
@@ -92,6 +90,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
   function switchMode(next: StepUpFactor) {
     if (submittingRef.current || next === mode) return;
     setMode(next);
+    if (canTotp && canPassword) savePreferredStepUpMethod(next);
     setCredential('');
     setErrorMessage(null);
     queueMicrotask(() => inputRef.current?.focus());
@@ -115,17 +114,13 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
       const issued = await api<StepUpIssueReply>('/api/security/step-up', {
         body: {
           ...body,
-          ...(tradingSetup ? { scope: 'trade', tradingSetup: true } : { scope: prompt.scope }),
-          ...(tradingMode ? { tradingMode: true } : {}),
+          scope: prompt.scope,
+          ...(allowTradingMode && tradingMode ? { tradingMode: true } : {}),
         },
       });
-      if (!tradingSetup && issued.tradingMode) trackTradingActivity(true);
+      if (canTotp && canPassword) savePreferredStepUpMethod(mode);
       if (!aliveRef.current) return;
       setCredential('');
-      if (tradingSetup) {
-        if (acceptTradingSetup(issued, flightId, tradingMode) && tradingMode) trackTradingActivity(true);
-        return;
-      }
       completeStepUp(
         { token: issued.token, expiresAt: resolveStepUpExpiresAt(issued), method: issued.method },
         flightId,
@@ -208,7 +203,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
                   {prompt.labels.map(label => <li key={label}>{label}</li>)}
                 </ul>
               ) : null}
-              {!prompt.setupScope || !prompt.labels.length ? <p className="stepup-context-msg">{prompt.message}</p> : null}
+              {!allowTradingMode || !prompt.labels.length ? <p className="stepup-context-msg">{prompt.message}</p> : null}
             </div>
 
             {canTotp && canPassword ? (
@@ -268,35 +263,29 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
               </div>
             ) : null}
 
-            {prompt.setupScope ? (
+            {allowTradingMode ? (
               <label className="stepup-trading">
-                <input type="checkbox" data-trading-setup checked={tradingSetup} disabled={submitting}
-                  onChange={event => {
-                    setTradingSetup(event.target.checked);
-                    if (!event.target.checked && prompt.scope !== 'trade') setTradingMode(false);
-                  }} />
-                <span>同时验证交易、调杠杆和改策略
-                  <small>本页{tradingMode ? '策略参数' : '交易和策略参数'}有效 5 分钟，杠杆有效 30 分钟。</small>
-                  {tradingSetup ? <small>可改 CrossEx 暂停任务、原油规则、Bitget 四腿（含派息条款）和 Apyx 接针参数。配额和凭据另验。</small> : null}
+                <input
+                  type="checkbox"
+                  data-trading-mode
+                  checked={tradingMode}
+                  disabled={submitting}
+                  onChange={event => setTradingMode(event.target.checked)}
+                />
+                <span>
+                  开启交易模式（24 小时）
+                  <small>覆盖日常交易、调杠杆和改策略参数。刷新页面或服务重启后仍有效，无空闲自动锁，可在顶栏或设置中随时锁定。凭据、钱包、金库、配额、人工核清、2FA 变更和系统更新仍需另验。</small>
                 </span>
               </label>
             ) : null}
-            {prompt.scope === 'trade' || tradingSetup ? (
-              <label className="stepup-trading">
-                <input type="checkbox" data-trading-mode checked={tradingMode} disabled={submitting}
-                  onChange={event => setTradingMode(event.target.checked)} />
-                <span>开启交易模式（最长 6 小时）<small>仅限日常交易。同一浏览器刷新后仍有效，30 分钟无操作自动锁定。可在设置中退出。</small></span>
-              </label>
-            ) : null}
             <p className="stepup-note">
-              {tradingSetup ? '只提交本次操作，后续操作仍需确认。'
-                : singleUse(prompt.scope) ? '仅授权本次操作。'
+              {singleUse(prompt.scope) ? '仅授权本次操作。'
                 : prompt.scope === 'update' ? '本次验证仅用于系统更新，在同一浏览器和登录会话中有效 24 小时。刷新页面或重启服务后仍有效。'
-                : prompt.scope === 'risk' ? '本页调整杠杆和配额的验证有效期为 30 分钟。'
-                : prompt.setupScope === 'strategy' ? '单独验证策略参数后，5 分钟内也可在本页管理凭据、钱包和金库。'
-                : tradingMode ? ''
+                : prompt.scope === 'risk' ? '本页配额、熔断或杠杆核清的验证有效期为 30 分钟，刷新后需重新验证。'
+                : allowTradingMode && tradingMode ? ''
+                : allowTradingMode ? '未开启交易模式时，本页日常交易、调杠杆和改策略参数的有效期为 5 分钟，刷新后需重新验证。'
                 : '本页同类操作的验证有效期为 5 分钟，刷新后需重新验证。'}
-              {!tradingSetup && (prompt.scope === 'update' ? '验证通过后将继续提交本次更新。' : '验证通过后将保留原请求编号并继续提交。')}
+              {prompt.scope === 'update' ? '验证通过后将继续提交本次更新。' : '验证通过后将保留原请求编号并继续提交。'}
             </p>
           </div>
 
@@ -318,7 +307,7 @@ export function StepUpModal({ prompt }: StepUpModalProps) {
               aria-busy={submitting ? 'true' : undefined}
             >
               {submitting ? <LoaderCircle size={15} className="spin" aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}
-              {submitting ? '正在校验…' : locked ? `已限流（${lockRemainingSec}s）` : tradingSetup ? '验证三项并继续' : '验证并继续'}
+              {submitting ? '正在校验…' : locked ? `已限流（${lockRemainingSec}s）` : '验证并继续'}
             </button>
           </footer>
         </form>

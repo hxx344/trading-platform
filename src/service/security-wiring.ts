@@ -2,6 +2,7 @@
 // - 打开独立 security-audit.sqlite 与 totp.json（0o600，L207）；
 // - 组装 TOTP、持久化登录限速、不可篡改审计链、高危二次校验与密钥轮换元数据追踪；
 // - 暴露纯契约接口 SecurityHttpBridge 给 src/http.ts，保持 src/http.ts 零运行时耦合 src/security/*。
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -239,12 +240,23 @@ export function createSecurityRuntime({
     const totp = openTotpManager({ dir, now, log, beforeFactorChange: () => advanceUpdateFactorEpoch(database.db, now()) });
     const throttle = createPersistentLoginThrottle(database.db, { now });
     const audit = createAuditLogStore(database.db, { now });
+    const loginPasswordEpoch = password
+      ? createHash('sha256').update(JSON.stringify([
+        'login-password-epoch',
+        password.n,
+        password.r,
+        password.p,
+        password.salt.toString('base64url'),
+        password.key.toString('base64url'),
+      ])).digest('hex')
+      : 'none';
     const rawStepUp = createStepUpManager({
       db: database.db,
       totp,
       throttle,
       now,
       log,
+      passwordEpoch: () => loginPasswordEpoch,
       ...(stepUpTtlMs !== undefined ? { ttlMs: stepUpTtlMs } : {}),
       ...(password ? {
         verifyLoginPassword: input => verifyPassword(input, password),
@@ -314,11 +326,11 @@ export function createSecurityRuntime({
         // HTTP 宿主随即移除登录会话。安全库不可写时也必须继续退出，内存授权已先撤销。
         revokeSession(sid) {
           try { stepUp.revokeSession(sid); }
-          catch { log('退出时未能从安全库移除本会话的系统更新授权'); }
+          catch { log('退出时未能从安全库移除本会话的持久化二次校验授权'); }
         },
         revokeAll() {
           try { stepUp.revokeAll(); }
-          catch { log('全部注销时未能从安全库移除系统更新授权'); }
+          catch { log('全部注销时未能从安全库移除持久化二次校验授权'); }
         },
       },
       audit: {

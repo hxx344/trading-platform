@@ -9,7 +9,7 @@ export interface StepUpBrowser {
   readonly userAgent: string;
   readonly proof?: string;
   isCurrent(): boolean;
-  setProof(value: string): void;
+  setProof(value: string, maxAgeSeconds?: number): void;
   setUpdateProof?(value: string, maxAgeSeconds: number): void;
 }
 

@@ -30,11 +30,11 @@ import type { SecurityHttpBridge } from './security/types.ts';
 
 export { sessionCookieName } from './http-public.ts';
 
-// 纯只读查询（readonly_query）、下单前风控试算预览（readonly_preview）与交易模式无状态活动续期心跳：
+// 纯只读查询（readonly_query）与下单前风控试算预览（readonly_preview）：
 // 与 EXEMPT_WRITE_ROUTES 经 test/security-audit.test.ts 契约测试逐条强绑定，跳过审计链写入。
-const NON_AUDITED_READONLY_POST_RE = /^\/api\/(?:security\/(?:trading-mode\/activity|audit\/verify)|read-token\/lookup|update\/check|preview|four-leg\/preview|native-spread\/(?:request-status|preview)|monitor\/perpetual\/(?:depth|exit|metrics|funding-history|scanner-data|price-history|quality|depth-verify)|options\/(?:custom-preview|plans)|varlighter\/(?:backtest|arb\/backtest|lead\/analyze|recording\/retention-preview)|apyx\/flash-loop\/(?:quote|live-test\/preview)|crossex\/(?:preview|balance-preview|rebalance-preview)|exdiv-arb\/(?:preview\/(?:cross|open|close|rebalance)|bitget-koru\/preview\/(?:plan|open|close|rebalance|repair)))$/;
+const NON_AUDITED_READONLY_POST_RE = /^\/api\/(?:security\/audit\/verify|read-token\/lookup|update\/check|preview|four-leg\/preview|native-spread\/(?:request-status|preview)|monitor\/perpetual\/(?:depth|exit|metrics|funding-history|scanner-data|price-history|quality|depth-verify)|options\/(?:custom-preview|plans)|varlighter\/(?:backtest|arb\/backtest|lead\/analyze|recording\/retention-preview)|apyx\/flash-loop\/(?:quote|live-test\/preview)|crossex\/(?:preview|balance-preview|rebalance-preview)|exdiv-arb\/(?:preview\/(?:cross|open|close|rebalance)|bitget-koru\/preview\/(?:plan|open|close|rebalance|repair)))$/;
 
-/** 判定非 GET/HEAD 请求是否为无需落盘审计链的纯只读查询、下单前试算预览或无状态活动续期心跳。 */
+/** 判定非 GET/HEAD 请求是否为无需落盘审计链的纯只读查询或下单前试算预览。 */
 export function isNonAuditedWriteRoute(method: string, canonicalPath: string): boolean {
   const upper = method.toUpperCase();
   if (isDisplayRead(upper, canonicalPath)) return true;
@@ -882,10 +882,11 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
           stepUpBrowser: {
             ...browserProof(request),
             isCurrent: () => !controller.signal.aborted && activeCookie(request)?.session.id === sessionId(request),
-            setProof(value: string) {
+            setProof(value: string, maxAgeSeconds?: number) {
               const secure = request.headers.origin?.startsWith('https://') ? '; Secure' : '';
+              const maxAge = value ? (maxAgeSeconds !== undefined ? `; Max-Age=${maxAgeSeconds}` : '') : '; Max-Age=0';
               response.setHeader('set-cookie', cookieName(request) + '_trade=' + value +
-                '; Path=/api/; HttpOnly; SameSite=Strict' + secure + (value ? '' : '; Max-Age=0'));
+                '; Path=/api/; HttpOnly; SameSite=Strict' + secure + maxAge);
             },
             setUpdateProof(value: string, maxAgeSeconds: number) {
               const secure = request.headers.origin?.startsWith('https://') ? '; Secure' : '';
@@ -973,6 +974,7 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
         modules: { ...defaults, ...mounted?.modules },
         monitor: mounted?.monitor ?? null,
         ...(views?.tickerTape ? { tickerTape: true } : {}),
+        ...(!tokenAnswers.has(response) && security?.routes ? { security: true } : {}),
       } satisfies ShellView);
     }
     if (request.method === 'GET' && url.pathname === '/api/state') {

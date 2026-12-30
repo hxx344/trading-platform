@@ -9,14 +9,15 @@ import type {
   TotpSetupPayload,
 } from '../../../src/security/types.ts';
 import { api, ApiError } from '../api.ts';
-import { captureTradingExit, trackTradingActivity } from '../shared/trading-activity.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { stamp } from '../labels.ts';
 import { Callout } from '../StateViews.tsx';
 import {
   clearStepUpToken,
   getStepUpToken,
+  resolveInitialStepUpMethod,
   resolveStepUpExpiresAt,
+  savePreferredStepUpMethod,
   setStepUpToken,
   subscribeStepUpToken,
 } from '../shared/step-up-client.ts';
@@ -53,7 +54,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Step-up interactive verification state (backed by global memory-only step-up-client.ts)
-  const [stepUpMode, setStepUpMode] = useState<'totp' | 'password'>('totp');
+  const [stepUpMode, setStepUpMode] = useState<'totp' | 'password'>(() => resolveInitialStepUpMethod(['totp', 'password']));
   const [stepUpInput, setStepUpInput] = useState('');
   const [startTrading, setStartTrading] = useState(false);
   const [localStepUp, setLocalStepUp] = useState(() => getStepUpToken());
@@ -82,7 +83,6 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   const grant = sec?.stepUp.tradingMode;
   const received = statusRes.receivedAt ?? now;
   const tradeLeft = grant && stepUpRemainingText(received + grant.remainingMs, now);
-  const idleLeft = grant && stepUpRemainingText(received + grant.idleRemainingMs, now);
 
   const runAction = async (work: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -151,12 +151,12 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
     const body = { ...(useTotp ? { code: raw } : { password: stepUpInput }),
       ...(startTrading && sec?.stepUp.active ? { scope: 'trade', tradingMode: true } : {}) };
     const issued = await api<{ token: string; expiresAt: number; ttlMs?: number; method: StepUpMethod; tradingMode?: true }>('/api/security/step-up', { body });
-    if (issued.tradingMode) trackTradingActivity(true);
+    if (sec?.totp.enabled && sec?.stepUp.hasPassword) savePreferredStepUpMethod(stepUpMode);
     if (!dialog.isAlive()) return;
     setStepUpInput('');
     setStartTrading(false);
     if (issued.tradingMode) {
-      setMessage({ tone: 'ok', text: '交易模式验证通过。刷新页面后可继续使用。' });
+      setMessage({ tone: 'ok', text: '交易模式验证通过（24 小时）。刷新页面或服务重启后可继续使用。' });
     } else {
       setStepUpToken(issued.token, resolveStepUpExpiresAt(issued), issued.method);
       setMessage({ tone: 'ok', text: '凭据、钱包和金库等操作的短时验证已通过，5 分钟内有效。' });
@@ -164,9 +164,7 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
   });
 
   const exitTradingMode = () => void runAction(async () => {
-    const finishExit = captureTradingExit();
     await api('/api/security/trading-mode/exit', { body: {} });
-    finishExit();
     if (dialog.isAlive()) setMessage({ tone: 'ok', text: '已退出交易模式，并清除本会话的二次校验授权。' });
   });
 
@@ -338,19 +336,18 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
             <p className="muted">
               {remainingText
                 ? `本会话二次校验有效（${stepUpMethodLabel(effectiveMethod)}），凭据等短时授权剩余 ${remainingText}。`
-                : '凭据、钱包和金库等操作验证后 5 分钟内有效。杠杆和配额的单项验证有效期为 30 分钟。关闭两步验证、重置恢复码每次都需验证。'}
+                : '凭据、钱包、金库、人工核清与安全策略验证后 5 分钟内有效。配额、熔断与杠杆核清有效期为 30 分钟。关闭两步验证、重置恢复码每次都需验证。'}
             </p>
             {sec.stepUp.active ? <>
-              <p className="muted">在校验弹窗中可同时验证交易、调杠杆和改策略。本页交易和策略参数有效 5 分钟，杠杆有效 30 分钟。支持 CrossEx 暂停任务、原油规则、Bitget 四腿（含派息条款）和 Apyx 接针的参数修改。配额与凭据仍需另验。</p>
+              <p className="muted">交易模式有效 24 小时，覆盖日常交易、调杠杆与改策略参数。同一浏览器刷新或服务正常重启后仍有效，无空闲自动锁，可在顶栏或下方随时锁定。</p>
               <p className="muted">系统版本更新与服务重启单独验证，同一浏览器和登录会话内有效 24 小时。</p>
-              <p className="muted">交易模式仅限日常交易，最长 6 小时。同一浏览器刷新后仍有效，30 分钟无操作自动锁定。</p>
-              {tradeLeft && idleLeft ? <div data-trading-active>
-                <p>交易模式已开启，剩余 {tradeLeft}。继续空闲 {idleLeft} 后锁定。</p>
+              {tradeLeft ? <div data-trading-active>
+                <p>交易模式已开启，剩余 {tradeLeft}。</p>
                 <button type="button" className="button secondary" data-trading-exit disabled={busy} onClick={exitTradingMode}>退出交易模式</button>
               </div> : <label className="sec-toggle-row">
                 <input type="checkbox" data-trading-mode checked={startTrading} disabled={busy}
                   onChange={event => setStartTrading(event.target.checked)} />
-                验证后开启交易模式
+                验证后开启交易模式（24 小时）
               </label>}
             </> : null}
             <label className="sec-toggle-row" htmlFor="sec-stepup-without-2fa">
@@ -371,7 +368,12 @@ export const SecuritySettingsPanel = memo(function SecuritySettingsPanel({ onExp
             {(sec.totp.enabled || sec.stepUp.hasPassword) ? <form className="sec-inline-form" onSubmit={event => { event.preventDefault(); issueStepUp(); }} data-stepup-form>
               {sec.totp.enabled && sec.stepUp.hasPassword ? <label htmlFor="sec-stepup-mode">
                 校验方式
-                <select id="sec-stepup-mode" value={stepUpMode} disabled={busy} onChange={event => { setStepUpMode(event.target.value as 'totp' | 'password'); setStepUpInput(''); }}>
+                <select id="sec-stepup-mode" value={stepUpMode} disabled={busy} onChange={event => {
+                  const next = event.target.value as 'totp' | 'password';
+                  setStepUpMode(next);
+                  savePreferredStepUpMethod(next);
+                  setStepUpInput('');
+                }}>
                   <option value="totp">TOTP 动态码 / 恢复码</option>
                   <option value="password">当前登录密码</option>
                 </select>

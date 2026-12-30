@@ -75,7 +75,6 @@ export const EXEMPT_WRITE_ROUTES: readonly ExemptWriteRoute[] = [
 
   // ---- 安全模块自身签发、心跳、退模式与非敏感运维元数据（src/security/http.ts） ----
   exempt('security:step_up_issue', 'POST', '/api/security/step-up', 'step_up_self', '二次校验令牌/模式签发入口自身，自带持久防爆破与因子校验'),
-  exempt('security:trading_mode_activity', 'POST', '/api/security/trading-mode/activity', 'step_up_self', '交易模式人工活动心跳续期，须持有效交易模式浏览器证明，不授予新权限'),
   exempt('security:trading_mode_exit', 'POST', '/api/security/trading-mode/exit', 'session_lifecycle', '主动退出交易模式并撤销本会话二次校验授权，仅降权'),
   exempt('security:key_rotation_mark', 'POST', '/api/security/key-rotation/mark-rotated', 'operational_metadata', '仅更新密钥轮换提醒日期元数据，不读写私钥或密钥原文'),
   exempt('security:key_rotation_register', 'POST', '/api/security/key-rotation/register', 'operational_metadata', '登记脱敏轮换提醒条目（拒收私钥格式），不影响真实凭据'),

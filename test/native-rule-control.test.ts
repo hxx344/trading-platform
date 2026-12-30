@@ -397,13 +397,13 @@ test('暂停再继续后任务登记写入失败，整笔受理回滚并转不�
   assert.equal(h.ex.nativeState().jobs.length, 0);
 }));
 
-test('暂停不授权编辑或继续，规范与回执路由均需高权限', () => {
+test('暂停、规则预览与控制走统一高危二次校验且规范与回执路由一致', () => {
   for (const end of ['pause', 'rule-preview', 'rule-control']) {
     const path = `/api/native-spread/${end}` as const;
     for (const original of [path, tradeRequestWritePath(path)]) {
       const match = classifyHighRiskWrite('POST', original)!;
       assert.equal(match.category, end === 'pause' ? 'emergency_stop' : 'live_start');
-      assert.equal(stepUpScope(match.canonicalPath), end === 'pause' ? 'trade' : 'standard');
+      assert.equal(stepUpScope(match.canonicalPath), 'trade');
     }
   }
 });

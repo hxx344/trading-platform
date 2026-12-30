@@ -2,6 +2,11 @@
 
 2026-11-12 定稿。当时的页面是 `src/page.ts` 里手写的单个 HTML 字符串，功能少、难扩展（它现在只在发布包缺少页面构建产物时兜底显示）。改为 React + Vite：在 CI 里预构建成静态文件，随发布包分发，服务器运行时仍然不需要任何依赖。
 
+## 2026-12-30 顶栏交易模式状态与弹窗偏好记忆（R3，回滚 v0.429.1）
+
+- 顶栏（`web/src/TerminalShell.tsx`、`web/src/shared/TradingModeTopbar.tsx`、`web/src/shell.css`）在启用二次校验且 `/api/shell` 声明 `security: true` 时展示当前交易模式状态：开启态显示剩余时长并支持一键退出锁定（1280 桌面与 390 移动均无横向溢出、零内联样式）；未开启态在桌面端显示低干扰锁定入口、移动端隐藏。
+- 状态同步仅使用 `useLiveResource('/api/security/status', { intervalMs: 300_000 })` 低频共享订阅加本页事件和 `localStorage` 无语义版本号（`tp:trading-mode-sync:v1`）跨标签复核；校验方式偏好仅存非敏感页签键 `tp:stepup-method:v1`（`'totp' | 'password'`），绝不写入任何凭据、令牌或浏览器证明，且严格服从服务端 `methods` 限制。详见 [安全加固](security-audit.md#24-小时持久交易模式覆盖调杠杆与策略参数及顶栏锁定2026-12-30r3)。
+
 ## 2026-12-29 永续监控 6 项数据完备性补齐与文案同步（R2，回滚 v0.404.1）
 
 三板块同步适配全永续场所单边 OI 接入（`lighter`、`rh-lighter`、`aster` 不再标示 `OI 未披露·按量核验`，仅保留现货合成腿 `hl-spot`、`hl-staked` 兜底与参数兼容）、`AUTO_DEPTH_VERIFY_EXCHANGES` 纳入 `lighter` / `rh-lighter`、主流加密对类型列正确渲染 `C`、Binance `USD1` 与 Bybit TradFi 股票/ETF 显示含费净价差/ROC/回本、`rh-Lighter` 与 `Entropy` 显示整点倒计时、Lighter 部署展示一档挂单量。详见 [docs/monitor.md](monitor.md#永续监控数据完备性与防限流补齐2026-12-29r2回滚版本-v04041)。

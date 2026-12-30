@@ -97,6 +97,7 @@ type Props = DockProps & {
   optionsNotice?: string | null;
   tickerSupported?: boolean;
   onOpenKillSwitch?: () => void;
+  tradingModeBar?: ReactNode;
   statusBar: ReactNode; children: ReactNode;
 };
 type MenuSection = WorkspaceId | 'all';
@@ -216,7 +217,7 @@ const TerminalMobileQuick = memo(function TerminalMobileQuick({
 
 const TerminalTopbar = memo(function TerminalTopbar({
   route, available, compact, activeSection, paletteOpen, tickerSupported, tickerCollapsed, tickerUnavailable,
-  onOpenKillSwitch, statusBar, show, openPalette, expandTicker,
+  onOpenKillSwitch, tradingModeBar, statusBar, show, openPalette, expandTicker,
 }: {
   route: Route;
   available: ReadonlySet<NavEntry>;
@@ -227,6 +228,7 @@ const TerminalTopbar = memo(function TerminalTopbar({
   tickerCollapsed: boolean;
   tickerUnavailable: boolean;
   onOpenKillSwitch?: () => void;
+  tradingModeBar?: ReactNode;
   statusBar: ReactNode;
   show: (section: MenuSection, trigger: HTMLElement) => void;
   openPalette: () => void;
@@ -258,6 +260,7 @@ const TerminalTopbar = memo(function TerminalTopbar({
       <span className="cmd-trigger-text">速搜</span>
       <kbd className="cmd-trigger-kbd">Ctrl+K</kbd>
     </button>
+    {tradingModeBar}
     <a className="icon-button alert-shortcut" href="#/feishu-alerts" title="飞书告警" aria-label="飞书告警"><BellRing size={17} /></a>
     {onOpenKillSwitch && <button type="button" className="kill-switch-top" data-kill-switch-trigger="topbar" aria-label="全局急停" title="一键全局急停（暂停全部自动策略并撤销在途挂单）" onClick={onOpenKillSwitch}><OctagonAlert size={15} aria-hidden="true" /><span>急停</span></button>}
     <div className="topbar-right">
@@ -272,7 +275,7 @@ const TerminalTopbar = memo(function TerminalTopbar({
   </header>;
 });
 
-export const TerminalShell = memo(function TerminalShell({ route, available, tokenNotice, optionsNotice = null, tickerSupported = false, onExpired, onOpenKillSwitch, statusBar, children }: Props) {
+export const TerminalShell = memo(function TerminalShell({ route, available, tokenNotice, optionsNotice = null, tickerSupported = false, onExpired, onOpenKillSwitch, tradingModeBar, statusBar, children }: Props) {
   const groups = useMemo(() => workspaceGroups(available), [available]);
   const [compact, setCompact] = useState(compactByDefault);
   const [tickerCollapsed, setTickerCollapsed] = useState(tickerCollapsedByDefault);
@@ -348,6 +351,7 @@ export const TerminalShell = memo(function TerminalShell({ route, available, tok
         tickerCollapsed={tickerCollapsed}
         tickerUnavailable={tickerUnavailable}
         onOpenKillSwitch={onOpenKillSwitch}
+        tradingModeBar={tradingModeBar}
         statusBar={statusBar}
         show={show}
         openPalette={openPalette}

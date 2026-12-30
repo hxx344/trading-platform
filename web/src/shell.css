@@ -80,6 +80,14 @@ html:has(.app-shell.ticker-collapsed){scroll-padding-bottom:calc(var(--status-he
 @media(max-width:960px){.app-shell .topbar .cmd-trigger-text,.app-shell .topbar .cmd-trigger-kbd{display:none}.app-shell .topbar .cmd-trigger{padding:0;width:30px;justify-content:center}}
 .topbar .kill-switch-top{display:inline-flex;align-items:center;gap:5px;flex:none;height:30px;padding:0 10px;border-radius:var(--radius-sm);border:1px solid var(--error-border);background:var(--error-soft);color:var(--error);font-size:.78rem;font-weight:600;white-space:nowrap}
 .topbar .kill-switch-top:hover{background:var(--error);color:var(--surface-0);border-color:var(--error)}
+.topbar .trading-mode-pill{display:inline-flex;align-items:center;gap:6px;flex:none;height:30px;padding:0 8px;border-radius:var(--radius-sm);border:1px solid var(--surface-5);background:var(--surface-2);color:var(--text-secondary);font-size:.75rem;white-space:nowrap}
+.topbar .trading-mode-pill.locked:hover{background:var(--surface-3);color:var(--text-primary);border-color:var(--surface-6)}
+.topbar .trading-mode-pill.active{padding:0 4px 0 8px;border-color:var(--emerald-border);background:var(--emerald-soft);color:var(--emerald)}
+.topbar .trading-mode-pill .tm-status{display:inline-flex;align-items:center;gap:5px}
+.topbar .trading-mode-pill .tm-time{font-family:var(--font-mono);font-variant-numeric:tabular-nums;font-weight:600}
+.topbar .trading-mode-pill .tm-lock-btn{display:inline-flex;align-items:center;gap:3px;height:22px;padding:0 7px;border:1px solid var(--emerald-border);border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-primary);font-size:.71875rem;font-weight:600;cursor:pointer}
+.topbar .trading-mode-pill .tm-lock-btn:hover:not(:disabled){background:var(--surface-3);border-color:var(--surface-6)}
+.topbar .trading-mode-pill .tm-lock-btn:disabled{opacity:.6;cursor:wait}
 .topbar .desk-context{display:flex;align-items:center;gap:var(--space-sm);margin-left:auto;color:var(--text-tertiary);font-size:.75rem}
 @media(max-width:1060px){.topbar .desk-context{display:none}}
 @media(max-width:760px){
@@ -91,7 +99,10 @@ html:has(.app-shell.ticker-collapsed){scroll-padding-bottom:calc(var(--status-he
   .app-shell>.workspace>.topbar{gap:var(--space-xs)}
   .app-shell>.workspace>.topbar .cmd-trigger{width:34px;height:34px;padding:0;justify-content:center;border-color:transparent;background:transparent}
   .app-shell>.workspace>.topbar>.topbar-right{margin-left:0}
-  .app-shell>.workspace>.topbar .module-launcher,.app-shell>.workspace>.topbar .alert-shortcut,.app-shell>.workspace>.topbar .kill-switch-top,.open-pages{display:none}
+  .app-shell>.workspace>.topbar .module-launcher,.app-shell>.workspace>.topbar .alert-shortcut,.app-shell>.workspace>.topbar .kill-switch-top,.app-shell>.workspace>.topbar .trading-mode-pill.locked,.open-pages{display:none}
+  .app-shell>.workspace>.topbar .trading-mode-pill.active{height:28px;padding:0 3px 0 6px;gap:4px;font-size:.71875rem}
+  .app-shell>.workspace>.topbar .trading-mode-pill .tm-label,.app-shell>.workspace>.topbar .trading-mode-pill .tm-mins,.app-shell>.workspace>.topbar .trading-mode-pill .tm-lock-text{display:none}
+  .app-shell>.workspace>.topbar .trading-mode-pill .tm-lock-btn{width:22px;height:22px;padding:0;justify-content:center}
   .app-shell>.workspace>.topbar .breadcrumb{display:flex;align-items:center;gap:var(--space-xs);min-width:0}
   .breadcrumb strong{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:.9rem}
   .app-shell>.sidebar{width:min(var(--sidebar-width),calc(100vw - 48px));transform:translateX(-100%);visibility:hidden}

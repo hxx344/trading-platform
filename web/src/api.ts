@@ -1,5 +1,5 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
-import { stepUpScope, tradingSetupScope } from '../../src/security/step-up-scope.ts';
+import { stepUpScope } from '../../src/security/step-up-scope.ts';
 import type { StepUpIssueReply } from '../../src/security/types.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
 import { notifyReadSessionExpired } from './shared/read-cache-events.ts';
@@ -7,15 +7,21 @@ import { invalidateMutationReads, invalidateReadViews, readDisplayView } from '.
 import {
   clearStepUpToken,
   clearStepUpTokenIfMatches,
-  completeTradingSetup,
   getStepUpToken,
   invalidateStepUpSession,
   methodSatisfies,
   parseStepUpChallenge,
   requestStepUp,
+  resolveStepUpExpiresAt,
   StepUpCancelledError,
   StepUpUnavailableError,
 } from './shared/step-up-client.ts';
+import {
+  getTradingModeRevision,
+  notifyTradingModeCleared,
+  notifyTradingModeClearedIfUnchanged,
+  notifyTradingModeIssued,
+} from './shared/trading-mode-state.ts';
 
 // Requests to this service. Every write carries the x-pa-executor header the server requires, besides the session cookie;
 // ApiError carries any HTTP status and error body. Numbered writes look up ambiguous results using the original number.
@@ -31,13 +37,6 @@ export class ApiError extends Error {
 const hasId = (value: unknown): value is string => typeof value === 'string' && value.trim() !== '';
 // 仅标记本页已成功开启过新一轮交易模式，不能用来授权。迟到的旧挑战仍须由服务端复核。
 let tradingVerification: object | null = null;
-
-// 组合校验只有在弹窗仍有效、三项结果全部通过检查后才可唤醒迟到的交易请求。
-export function acceptTradingSetup(issued: StepUpIssueReply, flightId: number, tradingMode: boolean): boolean {
-  if (!completeTradingSetup(issued, flightId, tradingMode)) return false;
-  if (tradingMode) tradingVerification = {};
-  return true;
-}
 
 export function isJobConfirmation(value: unknown): boolean {
   const reply = value as { accepted?: unknown; job?: { id?: unknown } } | null;
@@ -73,6 +72,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const isLogoutEndpoint = pathname === '/api/session/logout' || pathname === '/api/session/logout-all';
   const revokesStepUp = ['/api/security/totp/disable', '/api/security/totp/confirm', '/api/security/totp/regenerate-recovery',
     '/api/security/settings', '/api/security/trading-mode/exit'].includes(pathname);
+  const tradingRevAtStart = getTradingModeRevision();
 
   async function sendOnce(controller: AbortController, known?: string, token?: string): Promise<Response> {
     const headers: Record<string, string> = {};
@@ -84,7 +84,10 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     if (known) headers[READ_CACHE] = known;
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
     if (response.ok) {
-      if (isLogoutEndpoint || revokesStepUp) tradingVerification = null;
+      if (isLogoutEndpoint || revokesStepUp) {
+        tradingVerification = null;
+        notifyTradingModeClearedIfUnchanged(tradingRevAtStart);
+      }
       if (isLogoutEndpoint) invalidateStepUpSession();
       else if (revokesStepUp) clearStepUpToken();
       return response;
@@ -98,12 +101,14 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       // POST /api/security/step-up 验证码/密码输入错误返回 401 step_up_failed，会话仍有效，不得误判会话过期。
       if (!(isStepUpEndpoint && errorCode === 'step_up_failed')) {
         tradingVerification = null;
+        notifyTradingModeCleared();
         invalidateReadViews();
         notifyReadSessionExpired();
         invalidateStepUpSession(apiError);
       }
     } else if (isLogoutEndpoint && errorCode === 'session_not_persisted') {
       tradingVerification = null;
+      notifyTradingModeCleared();
       invalidateStepUpSession();
     } else if (key && [403, 404, 409, 423].includes(response.status)) {
       invalidateReadViews(key);
@@ -134,8 +139,10 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
         if (writing) throw new Error('响应无法解析，结果未知；请刷新核对后再操作');
         throw new Error(importPreview ? '未收到预览结果，请重新选择文件' : '响应无法解析，稍后自动重试');
       }
-      if (isStepUpEndpoint && (data as { tradingMode?: unknown }).tradingMode === true &&
-          payload && JSON.parse(payload)?.tradingSetup !== true) tradingVerification = {};
+      if (isStepUpEndpoint && (data as { tradingMode?: unknown }).tradingMode === true) {
+        tradingVerification = {};
+        notifyTradingModeIssued(resolveStepUpExpiresAt(data as StepUpIssueReply));
+      }
       return data as T;
     } catch (error) {
       if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
@@ -167,13 +174,9 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
 
     const action = pathname === '/api/crossex/control' && payload ? JSON.parse(payload)?.action : undefined;
     const scope = stepUpScope(pathname, action);
-    const setupScope = tradingSetupScope(scope, pathname, action);
-    // 优先使用当前操作的窄用途令牌，单独验证过的原档令牌仍按原规则有效。
-    const setupToken = () => setupScope && setupScope !== scope ? getStepUpToken(undefined, setupScope) : null;
     const modeAtStart = tradingVerification;
     const useToken = isApiWrite && !isStepUpEndpoint;
-    const ordinaryAtStart = useToken ? getStepUpToken(undefined, scope) : null;
-    const cachedAtStart = useToken ? (setupToken() ?? ordinaryAtStart) : null;
+    const cachedAtStart = useToken ? getStepUpToken(undefined, scope) : null;
     const initialToken = useToken ? (stepUpToken ?? cachedAtStart?.token) : undefined;
     try {
       return await executeAttempt(initialToken);
@@ -196,19 +199,23 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
         clearStepUpTokenIfMatches(initialToken);
       }
 
-      // 只复用并发验证刚写入的令牌。定向令牌被撤销后，不能拿请求前已有的通用令牌耗掉唯一重放机会。
       const challengeScope = parsed.challenge.scope ?? scope;
-      const freshCached = (challengeScope === scope ? setupToken() : null) ?? getStepUpToken(undefined, challengeScope);
+      if (challengeScope === 'trade' && tradingVerification === modeAtStart) {
+        notifyTradingModeClearedIfUnchanged(tradingRevAtStart);
+      }
+
+      // 只复用并发验证刚写入的令牌或新一轮交易模式，避免旧令牌耗掉唯一重放机会。
+      const freshCached = getStepUpToken(undefined, challengeScope);
       let replayToken: string;
       if (scope === 'trade' && parsed.challenge.scope === 'trade' && tradingVerification && tradingVerification !== modeAtStart) {
         replayToken = '';
-      } else if (freshCached && freshCached.token !== initialToken && freshCached !== ordinaryAtStart &&
+      } else if (freshCached && freshCached.token !== initialToken && freshCached !== cachedAtStart &&
           methodSatisfies(freshCached.method, parsed.challenge.methods)) {
         replayToken = freshCached.token;
       } else {
         try {
           const verified = await requestStepUp({
-            ...parsed.challenge, scope: challengeScope, setupScope: parsed.challenge.scope === scope ? setupScope : undefined,
+            ...parsed.challenge, scope: challengeScope,
           }, signal);
           replayToken = verified.token;
         } catch (stepUpError) {

@@ -131,9 +131,27 @@ export function stepUpRemainingText(expiresAt: number | null, nowMs: number): st
   const leftMs = expiresAt - nowMs;
   if (leftMs <= 0) return null;
   const sec = Math.ceil(leftMs / 1000);
+  if (sec >= 3_600) {
+    const hours = Math.floor(sec / 3_600);
+    const mins = Math.floor((sec % 3_600) / 60);
+    return mins > 0 ? `${hours} 小时 ${mins} 分` : `${hours} 小时`;
+  }
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
   return mins > 0 ? `${mins} 分 ${rem} 秒` : `${rem} 秒`;
+}
+
+export function tradingModeCompactRemaining(expiresAt: number | null, nowMs: number): { hours: string; mins: string | null } | null {
+  if (expiresAt === null) return null;
+  const leftMs = expiresAt - nowMs;
+  if (leftMs <= 0) return null;
+  const totalMins = Math.max(1, Math.ceil(leftMs / 60_000));
+  if (totalMins >= 60) {
+    const hours = Math.floor(totalMins / 60);
+    const remMins = totalMins % 60;
+    return { hours: `${hours}h`, mins: remMins > 0 ? `${String(remMins).padStart(2, '0')}m` : null };
+  }
+  return { hours: `${totalMins}m`, mins: null };
 }
 
 export function validateCycleDaysInput(raw: string, label: string): { value: number } | { error: string } {

@@ -139,7 +139,7 @@ test('控制面只使用近期匹配的密码表单标记，过期、撤销和�
 });
 
 test('控制面转发交易模式的浏览器特征、会话证明和 Set-Cookie', async t => {
-  const marker = 'pa_executor_session_123_trade=fixture; Path=/api/; HttpOnly; SameSite=Strict';
+  const marker = 'pa_executor_session_123_trade=fixture; Path=/api/; HttpOnly; SameSite=Strict; Max-Age=86400';
   const { base } = await listener(t, (request, response) => {
     assert.equal(request.headers['user-agent'], 'Browser fixture');
     assert.equal(request.headers.cookie, 'session=fixture; pa_executor_session_123_trade=fixture');

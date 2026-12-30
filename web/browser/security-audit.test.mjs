@@ -22,7 +22,7 @@ before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
 for (const size of [viewport, mobile]) {
-  test(`CrossEx 从调杠杆到交易、暂停和修改策略只验证一次 ${size.width}`, async t => {
+  test(`CrossEx 从调杠杆到交易、暂停和修改策略只验证一次，支持刷新延续与顶栏锁定 ${size.width}`, async t => {
     const dir = mkdtempSync(join(tmpdir(), 'tp-trading-setup-'));
     const runtime = createSecurityRuntime({ dir, password: PASSWORD_HASH, log() {} });
     t.after(() => {
@@ -38,8 +38,9 @@ for (const size of [viewport, mobile]) {
     const page = await openPage(t, browser, site, size);
     const click = name => page.getByRole('button', { name, exact: true }).click();
     const modal = page.locator('[data-stepup-modal]');
-    const setup = modal.locator('[data-trading-setup]');
     const mode = modal.locator('[data-trading-mode]');
+    const topbarActive = page.locator('[data-topbar-trading-mode="active"]');
+    const topbarLock = page.locator('[data-topbar-trading-lock]');
     const writes = [];
     let verifications = 0;
     page.on('request', request => {
@@ -58,23 +59,21 @@ for (const size of [viewport, mobile]) {
     await click('修改杠杆');
     await click('确认修改杠杆');
     await modal.waitFor();
-    assert.equal(await setup.isChecked(), false);
-    assert.equal(await mode.count(), 0);
-    await setup.check();
-    await mode.check();
-    await setup.uncheck();
-    assert.equal(await mode.count(), 0);
-    await setup.check();
-    assert.equal(await mode.isChecked(), false, '取消组合后不得隐含开启长时交易模式');
-    await modal.getByText(/交易和策略参数有效 5 分钟，杠杆有效 30 分钟/).waitFor();
-    await modal.getByText(/含派息条款.*配额和凭据另验/).waitFor();
+    assert.equal(await modal.locator('[data-trading-setup]').count(), 0, '旧组合复选框已合并移除');
+    assert.equal(await mode.isChecked(), true, '支持交易模式的操作应默认勾选 24 小时交易模式');
+    await modal.getByText(/覆盖日常交易、调杠杆和改策略参数/).waitFor();
     assert.equal(await modal.evaluate(el => el.scrollWidth > el.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth), false);
     if (process.env.TP_STEPUP_SHOT_DIR) {
       await page.screenshot({ path: join(process.env.TP_STEPUP_SHOT_DIR, 'setup-' + size.width + '.png') });
     }
     assert.deepEqual(changes, []);
     await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
-    await click('验证三项并继续');
+    await click('验证并继续');
+    await topbarActive.waitFor();
+    assert.equal(await page.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - innerWidth,
+      inlineStyles: document.querySelectorAll('[data-topbar-trading-mode] [style], [data-topbar-trading-mode][style]').length,
+    })).then(r => r.overflow === 0 && r.inlineStyles === 0), true, `顶栏交易模式胶囊 ${size.width} 不应溢出或含内联样式`);
     await click('设置');
     await page.getByText(/Gate · 21×/).waitFor();
     assert.deepEqual(changes, [['GATE', '21']]);
@@ -98,38 +97,35 @@ for (const size of [viewport, mobile]) {
     assert.equal(await modal.count(), 0);
     assert.deepEqual(writes.map(w => w.op), ['leverage', 'leverage', 'start', 'pause', 'edit-plan']);
     assert.ok(writes[0].id && writes[0].id === writes[1].id);
-    assert.equal(writes[0].token, undefined);
-    assert.ok(writes.slice(1).every(w => w.token?.startsWith('tps_')));
-    assert.equal(writes[2].token, writes[3].token);
-    assert.equal(new Set(writes.slice(1).map(w => w.token)).size, 3);
+    assert.ok(writes.every(w => w.token === undefined), '交易模式通过 HttpOnly Cookie 授权，不附带内存令牌');
     assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, document.cookie]).includes('tps_')), false);
+
+    // 刷新页面后交易模式依然生效：顶栏保持开启，改策略无需重复弹窗
     await page.reload();
+    await topbarActive.waitFor();
     await cxTask(page);
     await page.locator('.cx-progress').getByRole('button', { name: '修改参数' }).click();
     await editor.getByLabel('批次间隔').fill('9');
     await click('保存参数');
     await click('确认保存');
+    await page.locator('.cx-progress').getByText(/任务参数已保存/).first().waitFor();
+    assert.equal(verifications, 1);
+    assert.equal(service.readonlyState().job.plan.intervalSec, 9);
+
+    // 顶栏一键锁定后立即清除 Cookie 与交易模式，再次改策略重新弹窗且取消不提交
+    await topbarLock.click();
+    await topbarActive.waitFor({ state: 'hidden' });
+    assert.equal((await page.context().cookies()).some(c => c.name.endsWith('_trade')), false);
+    await page.locator('.cx-progress').getByRole('button', { name: '修改参数' }).click();
+    await editor.getByLabel('批次间隔').fill('11');
+    await click('保存参数');
+    await click('确认保存');
     await modal.getByText('修改策略参数', { exact: true }).waitFor();
-    assert.equal(await setup.isChecked(), false);
-    await modal.getByText(/单独验证策略参数后.*管理凭据、钱包和金库/).waitFor();
-    await setup.check();
-    assert.equal(await modal.getByText(/单独验证策略参数后/).count(), 0);
-    await modal.getByText(/配额和凭据另验/).waitFor();
-    if (size === mobile) {
-      await mode.check();
-      await page.route('**/api/security/step-up', route => route.fulfill({
-        json: { tradingMode: true, method: 'password', token: '', ttlMs: 21_600_000 },
-      }), { times: 1 });
-      await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
-      await click('验证三项并继续');
-      await page.getByText(/交易验证结果不完整/).first().waitFor();
-      assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), null);
-    } else {
-      await modal.locator('[data-stepup-modal-cancel]').click();
-    }
+    assert.equal(await mode.isChecked(), true);
+    await modal.locator('[data-stepup-modal-cancel]').click();
     await modal.waitFor({ state: 'hidden' });
-    assert.equal(verifications, size === mobile ? 2 : 1);
-    assert.equal(service.readonlyState().job.plan.intervalSec, 8);
+    assert.equal(verifications, 1);
+    assert.equal(service.readonlyState().job.plan.intervalSec, 9);
   });
 
   test(`系统更新单独验证、取消、刷新后复用与到期 ${size.width}`, async t => {
@@ -266,18 +262,16 @@ for (const size of [viewport, mobile]) {
     await secPanel.locator('[data-totp-badge]').getByText('已开启').waitFor();
     assert.equal(await secPanel.locator('[data-recovery-codes] .sec-recovery-item').count(), 8);
 
-    // Issue step-up token with login password so high-risk countdown displays.
+    // Issue step-up token with login password so high-risk countdown displays and password preference is remembered.
     await secPanel.locator('#sec-stepup-mode').selectOption('password');
     await secPanel.locator('[data-stepup-input]').fill(PASSWORD);
     await secPanel.locator('[data-stepup-submit]').click();
     await secPanel.getByText(/本会话二次校验有效/).waitFor();
+    assert.equal(await page.evaluate(() => localStorage.getItem('tp:stepup-method:v1')), 'password');
 
-    // 模式须显式启用，短时凭据不被写入浏览器。刷新后服务端仍可校验当前设备。
+    // 设置页须显式勾选开启 24 小时交易模式，Cookie 携带 Max-Age=86400 且不泄露证明原文；顶栏与设置页双向同步。
     const optIn = secPanel.locator('[data-trading-mode]');
     assert.equal(await optIn.isChecked(), false);
-    const oldActivity = Promise.withResolvers();
-    await page.evaluate(() => localStorage.setItem('tp.trading-activity', 'previous'));
-    await page.route('**/api/security/trading-mode/activity', route => oldActivity.resolve(route), { times: 1 });
     await optIn.check();
     await secPanel.locator('[data-stepup-input]').fill('wrong-password');
     await secPanel.locator('[data-stepup-submit]').click();
@@ -287,34 +281,40 @@ for (const size of [viewport, mobile]) {
     await secPanel.locator('[data-stepup-input]').fill(PASSWORD);
     await secPanel.locator('[data-stepup-submit]').click();
     await secPanel.locator('[data-trading-active]').waitFor();
-    const generation = await page.evaluate(() => localStorage.getItem('tp.trading-activity'));
-    assert.ok(generation && generation !== 'previous');
-    const oldDone = page.waitForResponse(res => res.url().endsWith('/trading-mode/activity'));
-    await (await oldActivity.promise).fulfill({ json: { active: false } });
-    await (await oldDone).finished();
-    await page.waitForTimeout(50);
-    assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), generation);
+    await page.locator('[data-topbar-trading-mode="active"]').waitFor();
     const proof = (await page.context().cookies()).find(cookie => cookie.name.endsWith('_trade'));
     assert.equal(proof?.httpOnly, true);
     assert.equal(proof?.sameSite, 'Strict');
     assert.equal(proof?.path, '/api/');
-    assert.equal(proof?.expires, -1);
+    assert.ok(typeof proof?.expires === 'number' && proof.expires > Date.now() / 1000 + 80_000, '_trade Cookie 应携带约 24 小时 Max-Age');
     await page.reload();
     await secPanel.locator('[data-trading-active]').waitFor();
+    await page.locator('[data-topbar-trading-mode="active"]').waitFor();
+    assert.equal(await secPanel.locator('#sec-stepup-mode').inputValue(), 'password', '刷新后记住上次选择的密码方式');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
     assert.equal(await page.evaluate(value =>
       [document.cookie, ...Object.values(localStorage), ...Object.values(sessionStorage)].some(v => v.includes(value)), proof.value), false);
-    if (size.width === mobile.width) {
-      await page.route('**/api/security/trading-mode/exit', async route => {
-        const response = await route.fetch();
-        // 退出已在服务端完成，但本页尚未处理响应。另一标签已开启并写下新标记。
-        await page.evaluate(() => localStorage.setItem('tp.trading-activity', 'other-tab'));
-        await route.fulfill({ response });
-      }, { times: 1 });
-    }
+
+    // 限制为 TOTP 专属的关闭 2FA 弹窗：必须强制落到 TOTP 输入框、不展示交易模式勾选且不覆盖已保存的密码偏好。
+    await secPanel.locator('[data-totp-disable]').click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认关闭', exact: true }).click();
+    const disableModal = page.locator('[data-stepup-modal]');
+    await disableModal.waitFor();
+    assert.equal(await disableModal.getAttribute('data-stepup-modal-mode'), 'totp');
+    assert.equal(await disableModal.locator('[data-trading-mode]').count(), 0, '非交易操作绝不展示交易模式勾选');
+    await disableModal.locator('[data-stepup-modal-cancel]').click();
+    await disableModal.waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => localStorage.getItem('tp:stepup-method:v1')), 'password', '单因子弹窗不得覆盖密码偏好');
+
+    // 跨标签同步：收到 tp:trading-mode-sync:v1 storage 事件后立即向服务端复核状态
+    const remoteStatus = page.waitForResponse(res => res.url().endsWith('/api/security/status') && res.ok());
+    await page.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'tp:trading-mode-sync:v1', newValue: 'other-tab-nonce' })));
+    await remoteStatus;
+
+    // 从设置页退出交易模式：顶栏与 Cookie 同步清除
     await secPanel.locator('[data-trading-exit]').click();
     await optIn.waitFor();
-    assert.equal(await page.evaluate(() => localStorage.getItem('tp.trading-activity')), size.width === mobile.width ? 'other-tab' : null);
+    await page.locator('[data-topbar-trading-mode="active"]').waitFor({ state: 'hidden' });
     assert.equal((await page.context().cookies()).some(cookie => cookie.name.endsWith('_trade')), false);
 
     // Optional screenshot of settings security panel (when TP_SECURITY_SHOT_DIR is set).
@@ -350,7 +350,7 @@ for (const size of [viewport, mobile]) {
     // Filter by outcome=denied and verify matching row.
     await auditPage.locator('[data-audit-outcome]').selectOption('denied');
     await auditPage.locator('[data-audit-search-btn]').click();
-    await auditPage.getByText('step_up_required').waitFor();
+    await auditPage.getByText('/api/feishu-alerts/fallback (403 step_up_required)').waitFor();
 
     // 已经生效的结果条件要恢复，未提交的输入不应进入查询或导出。
     await auditPage.locator('[data-audit-q]').fill('unsubmitted');
@@ -364,7 +364,7 @@ for (const size of [viewport, mobile]) {
         : { ...result, nextBefore: 7 } });
     }, { times: 3 });
     await page.reload();
-    await auditPage.getByText('step_up_required').waitFor();
+    await auditPage.getByText('/api/feishu-alerts/fallback (403 step_up_required)').waitFor();
     assert.equal(await auditPage.locator('[data-audit-outcome]').inputValue(), 'denied');
     assert.equal(await auditPage.locator('[data-audit-q]').inputValue(), '');
     const older = auditPage.getByRole('button', { name: '加载更早记录' });
@@ -401,7 +401,7 @@ for (const size of [viewport, mobile]) {
     assert.equal(await matches.innerText(), '0');
     await auditPage.locator('[data-audit-q]').clear();
     await auditPage.locator('[data-audit-outcome]').selectOption('denied');
-    await auditPage.getByText('step_up_required').waitFor();
+    await auditPage.getByText('/api/feishu-alerts/fallback (403 step_up_required)').waitFor();
 
     // Trigger JSON & CSV export calls and confirm HTTP 200 responses.
     const csvRespPromise = page.waitForResponse(res => res.url().includes('/api/security/audit/export?format=csv') && res.status() === 200);
@@ -575,9 +575,11 @@ for (const size of [viewport, mobile]) {
     await stepUpModal.waitFor({ state: 'hidden' });
     assert.equal(ksNetworkLog.length, 2);
 
-    // Re-submit once more (same originalRequestId!) and complete with valid TOTP -> automatic replay succeeds (200)!
+    // Re-submit once more (same originalRequestId!), uncheck default trading mode to test 5-min memory token replay!
     await ksDialog.locator('[data-ks-submit]').click();
     await stepUpModal.waitFor({ state: 'visible' });
+    assert.equal(await stepUpModal.locator('[data-trading-mode]').isChecked(), true, '急停属于 trade 范围，默认勾选交易模式');
+    await stepUpModal.locator('[data-trading-mode]').uncheck();
     await stepUpModal.locator('[data-stepup-modal-input]').fill(validTotp);
     await stepUpModal.locator('[data-stepup-modal-submit]').click();
     await stepUpModal.waitFor({ state: 'hidden' });
@@ -590,7 +592,7 @@ for (const size of [viewport, mobile]) {
     assert.equal(ksNetworkLog[2].status, 403);
     assert.equal(ksNetworkLog[3].requestId, originalRequestId, 'Step-Up 自动重放必须严格保留完全相同的 requestId');
     assert.equal(ksNetworkLog[3].method, 'POST');
-    assert.ok(typeof ksNetworkLog[3].stepUpHeader === 'string' && ksNetworkLog[3].stepUpHeader.startsWith('tps_'), '自动重放必须携带有效 x-pa-stepup-token');
+    assert.ok(typeof ksNetworkLog[3].stepUpHeader === 'string' && ksNetworkLog[3].stepUpHeader.startsWith('tps_'), '取消交易模式时自动重放必须携带有效 x-pa-stepup-token');
     assert.equal(ksNetworkLog[3].status, 200);
     assert.equal(ksBackendCalls.length, 1);
     assert.equal(ksBackendCalls[0].requestId, originalRequestId);
@@ -616,11 +618,11 @@ for (const size of [viewport, mobile]) {
     assert.equal(ksNetworkLog[4].stepUpHeader, ksNetworkLog[3].stepUpHeader);
     assert.equal(ksBackendCalls.length, 2);
 
-    // 5 分钟到期，主动开启交易模式。刷新不能续期，真实活动可延长空闲期限。
+    // 5 分钟到期，保留默认勾选开启 24 小时交易模式：无活动心跳请求，12 小时无操作且刷新后仍免校验，满 24 小时到期。
     clockMs += 6 * 60_000;
     await ksDialog.locator('[data-ks-submit]').click();
     await stepUpModal.waitFor();
-    await stepUpModal.locator('[data-trading-mode]').check();
+    assert.equal(await stepUpModal.locator('[data-trading-mode]').isChecked(), true);
     await stepUpModal.locator('[data-stepup-modal-input]').fill(generateTotp(secretBase32, clockMs));
     const replayed = page.waitForResponse(res => res.url().endsWith('/api/risk/kill-switch') && res.ok());
     await stepUpModal.locator('[data-stepup-modal-submit]').click();
@@ -628,24 +630,21 @@ for (const size of [viewport, mobile]) {
     assert.equal(ksBackendCalls.length, 3);
     assert.equal(ksNetworkLog.at(-1).stepUpHeader, null);
     assert.equal(ksNetworkLog.at(-1).requestId, ksNetworkLog.at(-2).requestId);
-    clockMs += 25 * 60_000;
-    let activities = 0;
-    page.on('request', req => { if (req.url().endsWith('/trading-mode/activity')) activities++; });
+    let legacyActivityRequests = 0;
+    page.on('request', req => { if (req.url().endsWith('/trading-mode/activity')) legacyActivityRequests++; });
+    clockMs += 12 * 3_600_000;
     await page.reload();
     await page.locator('[data-overview-cockpit]').waitFor();
-    await page.evaluate(() => document.dispatchEvent(new Event('pointerdown', { bubbles: true })));
-    assert.equal(activities, 0);
-    const activity = page.waitForResponse(res => res.url().endsWith('/trading-mode/activity'));
+    await page.locator('[data-topbar-trading-mode="active"]').waitFor();
     await page.locator(triggerSel).click();
-    assert.equal((await (await activity).json()).active, true);
-    clockMs += 10 * 60_000;
     await ksDialog.locator('[data-ks-confirm-input]').fill('EMERGENCY-STOP');
     const resumed = page.waitForResponse(res => res.url().endsWith('/api/risk/kill-switch'));
     await ksDialog.locator('[data-ks-submit]').click();
-    assert.equal((await resumed).status(), 200, '刷新 35 分钟后同浏览器有人工活动，免重复校验');
+    assert.equal((await resumed).status(), 200, '取消空闲锁定后 12 小时无操作并刷新仍免重复校验');
     assert.equal(await stepUpModal.count(), 0);
     assert.equal(ksBackendCalls.length, 4);
-    clockMs += 30 * 60_000;
+    assert.equal(legacyActivityRequests, 0, '已移除旧交易模式活动心跳请求');
+    clockMs += 12 * 3_600_000 + 1_000;
     await ksDialog.locator('[data-ks-submit]').click();
     await stepUpModal.waitFor();
     await stepUpModal.locator('[data-stepup-modal-cancel]').click();

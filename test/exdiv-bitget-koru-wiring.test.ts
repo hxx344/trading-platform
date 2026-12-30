@@ -62,7 +62,7 @@ const ALL_21_ROUTES: readonly { method: 'GET' | 'POST'; path: string; op?: strin
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/close', engineMethod: 'previewClose' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/rebalance', engineMethod: 'previewRebalance' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/preview/repair', engineMethod: 'previewRepair' },
-  { method: 'POST', path: '/api/exdiv-arb/bitget-koru/config', op: 'bg-config', stepUp: 'live_start', scope: 'standard', engineMethod: 'saveConfig' },
+  { method: 'POST', path: '/api/exdiv-arb/bitget-koru/config', op: 'bg-config', stepUp: 'live_start', scope: 'trade', engineMethod: 'saveConfig' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/open', op: 'bg-open', stepUp: 'live_start', scope: 'trade', engineMethod: 'executeOpen' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/rebalance', op: 'bg-rebalance', stepUp: 'live_start', scope: 'trade', engineMethod: 'executeRebalance' },
   { method: 'POST', path: '/api/exdiv-arb/bitget-koru/close', op: 'bg-close', stepUp: 'force_unwind', scope: 'trade', engineMethod: 'executeClose' },

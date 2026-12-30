@@ -39,7 +39,7 @@
 | 全平台筛选、排序和时间窗记忆（8 个工作区，R2，回滚 `v0.406.0`） | [覆盖清单、时间与账户边界](frontend.md#全平台筛选记忆) |
 | 行情与机会列表的本机筛选记忆、临时跳转和重置（R2，回滚 `v0.405.0`） | [页面规则与覆盖列表](frontend.md#行情与机会列表的筛选记忆)、[合约价差](monitor.md)、[资金费套利](funding-arb.md) |
 | 登录到期后重新打开或刷新首页、静态资源失权 | [登录表单与权限](security-audit.md#到期后重新打开登录页2026-12-30r3)、[页面入口](frontend.md#登录过期后打开首页) · [审查与验收](reviews/2026-12-30-login-expiry.md) |
-| 交易、杠杆与策略参数一起验证、交易模式、分级二次校验、2FA、登录保护与操作审计 | [docs/security-audit.md](security-audit.md) |
+| 24 小时持久交易模式（覆盖日常交易、调杠杆与策略参数）、顶栏锁定、方式记忆、分级二次校验、2FA、登录保护与操作审计（R3，回滚 `v0.429.1`） | [docs/security-audit.md](security-audit.md#24-小时持久交易模式覆盖调杠杆与策略参数及顶栏锁定2026-12-30r3) |
 | 新模块接入、范围与决策 | [docs/plan.md](plan.md) |
 | 执行器语义 | [docs/executor.md](executor.md) |
 | 原生跨所 4/6/8 腿单所保证金对冲资金费率套利求解器（`#/funding-arb` 多腿求解页签、`GET /api/funding-arb/multi-leg`、配比、保守净额、达标筛选、五维评分与单所波动减震，R2，回滚 `v0.397.0`） | [docs/funding-arb.md](funding-arb.md#多腿求解的配比和达标筛选)、[docs/frontend.md](frontend.md#跨所资金费套利监控页funding-arbr2回滚版本-v02871) |

@@ -147,7 +147,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   const state = () => service.state('BINANCE');
   await command('setup', { bindingVersion: (await state()).bindingVersion, credentials: { key: 'fictional-key', secret: 'fictional-secret' } });
   return {
-    a, flags, orders, canceled, state, maker, fill, command, dir,
+    a, flags, orders, canceled, state, maker, fill, command, dir, positions,
     restart() { service.close(); flags.writer = true; service = openCrossEx(opts); },
     get service() { return service; },
     control: (action: string, fields = {}) => command('control', { jobId, action, ...fields }),
@@ -755,6 +755,7 @@ for (const mode of ['maker', 'rpi'] as const) test(mode + ' 撤单仅受理且 I
   assert.equal(state.iocFill, '2');
   assert.equal(state.absentAfter, null);
   assert.equal(state.job!.done, '0');
+  assert.deepEqual(state.job!.koruPlanBasis?.firstIoc, { text: f.orders[1].text, sentAt: f.orders[1].at });
   await assert.rejects(f.control('handoff'), /在途/);
   await assert.rejects(f.control('archive-missing', { pendingText: state.job!.pending!.text }), /不能归档/);
   f.restart();
@@ -765,6 +766,48 @@ for (const mode of ['maker', 'rpi'] as const) test(mode + ' 撤单仅受理且 I
   assert.equal(resolved.job!.batches, 1);
   assert.equal(f.orders.length, 2);
   assert.deepEqual(resolved.owned, { GATE: '2', BINANCE: '-2', OKX: '0' });
+});
+
+test('单批双原号先核清 IOC 仍须等首腿终态，缺发送依据、错原号或同量新仓不得结清', async t => {
+  for (const scene of ['原仓', '缺发送依据', '错原号', '同量新仓']) await t.test(scene, async t => {
+    const f = await fixture(t);
+    await f.start();
+    f.flags.placing = o => { if (o.venue === 'GATE') f.fill(o, '2'); };
+    f.flags.ackOnly = f.flags.iocUnknown = true;
+    const initial = await f.tick();
+    assert.ok(initial.job!.pending && initial.job!.ioc);
+    if (scene === '缺发送依据' || scene === '错原号') {
+      f.service.close();
+      const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+      try {
+        const saved = JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload));
+        const basis = saved.job.koruPlanBasis;
+        if (scene === '缺发送依据') delete basis.firstIoc;
+        else basis.firstIoc.text += '0';
+        db.prepare('UPDATE ledger SET payload=?').run(JSON.stringify(saved));
+      } finally { db.close(); }
+    }
+    f.restart();
+    f.flags.iocUnknown = false;
+    const partial = await f.tick();
+    assert.equal(partial.job!.status, 'review');
+    assert.equal(partial.job!.pending?.text, f.orders[0].text);
+    assert.equal(partial.job!.ioc, null);
+    assert.equal(partial.job!.done, '2');
+    assert.equal(partial.job!.koruPlanBasis?.short, undefined);
+    if (scene === '同量新仓') {
+      f.positions.fill('BINANCE', '-2', '0', ++f.flags.now);
+      f.positions.fill('BINANCE', '0', '-2', ++f.flags.now);
+    }
+    f.restart();
+    f.flags.ackOnly = false;
+    const result = await f.tick();
+    assert.equal(result.job!.status, scene === '原仓' ? 'paused' : 'review', result.job!.message);
+    assert.equal(result.job!.done, '2');
+    assert.equal(result.job!.autoResume, undefined);
+    assert.equal(f.orders.length, 2);
+    assert.deepEqual(result.owned, { GATE: '2', BINANCE: '-2', OKX: '0' });
+  });
 });
 
 test('失租旧写者不能撤，重启后新写者只查撤', async t => {
@@ -927,6 +970,8 @@ test('停止后撤单受理但仍有成交，核实即对冲一次，重启结�
   assert.equal(pending.job!.status, 'review');
   assert.ok(pending.job!.pending);
   assert.equal(pending.job!.done, '2');
+  assert.equal(pending.job!.koruPlanBasis?.shortCheck?.sentAt, f.orders[1].at);
+  assert.equal(pending.job!.koruPlanBasis?.short, undefined);
   assert.deepEqual(f.orders.map(o => [o.tif, o.qty]), [['RPI', '10'], ['IOC', '2']]);
   f.flags.ackOnly = false;
   f.restart();
@@ -1896,12 +1941,24 @@ test('handoff-conflict 须全部未决冲突、满 120 秒且两次 3 秒空仓�
   await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText }), /挂单/);
   f.a.openOrders = [];
 
+  // 外部全平已否决首仓身份，未决原号与成交进度不动，旧版本不得继续交接。
+  const observed = f.service.readonlyState();
+  assert.ok(before.job!.koruPlanBasis!.firstShort?.identity);
+  assert.deepEqual(observed.job!.koruPlanBasis, {
+    ...before.job!.koruPlanBasis, firstShort: { text: iocText, identity: null },
+  });
+  assert.deepEqual(observed.job!.ioc, before.job!.ioc);
+  assert.equal(observed.job!.done, before.job!.done);
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText }), /状态已变化/);
+
   // 4. Wrong iocText or unexpected pendingText -> rejected
-  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText: 'wrong' }), /原号不符/);
-  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText, pendingText: 'extra' }), /原号不符/);
+  const { revision } = await f.state();
+  assert.equal(revision, observed.revision);
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision, iocText: 'wrong' }), /原号不符/);
+  await assert.rejects(f.control('handoff-conflict', { uid: '42', revision, iocText, pendingText: 'extra' }), /原号不符/);
 
   // 5. After 120s + flat + 0 openOrders -> succeeds after 3s double-read, permanently stops, writes NO fake order
-  const res = await f.control('handoff-conflict', { uid: '42', revision: before.revision, iocText });
+  const res = await f.control('handoff-conflict', { uid: '42', revision, iocText });
   assert.match(res.message, /外部全平并交接/);
   const done = await f.state();
   assert.equal(done.job!.status, 'stopped');

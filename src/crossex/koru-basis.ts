@@ -154,26 +154,36 @@ function matchesFirstShort(source: Basis, id: string) {
   return !first || (first.text === source.shortCheck?.text && first.identity === id);
 }
 
+function settledGate(s: Ledger, source: Basis) {
+  const gate = s.job?.lastOrders.find(o => o.text === source.text);
+  if (source.id && source.filled && source.gateAt && new D(s.owned.GATE).eq(source.filled) &&
+      gate?.terminal && gate.id === source.id && gate.venue === 'GATE' && gate.filled === source.filled &&
+      gate.at >= source.gateAt) return gate;
+}
+
 // 用查单前的意图和核清后的实成共同证明首次建空。核清后 pendingHedge 或 IOC 意图已清除。
 function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
   const job = prior.job!, basis = basisOf(job), source = basisOf(s.job);
   const intent = job.ioc ?? job.pending;
-  const gate = s.job?.lastOrders.find(o => o.text === basis?.text);
   if (!intent || intent.text !== order.text || intent.side !== 'SELL' || intent.reduceOnly ||
       !basis?.flatShort || basis.short || basis.shortAt || !basis.gate || basis.before !== '0' ||
       basis.done !== job.done || basis.job !== job.id || basis.binding !== s.bindingVersion ||
       basis.until !== job.validUntil || basis.action !== 'open' ||
       !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan)) ||
-      !source?.id || !source.filled || source.gateRevoked || source.text !== basis.text ||
-      source.shortAt !== order.at || !source.gateAt || !new D(s.owned.GATE).eq(source.filled) ||
-      !new D(s.owned[job.plan.short]).neg().eq(order.filled) ||
-      !gate?.terminal || gate.id !== source.id || gate.venue !== 'GATE' || gate.filled !== source.filled ||
-      gate.at < source.gateAt) return;
+      !source || source.gateRevoked || source.text !== basis.text ||
+      source.shortAt !== order.at || !source.gateAt || !new D(s.owned[job.plan.short]).neg().eq(order.filled)) return;
+  const gate = settledGate(s, source);
   if (job.ioc) {
-    const batch = makerBatch(source.text, gate.tif)?.id;
-    if (batch && iocBatch(intent.text) === batch && basis.firstIoc?.text === intent.text) return basis.firstIoc.sentAt;
+    // IOC 可先于 Gate 撤余终态入账。只转存本批发送时间，核仓仍要求 Gate 原号终态。
+    const maker = job.pending ?? gate;
+    if (!maker || maker.text !== source.text || maker.venue !== 'GATE' || maker.side !== 'BUY' || maker.reduceOnly ||
+        (job.pending && (!prior.pendingId || !job.makerFilled || !new D(job.makerFilled).eq(prior.owned.GATE)))) return;
+    const batch = makerBatch(source.text, maker.tif);
+    if (batch?.prefix === 'koru' && batch.mode === job.plan.mode && iocBatch(intent.text) === batch.id &&
+        basis.firstIoc?.text === intent.text) return basis.firstIoc.sentAt;
     return;
   }
+  if (!gate) return;
   // 挂单任务的自动补齐也是 FOK，批号取自当时成交的 Gate 原单。
   const maker = makerBatch(source.text, gate.tif);
   const gateBatch = maker?.prefix === 'koru' && maker.mode === job.plan.mode ? maker.id
@@ -217,6 +227,7 @@ export function verifyKoruShort(book: Book, account: Account) {
       basis.text !== proof.gate || !basis.flatShort || basis.until !== job.validUntil ||
       !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan))) return;
   const order = job.lastOrders.find(o => o.text === proof.text);
+  if (order?.tif === 'IOC' && (job.pending || job.ioc || !settledGate(s, basis))) return;
   if (!order?.terminal || order.id !== proof.id || order.at !== basis.shortAt ||
       order.side !== 'SELL' || order.reduceOnly || order.venue !== job.plan.short ||
       !new D(s.owned[job.plan.short]).neg().eq(order.filled) || !new D(job.done).minus(basis.done).eq(order.filled)) return;

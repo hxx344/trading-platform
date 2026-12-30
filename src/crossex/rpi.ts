@@ -75,7 +75,7 @@ function clearIntent(s: Ledger, slot: Slot) {
     s.pendingAt = null;
   } else {
     delete s.iocEvidence;
-    const source = s.job!.autoResume?.koruBasis;
+    const source = s.job!.autoResume?.koruBasis ?? s.job!.koruPlanBasis;
     if (source) delete source.firstIoc;
   }
 }
@@ -105,7 +105,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
     } else {
       if (!s.inBatch || job.ioc || gap(s).lt(intent.qty)) throw conflict('对冲数量或原号已变化');
       s.iocEvidence = emptyEvidence();
-      const source = job.autoResume?.koruBasis;
+      const source = job.autoResume?.koruBasis ?? job.koruPlanBasis;
       if (source?.action === 'open' && source.flatShort && !source.short && !source.shortAt &&
           new D(s.owned[job.plan.short]).isZero()) {
         source.firstIoc = { text: intent.text, sentAt: job.updatedAt };

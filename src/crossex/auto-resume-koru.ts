@@ -6,7 +6,7 @@ import { makerBase } from './client.ts';
 import { executeAcceptedBalance, type Runtime } from './execution.ts';
 import { D, requireBalanceReady, requireCurrent, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, type Ledger } from './ledger.ts';
-import { checkKoruResidualIdentity, requireKoruHedge, requireKoruReduction } from './koru-basis.ts';
+import { checkKoruResidualIdentity, koruDispatchGuard, requireKoruHedge, requireKoruReduction } from './koru-basis.ts';
 import { settleKoruRepair } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import type { Quote } from './market.ts';
@@ -89,7 +89,7 @@ function recordKoruRejection(s: Ledger, now: () => number, message: string, inte
   s.job!.pending = null;
   s.pendingAt = null;
   Object.assign(s, emptyEvidence());
-  s.job!.message = message;
+  if (s.job!.autoResume) s.job!.message = message;
   s.job!.updatedAt = now();
 }
 
@@ -117,6 +117,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
   const close: CloseAttempt = { restoring: false, backoff: 0 };
 
   async function settleResidual(restore?: Restore): Promise<void> {
+    const checkPosition = koruDispatchGuard(runtime, giveUp);
     const restoreQty = restore?.qty;
     const auto = book.state.job!.autoResume!;
     const opening = plan.action === 'open';
@@ -172,17 +173,22 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
     const [quoteRead, accountRead] = await Promise.allSettled([
       readTarget(target), readKoruAccount(api, book, plan, { audit, auditOpen, trackClose: !!closeGrant }),
     ]);
-    if (accountRead.status === 'rejected') throw accountRead.reason;
     if (!alive()) return;
+    if (accountRead.status === 'rejected') {
+      checkPosition(undefined, target.reduceOnly);
+      throw accountRead.reason;
+    }
     let account = accountRead.value;
     // 盘口失败或下一轮读回旧号都不能抹去本次已核实的换仓，也不能切换策略继续修复。
     requireCurrent(account, now());
     checkKoruResidualIdentity(book, account, now(), giveUp);
+    checkPosition(account, target.reduceOnly);
     if (quoteRead.status === 'rejected') throw quoteRead.reason;
     let quote = quoteRead.value;
     if (opening && strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
       const reducing = await reduceQuote;
       if (!alive()) return;
+      checkPosition(account, true);
       if (!reducing) throw conflict('零头低于补齐腿最小委托量，减仓腿盘口读取失败');
       strategy = 'reduce';
       target = local.reduceOrder;
@@ -241,6 +247,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
           throw conflict('任务或委托状态已变化，不再处理单腿');
         }
         requireJobWindow(book.state.job, now());
+        checkPosition(account, target.reduceOnly);
         if (restoreQty && !closeRestoreGrant(book.state.job, binding)) throw conflict('平仓回补授权已撤销');
         checkCloseBackoff();
         requireOwned(book.state, account, now());
@@ -258,6 +265,9 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
       if (!filled) {
         if (!opening) countTry();
         if (!opening && intent.reduceOnly) {
+          if (closeGrant && !book.state.job!.autoResume?.koruBasis?.gate) {
+            throw conflict('GATE 持仓编号或创建时间已变化，已撤销回补，仅可减原空仓');
+          }
           close.ruleIssue = outcome.ruleIssue;
           if (close.ruleIssue && alive() && closeRestoreGrant(book.state.job!, binding) &&
               local.residualSide === 'short' && intent.venue === 'BINANCE' && intent.qty === local.residualQty) {

@@ -18,7 +18,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
-import { captureFokGate, checkKoruResidualIdentity, recordKoruBasis, requireKoruHedge } from './koru-basis.ts';
+import { captureFokGate, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, requireKoruHedge } from './koru-basis.ts';
 import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -248,6 +248,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
     Object.assign(s, emptyEvidence());
     s.job!.message = '核对 ' + intent.venue + ' 委托';
   });
+  if (basis) rememberKoruPositions(runtime);
   const watch = watchEvidence(book)!;
   let id: string | undefined;
   try { id = await client.place(intent, watch); }
@@ -887,6 +888,11 @@ export async function executeHedgeTick(
       throw conflict(info.kind === 'abnormal' ? info.reason : '残腿方向或场所与当前任务不符');
     }
     const unhedged = info.residualQty;
+    const revoke = (reason: string) => book.update(s => {
+      delete s.job!.autoResume;
+      transition(s, 'review', reason + '，已停止自动恢复，请人工核对', now());
+    });
+    let checkPosition = koruDispatchGuard(runtime, revoke);
     const readShort = () => market.readQuote
       ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
       : market.read(plan.short, true);
@@ -919,9 +925,8 @@ export async function executeHedgeTick(
     if (immediate) {
       const started = opts.startedAt ?? now();
       const freshAt = now();
-      const [quote, position] = await Promise.allSettled([readShort(), client().account()]);
-      if (position.status === 'rejected') throw position.reason;
-      updated = position.value;
+      const quoteRead = Promise.allSettled([readShort()]);
+      updated = await client().account();
       let refreshed: typeof fresh | undefined;
       if (opts.beforeGate) {
         updated = await waitOwned(
@@ -931,11 +936,17 @@ export async function executeHedgeTick(
       }
       requireOwned(book.state, updated, now());
       captureFokGate(book, updated);
+      rememberKoruPositions(runtime);
+      checkPosition = koruDispatchGuard(runtime, revoke);
+      const [quote] = await quoteRead;
+      checkPosition(updated);
+      requireKoruHedge(book.state, updated);
       if (quote.status === 'rejected') throw quote.reason;
       fresh = refreshed ?? quote.value;
       if (now() - started >= 10_000 || now() < started) throw conflict('首腿成交后已超过即时对冲窗口');
     } else {
       fresh = await readShort();
+      checkPosition();
       const pre = planHedgeSlice(fresh, plan, now(), unhedged, job.pendingHedge.gateAvgPrice);
       if (pre.quoteTransient) return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: pre.errors[0] };
       if (pre.belowMinOrder) throw conflict(pre.errors[0]);
@@ -952,6 +963,7 @@ export async function executeHedgeTick(
       checkKoruResidualIdentity(book, updated, now());
       requireOwned(book.state, updated, now());
       requireKoruHedge(book.state, updated);
+      checkPosition(updated);
     }
 
     const slice = planHedgeSlice(fresh, plan, now(), unhedged, book.state.job!.pendingHedge!.gateAvgPrice, updated);
@@ -977,6 +989,7 @@ export async function executeHedgeTick(
         throw conflict('首腿成交后已超过即时对冲窗口');
       }
       requireOwned(book.state, updated, now());
+      checkPosition(updated);
       if (market.isBookCurrent?.('short' in fresh ? fresh.short : fresh) === false) throw conflict('对冲条件已变化');
       const check = planHedgeSlice(fresh, plan, now(), unhedged, cur.pendingHedge.gateAvgPrice, updated);
       if (check.waitForSpread) throw conflict('对冲盘口价差已变化');

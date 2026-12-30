@@ -9,10 +9,12 @@ import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { aster, bybit, magma, magmaFeed } from './crossex-aster-fixture.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
-import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
+import { flat, openLedger, type Book, type Ledger } from '../src/crossex/ledger.ts';
+import { koruDispatchGuard } from '../src/crossex/koru-basis.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { logCheck } from '../src/crossex/open-retry.ts';
-import { canAutoResume, PAIR_PRESETS } from '../src/crossex/pair.ts';
+import { canAutoResume, legacyKoruPair, legacyKoruSymbol, PAIR_PRESETS } from '../src/crossex/pair.ts';
+import { projectAccount } from '../src/crossex/portfolio-account.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Intent, Job, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
 
@@ -1350,4 +1352,94 @@ test('CX-KORU-BOTH 双 FOK 重启后原多仓依据缺失时不得补空', async
   await f.service.tick();
   assert.equal(f.sent, sent);
   assert.equal(net(f), '15');
+});
+
+test('CX-KORU-GUARD 对冲和补空意图落盘后复核全户，换号撤权，数量不同只阻止当次发送', async t => {
+  for (const path of ['koru-h-', 'koru-bh-']) for (const issue of ['换号', '数量', '同仓']) {
+    await t.test(path + issue, async t => {
+      const f = await fixture(t);
+      f.flags.place = i => i.text.startsWith('koru-h-') ? (path === 'koru-h-' ? '0' : REFUSED) : undefined;
+      await f.start();
+      await f.service.tick();
+      assert.equal(net(f), '15');
+      const { sent } = f;
+      const key = 'GATE_FUTURE_KORU_USDT';
+      let checked = 0;
+      f.flags.place = () => undefined;
+      f.flags.beforePlace = async i => {
+        if (!i.text.startsWith(path)) return;
+        assert.equal(f.ledger().job!.pending!.text, i.text);
+        if (issue === '换号') f.flags.identities[key] = ['9521', '1600000000000'];
+        if (issue === '数量') f.a.positions.GATE = '14';
+        await f.state();
+        if (issue === '换号') {
+          delete f.flags.identities[key];
+          await f.state();
+        }
+        checked++;
+      };
+      await f.run(3, async () => checked > 0);
+      f.flags.beforePlace = async () => {};
+      assert.equal(f.sent, sent + (issue === '同仓' ? 1 : 0));
+      assert.equal(f.ledger().job!.pending, null);
+      if (issue === '同仓') return assert.equal(net(f), '0');
+      f.a.positions.GATE = '15';
+      if (issue === '换号') {
+        assert.equal(f.ledger().job!.autoResume, undefined);
+        assert.equal(f.ledger().job!.status, 'review');
+        f.restart();
+        await f.run(10);
+        assert.equal(f.sent, sent);
+      } else {
+        assert.ok(f.ledger().job!.autoResume);
+        await f.run(10, async () => net(f) === '0');
+        assert.equal(f.sent, sent + 1);
+      }
+    });
+  }
+});
+
+test('双 FOK 正常归零后新仓使用新编号，首读与次批加仓都不误撤权', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '30' });
+  await f.run(30, status(f, 'completed'));
+  await f.start({ qty: '30', action: 'close', spreadBps: '-100' });
+  await f.run(30, status(f, 'completed'));
+  assert.deepEqual(f.a.positions, flat());
+  f.flags.identities[legacyKoruSymbol('GATE')] = ['9521', String(f.flags.now)];
+  f.flags.identities[legacyKoruSymbol('BINANCE')] = ['9522', String(f.flags.now)];
+  const { sent } = f;
+  await f.start({ qty: '30' });
+  await f.run(30, status(f, 'completed'));
+  assert.equal(f.sent, sent + 4);
+  assert.deepEqual(f.ledger().owned, { GATE: '30', BINANCE: '-30', OKX: '0' });
+});
+
+test('KORU 临发按全户核实共享腿总量，其他合约换号不撤销本批授权', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await f.start();
+  await f.service.tick();
+  const state = f.ledger();
+  const peer = { ...state, job: null, inBatch: false, activePair: legacyKoruPair('OKX'),
+    owned: { GATE: '6', BINANCE: '0', OKX: '-6' }, ownedBySymbol: undefined };
+  const full = (qty: string, at = f.flags.now, id = '42') => withPositionEvidence({
+    ...f.a, at, positions: { GATE: qty, BINANCE: '0', OKX: '-6' },
+  }, { [legacyKoruSymbol('OKX')]: [id, '1600000000000'] });
+  let latest = await full('21');
+  const account = projectAccount(latest, { self: () => state, peers: () => [peer], observe() {}, availableDebit: () => '0' });
+  assert.equal(account.positions.GATE, '15');
+  let otherEpoch = 0;
+  const check = koruDispatchGuard({
+    book: { state } as Book, latestAccount: () => latest,
+    positionEpoch: symbol => symbol === legacyKoruSymbol('OKX') ? otherEpoch : 0,
+  }, reason => assert.fail(reason));
+  check(account);
+  latest = await full('21', f.flags.now, '43');
+  otherEpoch++;
+  check(account);
+  latest = await full('20');
+  assert.throws(() => check(account), /持仓/);
+  latest = await full('21', f.flags.now - 1);
+  assert.throws(() => check(account), /持仓/);
 });

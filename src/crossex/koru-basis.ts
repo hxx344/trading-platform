@@ -1,10 +1,12 @@
 import { stopAutoResume } from './auto-resume-stop.ts';
 import { makerBase } from './client.ts';
+import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { closePositionId, type MakerLink } from './maker-state.ts';
 import { isFokMode, koruFokBatch, makerBatch, MAKER_MODES } from './order-identity.ts';
-import { isLegacyExecution, pairKey, resolvePair } from './pair.ts';
+import { isLegacyExecution, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
+import { legacyBalancePosition } from './service-balance-position.ts';
 import type { Account, Intent, LegacyVenue } from './types.ts';
 
 // 与首腿同一事务保存。只减的原仓依据不随「暂停全部开仓」撤掉，也不授予买开权限。
@@ -67,6 +69,61 @@ function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
   return actual === expected ? 'same' : 'changed';
 }
 
+// 代次只在当前服务进程内有意义。新批按已核实原仓记起点，重启后仍按落盘身份逐腿核对。
+type Epochs = { text: string; legs: Partial<Record<LegacyVenue, number>> };
+const observed = new WeakMap<Book, Epochs>();
+export function rememberKoruPositions({ book, positionEpoch }: Runtime) {
+  const job = book.state.job, source = job?.autoResume?.koruBasis;
+  if (!positionEpoch || !job || !source) return;
+  const prior = observed.get(book);
+  const legs = prior?.text === source.text ? prior.legs : {};
+  if (source.gate) legs.GATE ??= positionEpoch(legacyKoruSymbol('GATE'));
+  if (source.short) legs[job.plan.short] ??= positionEpoch(legacyKoruSymbol(job.plan.short));
+  observed.set(book, { text: source.text, legs });
+}
+
+// 取价和发送队列共用同一份依据。全户只提供反证，不得用其覆盖分仓后已经核实的份额。
+export function koruDispatchGuard(runtime: Pick<Runtime, 'book' | 'positionEpoch' | 'latestAccount'>, revoke: (reason: string) => void) {
+  const { book, positionEpoch, latestAccount } = runtime;
+  const job = book.state.job!, source = job.autoResume?.koruBasis;
+  const previous = observed.get(book);
+  const legs = ['GATE', job.plan.short] as const;
+  const epochs = legs.map(v => {
+    const baseline = previous?.text === source?.text ? previous?.legs[v] : undefined;
+    // 进程重启后本批没有内存起点。已有原仓的腿自重启以来也不应发生换号。
+    if (!previous && positionEpoch && (v === 'GATE' ? source?.gate : source?.short)) return 0;
+    return baseline ?? positionEpoch?.(legacyKoruSymbol(v));
+  });
+  let snapshot: string | undefined;
+  return (account?: Account, reduceOnly = false) => {
+    const s = book.state;
+    if (!s.job?.autoResume || s.job.id !== job.id || s.job.autoResume.generic || job.pendingHedge?.manual) return;
+    const latest = latestAccount?.();
+    let lag: LegacyVenue | undefined;
+    for (const [i, v] of legs.entries()) {
+      if (reduceOnly && job.plan.action === 'close' && v === 'GATE') continue;
+      const status = latest && koruPositionStatus(s, latest, v);
+      if (status === 'lag' && !new D(s.owned[v]).isZero()) {
+        lag = v;
+        continue;
+      }
+      if (epochs[i] !== positionEpoch?.(legacyKoruSymbol(v)) ||
+          (!new D(s.owned[v]).isZero() && status === 'changed')) {
+        const reason = v + ' 持仓编号或创建时间已变化';
+        revoke(reason);
+        throw conflict(reason);
+      }
+    }
+    if (!account) return;
+    if (lag) throw conflict(lag + ' 持仓更新时间早于已确认成交');
+    if (latestAccount) {
+      const current = legacyBalancePosition(s, account, job.plan.short, latest, positionEpoch);
+      if (snapshot && current !== snapshot) throw conflict('全户持仓已变化，暂不自动修复');
+      snapshot = current;
+    }
+  };
+}
+
 // 核清在途单后、按数量判断残腿之前先保留换仓反证。配平后仍有持仓时也不能直接续批。
 export function checkKoruResidualIdentity(book: Book, account: Account, at: number, giveUp?: (reason: string) => void) {
   const s = book.state, job = s.job;
@@ -74,10 +131,20 @@ export function checkKoruResidualIdentity(book: Book, account: Account, at: numb
       !Number.isSafeInteger(account.at) || account.at > at || at - account.at >= 6000) return;
   // 平仓残腿仍可单独减原空腿，买开权限另核。开仓补空及续批均依赖两腿。
   const { plan } = job;
-  const legs: LegacyVenue[] = plan.action === 'close' && !matched(s.owned, plan.short) && !isFokMode(plan.mode)
-    ? [plan.short] : ['GATE', plan.short];
-  const venue = legs.find(v => !new D(s.owned[v]).isZero() && koruPositionStatus(s, account, v) === 'changed');
+  const paired = matched(s.owned, plan.short);
+  const venue = ([plan.short, 'GATE'] as const).find(v => !new D(s.owned[v]).isZero() &&
+    (koruPositionStatus(s, account, v) === 'changed' ||
+      (paired && plan.action === 'close' && v === 'GATE' && !job.autoResume!.koruBasis!.gate)));
   if (!venue) return;
+  if (venue === 'GATE' && plan.action === 'close' && !paired && !isFokMode(plan.mode)) {
+    // 已确认换仓的 Gate 不再允许买开或续批。原空腿只减仍按自己的身份核验。
+    book.update(draft => {
+      const auto = draft.job!.autoResume!;
+      delete auto.restoreClose;
+      delete auto.koruBasis!.gate;
+    });
+    return;
+  }
   const reason = venue + ' 持仓编号或创建时间已变化';
   if (giveUp) giveUp(reason);
   else stopAutoResume(book, reason, at);

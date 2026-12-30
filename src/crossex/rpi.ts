@@ -13,7 +13,7 @@ import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { applyKoruFill } from './koru-settlement.ts';
-import { captureMakerGate, recordKoruBasis } from './koru-basis.ts';
+import { captureMakerGate, recordKoruBasis, rememberKoruPositions } from './koru-basis.ts';
 import { intentSymbol, isLegacyVenue, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
@@ -103,6 +103,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
     if (basis) recordKoruBasis(s, intent, makerPositionSource(basis));
     job[slot] = intent;
   });
+  if (basis) rememberKoruPositions(rt);
   const watch = watchEvidence(book, slot)!;
   let id: string | undefined;
   try {
@@ -3187,7 +3188,10 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     rt.stopMaker = undefined;
     unsubPrices?.();
     disconnect();
-    if (link && fast) captureMakerGate(book, link);
+    if (link && fast) {
+      captureMakerGate(book, link);
+      rememberKoruPositions(rt);
+    }
     if (deferredFailure) recordPush(deferredFailure, recoveryVeto || '未通过原单校验，不自动续挂');
   }
 }

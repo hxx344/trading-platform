@@ -1220,6 +1220,53 @@ test('普通 Maker 重启恢复重新订阅，完整多币账户按原授权仅�
   assert.deepEqual(f.ledger().owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
 });
 
+test('CX-KORU-GUARD 只减、回补和补空取价时全户已换仓，读回原号和重启也不能放行', async t => {
+  for (const kind of ['只减', '回补', '补空']) for (const rewind of [false, true]) {
+    await t.test(kind + (rewind ? ' 同毫秒读回原号' : ' 新读数'), async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      if (kind === '补空') await enterAutoRepair(f);
+      else {
+        await closeGap(f, kind === '回补');
+        if (kind === '只减') f.hooks.restPlace = () => undefined;
+      }
+      const before = f.ledger(), sent = f.rest.filter(x => x === 'POST orders').length;
+      const venue = kind === '只减' ? 'BINANCE' : 'GATE', prev = f.ids[venue];
+      const read = f.market.readQuote!.bind(f.market);
+      let checked = false;
+      f.market.readQuote = async (...args) => {
+        const quote = await read(...args);
+        if (!checked && args[0] === (kind === '补空' ? 'BINANCE' : venue)) {
+          await delay(25);
+          if (!rewind) t.mock.timers.tick(25);
+          f.ids[venue] = '9521';
+          await f.state();
+          if (rewind) {
+            f.ids[venue] = prev;
+            await f.state();
+          }
+          checked = true;
+        }
+        return quote;
+      };
+      await f.service.tick();
+      assert.ok(checked);
+      const remaining = f.ledger();
+      const expected = sent + (kind === '回补' ? 1 : 0);
+      assert.equal(f.rest.filter(x => x === 'POST orders').length, expected, remaining.job!.message);
+      assert.deepEqual(remaining.owned, before.owned);
+      assert.equal(remaining.job!.autoResume, undefined);
+      assert.equal(remaining.job!.pending, null);
+      assert.equal(remaining.job!.status, 'review');
+      f.ids[venue] = prev;
+      f.restart();
+      t.mock.timers.tick(4000);
+      await f.service.tick();
+      assert.equal(f.rest.filter(x => x === 'POST orders').length, expected);
+    });
+  }
+});
+
 for (const list of ['own', 'foreign', 'two', 'other-id', 'truncated'] as const) {
   test('余额读取失败时只认本任务原号活单 ' + list, { timeout: 8000 }, async t => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

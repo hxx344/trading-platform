@@ -939,6 +939,46 @@ test('CX-RETRY-PROGRESS 迟到核清后按新缺口补齐，同一缺口只减�
   assert.equal(net(f), '0');
 });
 
+test('CX-RETRY-LATE-ZERO 自动补空同步或跨重启核零均按原号计一次，连续三次后只减', async t => {
+  for (const late of [false, true]) await t.test(late ? '迟到' : '同步', async t => {
+    const f = await fixture(t);
+    f.flags.place = i => i.text.startsWith('koru-h-') ? REFUSED : i.text.startsWith('koru-bh-') ? '0' : undefined;
+    f.flags.onPlaced = o => {
+      if (late && o.text.startsWith('koru-bh-')) f.flags.hidden = f.flags.lost = true;
+    };
+    await f.start({ intervalSec: 1 });
+    await f.service.tick();
+    const tries = [];
+    for (let i = 0; i < 7 && !texts(f, 'koru-br-').length; i++) {
+      f.flags.now += 2_000;
+      if (late) f.restart();
+      f.flags.hidden = f.flags.lost = false;
+      await f.service.tick();
+      if (texts(f, 'koru-br-').length) break;
+      const job = f.ledger().job!;
+      tries.push(job.autoResume!.tries);
+      if (late) {
+        assert.equal(job.autoResume!.koruHedge, job.pending!.text);
+        const { sent } = f;
+        f.restart();
+        await f.service.tick();
+        const still = f.ledger().job!;
+        assert.equal(still.pending!.text, job.pending!.text);
+        assert.equal(still.autoResume!.tries, job.autoResume!.tries);
+        assert.equal(f.sent, sent);
+      }
+    }
+    assert.deepEqual(tries, late ? [0, 1, 2] : [1, 2, 3]);
+    const hedges = texts(f, 'koru-bh-');
+    assert.equal(new Set(hedges.map(o => o.text)).size, 3);
+    assert.deepEqual(hedges.map(o => o.filled), ['0', '0', '0']);
+    assert.deepEqual(texts(f, 'koru-br-').map(o => o.filled), ['15']);
+    assert.equal(f.ledger().job!.autoResume!.koruHedge, undefined);
+    assert.equal(f.ledger().job!.autoResume!.reduces, 1);
+    assert.equal(net(f), '0');
+  });
+});
+
 async function rollback(t: TestContext, lost: boolean, failPost = false) {
   const f = await fixture(t);
   f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;

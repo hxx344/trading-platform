@@ -696,6 +696,8 @@ export interface Job {
     lastReductionAt?: number;
     /** 自动只减和人工平衡同用 koru-br-，必须用已预扣的原号区分，不能从前缀猜测。 */
     koruReduction?: { text: string; batch: string; reason: 'exhausted' | 'dust' };
+    /** 只在本笔自动补齐明确未发或按原号核零后计次，人工平衡同前缀不计。 */
+    koruHedge?: string;
     residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
     // 仅新版启动或继续确认授予，旧任务重启不能从计划参数推断。
     continuousRepriceUntil?: number;

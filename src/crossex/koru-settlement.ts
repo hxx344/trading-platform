@@ -8,11 +8,25 @@ import { isFokMode, koruBalanceKind, koruFokBatch, makerBatch } from './order-id
 import { legacyKoruSymbol } from './pair.ts';
 import type { Intent, Job, LegacyVenue, Order, PendingHedge } from './types.ts';
 
-// 只结算与本批、本号一起落盘的一次预扣。明确未发或原号核零才退还，不明时继续查原号。
-export function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: number) {
+// 同步拒单和原号终态共用一次结算。结果不明时保留原号标记，不抢先计次。
+export function settleKoruRepair(job: Job, intent: Intent, positive: boolean, now: number) {
   const auto = job.autoResume;
-  if (!auto || auto.generic || job.plan.action !== 'open' || intent.venue !== 'GATE' ||
-      !intent.reduceOnly || intent.side !== 'SELL') return;
+  if (!auto || auto.generic || job.plan.action !== 'open' || intent.side !== 'SELL') return;
+  if (intent.reduceOnly) {
+    if (intent.venue !== 'GATE' || !settleKoruReduction(job, intent, positive, now)) return;
+  } else {
+    if (intent.venue !== job.plan.short || auto.koruHedge !== intent.text) return;
+    delete auto.koruHedge;
+  }
+  if (!positive) {
+    const next = nextRepairTry(auto, 'open', () => now);
+    if (next !== undefined) auto.tries = next;
+  }
+}
+
+// 只结算与本批、本号一起落盘的一次预扣。明确未发或原号核零才退还。
+function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: number) {
+  const auto = job.autoResume!;
   const { koruReduction: charge, koruBasis: basis } = auto;
   if (!charge || !basis?.text || charge.text !== intent.text || charge.batch !== basis.text ||
       basis.job !== job.id || basis.action !== job.plan.action || basis.until !== job.validUntil ||
@@ -30,11 +44,10 @@ export function settleKoruReduction(job: Job, intent: Intent, positive: boolean,
   delete auto.koruReduction;
   if (!positive) {
     auto.reduces = Math.max(0, (auto.reduces ?? 0) - 1);
-    const next = nextRepairTry(auto, 'open', () => now);
-    if (next !== undefined) auto.tries = next;
   } else if (charge.reason === 'exhausted') {
     auto.lastReductionAt = now;
   }
+  return true;
 }
 
 // 仅供原号结清且实仓核对通过的事务调用。只清本批补齐窗口，保留同一净进度的回退次数。
@@ -101,7 +114,7 @@ export function advanceKoruFok(
   job: Job, owned: Ledger['owned'], order: Order, filled: Decimal, now: number,
 ) {
   const balance = koruBalanceKind(order.text);
-  if (balance === 'reduce') settleKoruReduction(job, order, filled.gt(0), now);
+  if (balance) settleKoruRepair(job, order, filled.gt(0), now);
   const source = job.autoResume?.koruBasis;
   if (source && filled.gt(0)) {
     if (order.text === source.text && order.venue === 'GATE') {

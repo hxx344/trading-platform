@@ -7,7 +7,7 @@ import { executeAcceptedBalance, type Runtime } from './execution.ts';
 import { D, requireBalanceReady, requireCurrent, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, type Ledger } from './ledger.ts';
 import { checkKoruResidualIdentity, requireKoruHedge, requireKoruReduction } from './koru-basis.ts';
-import { settleKoruReduction } from './koru-settlement.ts';
+import { settleKoruRepair } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import type { Quote } from './market.ts';
 import { logCheck } from './open-retry.ts';
@@ -72,17 +72,20 @@ function recordKoruIntent(
     : strategy === 'hedge' ? '自动补齐缺失腿，核对委托' : '自动减掉多出的一腿，核对委托';
   s.job!.updatedAt = now();
   // 先计次再发送。回执丢失后由原号核对补记成交时，也不能漏掉减仓次数。
-  if (s.job!.plan.action === 'open' && strategy === 'reduce') {
+  if (s.job!.plan.action === 'open') {
     const auto = s.job!.autoResume!;
-    auto.reduces = (auto.reduces ?? 0) + 1;
-    auto.koruReduction = { text: intent.text, batch: auto.koruBasis!.text, reason: exhausted ? 'exhausted' : 'dust' };
+    if (strategy === 'hedge') auto.koruHedge = intent.text;
+    else {
+      auto.reduces = (auto.reduces ?? 0) + 1;
+      auto.koruReduction = { text: intent.text, batch: auto.koruBasis!.text, reason: exhausted ? 'exhausted' : 'dust' };
+    }
   }
 }
 
 function recordKoruRejection(s: Ledger, now: () => number, message: string, intent: Intent) {
   if (s.job?.pending?.text !== intent.text) throw conflict('自动修复原号已变化，请核对');
   rememberCloseZero(s);
-  settleKoruReduction(s.job, intent, false, now());
+  settleKoruRepair(s.job, intent, false, now());
   s.job!.pending = null;
   s.pendingAt = null;
   Object.assign(s, emptyEvidence());
@@ -252,7 +255,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
       const filled = !new D(before[target.venue]).eq(book.state.owned[target.venue]);
       if (outcome.status === 'pending') throw conflict(outcome.message);
       if (!filled) {
-        if (!opening || strategy !== 'reduce') countTry();
+        if (!opening) countTry();
         if (!opening && intent.reduceOnly) {
           close.ruleIssue = outcome.ruleIssue;
           if (close.ruleIssue && alive() && closeRestoreGrant(book.state.job!, binding) &&

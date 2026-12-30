@@ -2,6 +2,7 @@ import type Decimal from '../vendor/decimal.mjs';
 import { isPairCleanlyMatched } from './batch-rules.ts';
 import { requireRemainingIdentity } from './conditional-exit.ts';
 import { makerBase, projectAccountEvidence } from './client.ts';
+import { firstOrderDisputed } from './evidence.ts';
 import type { Market, Tier } from './market.ts';
 import { openReadCheck } from './open-retry.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -147,7 +148,7 @@ export function hedgeSubmission(
   }
   // 首腿按原号结算后，其他组合已返回的反证必须在临发和关账前生效。
   const requireUndisputedFirst = () => {
-    if (book.blocked || book.hedgeDisputed(orderFirst.text)) throw conflict('首腿原号与已见证据冲突，请人工核对原单及持仓');
+    if (book.blocked || firstOrderDisputed(book, orderFirst)) throw conflict('首腿原号与已见证据冲突，请人工核对原单及持仓');
   };
   function guard() {
     if (conditional) requireRemainingIdentity(book.state, pair, account, snapshot.account);

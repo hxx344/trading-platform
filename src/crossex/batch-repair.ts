@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { executionRead, type Quote, type Market } from './market.ts';
 import { quoteErrors, riskHeld } from './pricing.ts';
-import { hasPrivateRead } from './evidence.ts';
+import { firstOrderDisputed, hasPrivateRead } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireJobWindow, requireOwned, requireTradingPair } from './guards.ts';
 import { conflict } from './ledger.ts';
@@ -45,7 +45,7 @@ function selectRepair(runtime: Runtime, reduce: boolean, maxReductions: number) 
       s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.iocEvidence?.pendingIdentityConflict ||
       s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') return;
   const { plan } = job, pair = resolvePair(plan);
-  if (book.hedgeDisputed(first.text)) return;
+  if (firstOrderDisputed(book, first)) return;
   requireTradingPair(pair);
   if (pairModeIssue(pair, plan.mode, plan.makerLeg)) return;
   const exposure = repairExposure(s, job, batch, first, pair);

@@ -1,6 +1,6 @@
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, type ReportOptions } from './evidence-facts.ts';
+import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, openingHedge } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -97,9 +97,21 @@ function settledFirst({ job, inBatch, bindingVersion, hedgeVeto }: Book['state']
 }
 
 const FIRST_DISPUTE = '首腿原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+// 升级前已结清的批次可能留有完整逐笔但未标记金额冲突。只核对本批原号，
+// 不依赖新推送，不改写结算记录，也不能用一致的逐笔消除既有争议。
+export function firstOrderDisputed(book: Book, first: Order) {
+  if (book.hedgeDisputed(first.text)) return true;
+  const { hedgeVeto } = book.state;
+  if (!hedgeVeto || !isGenericFirstOfBatch(first.text, hedgeVeto.batch)) return false;
+  const trades = hedgeVeto.trades?.[first.text];
+  if (!trades) return false;
+  try { return tradeAmountConflict(first, trades); }
+  catch { return true; } // 损坏的旧记录交人工，保留重启核单入口。
+}
+
 export function disputedFirstMessage(book: Book) {
   const first = settledFirst(book.state);
-  if (first && book.hedgeDisputed(first.text)) return FIRST_DISPUTE;
+  if (first && firstOrderDisputed(book, first)) return FIRST_DISPUTE;
 }
 
 // 一笔普通撤单或部分成交也会决定下一单的数量。只验证反证，绝不据此改写原账。

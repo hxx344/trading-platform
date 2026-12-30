@@ -5,9 +5,10 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { collectEvidence, evidenceRows } from '../src/crossex/client.ts';
 import { capturePush, privateReads } from '../src/crossex/evidence.ts';
-import { executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
+import { markRestart } from '../src/crossex/execution.ts';
+import { executePairBatch, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
-import { flat, openLedger } from '../src/crossex/ledger.ts';
+import { digest, flat, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { ownedQtyFor } from '../src/crossex/pair.ts';
 import type { Order } from '../src/crossex/types.ts';
@@ -24,6 +25,7 @@ type Scenario = {
   late?: Fill[];
   projected?: boolean;
   lostLookup?: boolean;
+  legacy?: { stage: 'dispatch' | 'restart' | 'repair'; price: string };
 };
 
 // 普通 1:1 名义组合，B 标记价 0.5、数量步长 1。只统计通过临发守卫的真实请求。
@@ -36,7 +38,7 @@ async function replay(t: TestContext, scenario: Scenario) {
   const plan = parsePlan({
     pair: { id: 'magma', ratioMode: 'notional', ratio: '1',
       legA: { venue: 'BYBIT', symbol: a, side: 'LONG' }, legB: { venue: 'BINANCE', symbol: b, side: 'SHORT' } },
-    mode, action: 'open', short: 'BINANCE', qty: '100', slice: '100', intervalSec: 60,
+    mode, action: 'open', short: 'BINANCE', qty: scenario.legacy ? '200' : '100', slice: '100', intervalSec: 60,
     spreadBps: '-200', slippageBps: '200', capital: '5000', gateLeverage: '10', shortLeverage: '10',
     feeBps: '5', dividend: '0',
   });
@@ -45,6 +47,7 @@ async function replay(t: TestContext, scenario: Scenario) {
     s.activePair = plan.pair;
     s.job = { id: 'amount', plan, status: 'running', done: '0', batches: 0, message: '', pending: null, lastOrders: [],
       nextAt: clock, createdAt: clock, updatedAt: clock, validUntil: clock + 86_400_000 };
+    if (scenario.legacy) s.job.autoResume = { generic: true, attempts: 0, until: s.job.validUntil };
   });
   const sent: Order[] = [];
   const now = () => clock;
@@ -68,7 +71,19 @@ async function replay(t: TestContext, scenario: Scenario) {
     try { read.watch.capture(rows, true); } finally { read.finish(); }
   }
   let delivered = false, restarted = false;
+  // 回放升级前已入账的首腿，旧库保留了完整逐笔，但执行记录没有争议标记。
+  function loadOldTrades(price: string) {
+    const first = sent[0];
+    book.update(s => {
+      s.hedgeVeto!.trades = { [first.text]: { 'trade-81': { filled: first.filled, tradePrice: price, at: first.at } } };
+      if (scenario.legacy?.stage === 'restart') s.inBatch = true;
+    });
+  }
   const read = async () => {
+    if (sent.length === 1 && scenario.legacy?.stage === 'dispatch' && !delivered) {
+      delivered = true;
+      loadOldTrades(scenario.legacy.price);
+    }
     if (sent.length === 1 && scenario.late && !delivered) {
       delivered = true;
       observe(scenario.late, true);
@@ -80,16 +95,20 @@ async function replay(t: TestContext, scenario: Scenario) {
     cancelMaker: async () => {}, checkL205BeforeOpen: () => () => {},
     client: guard => ({
       async account() {
+        const second = sent.find(o => o.symbol === b && o.filled !== '0');
+        const ids = sent.filter(o => o.filled !== '0').map(o => [o.symbol, [o.id, String(o.at)]]).sort();
         return { uid, at: clock, equity: '5000', initialMargin: '100', available: '4000', leverage: flat(), positions: flat(),
-          leverageBySymbol: { [a]: '10', [b]: '10' }, positionsBySymbol: { [a]: sent[0]?.filled ?? '0', [b]: sent[1] ? '-' + sent[1].filled : '0' },
-          positionVersion: 'pv-' + sent.length, assetPrices: { USDT: '1' }, openOrders: [], risks: {}, openBlocked: null };
+          leverageBySymbol: { [a]: '10', [b]: '10' }, positionsBySymbol: { [a]: sent[0]?.filled ?? '0', [b]: second ? '-' + second.filled : '0' },
+          positionVersion: ids.length ? digest(JSON.stringify(ids)) : undefined,
+          assetPrices: { USDT: '1' }, openOrders: [], risks: {}, openBlocked: null };
       },
       async place(intent) {
         guard!();
         const id = String(71 + sent.length);
-        const filled = sent.length ? intent.qty : scenario.filled ?? intent.qty;
+        const miss = scenario.legacy && scenario.legacy.stage !== 'dispatch' && sent.length === 1;
+        const filled = miss ? '0' : sent.length ? intent.qty : scenario.filled ?? intent.qty;
         sent.push({ ...intent, id, at: ++clock, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED', filled,
-          average: sent.length ? '0.5' : scenario.average, executedAmount: sent.length ? undefined : scenario.executedAmount });
+          average: miss ? null : sent.length ? '0.5' : scenario.average, executedAmount: sent.length ? undefined : scenario.executedAmount });
         if (sent.length === 1) observe(scenario.trades, mode === 'fok');
         return id;
       },
@@ -110,12 +129,18 @@ async function replay(t: TestContext, scenario: Scenario) {
     }),
   });
   await executePairBatch(runtime());
-  if (scenario.late) assert.ok(delivered, book.state.job!.message);
+  if (scenario.late || scenario.legacy?.stage === 'dispatch') assert.ok(delivered, book.state.job!.message);
+  if (scenario.legacy && scenario.legacy.stage !== 'dispatch') {
+    assert.deepEqual(sent.map(o => o.filled), ['100', '0'], book.state.job!.message);
+    assert.equal(book.state.job!.genericRepair?.first?.text, sent[0].text);
+    loadOldTrades(scenario.legacy.price);
+  }
   book.close();
   book = open();
   restarted = true;
   reads = privateReads(book, now);
-  return { book, sent, recheck: () => reconcileGenericPending(runtime()), history: (fills: Fill[]) => observe(fills, true) };
+  return { book, sent, now, recheck: () => reconcileGenericPending(runtime()), history: (fills: Fill[]) => observe(fills, true),
+    repair: () => repairGenericResidual(runtime(), () => {}, false, 3) };
 }
 
 const full: Fill = ['81', '100', '0.5'];
@@ -202,5 +227,47 @@ test('完整一致、迟到重复、部分撤余与未覆盖累计量的逐笔�
     assert.equal(ownedQtyFor(book.state, b), '-' + hedge);
     assert.deepEqual(book.currentExecutions(5).map(o => o.filled), [scenario.filled ?? '100', hedge]);
     assert.equal(book.hedgeDisputed(sent[0].text), false);
+  }
+});
+
+test('CX-FILL-AMOUNT 旧账本已结首腿含完整矛盾逐笔，重启无新回报也不能恢复授权', async t => {
+  for (const price of ['0.49', '0.5']) {
+    const f = await replay(t, { average: '0.5', trades: [], legacy: { stage: 'restart', price } });
+    assert.equal(f.book.hedgeDisputed(f.sent[0].text), false);
+    markRestart(f.book, f.now());
+    if (price === '0.49') {
+      assert.equal(f.book.state.job!.autoResume, undefined);
+      assert.match(f.book.state.job!.message, /首腿原号.*冲突/);
+      await assert.rejects(f.recheck(), /首腿原号.*冲突/);
+    } else {
+      assert.equal(f.book.state.job!.autoResume?.generic, true);
+      await f.recheck();
+    }
+    assert.equal(f.book.state.job!.status, 'review');
+    assert.equal(f.book.state.job!.genericRepair!.first!.text, f.sent[0].text);
+    assert.equal(f.sent.length, 2);
+    assert.deepEqual(f.book.currentExecutions(5).map(o => o.filled), ['100', '0']);
+  }
+});
+
+test('CX-FILL-AMOUNT 旧账本无新回报时补差仍核对已存逐笔，矛盾停发，一致只补实际缺口', async t => {
+  for (const price of ['0.5', '0.49']) {
+    const f = await replay(t, { average: '0.5', trades: [], legacy: { stage: 'repair', price } });
+    assert.equal(f.book.hedgeDisputed(f.sent[0].text), false);
+    const result = await f.repair();
+    const consistent = price === '0.5';
+    assert.deepEqual(f.sent.map(o => o.filled), consistent ? ['100', '0', '100'] : ['100', '0']);
+    assert.equal(result, consistent ? 'hedged' : undefined);
+    assert.equal(ownedQtyFor(f.book.state, b), consistent ? '-100' : '0');
+    assert.equal(f.book.state.job!.genericRepair!.hedged, consistent ? '100' : '0');
+  }
+});
+
+test('CX-FILL-AMOUNT 首轮对冲临发重验本批已结原号的存量逐笔，不依赖争议标记', async t => {
+  for (const price of ['0.5', '0.49']) {
+    const f = await replay(t, { average: '0.5', trades: [], legacy: { stage: 'dispatch', price } });
+    assert.deepEqual(f.sent.map(o => o.qty), price === '0.5' ? ['100', '100'] : ['100']);
+    assert.equal(f.book.state.job!.status, price === '0.5' ? 'running' : 'review');
+    assert.equal(f.book.state.job!.done, '100');
   }
 });

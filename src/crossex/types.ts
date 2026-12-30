@@ -680,6 +680,8 @@ export interface ManualBalanceProof {
   intent?: string;
   /** 逐腿独立保留仓号与创建时间摘要，null 表示全户空仓。旧账缺失时不得从现场补录。 */
   identities?: Partial<Record<LegacyVenue, [string, string] | null>>;
+  /** 空腿首次非零读数只用于否决异号，不能凭此确认原单成交或仓位归属。 */
+  firstSeen?: [string, string];
   transition?: 'open' | 'flat';
   conflict?: true;
 }

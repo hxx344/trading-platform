@@ -1,5 +1,5 @@
 import { pepeHedge } from './pepe.ts';
-import { makerBase } from './client.ts';
+import { makerBase, truncatedPositionList } from './client.ts';
 import { batchBelongsTo, eligibleResumeJob, isPairCleanlyMatched, matchesBatchLead } from './batch-rules.ts';
 import { active, D, isFlat, requireJobWindow } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
@@ -75,8 +75,11 @@ function observePositions(store: LedgerStore, binding: string, account: Account)
   }
   for (const symbol of seen.legs.keys()) if (!active.has(symbol)) seen.legs.delete(symbol);
   const rows = makerBase(account)?.positionsBySymbol;
+  const truncated = truncatedPositionList(account);
   for (const symbol of active) {
     const held = accountPosFor(account, symbol) !== '0';
+    // 截断缺行不是全平证明，不能结束本段。列表中实见的非零仓号仍须保留。
+    if (!held && truncated) continue;
     let leg = seen.legs.get(symbol);
     if (!leg) {
       leg = { held, stateEpoch: 0, epoch: 0 };

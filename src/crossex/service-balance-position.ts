@@ -1,4 +1,4 @@
-import { makerBase } from './client.ts';
+import { completeAccountLists, makerBase } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
@@ -76,6 +76,11 @@ function positionHashes(uid: string, symbol: string, row: [string, string]): [st
   return [fieldHash(uid, symbol, 0, row[0]), fieldHash(uid, symbol, 1, row[1])];
 }
 
+function changedField(account: Account, symbol: string, expected: [string, string]) {
+  const fields = makerBase(account)?.positionsBySymbol[symbol];
+  return fields?.some((value, index) => value && fieldHash(account.uid, symbol, index, value) !== expected[index]);
+}
+
 function intentHash(intent: Intent) {
   return digest(JSON.stringify([intent.text, intent.venue, intent.side, new D(intent.qty).toFixed(), intent.reduceOnly]));
 }
@@ -107,6 +112,63 @@ export function manualBalanceBasis(runtime: SettlementRuntime, intent: Intent, a
   const basis = settlementBasis(runtime.book.state, account, latest, intent.text, intent);
   rememberStart(runtime, intent.text);
   return basis;
+}
+
+// 查单和核仓是两条独立的证据链。读账开始时固定目标，返回时仅保留实际见过的身份与反证。
+// 不改 pending、成交量、归属、续跑权限。只有原号全成后另一次完整核仓才能确认首仓。
+export function watchManualBalance(book: Book, now: () => number, project: (raw: Account) => Account) {
+  const { job, bindingVersion, binding, inBatch } = book.state;
+  const target = job?.manualBalance ?? job?.manualResidual;
+  if (!inBatch || !job || !binding || !target?.identities || target.conflict) return;
+  return (raw: Account) => {
+    const s = book.state, current = s.job, meta = makerBase(raw), at = now();
+    if (!meta || !s.inBatch || current?.id !== job.id || current.plan.short !== job.plan.short ||
+        current.ioc || bindingVersion !== s.bindingVersion ||
+        raw.uid !== binding.uid || raw.uid !== s.binding?.uid ||
+        !Number.isSafeInteger(raw.at) || raw.at > at || at - raw.at >= 6000) return;
+    // 读账期间可能新落了一笔意图，也可能刚核零。原余仓仍在时，迟到反证仍属于该原号。
+    const same = (proof?: ManualBasis, origin?: ManualBasis) =>
+      proof && origin && proof.text === origin.text && proof.expected === origin.expected;
+    const active = same(current.manualBalance, target) ? current.manualBalance : undefined;
+    const prior = current.manualResidual;
+    const saved = active ?? (same(prior, target) || same(prior, job.manualResidual) ? prior : undefined);
+    if (!saved?.identities || saved.conflict) return;
+    const order = active ? current.pending ?? current.lastOrders[0] : undefined;
+    if (active && (!order || order.text !== saved.text || saved.intent !== intentHash(order))) return;
+    const complete = completeAccountLists(raw);
+    let firstSeen: ManualBasis['firstSeen'];
+    let lostResidual = false;
+    const mismatch = (['GATE', current.plan.short] as const).some(venue => {
+      const symbol = legacyKoruSymbol(venue), transition = order?.venue === venue && saved.transition;
+      const row = saved.identities![venue] ?? (transition === 'open' ? saved.firstSeen : undefined);
+      const qty = new D(accountPosFor(raw, symbol));
+      if (qty.isZero()) {
+        if (!complete || !row) return false;
+        // 本笔只减可能已全平。先停止沿用旧余仓，仍允许按本笔原号核实正常的全平结果。
+        if (transition === 'flat' && current.pending && current.manualResidual && !current.manualResidual.conflict) {
+          lostResidual = true;
+        }
+        return transition !== 'flat';
+      }
+      // 截断列表中的明确异号也能否决，但不能从缺行推断空仓。
+      if (row) return changedField(raw, symbol, row) || complete && !meta.positionsBySymbol[symbol]?.every(Boolean);
+      if (transition !== 'open') return true;
+      // 先排除其他组合份额。读数可能只反映部分数量，此处不以数量确认成交。
+      try {
+        const local = project(raw), fields = identity(local, venue);
+        if (!fields || !qty.eq(accountPosFor(local, symbol)) || local.peerPositionsBySymbol?.[symbol]) return true;
+        firstSeen = positionHashes(raw.uid, symbol, fields);
+      } catch { return true; }
+      return false;
+    });
+    if (!mismatch && !firstSeen && !lostResidual) return;
+    book.update(draft => {
+      if (active && mismatch) draft.job!.manualBalance!.conflict = true;
+      else if (firstSeen) draft.job!.manualBalance!.firstSeen = firstSeen;
+      // 拒绝、明确未发或核零只会删除本笔意图，不能让已见变化的上次余仓恢复可用。
+      if (draft.job!.manualResidual) draft.job!.manualResidual.conflict = true;
+    });
+  };
 }
 
 // 仅在原号已确认全成、实际账户确实反映该笔成交时，固定从全户空仓开的第一笔仓号。
@@ -143,10 +205,8 @@ export function observeManualBalance(runtime: SettlementRuntime, account: Accoun
       if (segment && (!segment.complete || leg.identity !== segment.epoch)) return true;
     } else if (leg.identity !== (prior?.[i].identity ?? 0)) return true;
     // 任一已知字段变化即足以否决。缺失字段不能补出身份，完整性在最终核仓时另验。
-    return !!row && [account, latest].some(snapshot => {
-      const fields = makerBase(snapshot)?.positionsBySymbol[symbol];
-      return fields?.some((value, index) => value && fieldHash(account.uid, symbol, index, value) !== row[index]);
-    });
+    const known = row ?? (transition === 'open' ? saved.firstSeen : undefined);
+    return !!known && [account, latest].some(snapshot => changedField(snapshot, symbol, known));
   });
   if (mismatch) {
     book.update(draft => { (draft.job!.manualBalance ?? draft.job!.manualResidual)!.conflict = true; });

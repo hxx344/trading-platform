@@ -4,11 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createClient } from '../src/crossex/client.ts';
-import { flat, openLedger } from '../src/crossex/ledger.ts';
+import { flat, openLedger, type Book } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair, legacyKoruSymbol } from '../src/crossex/pair.ts';
+import { projectAccount } from '../src/crossex/portfolio-account.ts';
 import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
-import type { BalanceStrategy, LegacyVenue, Order, Venue } from '../src/crossex/types.ts';
+import { watchManualBalance } from '../src/crossex/service-balance-position.ts';
+import type { Account, BalanceStrategy, LegacyVenue, Order, Venue } from '../src/crossex/types.ts';
 
 const subject = 'manual';
 const uid = '42';
@@ -29,6 +31,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     live: false, leverage: '20', available: '9000', truncated: '', loseRead: false, hideOrder: false, max: '50000',
     reads: 0, lookups: [] as string[], reserved: 0, update: undefined as number | undefined,
     rejectBefore: false, rejectPost: false, refusals: 0, zero: false, onLookup: async () => {},
+    beforeGuard: undefined as (() => Promise<void>) | undefined, accountUid: uid,
   };
   const http: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
@@ -51,7 +54,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
       flags.afterOrder();
       return Response.json({ order_id: order.id, text: order.text });
     }
-    if (path === 'accounts') return Response.json({ user_id: uid, account_mode: 'CROSS_EXCHANGE',
+    if (path === 'accounts') return Response.json({ user_id: flags.accountUid, account_mode: 'CROSS_EXCHANGE',
       position_mode: 'SINGLE', exchange_type: 'CROSSEX', initial_margin: '0', maintenance_margin: '0',
       maintenance_margin_rate: '0', initial_margin_rate: '0', available_margin: flags.available, margin_balance: '10000' });
     if (path === 'positions/leverage') return Response.json({ [gate]: '25', [short]: flags.leverage, OKX_FUTURE_KORU_USDT: '12' });
@@ -66,7 +69,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
       if (flags.loseRead) throw new Error('核仓断线');
       const snapshot = flags.snapshot ?? positions;
       const reply = rows((['GATE', 'BINANCE'] as const).filter(v => snapshot[v] !== '0').map(v => ({
-        symbol: legacyKoruSymbol(v), position_qty: snapshot[v], user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
+        symbol: legacyKoruSymbol(v), position_qty: snapshot[v], user_id: flags.accountUid, position_side: 'NONE', margin_mode: 'CROSS',
         position_id: ids[v], create_time: created[v], update_time: String(flags.update ?? Date.now()),
       })));
       await flags.delay();
@@ -95,6 +98,11 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
         if (flags.rejectBefore) throw new Error('请求未发出');
         guard?.();
       }, expected, socket, tracked);
+      const place = api.place.bind(api);
+      api.place = async (...args) => {
+        if (flags.beforeGuard) await flags.beforeGuard();
+        return place(...args);
+      };
       api.lookup = async intent => {
         flags.lookups.push(intent.text);
         await flags.onLookup();
@@ -166,7 +174,13 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     assert.equal(state().job!.lastOrders[0].text, orders[0].text);
     assert.deepEqual(state().owned, positions);
   };
-  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending };
+  const inspect = async (check: (book: Book, raw: Account) => void) => {
+    service.close();
+    const current = openLedger(dir, () => {});
+    try { check(current, await createClient(credentials, http).account(undefined, undefined, { requireComplete: true })); }
+    finally { current.close(); }
+  };
+  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending, inspect };
 }
 
 test('CX-BALANCE-FLAT 空腿曾建仓或原仓曾归零，迟到旧读数不能恢复补齐和只减授权', async t => {
@@ -541,4 +555,204 @@ test('CX-BALANCE-AFTER-ZERO 后续平衡单核零保留已证余仓，重启后�
       }
     });
   }
+});
+
+test('CX-BALANCE-EARLY 查原号期间已观察到首仓，核仓断线重启不得认领同量新仓', async t => {
+  for (const mode of ['查单换号', '原号迟到换号', '另页先读换号', '首报缺证', '数量滞后换号', '归零后换号',
+    '同仓', '仅数量滞后', '尚未入仓', '异户']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t, true);
+      f.flags.max = '3';
+      const observe = async () => {
+        if (mode === '尚未入仓') f.flags.snapshot = f.before;
+        if (mode.includes('数量滞后')) f.flags.snapshot = { ...f.before, BINANCE: '-1' };
+        if (mode === '首报缺证') f.ids.BINANCE = '';
+        if (mode === '异户') {
+          f.ids.BINANCE = '77';
+          f.flags.accountUid = '43';
+          await assert.rejects(f.observe());
+          f.flags.accountUid = uid;
+        } else {
+          assert.equal((await f.observe()).positions.BINANCE, f.flags.snapshot?.BINANCE ?? '-3');
+          if (mode === '归零后换号') {
+            f.flags.snapshot = f.before;
+            assert.equal((await f.observe()).positions.BINANCE, '0');
+          }
+        }
+        f.ids.BINANCE = '2';
+        f.flags.snapshot = undefined;
+      };
+      f.flags.onLookup = async () => {
+        f.flags.onLookup = async () => {};
+        if (mode !== '另页先读换号') await observe();
+        f.flags.hideOrder = mode === '原号迟到换号';
+        f.flags.loseRead = true;
+      };
+      await f.send((await f.preview('hedge')).previewId);
+      assert.deepEqual(f.orders.map(o => o.qty), ['3']);
+      assert.equal(f.state().inBatch, true);
+      if (mode === '原号迟到换号') {
+        assert.equal(f.state().job!.pending?.text, f.orders[0].text);
+        assert.deepEqual(f.state().owned, f.before);
+        assert.equal(f.state().job!.done, '0');
+      } else f.pending();
+      f.flags.hideOrder = f.flags.loseRead = false;
+      if (mode === '另页先读换号') await observe();
+      t.mock.timers.tick(100);
+      const deny = mode.endsWith('换号') || mode === '首报缺证';
+      if (deny) f.ids.BINANCE = '99';
+      t.mock.timers.tick(30000);
+      await f.restart();
+      const next = async () => f.send((await f.preview('hedge')).previewId, 'remaining');
+      if (deny) {
+        await assert.rejects(next(), /持仓身份/);
+        f.pending();
+        assert.equal(f.state().job!.manualBalance?.conflict, true);
+        assert.equal(f.positions.BINANCE, '-3');
+        assert.deepEqual([...new Set(f.flags.lookups)], [f.orders[0].text]);
+      } else {
+        await next();
+        assert.deepEqual(f.orders.map(o => o.qty), ['3', '2']);
+        assert.equal(f.state().inBatch, false);
+        assert.equal(f.state().job!.done, '5');
+      }
+    });
+  }
+});
+
+test('CX-BALANCE-CONFIRM-PERSIST 确认及临发换仓反证先落盘，拒绝重启后旧号回流仍停发', async t => {
+  for (const phase of ['确认', '临发', '临发迟到', '另页', '核零', '截断异号', '临发归零', '核零归零', '同仓重启']) {
+    await t.test(phase, async t => {
+      const f = await fixture(t, true);
+      f.flags.max = '3';
+      await f.send((await f.preview('reduce')).previewId);
+      f.pending();
+      const view = await f.preview('reduce');
+      const change = async () => {
+        if (phase.endsWith('归零')) {
+          f.flags.snapshot = flat();
+          assert.equal((await f.observe()).positions.GATE, '0');
+          f.flags.snapshot = undefined;
+          return;
+        }
+        f.ids.GATE = '99';
+        assert.equal((await f.observe()).positions.GATE, '2');
+        f.ids.GATE = '1';
+      };
+      if (phase === '确认') f.ids.GATE = '99';
+      if (phase.startsWith('临发')) f.flags.beforeGuard = change;
+      if (phase === '临发迟到') {
+        let begin!: () => void, release!: () => void;
+        const entered = new Promise<void>(resolve => { begin = resolve; });
+        const held = new Promise<void>(resolve => { release = resolve; });
+        f.flags.delay = async () => { f.flags.delay = async () => {}; begin(); await held; };
+        f.ids.GATE = '99';
+        const earlier = f.observe();
+        await entered;
+        f.ids.GATE = '1';
+        f.flags.beforeGuard = async () => { release(); await earlier; };
+      }
+      if (phase === '另页') await change();
+      if (phase === '截断异号') {
+        f.flags.truncated = 'positions';
+        await change();
+        f.flags.truncated = '';
+      }
+      if (phase.startsWith('核零')) {
+        f.flags.zero = true;
+        f.flags.onLookup = change;
+        await f.send(view.previewId, 'zero');
+        f.flags.onLookup = async () => {};
+        f.flags.zero = false;
+        assert.deepEqual(f.orders.map(o => o.filled), ['3', '0']);
+      }
+      if (phase === '确认' || phase.startsWith('临发')) {
+        await assert.rejects(f.send(view.previewId, 'second'), /持仓身份|请求未发出|账户或任务已变化|一键平衡状态已变化/);
+      }
+      f.flags.beforeGuard = undefined;
+      f.ids.GATE = '1';
+      if (!phase.startsWith('核零')) f.pending();
+      await f.restart();
+      const again = async () => f.send((await f.preview('reduce')).previewId, 'again');
+      if (phase === '同仓重启') {
+        await again();
+        assert.deepEqual(f.orders.map(o => o.qty), ['3', '2']);
+        assert.deepEqual(f.state().owned, flat());
+        assert.equal(f.state().inBatch, false);
+      } else {
+        await assert.rejects(again(), /持仓身份/);
+        assert.deepEqual(f.orders.map(o => o.filled), phase.startsWith('核零') ? ['3', '0'] : ['3']);
+        assert.equal(f.state().inBatch, true);
+        assert.equal(f.state().job!.pending, null);
+        assert.equal(f.state().job!.manualResidual?.conflict, true);
+        assert.equal(f.state().owned.GATE, '2');
+        assert.equal(f.flags.reserved, 0);
+      }
+    });
+  }
+});
+
+test('手动平衡余仓遇截断缺行不视作归零，完整重读仍为原仓才可继续', async t => {
+  const f = await fixture(t, true);
+  f.flags.max = '3';
+  await f.send((await f.preview('reduce')).previewId);
+  f.flags.snapshot = flat();
+  f.flags.truncated = 'positions';
+  await f.observe();
+  await assert.rejects(f.preview('reduce'), { detail: /持仓列表不完整/ });
+  f.pending();
+  f.flags.snapshot = undefined;
+  f.flags.truncated = '';
+  await f.send((await f.preview('reduce')).previewId, 'remaining');
+  assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
+  assert.equal(f.state().inBatch, false);
+});
+
+test('一键平衡迟到读数只否决发起时的任务、原号与绑定', async t => {
+  const f = await fixture(t, true);
+  f.flags.max = '3';
+  await f.send((await f.preview('reduce')).previewId);
+  f.pending();
+  f.ids.GATE = '99';
+  await f.inspect((book, raw) => {
+    const capture = () => watchManualBalance(book, Date.now, account => account)!;
+    for (const field of ['任务', '原号', '绑定']) {
+      const observe = capture();
+      book.update(s => {
+        if (field === '任务') s.job!.id += '-next';
+        if (field === '原号') s.job!.manualResidual!.text += '-next';
+        if (field === '绑定') s.bindingVersion += '-next';
+      });
+      const revision = book.revision;
+      observe(raw);
+      assert.equal(book.revision, revision);
+      assert.equal(book.state.job!.manualResidual!.conflict, undefined);
+    }
+    const current = capture();
+    current(raw);
+    assert.equal(book.state.job!.manualResidual!.conflict, true);
+    const revision = book.revision;
+    current(raw);
+    assert.equal(book.revision, revision);
+  });
+});
+
+test('手动补齐查单期间其他组合已有相同数量空仓，不得用全户总量认领本单首仓', async t => {
+  const f = await fixture(t, true);
+  f.flags.max = '3';
+  f.flags.hideOrder = true;
+  await f.send((await f.preview('hedge')).previewId);
+  await f.inspect((book, raw) => {
+    const peer = { ...book.state, job: null, inBatch: false, owned: { ...flat(), BINANCE: '-3' } };
+    const project = (account: Account) => projectAccount(account, {
+      self: () => book.state, peers: () => [peer], observe() {}, availableDebit: () => '0',
+    });
+    assert.equal(project(raw).positions.BINANCE, '0');
+    const observe = watchManualBalance(book, Date.now, project)!;
+    observe(raw);
+    assert.equal(book.state.job!.manualBalance!.firstSeen, undefined);
+    assert.equal(book.state.job!.manualBalance!.conflict, true);
+    assert.equal(book.state.job!.pending?.text, f.orders[0].text);
+    assert.deepEqual(book.state.owned, f.before);
+  });
 });

@@ -704,6 +704,13 @@ const makerBases = new WeakMap<Account, {
 }>();
 // Private source rows are keyed by the exact account object and never enter the public view.
 const positionRows = new WeakMap<Account, unknown[]>();
+export function truncatedPositionList(account: Account) {
+  const raw = positionRows.get(account);
+  return !!raw && truncatedPositions.has(raw);
+}
+export function completeAccountLists(account: Account) {
+  return positionRows.has(account) && !truncatedPositionList(account) && completeOpenOrderList(account.openOrders);
+}
 const adlTerminalSnapshots = new WeakMap<TerminalOpenOrdersError, AdlSnapshot>();
 export const adlTerminalSnapshot = (error: TerminalOpenOrdersError) => adlTerminalSnapshots.get(error);
 export function projectedTerminalError(error: TerminalOpenOrdersError, account: Account) {

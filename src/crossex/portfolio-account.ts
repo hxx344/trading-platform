@@ -15,6 +15,8 @@ export interface PortfolioAccountContext {
   peers: () => readonly Readonly<Ledger>[];
   availableDebit: () => string;
   observe: (account: Account) => void;
+  /** 在发起读账时捕获当时待核的意图，迟到的结果不得归到后来的任务。 */
+  watchBalance?: () => ((account: Account) => void) | undefined;
 }
 
 const D = Decimal.clone({ precision: 144 });
@@ -215,7 +217,9 @@ function reservation(amount: string) {
 // The remote balance can predate a reservation released during this read.
 function readContext(context: PortfolioAccountContext): PortfolioAccountContext {
   const start = reservation(context.availableDebit());
-  return { ...context, availableDebit: () => D.max(start, reservation(context.availableDebit())).toFixed() };
+  const watch = context.watchBalance?.();
+  return { ...context, availableDebit: () => D.max(start, reservation(context.availableDebit())).toFixed(),
+    observe(account) { context.observe(account); watch?.(account); } };
 }
 
 function debit(value: string, amount: string) {

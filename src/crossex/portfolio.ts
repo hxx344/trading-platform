@@ -16,7 +16,8 @@ import { registerPortfolioAdl } from './portfolio-adl.ts';
 import { portfolioClient } from './portfolio-account.ts';
 import { holdingIncome, recentFeeSamples } from './portfolio-income.ts';
 import { portfolioErrors as error } from './portfolio-policy.ts';
-import { currentPair, legs, occupied, portfolioRisk, unsettled } from './portfolio-risk.ts';
+import { currentPair, legs, occupied, portfolioRisk, projectBalanceAccount, unsettled } from './portfolio-risk.ts';
+import { watchManualBalance } from './service-balance-position.ts';
 import type { Pricing } from './pricing.ts';
 import { buildCrossExLocalHistory, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot } from './history.ts';
 import type { CrossExL205Snapshot, CrossExLocalSnapshot, Engine, Operation, ServiceOptions } from './service.ts';
@@ -158,6 +159,17 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
           self: () => book.state,
           peers: () => risk.peers(id).map(([,row]) => row.state),
           observe(a) { if (root().bindingVersion === binding) risk.observe(id, a); },
+          watchBalance() {
+            const watches: ((account: Account) => void)[] = [];
+            for (const [key, target] of engines) {
+              const watch = watchManualBalance(target.book, now, a => projectBalanceAccount(store, key, a));
+              if (watch) watches.push(account => { if (engines.get(key) === target) watch(account); });
+            }
+            if (watches.length) return account => {
+              if (binding !== root().bindingVersion || account.uid !== root().binding?.uid) return;
+              for (const observe of watches) observe(account);
+            };
+          },
           availableDebit: () => risk.availableDebit(id),
         });
         const place = client.place.bind(client);

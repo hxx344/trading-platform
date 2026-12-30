@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canonical, createPortfolio, type EngineHooks } from './portfolio.ts';
+import { createPortfolio, type EngineHooks } from './portfolio.ts';
 import { executePairLeverage } from './pair-leverage-command.ts';
 import { otherLegResult } from './pair-leverage.ts';
 import { applyPortfolioStop } from './portfolio-ledger.ts';
@@ -10,7 +10,7 @@ import { adlStream } from './adl-stream.ts';
 import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, runAutoResume } from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck, rejectPause, REJECT_REVIEW } from './entry-rejects.ts';
-import { ContractError, exactSecretKeys } from '../contracts.ts';
+import { exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
@@ -61,24 +61,19 @@ import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-s
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
   isTradingVenue, isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES,
-  usesKoruOpenRecovery, type Account, type BalancePreview, type Credentials, type Intent, type Job, type Order,
-  type PairConfig, type Preview, type RebalancePreview, type Receipt, type ShortVenue, type State, type Venue,
+  usesKoruOpenRecovery, type Account, type BalancePreview, type Credentials, type Intent, type Job, type PairConfig,
+  type Preview, type RebalancePreview, type Receipt, type ShortVenue, type State, type Venue,
 } from './types.ts';
 import { fingerprint, reason, sessionScope, normL205Sym } from './service-access.ts';
 import { createServiceHistory } from './service-history.ts';
 import { createServiceViews } from './service-views.ts';
 import { createBatchSchedule } from './service-scheduler.ts';
 import { prepareAutoRebalance } from './service-auto-rebalance.ts';
+import { isOperation, normalizeCommand, checkInFlight, executionConfirmation, commandJournal, type Operation } from './service-command.ts';
 
 export { sessionScope } from './service-access.ts';
 
-const options = {
-  portfolio: ['bindingVersion', 'version', 'action'],
-  setup: ['credentials', 'bindingVersion'], leverage: ['venue', 'leverage', 'uid', 'expectedLeverage'],
-  'settle-leverage': ['pendingRequestId', 'uid', 'observed'], start: ['previewId'], control: ['jobId', 'action'],
-  balance: ['previewId'], rebalance: ['previewId'], 'rebalance-config': ['config'],
-};
-export type Operation = keyof typeof options;
+export type { Operation } from './service-command.ts';
 /** new-risk 为新开仓，hedge 为已成交腿的对冲、补腿与残腿恢复，不受开仓熔断限制。 */
 export type CrossExL205Purpose = 'new-risk' | 'hedge';
 export interface CrossExL205CheckInput {
@@ -929,7 +924,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   function seal(raw: unknown, subject: string) {
     const { operation, requestId, confirm, sessionScope: scope } = exactSecretKeys(raw, ['operation', 'requestId', 'confirm'], ['sessionScope']);
     if (scope !== undefined && scope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
-    if (typeof operation !== 'string' || !Object.hasOwn(options, operation) || !validTradeRequestId(requestId)
+    if (typeof operation !== 'string' || !isOperation(operation) || !validTradeRequestId(requestId)
       || !subject || confirm !== true) throw conflict('须确认封存的原请求操作及编号');
     assertActive();
     if (commanding?.requestId === requestId) {
@@ -950,59 +945,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     const entryOpenPause = openPauseFence;
     const conflictVersion = hooks.store.sequence;
     await ready;
-    const action = operation === 'control' && (raw as { action?: unknown } | null)?.action;
-    const extra = action === 'edit-plan'
-      ? ['uid', 'bindingVersion', 'revision', 'remaining', 'qty', 'slice', 'intervalSec', 'spreadBps', 'slippageBps']
-      : action === 'archive-missing' ? ['pendingText']
-      : action === 'resume' ? ['uid', 'remaining', 'revision']
-        : action === 'resume-hedge' ? ['uid', 'residualQty', 'revision']
-          : action === 'resolve-conflict' ? ['slot', 'pendingText', 'uid', 'revision', 'expectedGate', 'expectedBinance', 'expectedOkx']
-            : action === 'handoff-conflict' ? ['uid', 'revision'] : [];
-    // Keep old, flat-only commands replayable with their original digest.
-    const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion', 'symbol']
-      : action === 'handoff' || action === 'stop' ? ['revision']
-      : operation === 'settle-leverage' ? ['revision', 'positionVersion']
-        : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
-          : action === 'resolve-conflict' ? ['positionVersion']
-            : action === 'handoff-conflict' ? ['pendingText', 'iocText', 'version', 'unknownIoc', 'bindingVersion'] : [];
-    const mode = operation === 'start' || action === 'edit-plan' || action === 'resume' || action === 'resume-hedge' ? ['mode', 'makerLeg', 'hedgeOrderType'] : [];
-    const grants = operation === 'start' ? ['restoreClose', 'continuousReprice', 'exitUntil'] :
-      action === 'resume' ? ['restoreClose', 'continuousReprice'] : [];
-    const maxPair = operation === 'leverage' && !!raw && typeof raw === 'object' && Object.hasOwn(raw, 'maxPair');
-    const body = maxPair
-      ? exactSecretKeys(raw, ['requestId', 'confirm', 'uid', 'portfolioKey', 'bindingVersion', 'revision', 'maxPair'], ['sessionScope', 'positionVersion'])
-      : exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...grants]);
-    if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
-    if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
-    const fields = [...Object.keys(body), 'key', 'secret'].sort();
-    // 调仓确认包含嵌套的限额与两条腿，顶层键白名单会把这些字段排除在幂等校验外。
-    const payload = operation === 'rebalance-config' || maxPair ? canonical(body) : JSON.stringify(body, fields);
-    const cmd: Command = { requestId: body.requestId, subject: digest(subject), hash: digest(payload), operation };
-    if (commanding?.requestId === cmd.requestId) {
-      if (commanding.operation !== cmd.operation || commanding.subject !== cmd.subject || commanding.hash !== cmd.hash) {
-        throw new ContractError(409, 'request_reused', '请求编号已被其他操作使用');
-      }
-      throw new ContractError(503, 'busy', '原请求仍在处理中，请稍候核对');
-    }
+    const { body, action, maxPair, cmd } = normalizeCommand(operation, raw, subject);
+    checkInFlight(commanding, cmd);
     const prior = book.replay(cmd);
     if (prior) return prior;
-    const confirmMode = (expected: Preview['plan']['mode']) => {
-      if (isFokMode(expected) ? !isFokMode(body.mode) : !isMakerMode(expected) || body.mode !== expected) {
-        throw conflict('请重新确认执行模式');
-      }
-    };
-    const confirmMakerLeg = (plan: Preview['plan']) => {
-      const expected = resolveMakerLeg(plan);
-      if (expected === 'B' ? body.makerLeg !== 'B' : (body.makerLeg !== undefined && body.makerLeg !== 'A')) {
-        throw conflict('请重新确认挂单腿');
-      }
-    };
-    const confirmHedgeOrderType = (plan: Preview['plan']) => {
-      const expected = plan.hedgeOrderType === 'market' ? 'market' : 'ioc';
-      if (expected === 'market' ? body.hedgeOrderType !== 'market' : (body.hedgeOrderType !== undefined && body.hedgeOrderType !== 'ioc')) {
-        throw conflict('请重新确认对冲方式');
-      }
-    };
+    const { confirmMode, confirmMakerLeg, confirmHedgeOrderType } = executionConfirmation(body);
     assertActive();
     if (commanding || portfolioRefusal !== undefined) {
       const refusal = portfolioRefusal ?? portfolioErrors.busyUndispatched;
@@ -1025,21 +972,15 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         throw conflict('服务正在停止，禁止追加委托');
       }
     };
-    let accepted: Receipt | undefined;
-    let alreadyRecorded = false;
-    const accept = (receipt: Receipt, change: (s: Ledger, at: number) => void, order?: Order) => {
+    const journal = commandJournal(runtime, cmd, () => {
       assertActive();
       assertNotPreempted();
       if (action === 'handoff-conflict' && (body.version !== undefined || hooks.store.rows.size > 1) &&
           conflictVersion !== hooks.store.sequence) {
         throw conflict('账户或任务状态已变化，请刷新后重新确认');
       }
-      const at = now();
-      book.update(draft => change(draft, at), { ...cmd, at, receipt, rejection: null }, order);
-      accepted = receipt;
-      wake();
-      return receipt;
-    };
+    }, wake);
+    const { accept } = journal;
     // 解绑不重置当日预算，其他 UID 的计数仅留在私有账本。
     function switchRebalanceOwner(draft: Ledger, uid?: string) {
       const reb = draft.rebalance;
@@ -1174,12 +1115,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           if (!s.rebalance?.pending) return accept({ message: '当前无待核调仓委托' }, () => {});
           await acquireRecoveryLock();
           const msg = await resolvePendingRebalance(runtime);
-          const receipt: Receipt = { message: msg };
-          book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
-          accepted = receipt;
-          alreadyRecorded = true;
-          wake();
-          return receipt;
+          return journal.recordRebalance(msg);
         }
         if (action === 'archive-missing' && jobId === 'rebalance') {
           if (working) throw conflict('等待当前批次完成');
@@ -1590,14 +1526,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
                 draft.job!.message = msg;
                 draft.job!.updatedAt = now();
               });
-              accepted = undefined;
-              alreadyRecorded = true;
+              journal.rejected();
             });
             if (outcome.status === 'rejected') throw conflict(outcome.message);
             if (outcome.status === 'done' && outcome.matched) automaticCheck = false;
             return { message: outcome.message, jobId };
           } finally {
-            if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || alreadyRecorded)) {
+            if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || journal.alreadyRecorded)) {
               try { releaseL205Quota(); } catch { /* best effort */ }
             }
           }
@@ -1692,8 +1627,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
               draft.job!.message = msg;
               draft.job!.updatedAt = now();
             });
-            accepted = undefined;
-            alreadyRecorded = true;
+            journal.rejected();
           });
           if (outcome.status === 'rejected') {
             throw conflict(outcome.message);
@@ -1703,7 +1637,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           }
           return { message: outcome.message, jobId };
         } finally {
-          if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || alreadyRecorded)) {
+          if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || journal.alreadyRecorded)) {
             try { releaseL205Quota(); } catch { /* best effort */ }
           }
         }
@@ -1776,20 +1710,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n),
               item.view.metrics.repair === 'hedge' ? 'hedge' : 'new-risk'),
           });
-          const receipt: Receipt = { message: msg };
-          book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
-          accepted = receipt;
-          alreadyRecorded = true;
-          wake();
-          return receipt;
+          return journal.recordRebalance(msg);
         } catch (error) {
           if (dispatched || book.state.rebalance?.pending) {
-            const receipt: Receipt = { message: error instanceof Error ? error.message : '调仓委托待核对，未重发' };
-            book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
-            accepted = receipt;
-            alreadyRecorded = true;
-            wake();
-            return receipt;
+            return journal.recordRebalance(error instanceof Error ? error.message : '调仓委托待核对，未重发');
           }
           throw error;
         }
@@ -1952,11 +1876,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         return await executePairLeverage({
           book, hooks, market, now, client, accept,
           checkActive() { assertActive(); assertNotPreempted(); },
-          progress(receipt) { accepted = receipt; },
+          progress: journal.progress,
           reject(message, notice) {
             book.rejectAccepted(cmd.requestId, message, draft => { draft.leverage = null; draft.notice = notice; });
-            accepted = undefined;
-            alreadyRecorded = true;
+            journal.rejected();
             throw conflict(message);
           },
         }, body, cmd.requestId);
@@ -2055,8 +1978,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (error instanceof OrderRejected) {
           const msg = levLabel + ' 杠杆未调整，' + error.message;
           book.rejectAccepted(cmd.requestId, msg, draft => { draft.leverage = null; draft.notice = msg; });
-          accepted = undefined;
-          alreadyRecorded = true;
+          journal.rejected();
           throw conflict(msg);
         }
         return receipt;
@@ -2064,11 +1986,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       await refreshLeverage();
       return { ...receipt, message: book.state.notice ?? notice };
     } catch (error) {
-      if (accepted) return accepted;
-      if (!book.state.binding) release();
-      const message = error instanceof ContractError ? error.message : reason(error);
-      if (!alreadyRecorded) book.refuse(cmd, message, now());
-      throw conflict(message);
+      return journal.failed(error, release);
     } finally { commanding = undefined; retireIdleLink(); commandDone?.(); wake(); }
   }
 

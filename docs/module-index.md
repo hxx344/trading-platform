@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| CrossEx 双侧订单簿、本组挂单余量、首批拟挂价、市价对冲逐档估算和手机布局 | [CrossEx](crossex.md#双侧订单簿与市价范围) · [审查与验收](reviews/2026-12-31-crossex-ladder.md) |
 | Top 100 现货与链上原生币/包装币/LST 折价及「砸盘 vs 超发」归因监控（`#/onchain-discount`，独立 `onchain-discount.sqlite`、Multicall3/Solana 供给、按需 Mint 二跳取证与飞书迟滞告警，R2，回滚 `v0.432.1`） | [链上折价与超发监控](onchain-discount.md) · [前端入口](frontend.md) · [首版审查](reviews/2026-12-31-onchain-discount.md) · [实盘修复审查](reviews/2026-12-31-onchain-discount-live-fixes.md) |
 | 全平台说明精简、实盘委托预览、行情与盈亏口径 | [前端说明](frontend.md#全平台说明精简2026-12-31r2) · [CrossEx](crossex.md#实盘委托预览) · [审查与验收](reviews/2026-12-31-concise-ui.md) |
 | 开发质量、共享能力、架构决策、测试选择、审查和候选发布 | [质量治理](quality.md) · [CI 与验收](ci.md) · [审查](code-review.md) · [发布](release.md) |

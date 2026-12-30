@@ -970,6 +970,41 @@ async function rollback(t: TestContext, lost: boolean, failPost = false) {
   return { f, order };
 }
 
+test('CX-RETRY-LEGACY 旧版或错批只减先核清原号，缺少预扣依据后撤销续开并交人工', async t => {
+  for (const manual of [false, true]) await t.test(manual ? '错批人工核单' : '旧版重启核单', async t => {
+    const { f, order } = await rollback(t, true);
+    const { sent } = f;
+    f.flags.hidden = true;
+    f.restart(s => {
+      const auto = s.job!.autoResume!;
+      if (manual) auto.koruReduction!.batch = 'koru-f-' + randomUUID();
+      else {
+        delete auto.koruReduction;
+        delete auto.koruBasis;
+      }
+    });
+    await f.service.tick();
+    assert.equal(f.ledger().job!.pending?.text, order.text);
+    assert.equal(f.ledger().owned.GATE, '15');
+    assert.equal(f.sent, sent);
+    f.flags.hidden = false;
+    f.restart();
+    if (manual) await f.control('reconcile');
+    else await f.service.tick();
+    const settled = f.ledger();
+    assert.equal(settled.job!.pending, null);
+    assert.equal(settled.job!.lastOrders[0].text, order.text);
+    assert.equal(settled.owned.GATE, '0');
+    assert.equal(settled.job!.autoResume, undefined);
+    assert.match(settled.job!.pushChecks![0].reason, /只减.*预扣/);
+    f.restart();
+    await f.run(60);
+    assert.equal(f.sent, sent);
+    assert.equal(f.ledger().job!.autoResume, undefined);
+    assert.equal(texts(f, 'koru-br-').length, 1);
+  });
+});
+
 async function nextOpening(f: Fixture) {
   await f.run(45, async () => texts(f, 'koru-f-').length === 2);
   return texts(f, 'koru-f-')[1].at;

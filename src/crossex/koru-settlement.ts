@@ -3,15 +3,30 @@ import type Decimal from '../vendor/decimal.mjs';
 import { nextRepairTry, reopenWait } from './batch-budget.ts';
 import { D, matched, residualInfo } from './guards.ts';
 import type { Ledger } from './ledger.ts';
+import { logCheck } from './open-retry.ts';
 import { isFokMode, koruBalanceKind, koruFokBatch, makerBatch } from './order-identity.ts';
 import { legacyKoruSymbol } from './pair.ts';
 import type { Intent, Job, LegacyVenue, Order, PendingHedge } from './types.ts';
 
 // 只结算与本批、本号一起落盘的一次预扣。明确未发或原号核零才退还，不明时继续查原号。
 export function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: number) {
-  const auto = job.autoResume, charge = auto?.koruReduction;
-  if (!auto || !charge || charge.text !== intent.text || charge.batch !== auto.koruBasis?.text ||
-      job.plan.action !== 'open' || intent.venue !== 'GATE' || !intent.reduceOnly || intent.side !== 'SELL') return;
+  const auto = job.autoResume;
+  if (!auto || auto.generic || job.plan.action !== 'open' || intent.venue !== 'GATE' ||
+      !intent.reduceOnly || intent.side !== 'SELL') return;
+  const { koruReduction: charge, koruBasis: basis } = auto;
+  if (!charge || !basis?.text || charge.text !== intent.text || charge.batch !== basis.text ||
+      basis.job !== job.id || basis.action !== job.plan.action || basis.until !== job.validUntil ||
+      auto.done !== job.done || !Number.isSafeInteger(auto.reduces) || (auto.reduces ?? 0) < 1 ||
+      (charge.reason !== 'exhausted' && charge.reason !== 'dust')) {
+    // 旧版在途只减与人工平衡共用前缀。原号照常结算，不能猜测回退次数或免除冷却。
+    delete job.autoResume;
+    job.status = 'review';
+    job.nextAt = null;
+    const reason = '只减原号 ' + intent.text + ' 缺少匹配的本批预扣记录';
+    job.message = reason + '，已停止自动恢复，请人工核对';
+    logCheck(job, now, reason, '停止自动恢复，转人工核对');
+    return;
+  }
   delete auto.koruReduction;
   if (!positive) {
     auto.reduces = Math.max(0, (auto.reduces ?? 0) - 1);

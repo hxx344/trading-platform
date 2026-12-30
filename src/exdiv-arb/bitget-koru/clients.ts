@@ -40,6 +40,7 @@ import {
 import { binanceSignedQuery } from '../../vendor/binance.mjs';
 import { okxAuthHeaders } from '../../vendor/okx.mjs';
 import { sanitizeErrorText } from '../types.ts';
+import type { ResolvedAccountCredentials } from './accounts.ts';
 import { normalizeBitgetTiers, normalizeOkxTiers, normalizeUtaTiers } from './market.ts';
 import { assertAllowedDirection, divFloorToStep } from './pricing.ts';
 import {
@@ -250,6 +251,7 @@ export interface VenuePrivateClient {
   verifyCredentials(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VerifiedAccountInfo>;
   readBalance(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemoteBalanceInfo>;
   readPositions(creds: LiveCredentials, posMode: 'one-way' | 'hedge', signal: AbortSignal, mode?: BinanceAccountMode): Promise<RemotePositionInfo[]>;
+  readUtaPositions?(account: ResolvedAccountCredentials, signal: AbortSignal): Promise<{ rows: ReturnType<typeof utaPositions>; confirm(): void }>;
   readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode,
     onUtaIdentity?: (row: UtaOrderIdentity) => void): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }>;
   readTiers(creds: LiveCredentials | null, symbol: BitgetKoruSymbol, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VenueTierResult>;
@@ -432,10 +434,49 @@ function parseBitgetEnvelope(reply: HttpReply): { code: string | null; msg: stri
   return { code, msg, data: body?.data, raw: reply.data };
 }
 
+function bitgetPositions(rows: unknown[], uta: boolean): RemotePositionInfo[] {
+  const out: RemotePositionInfo[] = [];
+  for (const item of rows) {
+    const row = record(item, 'Bitget 持仓行');
+    if (uta && !TARGET_SYMBOLS.has(String(row.symbol))) continue;
+    const symbol = bitgetSymbol(row.symbol);
+    if (!TARGET_SYMBOLS.has(symbol)) continue;
+    const total = amount(row.total, '持仓量', 'nonnegative');
+    if (isZero(total)) continue;
+    if (uta && row.marginMode !== 'crossed') throw new ShapeError('Bitget 统一账户目标合约有逐仓持仓，无法按全仓核对');
+    const holdSide = positionSide(row.holdSide);
+    if (row.posMode !== undefined && row.posMode !== 'one_way_mode') throw new ShapeError('Bitget 持仓模式发生变化');
+    if (holdSide === 'net') throw new ShapeError('Bitget 持仓方向未知');
+    const marginMode = row.marginMode === 'isolated' ? 'isolated' : 'cross';
+    out.push({
+      venue: 'bitget',
+      symbol: symbol as BitgetKoruSymbol,
+      side: holdSide,
+      marginMode,
+      qty: total,
+      signedQty: holdSide === 'long' ? total : sub('0', total),
+      avgPx: optionalPrice(row.openPriceAvg ?? row.averageOpenPrice, '开仓均价'),
+      markPx: optionalPrice(row.markPrice, '标记价'),
+      unrealizedPnlUsd: optionalFiniteNumber(row.unrealizedPL),
+    });
+  }
+  return out;
+}
+
+/** 交易核仓保留原绑定与反证复核，等待并发挂单或对手账户结束后由使用者再确认。 */
+export async function readPositionSnapshot(
+  client: VenuePrivateClient, account: ResolvedAccountCredentials, signal: AbortSignal, mode?: BinanceAccountMode,
+): Promise<{ positions: RemotePositionInfo[]; confirm?: () => void }> {
+  if (client.venue === 'bitget' && account.credentials.bitgetUtaUid && client.readUtaPositions) {
+    if (account.posMode !== 'one-way') throw new ShapeError('Bitget 只支持单向持仓');
+    const { rows, confirm } = await client.readUtaPositions(account, signal);
+    return { positions: bitgetPositions(rows, true), confirm };
+  }
+  return { positions: await client.readPositions(account.credentials, account.posMode, signal, mode) };
+}
+
 /** Bitget 私有客户端（受控白名单 KORUUSDT / SKHYNIXUSDT / SKHYUSDT，单向全仓）。 */
-export function createBitgetClient(options: VenueClientOptions & {
-  readUtaPositions?: (creds: LiveCredentials, signal: AbortSignal) => Promise<ReturnType<typeof utaPositions>>;
-} = {}): VenuePrivateClient {
+export function createBitgetClient(options: VenueClientOptions & Pick<VenuePrivateClient, 'readUtaPositions'> = {}): VenuePrivateClient {
   const currentRule = options.currentMarketRule;
   const fetchImpl: FetchLike = options.fetchImpl ?? ((url, init) => fetch(url, init));
   const now = options.now ?? Date.now;
@@ -540,6 +581,7 @@ export function createBitgetClient(options: VenueClientOptions & {
 
   return {
     venue: 'bitget',
+    readUtaPositions: options.readUtaPositions,
     async verifyCredentials(creds, signal): Promise<VerifiedAccountInfo> {
       try {
         const verified = await verifyBitgetAccount(async (_, path, params, sig) => {
@@ -632,37 +674,11 @@ export function createBitgetClient(options: VenueClientOptions & {
 
     async readPositions(creds, posMode, signal): Promise<RemotePositionInfo[]> {
       if (posMode !== 'one-way') throw new ShapeError('Bitget 只支持单向持仓');
-      // 仅引擎能复核当前账户池的原绑定。无绑定守卫的独立调用仍要求明确的持仓列表。
-      const rows = !creds.bitgetUtaUid
-        ? list(await signedGet(creds, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), 'Bitget 持仓', 200)
-        : options.readUtaPositions ? await options.readUtaPositions(creds, signal)
-        : utaPositions(await signedGet(creds, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal));
-      const out: RemotePositionInfo[] = [];
-      for (const item of rows) {
-        const row = record(item, 'Bitget 持仓行');
-        if (creds.bitgetUtaUid && !TARGET_SYMBOLS.has(String(row.symbol))) continue;
-        const symbol = bitgetSymbol(row.symbol);
-        if (!TARGET_SYMBOLS.has(symbol)) continue;
-        const total = amount(row.total, '持仓量', 'nonnegative');
-        if (isZero(total)) continue;
-        if (creds.bitgetUtaUid && row.marginMode !== 'crossed') throw new ShapeError('Bitget 统一账户目标合约有逐仓持仓，无法按全仓核对');
-        const holdSide = positionSide(row.holdSide);
-        if (row.posMode !== undefined && row.posMode !== 'one_way_mode') throw new ShapeError('Bitget 持仓模式发生变化');
-        if (holdSide === 'net') throw new ShapeError('Bitget 持仓方向未知');
-        const marginMode = row.marginMode === 'isolated' ? 'isolated' : 'cross';
-        out.push({
-          venue: 'bitget',
-          symbol: symbol as BitgetKoruSymbol,
-          side: holdSide,
-          marginMode,
-          qty: total,
-          signedQty: holdSide === 'long' ? total : sub('0', total),
-          avgPx: optionalPrice(row.openPriceAvg ?? row.averageOpenPrice, '开仓均价'),
-          markPx: optionalPrice(row.markPrice, '标记价'),
-          unrealizedPnlUsd: optionalFiniteNumber(row.unrealizedPL),
-        });
-      }
-      return out;
+      // 无绑定上下文的独立调用仍要求明确的持仓列表。
+      const rows = creds.bitgetUtaUid
+        ? utaPositions(await signedGet(creds, UTA.positions, { category: BITGET_PRODUCT_TYPE }, signal))
+        : list(await signedGet(creds, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), 'Bitget 持仓', 200);
+      return bitgetPositions(rows, !!creds.bitgetUtaUid);
     },
 
     async readPendingOrders(creds, signal, _mode, onUtaIdentity): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }> {

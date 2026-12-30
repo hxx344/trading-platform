@@ -182,15 +182,18 @@ export function createBitgetUtaPositionLookup(options: BitgetSignedGetOptions) {
       checkBinding();
     };
     const result = await read({
-      binding, assertCurrent,
+      // 传输阶段结束后上层会释放 signal。交付时仍须独立复核账户与实仓，取消由所在操作检查。
+      binding, assertCurrent: checkBinding,
       async get(path, params) {
         const reply = await rest.signed(key, 'GET', path, params, { signal, beforeRead: assertCurrent });
+        signal.throwIfAborted();
         if (classify(reply) !== 'ok') throw new ShapeError(`Bitget 持仓核验失败（HTTP ${reply.status}，错误码 ${reply.code ?? '未知'}）`);
         return reply;
       },
     });
+    signal.throwIfAborted();
     result.confirm();
-    return result.rows;
+    return result;
   };
 }
 

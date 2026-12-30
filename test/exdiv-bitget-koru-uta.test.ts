@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { createBitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/engine.ts';
-import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
+import { defaultAccountPositionRecord, openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
+import { bitgetSign } from '../src/live/bitget-signing.ts';
 import { ALL_SYMBOLS, KORU_SYMBOL, SKHYNIX_SYMBOL } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { FetchLike } from '../src/live/http.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
@@ -85,6 +86,15 @@ test('Bitget UTA 四腿开仓复核只认后读的同户零资产证据，非零
     if (path === positionPath || path === assetsPath) {
       responses.push(path);
       const followUp = path === assetsPath && responses.at(-2) === positionPath;
+      if (path === positionPath || followUp) {
+        const headers = new Headers(init.headers);
+        const query = path === positionPath ? 'category=USDT-FUTURES' : '';
+        assert.equal(init.method, 'GET');
+        assert.equal(new URL(url).searchParams.toString(), query);
+        assert.equal(init.body, undefined);
+        assert.equal(headers.get('ACCESS-TIMESTAMP'), String(f.h.now()));
+        assert.equal(headers.get('ACCESS-SIGN'), bitgetSign('fake-bg-secret', String(f.h.now()), 'GET', path, query, ''));
+      }
       const data = path === positionPath ? positions : {
         effEquity: '30000', imr: followUp ? imr : '0', mmr: '0', unrealisedPnl: '0', positionValue: '0',
       };
@@ -113,7 +123,83 @@ test('Bitget UTA 四腿开仓复核只认后读的同户零资产证据，非零
   positions = { list: [] };
   assert.equal((await preview()).ok, true);
   assert.deepEqual(responses.slice(-2), [assetsPath, positionPath]);
+  const { execute } = await f.prepare();
+  positions = {};
+  imr = '0.00001';
+  responses.length = 0;
+  await assert.rejects(execute(), /锁内账户快照读取失败/);
+  assert.deepEqual(responses.slice(-3), [assetsPath, positionPath, assetsPath]);
+  assert.equal(f.store.listUnresolvedOrders().length, 0);
+  assert.equal(f.store.listActiveJobs().length, 0);
   assert.equal(f.h.placedRequests.length, 0);
+});
+
+test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保留原归属', { timeout: 15000 }, async t => {
+  for (const reason of ['position', 'binding', 'multi', 'clean']) {
+    const f = await fixture(t, 'bitget');
+    const rec = f.store.listPoolAccounts('bitget')[0]!;
+    if (reason === 'multi') {
+      // 先核对 Bitget 再核对对手户，在后一个账户的等待期间变更前一个账户。
+      const list = f.store.listPoolAccounts.bind(f.store);
+      t.mock.method(f.store, 'listPoolAccounts', (venue?: Parameters<typeof list>[0]) => list(venue).reverse());
+    }
+    const owned = defaultAccountPositionRecord('bitget', rec.uid, rec.accountId, rec.kind, f.h.now());
+    owned.ownedQtyBySymbol[KORU_SYMBOL] = '2';
+    owned.status = 'attention';
+    f.store.saveAccountPosition(owned);
+    let release!: () => void, started!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const sent = new Promise<void>(resolve => { started = resolve; });
+    let pendingIdle = reason === 'position', inHandoff = false, plans = 0, proofs = 0;
+    let idle: Promise<unknown> | undefined;
+    f.net.fetch = async (url, init) => {
+      const path = new URL(url).pathname;
+      const ok = (data: unknown) => Response.json({ code: '00000', requestTime: f.h.now(), data });
+      if (path === '/api/v3/position/current-position') {
+        if (pendingIdle) {
+          pendingIdle = false;
+          started();
+          await gate;
+          f.bg.positions = [{ symbol: KORU_SYMBOL, signedQty: '2' }];
+          return f.h.fetch(url, init);
+        }
+        return ok({});
+      }
+      if (inHandoff && path === '/api/v3/account/assets') {
+        proofs++;
+        return ok({ effEquity: '30000', positionValue: '0', imr: '0', mmr: '0', unrealisedPnl: '0' });
+      }
+      if (inHandoff && path === '/api/v3/trade/unfilled-strategy-orders' && ++plans === 2) {
+        await new Promise(resolve => setImmediate(resolve));
+        if (reason === 'position') {
+          f.h.advance(10);
+          release();
+          await idle;
+        } else if (reason === 'binding') f.store.upsertPoolAccount({ ...rec, uta: undefined });
+      }
+      if (reason === 'multi' && plans === 2 && new URL(url).hostname.includes('binance')) {
+        f.store.upsertPoolAccount({ ...rec, uta: undefined });
+      }
+      return f.h.fetch(url, init);
+    };
+    if (pendingIdle) {
+      idle = f.engine.refreshMarket({ force: true });
+      await sent;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    inHandoff = true;
+    const handoff = f.engine.handoff({ mode: 'flat_confirm', accountId: reason === 'multi' ? undefined : rec.accountId }, { requestId: 'uta-handoff-' + reason });
+    if (reason === 'clean') {
+      assert.equal((await handoff).job.status, 'completed');
+      assert.equal(f.store.getAccountPosition('bitget', rec.uid)?.status, 'flat');
+    } else {
+      await assert.rejects(handoff, reason === 'multi' ? /交接核验失效，未变更归属/ : /未变更归属/);
+      assert.equal(proofs, 2);
+      assert.equal(plans, 2);
+      assert.deepEqual(f.store.getAccountPosition('bitget', rec.uid), owned);
+    }
+    assert.equal(f.h.placedRequests.length, 0);
+  }
 });
 
 for (const maker of ['binance', 'bitget'] as const) {

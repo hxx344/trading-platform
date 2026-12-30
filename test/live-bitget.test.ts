@@ -863,6 +863,14 @@ test('Bitget UTA 执行与指定标的核仓只接受后读资产明确核零，
   assert.equal(snap.receivedAt, started);
   assert.deepEqual(venue.calls.filter(c => c.path.startsWith('/api/v3/')).map(c => c.path),
     ['/api/v3/account/settings', '/api/v3/trade/unfilled-orders', utaPlansPath, utaPositionPath, utaAssetPath]);
+  for (const [path, query] of [[utaPositionPath, 'category=USDT-FUTURES'], [utaAssetPath, '']] as const) {
+    const call = venue.last(path), timestamp = call.headers['ACCESS-TIMESTAMP']!;
+    assert.equal(call.method, 'GET');
+    assert.equal(call.query.toString(), query);
+    assert.equal(call.rawBody, '');
+    assert.ok(Number(timestamp) >= started && Number(timestamp) <= venue.clock);
+    assert.equal(call.headers['ACCESS-SIGN'], bitgetSign(SECRET, timestamp, 'GET', path, query, ''));
+  }
   venue.queue(utaPositionPath, () => venue.ok({ list: null }));
   venue.queue(utaAssetPath, () => venue.ok(flatAssets));
   assert.deepEqual((await connector.nativePositions!(binding(), { ...send(), symbols: ['ETHUSDT'] })).positions, []);

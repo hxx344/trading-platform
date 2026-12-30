@@ -23,6 +23,7 @@ import {
   createBinanceClient,
   createBitgetClient,
   createOkxClient,
+  readPositionSnapshot,
   type RemoteBalanceInfo,
   type RemotePendingOrderInfo,
   type RemotePositionInfo,
@@ -179,6 +180,7 @@ function roleForLeg(venue: BitgetKoruVenue, symbol: BitgetKoruSymbol, kind: 'ope
 
 interface RemoteAccountCache {
   binding?: string | null;
+  confirmPositions?: () => void;
   classicLimits?: ClassicLimits;
   ownedBeforeRead?: Record<BitgetKoruSymbol, string>;
   utaLeverage?: Record<string, number>;
@@ -222,15 +224,13 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   const utaPositions = createBitgetUtaPositionLookup({ fetchImpl: options.fetch, now, monotonic: options.monotonic, timeoutMs: settleTimeoutMs });
   const bitgetClient = createBitgetClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs,
-    async readUtaPositions(creds, signal) {
-      const current = resolvePoolRecord(getBitgetPoolRecord());
-      const stamp = bindingStamp(current);
-      if (!current || !stamp || !creds.bitgetUtaUid || current.uid !== creds.bitgetUtaUid || !creds.passphrase
-        || current.credentials.bitgetUtaUid !== creds.bitgetUtaUid || current.credentials.apiKey !== creds.apiKey
-        || current.credentials.apiSecret !== creds.apiSecret || current.credentials.passphrase !== creds.passphrase) {
+    async readUtaPositions(account, signal) {
+      const creds = account.credentials;
+      const stamp = bindingStamp(account);
+      if (account.venue !== 'bitget' || !stamp || account.uid !== creds.bitgetUtaUid || !creds.passphrase) {
         throw new Error('Bitget 统一账户持仓读取时账户已变化');
       }
-      return utaPositions({ ...creds, passphrase: creds.passphrase }, stamp, signal, () => assertOriginalAccount(current));
+      return utaPositions({ ...creds, passphrase: creds.passphrase }, stamp, signal, positionGuard(account.accountId, stamp));
     },
     currentMarketRule: symbol => findLegQuote(marketState, 'bitget', symbol)?.spec ?? null });
   const binanceClient = createBinanceClient({ fetchImpl: options.fetch, now, timeoutMs: settleTimeoutMs,
@@ -314,6 +314,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
 
   function isAccountCacheFresh(rec: BitgetKoruPoolAccountRecord, maxBookAgeMs: number, nowMs: number): boolean {
     const cache = remoteCache.get(cacheKey(rec.venue, rec.uid));
+    try { cache?.confirmPositions?.(); } catch { return false; }
     return Boolean(
       cache
       && cache.balance !== null
@@ -506,15 +507,17 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     rec: BitgetKoruPoolAccountRecord,
     resolved: ResolvedAccountCredentials,
     signal: AbortSignal,
-  ): Promise<{ p1: RemotePositionInfo[]; p2: RemotePositionInfo[] }> {
+  ): Promise<{ p1: RemotePositionInfo[]; p2: RemotePositionInfo[]; confirm(): void }> {
     const client = clientOf(rec.venue);
     const bm: BinanceAccountMode | undefined = rec.venue === 'binance'
       ? (rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard')
       : undefined;
     const [p1, ord1] = await Promise.all([
-      withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, bm), [signal]),
+      withPhaseSignal(settleTimeoutMs, s => readPositionSnapshot(client, resolved, s, bm), [signal]),
       withPhaseSignal(settleTimeoutMs, s => client.readPendingOrders(resolved.credentials, s, bm), [signal]),
     ]);
+    signal.throwIfAborted();
+    p1.confirm?.();
     if (ord1.orders.length > 0 || ord1.algos.length > 0) {
       throw new BitgetKoruError(409, 'pending_orders_detected', `L233 首读发现 ${ord1.orders.length} 笔挂单 / ${ord1.algos.length} 笔条件单，拒绝放行`);
     }
@@ -525,13 +528,20 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       throw new BitgetKoruError(409, 'handoff_gap_not_met', `L233 双读间隔不足 ${handoffMinGapMs}ms，拒绝放行`);
     }
     const [p2, ord2] = await Promise.all([
-      withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, bm), [signal]),
+      withPhaseSignal(settleTimeoutMs, s => readPositionSnapshot(client, resolved, s, bm), [signal]),
       withPhaseSignal(settleTimeoutMs, s => client.readPendingOrders(resolved.credentials, s, bm), [signal]),
     ]);
     if (ord2.orders.length > 0 || ord2.algos.length > 0) {
       throw new BitgetKoruError(409, 'pending_orders_detected', `L233 复读发现 ${ord2.orders.length} 笔挂单 / ${ord2.algos.length} 笔条件单，拒绝放行`);
     }
-    return { p1, p2 };
+    const confirm = () => {
+      signal.throwIfAborted();
+      stopController.signal.throwIfAborted();
+      p1.confirm?.();
+      p2.confirm?.();
+    };
+    confirm();
+    return { p1: p1.positions, p2: p2.positions, confirm };
   }
 
   let marketState: BitgetKoruMarketView = {
@@ -685,6 +695,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     if (!current || bindingStamp(current) !== bindingStamp(account)) {
       throw new Error('L207 原账户身份或凭据版本已变化，禁止发单或撤单');
     }
+  }
+  // 可随快照保留的复核只捕获槽位与绑定摘要，不能把账户凭据放进缓存。
+  function positionGuard(accountId: string, stamp: string) {
+    return () => {
+      if (bindingStamp(resolvePoolRecord(store.getPoolAccount(accountId))) !== stamp) {
+        throw new Error('Bitget 统一账户持仓读取时账户已变化');
+      }
+    };
   }
   function tradingAccount(
     venue: TradingAccountOption['venue'],
@@ -1183,7 +1201,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           ? withPhaseSignal(settleTimeoutMs, readLimits, [signal])
           : undefined,
         withPhaseSignal(settleTimeoutMs, s => client.readBalance(resolved.credentials, s, mode), [signal]),
-        withPhaseSignal(settleTimeoutMs, s => client.readPositions(resolved.credentials, resolved.posMode, s, mode), [signal]),
+        withPhaseSignal(settleTimeoutMs, s => readPositionSnapshot(client, resolved, s, mode), [signal]),
         withPhaseSignal(settleTimeoutMs, async s => {
           const pending = await client.readPendingOrders(resolved.credentials, s, mode, observe
             ? row => observeUtaIdentity(observe.deps, resolved, observe.job, row) : undefined);
@@ -1198,7 +1216,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (epoch !== refreshEpoch) return 'unavailable';
       if (binding !== bindingStamp(resolvePoolRecord(rec))) return 'unavailable';
       if (positionRead.status === 'rejected') throw positionRead.reason;
-      const positions = positionRead.value;
+      const { positions, confirm } = positionRead.value;
+      signal.throwIfAborted();
+      confirm?.();
       const changed = typeof purpose === 'object' && recordLockedPositions(rec, positions, purpose);
       if (balanceRead.status === 'rejected') throw balanceRead.reason;
       if (pendingRead.status === 'rejected') throw pendingRead.reason;
@@ -1211,6 +1231,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       remoteCache.set(key, {
         balance,
         positions,
+        confirmPositions: confirm,
         pendingOrders: pending.orders,
         pendingAlgos: pending.algos,
         binding,
@@ -3027,6 +3048,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             const pos = store.getAccountPosition(rec.venue, rec.uid);
             const cache = remoteCache.get(cacheKey(rec.venue, rec.uid));
             if (!cache || cache.error || !resolvePoolRecord(rec)) throw new BitgetKoruError(409, 'precondition_failed', '缺少锁内账户快照');
+            cache.confirmPositions?.();
             for (const sym of ALL_SYMBOLS) {
               const peer = knownPeerOwned.get(cacheKey(rec.venue, rec.uid))?.[sym] ?? '0';
               const diff = cmp(sameSideRemoteQty(cache.positions, rec.venue, sym), add(pos?.ownedQtyBySymbol[sym] ?? '0', peer));
@@ -3202,8 +3224,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             assertContinue();
             if (leg.reduceOnly) {
               const mode = rec.accountMode === 'portfolio-margin' ? 'portfolio-margin' : 'standard';
-              const positions = await withPhaseSignal(settleTimeoutMs, s =>
-                clientOf(rec.venue).readPositions(account.credentials, account.posMode, s, mode), [execSignal]);
+              const { positions, confirm } = await withPhaseSignal(settleTimeoutMs, s =>
+                readPositionSnapshot(clientOf(rec.venue), account, s, mode), [execSignal]);
+              execSignal.throwIfAborted();
+              confirm?.();
               const pos = ensureAccountPosition(store, account, now());
               if (recordLockedPositions(rec, positions, evidence)) throw new Error('只减前发现新外仓，已保护其数量，请重新预览');
               const cap = computeL205SafeReduceCap(rec, pos, leg.symbol, positions);
@@ -3268,6 +3292,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             }
           }));
           for (const check of checks) if (check.status === 'rejected') throw check.reason;
+          for (const rec of lockedRecs) remoteCache.get(cacheKey(rec.venue, rec.uid))?.confirmPositions?.();
           if (evidence.reductions.size > 0) {
             // 同批全部实仓、挂单通过后才解除。失败或重启由 L233 双读接管。
             try {
@@ -3830,13 +3855,14 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
             continue;
           }
           try {
-            const { p1, p2 } = await runL233DualReadZeroPending(rec, resolved, signal);
+            const { p1, p2, confirm } = await runL233DualReadZeroPending(rec, resolved, signal);
             for (const sym of ALL_SYMBOLS) {
               const expected = add(pos.ownedQtyBySymbol[sym], knownPeerOwned.get(key)?.[sym] ?? '0');
               if ([p1, p2].some(ps => cmp(sameSideRemoteQty(ps, rec.venue, sym), expected) !== 0)) {
                 throw new Error(`${sym} 远端与账本归属不一致，请人工交接`);
               }
             }
+            confirm();
             pos.status = hasAnyOwnedQty(pos) ? 'open' : 'flat';
             delete pos.reductionPending;
             pos.attentionReason = null;
@@ -3929,6 +3955,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         for (const rec of targets) activeJobUids.add(cacheKey(rec.venue, rec.uid));
         const signal = context?.signal ?? stopController.signal;
         const updates: BitgetKoruAccountPositionRecord[] = [];
+        const confirmations: (() => void)[] = [];
         for (const rec of targets) {
           const unresolved = store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid);
           if (unresolved.length > 0) {
@@ -3937,12 +3964,13 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           const resolved = resolvePoolRecord(rec);
           if (!resolved) throw new BitgetKoruError(409, 'account_credentials_revoked', `${rec.venue} 凭据不可用，无法执行 L233 双读核验`);
 
-          const { p1, p2 } = await runL233DualReadZeroPending(rec, resolved, signal).catch(err => {
+          const { p1, p2, confirm } = await runL233DualReadZeroPending(rec, resolved, signal).catch(err => {
             if (err instanceof BitgetKoruError) throw err;
             // 到此仅做远端只读核验，尚未进入本地交接事务，可明确拒绝原号。
             throw new BitgetKoruError(409, 'precondition_failed', `${rec.venue} 交接核验未能完成，未变更归属，请恢复后重试`);
           });
 
+          confirmations.push(confirm);
           // 核对两次实仓一致
           const posSig = (list: RemotePositionInfo[]): string =>
             list.map(x => `${x.symbol}:${x.side}:${x.signedQty}`).sort().join('|');
@@ -3999,6 +4027,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           updates.push(pos);
         }
 
+        // 后续账户双读期间仍可能收到前一账户的实仓或换绑。整批写入前再核对一次。
+        try { for (const confirm of confirmations) confirm(); }
+        catch { throw new BitgetKoruError(409, 'precondition_failed', '交接核验失效，未变更归属，请重新核实'); }
         job.status = 'completed';
         job.message = `L233 双读人工交接完成（mode=${mode}，账户数 ${targets.length}）`;
         job.updatedAt = now();

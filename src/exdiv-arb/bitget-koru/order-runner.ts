@@ -11,7 +11,7 @@ import { anySignal } from '../../any-signal.mjs';
 import { add, cmp, fromUnits, isZero, mul, sub, units } from '../../decimal.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { maskUid, type ResolvedAccountCredentials } from './accounts.ts';
-import type { RemoteOrderDetailInfo, RemotePendingOrderInfo, UtaOrderIdentity, VenuePrivateClient } from './clients.ts';
+import { readPositionSnapshot, type RemoteOrderDetailInfo, type RemotePendingOrderInfo, type UtaOrderIdentity, type VenuePrivateClient } from './clients.ts';
 import { assertAllowedDirection, signedNumberToDecimal } from './pricing.ts';
 import {
   defaultAccountPositionRecord,
@@ -919,14 +919,16 @@ async function settleOriginal(
             }
             return { conflict, related };
           }),
-          phase(sig => client.readPositions(account.credentials, account.posMode, sig, mode)),
+          phase(sig => readPositionSnapshot(client, account, sig, mode)),
         ]);
         if (pendingRead.status === 'rejected') throw pendingRead.reason;
         if (order.ownerConflict) throw new Error('原单归属冲突，不能按查无归档');
         if (pendingRead.value.conflict) throw new Error(pendingRead.value.conflict);
         if (positionRead.status === 'rejected') throw positionRead.reason;
         if (pendingRead.value.related) throw new Error('远端仍有原单或同合约委托');
-        const positions = positionRead.value;
+        const { positions, confirm } = positionRead.value;
+        (cleanup ?? signal).throwIfAborted();
+        confirm?.();
         const expectedSide = (order.side === 'buy') !== order.reduceOnly ? 'long' : 'short';
         const rows = positions.filter(p => p.symbol === symbol);
         if (rows.some(p => p.side !== expectedSide || p.marginMode !== 'cross')) throw new Error('持仓方向或保证金模式冲突');

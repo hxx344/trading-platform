@@ -169,7 +169,7 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   if (source && maker && source.text === order.text && order.terminal && matchesMaker(job, order)) {
     source.id = order.id;
     source.filled = order.filled;
-    if (delta.gt(0) || !source.gateAt) source.gateAt = order.at;
+    if (delta.gt(0)) source.gateAt = order.at;
   } else if (source && !maker && delta.gt(0)) {
     source.shortAt = Math.max(source.shortAt ?? 0, order.at);
   }
@@ -1158,6 +1158,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
     };
     const limit = orderPricing.shortLimit;
+    let beforeDispatch: Account | undefined;
     let previous = book.state.owned;
     let withdrawing = false, draining = false, hedging = false, orderActive = false;
     let withdrawReason: WithdrawKind = 'none';
@@ -1886,7 +1887,17 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           const risk = actual ?? reserved;
           if (!risk) throw conflict('缺少本批对冲账户授权');
           const capPrice = marketHedge ? q.bid! : bound!;
+          // 上一笔实际发送前的全户快照不能否决本次新增成交，同毫秒也按快照区分。
+          const priorRead = beforeDispatch;
           const guardHedge = () => {
+            const full = rt.latestAccount?.();
+            if (!latest.basis && fast && full && full !== priorRead) {
+              const reason = fast.privatePositionConflict(full);
+              if (reason) {
+                stopKoruPlan(book, reason, now());
+                throw conflict(reason);
+              }
+            }
             if (trackingError) throw trackingError;
             if (hedgeRechecks) requireHedgeRecheck(hedgeIntent.text);
             if (recovering) verifiedHedgeGroup(recovering);
@@ -1912,6 +1923,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             if (!closing && q.capacity !== null && shortCapacityUsed.plus(new D(qty).times(D.max(q.mark!, q.bid!, capPrice))).gt(q.capacity)) {
               throw conflict('空腿本批可用开仓容量不足');
             }
+            beforeDispatch = full;
           };
           previous = book.state.owned;
           lastPrevious = previous;
@@ -1983,6 +1995,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       deadlineTimer = setTimeout(monitor, Math.max(0, deadline - now()));
       const ack = await send(rt, 'pending', maker, () => {
         orderGuard();
+        beforeDispatch = rt.latestAccount?.();
         if (now() >= batchDeadline) throw new PauseMaker('已到本批时限，未追加挂单');
         if (stopBatch || withdrawing || now() >= deadline) {
           throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');

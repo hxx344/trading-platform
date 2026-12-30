@@ -194,6 +194,99 @@ test('CX-KORU-WAIT 空仓首成交等待核仓时换号，不得按最后读数�
   });
 });
 
+test('CX-KORU-PRIVATE 私有快路 IOC 临发核对全户换号及数量反证，原仓不增加查仓', async t => {
+  for (const mode of ['maker', 'rpi'] as const) for (const scene of ['换号', '减量', '意外空腿', '同仓', '仅推送']) {
+    await t.test(mode + ' ' + scene, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      await f.start({ mode, qty: '20', slice: '10' });
+      let checked = false;
+      f.hooks.beforePlace = async intent => {
+        if (intent.tif !== 'IOC') return;
+        assert.equal(f.ledger().job!.ioc?.text, intent.text);
+        assert.equal(f.ledger().owned.GATE, '10');
+        if (scene === '换号') f.ids.GATE = '731';
+        if (scene === '减量') f.qty.GATE = '3';
+        if (scene === '意外空腿') f.qty.BINANCE = '-4';
+        if (scene !== '仅推送') await f.state();
+        checked = true;
+      };
+      await f.service.tick();
+      const { job, owned } = f.ledger();
+      assert.ok(checked, job!.message);
+      if (scene === '同仓' || scene === '仅推送') {
+        assert.equal(f.orders.length, 2, job!.message);
+        assert.equal(job!.done, '10');
+        assert.equal(job!.status, 'running');
+        assert.ok(job!.autoResume);
+        assert.equal(owned.BINANCE, '-10');
+        if (scene === '仅推送') assert.deepEqual(f.reads, [[]]);
+        return;
+      }
+      assert.equal(f.orders.length, 1, job!.message);
+      assert.equal(job!.done, '0');
+      assert.equal(job!.autoResume, undefined);
+      assert.equal(job!.status, 'review');
+      assert.deepEqual(owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+      f.ids.GATE = '10';
+      f.qty.GATE = '10';
+      f.qty.BINANCE = '0';
+      f.restart();
+      t.mock.timers.tick(4000);
+      await f.service.tick();
+      assert.equal(f.orders.length, 1);
+    });
+  }
+});
+
+test('同毫秒私有分段对冲只核新到的全户反证，首个 IOC 前快照不否决后续增量', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.onMaker = o => f.fill(o, '6');
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    if (o.qty === '6') f.fill(f.orders[0], '10');
+  };
+  await f.start({ mode: 'maker', qty: '20', slice: '10' });
+  let count = 0;
+  f.hooks.beforePlace = async intent => {
+    if (intent.tif === 'IOC' && ++count === 1) await f.state();
+  };
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.deepEqual(f.orders.map(o => o.qty), ['10', '6', '4'], job!.message);
+  assert.deepEqual(owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  assert.equal(job!.done, '10');
+  assert.ok(job!.autoResume);
+});
+
+test('CX-KORU-ZERO-TIME 已有仓位零成交撤单不产生新的成交时间，保留原暂停原因', async t => {
+  for (const mode of ['maker', 'rpi'] as const) await t.test(mode, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t);
+    await f.start({ mode, qty: '10', slice: '10' });
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'completed');
+    const updated = String(Date.now());
+    f.hooks.restPosition = row => ({ ...row, update_time: updated });
+    t.mock.timers.tick(100);
+    await f.start({ mode, qty: '20', slice: '10' });
+    f.flags.onMaker = o => {
+      f.push('order', o);
+      setTimeout(() => { t.mock.timers.tick(2500); f.cancel(o); }, 20);
+    };
+    await f.service.tick();
+    const { job, owned } = f.ledger();
+    assert.equal(f.orders.length, 3, job!.message);
+    assert.equal(f.orders.at(-1)!.executed_qty, '0');
+    assert.deepEqual(owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    assert.equal(job!.status, 'paused', job!.message);
+    assert.match(job!.message, /提前结束/);
+    assert.equal(job!.done, '0');
+    assert.equal(job!.autoResume?.koruBasis?.gateAt, undefined);
+  });
+});
+
 test('已有配对持仓在平仓首读缺号，核实前不发首腿，重启后也不追认新号', async t => {
   const f = await exchange(t);
   await f.start({ qty: '20', slice: '20' });

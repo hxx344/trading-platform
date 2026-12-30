@@ -7,7 +7,7 @@ import { D, matched } from './guards.ts';
 import { logCheck } from './open-retry.ts';
 import { conflict, digest, venues, type Book, type FillSample, type PendingEvidence } from './ledger.ts';
 import type { Market, Quote } from './market.ts';
-import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen, splitOpenPlan } from './pair.ts';
+import { accountPosFor, intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen, splitOpenPlan } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import { canReconnect, type PrivatePush } from './private-stream.ts';
 import { mentionsOrderText } from './order-identity.ts';
@@ -1655,6 +1655,23 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   return {
     report, supersededByCancel, matchesCancelPush, account, dispatch, restrict, invalidate, checkRest, positionLag, laggingQuantities,
+    // 全户快照只能否决私有推送的授权，不能用来补造快路身份或成交。以原始合约总量核对共享仓位。
+    privatePositionConflict(raw: Account) {
+      if (!legacyPair) return;
+      if (raw.uid !== base.uid) return '全户账户身份已变化';
+      const meta = makerBase(raw);
+      for (const v of ['GATE', plan.short] as const) {
+        const symbol = legacyKoruSymbol(v), actual = new D(accountPosFor(raw, symbol));
+        const id = identities[v], current = meta?.positions[v];
+        if (!actual.isZero() && (!validIdentity(raw, v) || id?.some((field, i) => field && field !== current?.[i]))) {
+          return v + ' 全户持仓编号或创建时间缺失或变化';
+        }
+        const fillAt = v === 'GATE' ? gateAt : shortAt;
+        if (fillAt && (meta?.positionUpdates[v] ?? raw.at) < fillAt) continue;
+        const expected = new D(book.state.owned[v]).plus(initialBase.peerPositionsBySymbol?.[symbol] ?? '0');
+        if (!actual.eq(expected) || !actual.eq(raw.positions[v])) return v + ' 全户持仓数量与已确认成交不符';
+      }
+    },
     confirmPositions(raw: Account) {
       if (invalidIdentity || positionLag(raw)) throw conflict('复查时持仓身份无效或更新时间早于已确认成交');
       repairedAtDone = book.state.job!.done;

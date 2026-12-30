@@ -1,21 +1,25 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { OrderRejected } from '../src/crossex/client.ts';
+import { D } from '../src/crossex/guards.ts';
+import { advanceKoruFok, applyKoruFill } from '../src/crossex/koru-settlement.ts';
 import { flat, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair } from '../src/crossex/pair.ts';
 import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
 import type { BalanceStrategy, Intent, Trade, Venue } from '../src/crossex/types.ts';
-import { withPositionEvidence } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, withPositionEvidence } from './crossex-positions-fixture.ts';
 
-async function manual(t: TestContext, action: 'open' | 'close', strategy: BalanceStrategy, wait = false) {
+async function manual(t: TestContext, action: 'open' | 'close', strategy: BalanceStrategy, wait?: '同批成交' | '缺首腿原单') {
   const dir = mkdtempSync(join(tmpdir(), 'koru-manual-veto-'));
   let at = Date.now(), seq = 0;
   const subject = 'balance-session', sends: Intent[] = [], trades: Trade[] = [];
   const positions = flat();
+  const positionHistory = wait && koruPositionHistory();
   const quote = (venue: Venue): Quote => ({
     venue, at, bid: '10', ask: '10.01', bids: [['10', '100']], asks: [['10.01', '100']],
     mark: '10', markAt: at, capacity: null, capacityAt: at, capacityError: null, error: null,
@@ -36,7 +40,7 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
             qty, state: 'OPEN', executed_qty: '0', update_time: String(at) }], false);
           watch.openOrdersDone();
         }
-        return withPositionEvidence({
+        return (positionHistory?.read ?? withPositionEvidence)({
           uid: '42', at, positions: { ...positions }, openOrders: [], risks: {}, openBlocked: null,
           leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, equity: '10000', available: '9000', initialMargin: '1000',
         });
@@ -64,7 +68,7 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
     bindingVersion: service.readonlyState().bindingVersion, credentials: { key: 'test-key-' + seq, secret: 'test-secret' } }, subject);
   await connect();
   service.close();
-  Object.assign(positions, action === 'open' ? { GATE: '5', BINANCE: '-3' } : { GATE: '3', BINANCE: '-5' });
+  if (!wait) Object.assign(positions, action === 'open' ? { GATE: '5', BINANCE: '-3' } : { GATE: '3', BINANCE: '-5' });
   const book = openLedger(dir, () => {});
   try {
     book.update(s => {
@@ -72,13 +76,30 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
       s.owned = { ...positions };
       s.inBatch = true;
       s.job = {
-        id: 'residual', status: 'review', done: '3', startOwned: '0', batches: 1, pending: null, nextAt: null,
+        id: 'residual', status: 'review', done: wait ? '0' : '3', startOwned: '0', batches: wait ? 0 : 1, pending: null, nextAt: null,
         message: '核对残腿', createdAt: at, updatedAt: at, validUntil: at + 86_400_000, lastOrders: [],
-        ...(wait && { pendingHedge: { batchId: 'batch', gateFilled: '5', gateAvgPrice: '10', hedgedQty: '3',
-          startedAt: at, attempts: 0, consecutiveRejects: 0 } }),
         plan: { action, short: 'BINANCE', qty: '5', slice: '5', intervalSec: 15, spreadBps: '-50',
           slippageBps: '10', capital: '10000', gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0' },
       };
+      if (positionHistory) {
+        // 回放旧账本同一批次的两笔全成，空腿只发首片 3 股，剩余 2 股待补。
+        const batch = randomUUID();
+        for (const [venue, side, qty, text, id] of [
+          ['GATE', 'BUY', '5', 'koru-f-' + batch, '11'],
+          ['BINANCE', 'SELL', '3', 'koru-h-' + batch + '-0123456789abcdef', '12'],
+        ] as const) {
+          const order = { venue, side, qty, text, id, at, tif: 'FOK' as const, price: '10', reduceOnly: false,
+            filled: qty, average: '10', terminal: true, status: 'FILLED' };
+          const filled = new D(qty);
+          const next = side === 'BUY' ? qty : '-' + qty;
+          positionHistory.fill(venue, positions[venue], next, at);
+          positions[venue] = next;
+          applyKoruFill(s, venue, side, filled);
+          advanceKoruFok(s.job, s.owned, order, filled, at);
+          if (venue !== 'GATE' || wait !== '缺首腿原单') s.job.lastOrders.unshift(order);
+        }
+        assert.deepEqual(s.owned, positions);
+      }
     });
   } finally { book.close(); }
   service = openCrossEx(options);
@@ -113,7 +134,7 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
 
 test('KORU 手动继续等价差确认时一次原号挂单须停发，无反证仍可续等', async t => {
   for (const hit of [true, false]) await t.test(hit ? '原号挂单' : '空页', async t => {
-    const f = await manual(t, 'open', 'hedge', true);
+    const f = await manual(t, 'open', 'hedge', '同批成交');
     await assert.rejects(f.attempt(), /交易所拒绝/);
     if (hit) {
       f.hooks.openOnRead = 1;
@@ -124,6 +145,14 @@ test('KORU 手动继续等价差确认时一次原号挂单须停发，无反证
       assert.equal(f.state().job?.status, 'running');
       assert.equal(f.sends.length, 1);
     }
+  });
+  await t.test('空页但缺首腿原单', async t => {
+    const f = await manual(t, 'open', 'hedge', '缺首腿原单');
+    await assert.rejects(f.attempt(), /交易所拒绝/);
+    await assert.rejects(f.resume(), { status: 409, message: /首腿原单与本批补对冲记录不符/ });
+    assert.equal(f.state().job?.status, 'review');
+    assert.equal(f.state().job?.done, '3');
+    assert.equal(f.sends.length, 1);
   });
 });
 

@@ -2861,11 +2861,18 @@ test('CrossEx pruneCmds 与 pruneExecs 在墙钟回拨及第 64 次 rejectAccept
 
 test('CrossEx verifyReconcile 单事务原子回滚：commands 插入失败时 inBatch 与 job.status 保持不变', async t => {
   const f = await fixture(t);
-  f.flags.onPlace = async () => { if (f.orders.length === 2) f.flags.delayed = true; };
-  await f.start({ qty: '45', slice: '15' });
+  // 首批先核实双腿身份。第二批只滞后空腿数量，全空快照会另行触发换仓撤权。
+  await f.start({ qty: '45', slice: '7.5' });
   await f.tick();
+  assert.deepEqual((await f.read()).owned, { GATE: '7.5', BINANCE: '-7.5', OKX: '0' });
+  f.flags.onPlace = async () => {
+    if (f.orders.length !== 3) return;
+    const lagging = await f.positions.read(structuredClone({ ...f.a, at: f.flags.now }));
+    f.flags.reads.account = async () => lagging;
+  };
+  await f.tick(15000);
   f.flags.onPlace = undefined;
-  f.flags.delayed = false;
+  delete f.flags.reads.account;
   const before = await f.read();
   assert.equal(before.job?.status, 'review');
   assert.equal(before.job?.pending, null);
@@ -2876,12 +2883,16 @@ test('CrossEx verifyReconcile 单事务原子回滚：commands 插入失败时 i
     try { return JSON.parse(String(db.prepare('SELECT payload FROM ledger WHERE id=1').get()!.payload)) as { inBatch: boolean; job: { status: string } }; }
     finally { db.close(); }
   };
-  assert.equal(readLedger().inBatch, true);
+  const baseline = readLedger();
+  assert.equal(baseline.inBatch, true);
 
   const blocker = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
   try {
-    blocker.exec(`CREATE TRIGGER block_reconcile BEFORE INSERT ON commands WHEN NEW.requestId = 'reconcile-fail' BEGIN SELECT RAISE(ABORT, 'inject_reconcile_fail'); END`);
-    await assert.rejects(f.send('control', { jobId: before.job!.id, action: 'reconcile' }, 'reconcile-fail'));
+    // 只拦截受理回执及该注入错误的回退记录。若提前被业务拒绝，不能冒充回滚成功。
+    blocker.exec(`CREATE TRIGGER block_reconcile BEFORE INSERT ON commands
+      WHEN NEW.requestId = 'reconcile-fail' AND (NEW.receipt IS NOT NULL OR NEW.rejection = 'CrossEx inject_reconcile_fail')
+      BEGIN SELECT RAISE(ABORT, 'CrossEx inject_reconcile_fail'); END`);
+    await assert.rejects(f.send('control', { jobId: before.job!.id, action: 'reconcile' }, 'reconcile-fail'), /CrossEx inject_reconcile_fail/);
   } finally {
     blocker.exec('DROP TRIGGER IF EXISTS block_reconcile');
     blocker.close();
@@ -2890,10 +2901,12 @@ test('CrossEx verifyReconcile 单事务原子回滚：commands 插入失败时 i
   const afterFail = await f.read();
   assert.equal(afterFail.job?.status, 'review');
   assert.equal(afterFail.revision, before.revision);
+  assert.deepEqual(afterFail.owned, before.owned);
   assert.ok(f.service.busy().length > 0);
   const persisted = readLedger();
   assert.equal(persisted.inBatch, true);
   assert.equal(persisted.job.status, 'review');
+  assert.deepEqual(persisted, baseline);
 
   f.restart();
   assert.equal((await f.read()).job?.status, 'review');

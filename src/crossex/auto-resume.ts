@@ -230,7 +230,13 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         }
         try { change = await verifyReconcile(runtime, giveUp); }
         catch (error) {
-          if (!alive() || !hasResidual(book.state)) throw error;
+          const key = residualKey(book.state);
+          if (!alive() || key === undefined) throw error;
+          // 查清原号后才出现的缺口，从本轮修复开始计次。原号核零仍是同一缺口，不重复计次。
+          const current = book.state.job!, auto = current.autoResume!;
+          if (auto.done !== current.done || auto.residual !== key) {
+            book.update(s => beginRecoveryCheck(s.job!, now(), key, plan.intervalSec));
+          }
         }
         if (!alive()) {
           // The original order may have revoked renewal during verification. Commit

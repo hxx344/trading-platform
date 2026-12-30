@@ -161,12 +161,13 @@ export function retryDelayMs(job: Job | null | undefined, residual: boolean, att
 
 export function beginRecoveryCheck(j: Job, at: number, key: string | undefined, intervalSec: number) {
   const a = j.autoResume!;
-  if (a.done !== j.done) Object.assign(a, { done: j.done, attempts: 0, tries: 0, reduces: 0 });
+  const progressed = a.done !== j.done;
+  if (progressed) Object.assign(a, { done: j.done, attempts: 0, tries: 0, reduces: 0 });
   else if (key !== undefined && a.residual !== key) Object.assign(a, { attempts: 0, tries: 0 });
   else if (a.at !== undefined && at - a.at > STABLE_MS + intervalSec * 1000) a.attempts = 0;
   // 原单未核清时保留标记，核清后仍是同一处单腿就继续累计，避免反复清零绕过次数上限。
   if (key !== undefined) {
-    if (a.residual !== key) {
+    if (a.residual !== key || (progressed && !a.generic)) {
       a.residualAt = at;
       if (j.genericRepair) j.genericRepair.residualChecks = 0;
     }

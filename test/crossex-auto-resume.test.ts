@@ -856,6 +856,89 @@ test('补齐连续失败减仓后隔开再开仓，短时故障不会几秒内�
   assert.equal((await f.job()).autoResume!.reduces, 2);
 });
 
+test('CX-RETRY-PROGRESS 开仓 IOC 同步和重启后核清的零头均计入同进度三次只减，第二次等满 30 秒', async t => {
+  for (const mode of ['rpi', 'maker'] as const) for (const late of [false, true]) {
+    await t.test(mode + (late ? ' 迟到' : ' 同步'), async t => {
+      const f = await fixture(t);
+      f.flags.place = i => i.venue !== 'BINANCE' ? undefined
+        : i.tif === 'IOC' && !f.orders.some(o => o.tif === 'IOC') ? '9.6' : REFUSED;
+      f.flags.onPlaced = o => {
+        if (late && o.tif === 'IOC') f.flags.lost = f.flags.hidden = true;
+      };
+      await f.start({ mode, qty: '30', slice: '10', intervalSec: 1 });
+      await f.service.tick();
+      if (late) {
+        assert.equal(f.ledger().job!.ioc!.text, f.orders.at(-1)!.text);
+        f.flags.lost = f.flags.hidden = false;
+        f.restart();
+      }
+      await f.run(10, async () => texts(f, 'koru-br-').length === 1);
+      const first = f.ledger().job!.autoResume!;
+      if (late) f.restart();
+      await f.run(20, async () => texts(f, 'koru-br-').length === 2);
+      const second = f.ledger().job!.autoResume!;
+      if (late) f.restart();
+      const { sent } = f;
+      await f.run(29);
+      const blocked = f.sent === sent;
+      await f.run(110);
+      const job = f.ledger().job!;
+      assert.deepEqual(texts(f, 'koru-br-').map(o => o.qty), ['0.4', '10', '10']);
+      assert.deepEqual([first.done, first.reduces, first.lastReductionAt], ['9.6', 1, undefined]);
+      assert.equal(second.reduces, 2);
+      assert.equal(second.nextAt, texts(f, 'koru-br-')[1].at + 30_000);
+      assert.ok(blocked);
+      assert.equal(job.done, '9.6');
+      assert.equal(job.autoResume, undefined);
+      assert.match(job.message, /连续 3 次补齐失败并减仓/);
+      assert.deepEqual(f.a.positions, { GATE: '9.6', BINANCE: '-9.6', OKX: '0' });
+    });
+  }
+});
+
+test('CX-RETRY-PROGRESS 迟到核清后按新缺口补齐，同一缺口只减核零和反复重启保留尝试窗口', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.tif === 'IOC' ? '6' : i.venue === 'BINANCE' ? REFUSED
+    : i.reduceOnly && !texts(f, 'koru-br-').length ? '0' : undefined;
+  f.flags.onPlaced = o => {
+    if (o.tif === 'IOC' || o.filled === '0') f.flags.hidden = f.flags.lost = true;
+  };
+  await f.start({ mode: 'rpi', qty: '30', slice: '10', intervalSec: 1 });
+  await f.service.tick();
+  const ioc = f.ledger().job!.ioc!;
+  const { sent } = f;
+  f.restart();
+  await f.run(2);
+  assert.equal(f.ledger().job!.ioc!.text, ioc.text);
+  assert.equal(f.sent, sent);
+  f.flags.hidden = f.flags.lost = false;
+  f.restart();
+  await f.service.tick();
+  const first = f.ledger().job!.autoResume!;
+  assert.deepEqual([first.done, first.residual, first.residualAt, first.attempts, first.tries], ['6', '10/-6', f.flags.now, 1, 1]);
+  await f.run(10, async () => texts(f, 'koru-br-').length === 1);
+  const zero = texts(f, 'koru-br-')[0];
+  assert.ok(zero.at - first.residualAt! >= 3000);
+  const pending = f.ledger().job!.autoResume!;
+  assert.equal(pending.koruReduction!.text, zero.text);
+  assert.equal(pending.tries, 3);
+  f.restart();
+  await f.service.tick();
+  assert.equal(f.ledger().job!.pending!.text, zero.text);
+  assert.equal(texts(f, 'koru-br-').length, 1);
+  f.flags.hidden = f.flags.lost = false;
+  f.restart();
+  await f.service.tick();
+  assert.deepEqual(texts(f, 'koru-br-').map(o => o.filled), ['0', '4']);
+  const settled = f.ledger().job!.autoResume!;
+  assert.equal(settled.reduces, 1);
+  assert.equal(settled.attempts, pending.attempts + 2);
+  assert.equal(settled.tries, 0);
+  assert.equal(settled.residualAt, undefined);
+  assert.equal(settled.nextAt, f.flags.now + 15_000);
+  assert.equal(net(f), '0');
+});
+
 async function rollback(t: TestContext, lost: boolean, failPost = false) {
   const f = await fixture(t);
   f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;

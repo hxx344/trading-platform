@@ -842,6 +842,43 @@ test('零头低于补齐腿最小委托量时直接减仓，不空等补齐失�
   assert.equal(net(f), '0');
 });
 
+test('CX-RETRY-TINY 零头只减连续四次未成交也不算补齐失败，第五次成交不加重开冷却', async t => {
+  for (const kind of ['拒单', '核零', '迟到核零', '临发拦截']) await t.test(kind, async t => {
+    const f = await fixture(t);
+    const reasons: string[] = [];
+    f.flags.beforePlace = async i => {
+      if (!i.text.startsWith('koru-br-')) return;
+      reasons.push(f.ledger().job!.autoResume!.koruReduction!.reason);
+      if (kind === '临发拦截' && reasons.length <= 4) f.flags.now += 7_000;
+    };
+    f.flags.place = i => {
+      if (i.tif === 'IOC') return '9.6';
+      if (i.reduceOnly && reasons.length <= 4) return kind === '拒单' ? REFUSED : '0';
+    };
+    f.flags.onPlaced = o => {
+      if (kind === '迟到核零' && o.filled === '0') f.flags.hidden = f.flags.lost = true;
+    };
+    await f.start({ mode: 'maker', qty: '30', slice: '10', intervalSec: 1 });
+    await f.service.tick();
+    const { sent } = f;
+    for (let i = 0; i < 5; i++) {
+      f.flags.now += 2_000;
+      f.flags.hidden = f.flags.lost = false;
+      if (i) f.restart();
+      await f.service.tick();
+    }
+    assert.deepEqual(reasons, Array(5).fill('dust'));
+    assert.equal(f.sent - sent, kind === '临发拦截' ? 1 : 5);
+    const auto = f.ledger().job!.autoResume!;
+    assert.equal(auto.attempts, 5);
+    assert.equal(auto.reduces, 1);
+    assert.equal(auto.lastReductionAt, undefined);
+    assert.equal(auto.nextAt, f.flags.now);
+    assert.equal(texts(f, 'koru-br-').at(-1)!.filled, '0.4');
+    assert.equal(net(f), '0');
+  });
+});
+
 test('补齐连续失败减仓后隔开再开仓，短时故障不会几秒内用完减仓次数', async t => {
   const f = await fixture(t);
   f.flags.place = i => i.venue === 'BINANCE' && !i.reduceOnly ? REFUSED : undefined;

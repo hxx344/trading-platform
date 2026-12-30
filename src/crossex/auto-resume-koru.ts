@@ -226,7 +226,8 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
         reduceOnly: target.reduceOnly, text: (strategy === 'reduce' ? 'koru-br-' : 'koru-bh-') + randomUUID(),
       };
     } catch (error) {
-      countTry();
+      // 零头只减报价或本地检查失败，下轮重新核对最小量，不累计补齐失败。
+      if (!opening || strategy === 'hedge' || exhausted) countTry();
       throw error;
     }
     let sent = false;

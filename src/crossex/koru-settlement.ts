@@ -13,7 +13,8 @@ export function settleKoruRepair(job: Job, intent: Intent, positive: boolean, no
   const auto = job.autoResume;
   if (!auto || auto.generic || job.plan.action !== 'open' || intent.side !== 'SELL') return;
   if (intent.reduceOnly) {
-    if (intent.venue !== 'GATE' || !settleKoruReduction(job, intent, positive, now)) return;
+    // 零头仍消耗本轮复查次数，不能把它算成补齐失败而切换至回退冷却。
+    if (intent.venue !== 'GATE' || settleKoruReduction(job, intent, positive, now) !== 'exhausted') return;
   } else {
     if (intent.venue !== job.plan.short || auto.koruHedge !== intent.text) return;
     delete auto.koruHedge;
@@ -52,7 +53,7 @@ function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: n
   } else if (charge.reason === 'exhausted') {
     auto.lastReductionAt = now;
   }
-  return true;
+  return charge.reason;
 }
 
 // 仅供原号结清且实仓核对通过的事务调用。只清本批补齐窗口，保留同一净进度的回退次数。

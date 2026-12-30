@@ -72,6 +72,14 @@ export function missingSteps(run: Run, jobs: Job[], full: boolean) {
   }).map(([name, step]) => name + ' / ' + step);
 }
 
+export function verifySnapshot(run: Run, jobs: Job[], full: boolean, latest: () => Run | undefined) {
+  const missing = missingSteps(run, jobs, full);
+  const confirmed = latest();
+  if (!confirmed || confirmed.id !== run.id || confirmed.run_attempt !== run.run_attempt
+    || confirmed.status !== 'completed' || confirmed.conclusion !== 'success') throw Error('候选运行已变化，请重新核验');
+  return missing;
+}
+
 export function versionOnly(base: string, previous: string, next: string, changed: string[]) {
   const { version: before, ...a } = JSON.parse(previous);
   const { version: after, ...b } = JSON.parse(next);
@@ -131,10 +139,7 @@ function preflight(repo: string, sha: string, full: boolean, dispatch: boolean):
   }
   if (run?.conclusion === 'success') {
     const pages: { jobs: Job[] }[] = JSON.parse(gh('api', '--paginate', '--slurp', api + 'runs/' + run.id + '/jobs?filter=all&per_page=100'));
-    const missing = missingSteps(run, pages.flatMap(p => p.jobs), full);
-    const confirmed = latest();
-    if (!confirmed || confirmed.id !== run.id || confirmed.run_attempt !== run.run_attempt
-      || confirmed.status !== 'completed' || confirmed.conclusion !== 'success') throw Error('候选运行已变化，请重新核验');
+    const missing = verifySnapshot(run, pages.flatMap(p => p.jobs), full, latest);
     if (!missing.length) {
       console.log('候选验收已通过', sha, run.id, 'install_full=' + full);
       return true;

@@ -7,7 +7,7 @@ import test from 'node:test';
 import { hasTest, hotfixFor, parseReview, reviewEvidence } from '../scripts/quality/evidence.ts';
 import { classify, reverseGraph, select } from '../scripts/quality/impact.ts';
 import { duplicates, reviewMetrics, windowMetrics } from '../scripts/quality/metrics.ts';
-import { matches, missingSteps, pushArgs, repository, requiredSteps, versionOnly, type Job, type Run } from '../scripts/quality/preflight.ts';
+import { matches, missingSteps, pushArgs, repository, requiredSteps, verifySnapshot, versionOnly, type Job, type Run } from '../scripts/quality/preflight.ts';
 
 test('普通单模块、跨模块、安装、共享与显式 R3 走对应路径，不能降级', () => {
   for (const path of ['docs/oil.md', 'test/quality.test.ts', 'web/src/crossex/history.css', 'src/news/local.ts']) {
@@ -139,6 +139,13 @@ test('候选绑定仓库、工作流、分支、SHA、分片和实际成功步�
   assert.ok(missingSteps(run, normal.map(j => ({ ...j, run_id: 0 })), false).length);
   assert.ok(missingSteps(run, [...normal, { ...normal[0], run_attempt: 3, conclusion: 'failure' }], false).length);
   assert.deepEqual(missingSteps(run, [...normal, { ...normal[0], run_attempt: 2 }], false), []);
+  let calls = 0;
+  assert.deepEqual(verifySnapshot(run, normal, false, () => { calls++; return run; }), []);
+  assert.equal(calls, 1);
+  for (const change of [{ id: 43 }, { run_attempt: 3 }, { status: 'in_progress' }, { conclusion: 'failure' }]) {
+    assert.throws(() => verifySnapshot(run, normal, false, () => ({ ...run, ...change })), /候选运行已变化/);
+  }
+  assert.throws(() => verifySnapshot(run, normal, false, () => undefined), /候选运行已变化/);
   const full = jobs(true);
   assert.equal(full.filter(j => j.name.startsWith('platform-systemd')).length, 9);
   assert.deepEqual(missingSteps(run, full, true), []);

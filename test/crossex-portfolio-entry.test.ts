@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import { analyzeCrossExHistory } from '../src/crossex/history.ts';
 import {
   digest, emptyEvidence, flat, ledgerStore, openLedger, recordJoblessExecution,
@@ -20,6 +20,7 @@ import { emptyRebalanceState } from '../src/crossex/rebalance.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import Decimal from '../src/vendor/decimal.mjs';
 import type { Account, Intent, Order, PairConfig } from '../src/crossex/types.ts';
+import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
 
 const D = Decimal.clone({ precision: 64 });
 const koruBn = legacyKoruPair('BINANCE');
@@ -811,10 +812,12 @@ test('ADL jobless execution 落库与 limit 截断边界核验', t => {
   );
 });
 
-test('端到端 openCrossEx 两批真实开仓/加仓自动产出加权开仓均价与实际价差', async t => {
+async function entryFixture(t: TestContext, missingGateId = false) {
   const dir = mkdtempSync(join(tmpdir(), 'cx-entry-e2e-'));
   let clock = NOW;
+  mockCrossExClock(t, () => clock);
   const positions = flat();
+  const history = koruPositionHistory();
   const orders: Order[] = [];
   const makeQuote = (venue: 'GATE' | 'BINANCE' | 'OKX', at: number) => {
     const gate = venue === 'GATE';
@@ -845,7 +848,7 @@ test('端到端 openCrossEx 两批真实开仓/加仓自动产出加权开仓均
     },
     clientFactory: (_c, _f, guard) => ({
       async account() {
-        return makeAccount({
+        return history.read(makeAccount({
           GATE_FUTURE_KORU_USDT: positions.GATE,
           BINANCE_FUTURE_KORU_USDT: positions.BINANCE,
           OKX_FUTURE_KORU_USDT: positions.OKX,
@@ -856,7 +859,7 @@ test('端到端 openCrossEx 两批真实开仓/加仓自动产出加权开仓均
           available: '100000',
           initialMargin: '0',
           leverage: { GATE: '25', BINANCE: '20', OKX: '12' },
-        });
+        }));
       },
       async history() { return { orders, trades: [] }; },
       async setLeverage() {},
@@ -864,7 +867,10 @@ test('端到端 openCrossEx 两批真实开仓/加仓自动产出加权开仓均
         guard!();
         const id = String(orders.length + 1);
         const delta = Number(intent.qty) * (intent.side === 'BUY' ? 1 : -1);
-        positions[intent.venue as 'GATE' | 'BINANCE' | 'OKX'] = String(Number(positions[intent.venue as 'GATE' | 'BINANCE' | 'OKX']) + delta);
+        const venue = intent.venue as keyof typeof positions, before = positions[venue];
+        positions[venue] = String(Number(before) + delta);
+        history.fill(venue, before, positions[venue], clock);
+        if (missingGateId && venue === 'GATE') history.rows.GATE!.id = '';
         orders.push({
           ...intent, id, filled: intent.qty, average: intent.price, at: clock,
           status: 'FILLED', terminal: true, fee: '0', feeCoin: 'USDT',
@@ -891,19 +897,40 @@ test('端到端 openCrossEx 两批真实开仓/加仓自动产出加权开仓均
   }, 'e2e');
   await send('start', { previewId: p1.previewId }, 'e2e-open-1');
   await svc.tick();
+  const first = await svc.state('BINANCE');
   clock += 1000;
 
   // Batch 2: slippageBps 20 -> Gate 10.02, Binance 9.989
-  const p2 = await svc.preview({
+  const previewAdd = () => svc.preview({
     action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 60,
     spreadBps: '-50', slippageBps: '20', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '5', dividend: '0',
   }, 'e2e');
+  return { svc, send, orders, first, previewAdd, history, advance: () => { clock += 1000; } };
+}
+
+test('端到端 openCrossEx 首腿成交缺少 Gate 仓号时保留待核，禁止对冲和加仓', async t => {
+  const { orders, first, previewAdd } = await entryFixture(t, true);
+  assert.equal(first.job?.status, 'review', first.job?.message);
+  assert.match(first.job!.message, /GATE 持仓编号或创建时间/);
+  await assert.rejects(previewAdd, /请先停止或核对当前任务/);
+  assert.deepEqual(orders.map(o => [o.venue, o.side, o.filled]), [['GATE', 'BUY', '10']]);
+});
+
+test('端到端 openCrossEx 两批真实开仓/加仓自动产出加权开仓均价与实际价差', async t => {
+  const { svc, send, orders, first, previewAdd, history, advance } = await entryFixture(t);
+  assert.equal(first.job?.status, 'completed', first.job?.message);
+  const original = structuredClone(history.rows);
+  const p2 = await previewAdd();
   await send('start', { previewId: p2.previewId }, 'e2e-open-2');
   await svc.tick();
-  clock += 1000;
+  advance();
 
   assert.equal(orders.length, 4);
   const state = await svc.state('BINANCE');
+  assert.equal(state.job?.status, 'completed', state.job?.message);
+  for (const venue of ['GATE', 'BINANCE'] as const) {
+    assert.deepEqual(history.rows[venue], { ...original[venue], updated: NOW + 1000 });
+  }
   const row = state.portfolio?.pairs.find(p => p.key === pairKey(koruBn));
   assert.ok(row?.entryBasis);
   assert.equal(row.entryBasis.avgPriceA, '10.01');

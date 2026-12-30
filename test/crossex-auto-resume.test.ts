@@ -9,11 +9,11 @@ import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { aster, bybit, magma, magmaFeed } from './crossex-aster-fixture.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
-import { flat, openLedger, type Book, type Ledger } from '../src/crossex/ledger.ts';
+import { digest, flat, ledgerStore, openLedger, type Book, type Ledger } from '../src/crossex/ledger.ts';
 import { koruDispatchGuard } from '../src/crossex/koru-basis.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { logCheck } from '../src/crossex/open-retry.ts';
-import { canAutoResume, legacyKoruPair, legacyKoruSymbol, PAIR_PRESETS } from '../src/crossex/pair.ts';
+import { canAutoResume, legacyKoruPair, legacyKoruSymbol, PAIR_PRESETS, pairKey } from '../src/crossex/pair.ts';
 import { projectAccount } from '../src/crossex/portfolio-account.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Intent, Job, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
@@ -39,6 +39,8 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     place: (_: Intent): string | Error | Promise<string> | undefined => undefined,
     lookup: async (order: Order): Promise<Order | null> => order,
     beforeAccount: () => {},
+    accountResult: (snapshot: Account, _complete: boolean) => snapshot,
+    beforeHistory: async () => {},
     onPlaced: (_: Order) => {},
     beforePlace: async (_: Intent) => {},
   };
@@ -66,11 +68,12 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     },
     clientFactory: (_credentials, _fetch, guard) => ({
       readBackoff: () => flags.limited,
-      async account() {
+      async account(_watch, _expected, options) {
         flags.beforeAccount();
-        return withPositionEvidence(structuredClone({ ...a, at: flags.now }), flags.identities);
+        const snapshot = await withPositionEvidence(structuredClone({ ...a, at: flags.now }), flags.identities);
+        return flags.accountResult(snapshot, !!options?.requireComplete);
       },
-      async history() { return { orders: [], trades: [] }; },
+      async history() { await flags.beforeHistory(); return { orders: [], trades: [] }; },
       async subscribe() { return () => {}; },
       async place(intent) {
         await flags.beforePlace(intent);
@@ -116,11 +119,18 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
       try { return JSON.parse(String(db.prepare('SELECT payload FROM ledger').get()!.payload)) as Ledger; }
       finally { db.close(); }
     },
-    restart(edit?: (s: Ledger) => void) {
+    restart(edit?: (s: Ledger) => void, editPeer?: (s: Ledger) => void) {
       service.close();
-      if (edit) {
-        const book = openLedger(dir, () => {});
-        book.update(edit);
+      if (edit || editPeer) {
+        const store = ledgerStore();
+        const book = openLedger(dir, () => {}, undefined, Date.now, undefined, store);
+        if (edit) book.update(edit);
+        if (editPeer) {
+          const pair = legacyKoruPair('OKX');
+          const peer = openLedger(dir, () => {}, undefined, Date.now, undefined, store, digest(pairKey(pair)), pair);
+          peer.update(editPeer);
+          peer.close();
+        }
         book.close();
       }
       service = openCrossEx(opts);
@@ -1097,7 +1107,8 @@ test('CX-RETRY-LEGACY 旧版只减已入账但核仓中断，重启核实配平�
     delete auto.koruBasis;
     delete auto.koruReduction;
     delete auto.lastReductionAt;
-    delete s.koruRefusals;
+    // 此处只缺少只减预扣依据，仍可检查所有拒单原号。缺失拒单索引的旧账单独回放。
+    assert.ok(s.koruRefusals?.length);
     auto.nextAt = f.flags.now + 60_000;
   });
   await f.service.tick();
@@ -1111,6 +1122,155 @@ test('CX-RETRY-LEGACY 旧版只减已入账但核仓中断，重启核实配平�
   await f.run(90);
   assert.equal(f.sent, sent);
   assert.equal(net(f), '0');
+});
+
+async function legacyReduction(t: TestContext, lost: boolean) {
+  const { f, order } = await rollback(t, lost, !lost);
+  const { sent } = f;
+  f.restart(s => {
+    const auto = s.job!.autoResume!;
+    assert.deepEqual([auto.tries, auto.reduces], [3, 1]);
+    delete auto.koruBasis;
+    delete auto.koruReduction;
+    delete auto.lastReductionAt;
+    delete s.koruRefusals;
+  });
+  const preview = async () => {
+    const state = await f.state();
+    return { action: 'handoff', jobId: state.job!.id, bindingVersion: state.bindingVersion, revision: state.revision,
+      version: state.portfolio!.handoffVersion!, portfolioKey: pairKey(state.activePair!) };
+  };
+  if (lost) {
+    assert.equal((await f.state()).flatKoruHandoff, undefined);
+    assert.equal(f.ledger().job!.pending?.text, order.text);
+    f.flags.now += 10000;
+    await assert.rejects(f.command('control', await preview()), /在途委托/);
+    assert.equal(f.ledger().owned.GATE, '15');
+  }
+  await f.service.tick();
+  f.restart();
+  return { f, order, sent, preview };
+}
+
+test('CX-FLAT-HANDOFF 旧版只减原号核清且本账已平，重启只停发，显式双读交接才终止', async t => {
+  for (const lost of [true, false]) await t.test(lost ? '只减回执丢失' : '只减已入账，核仓中断', async t => {
+    const { f, order, sent, preview } = await legacyReduction(t, lost);
+    await f.run(90);
+    const s = f.ledger();
+    assert.equal(s.koruHistoryMissing, true);
+    assert.equal(s.inBatch, true);
+    assert.equal(s.job!.status, 'review');
+    assert.equal(s.job!.autoResume, undefined);
+    assert.equal(s.job!.pending, null);
+    assert.equal(s.job!.lastOrders[0].text, order.text);
+    assert.deepEqual(s.owned, flat());
+    assert.deepEqual(f.a.positions, flat());
+    assert.equal(f.sent, sent);
+    await assert.rejects(f.control('reconcile'), /拒单原号记录缺失/);
+    const state = await f.state();
+    assert.equal(state.flatKoruHandoff, true);
+    await assert.rejects(f.control('handoff'), /在途委托/);
+    const body = await preview();
+    await assert.rejects(f.command('portfolio', { action: 'handoff-flat', version: body.version, bindingVersion: body.bindingVersion }));
+    for (const patch of [{ revision: body.revision - 1 }, { bindingVersion: 'other' }, { version: body.version + 1 },
+      { jobId: 'other' }, { portfolioKey: 'other' }, { confirm: false }, { flatKoruHandoff: true }]) {
+      await assert.rejects(f.command('control', { ...body, ...patch }));
+    }
+    const request = { ...body, requestId: randomUUID() };
+    const first = f.flags.now, reads: number[] = [];
+    f.flags.accountResult = (a, complete) => { assert.ok(complete); reads.push(a.at); return a; };
+    const receipt = await f.command('control', request);
+    assert.deepEqual(await f.command('control', request), receipt);
+    assert.deepEqual(reads, [first, first + 3000]);
+    f.flags.accountResult = a => a;
+    const closed = f.ledger();
+    assert.equal(closed.inBatch, false);
+    assert.equal(closed.koruHistoryMissing, undefined);
+    assert.equal(closed.reservation, undefined);
+    assert.equal(closed.job!.status, 'stopped');
+    assert.equal(closed.job!.stopRequested, true);
+    assert.equal(closed.job!.autoResume, undefined);
+    assert.match(closed.job!.message, new RegExp('拒单原号记录缺失.*' + first + ' / ' + (first + 3000)));
+    assert.deepEqual(closed.job!.lastOrders, s.job!.lastOrders);
+    assert.deepEqual(closed.job!.pushChecks, s.job!.pushChecks);
+    assert.equal(closed.job!.done, s.job!.done);
+    assert.deepEqual(closed.costs, s.costs);
+    f.restart();
+    await f.run(90);
+    assert.equal((await f.state()).flatKoruHandoff, undefined);
+    await assert.rejects(f.command('control', await preview()));
+    assert.equal(f.ledger().job!.status, 'stopped');
+    assert.equal(texts(f, 'koru-br-').length, 1);
+    assert.equal(f.sent, sent);
+  });
+});
+
+test('CX-FLAT-HANDOFF 未等满、同户私读在途、异户、滞后或不完整账户、挂单、非平和版本变化都保留待核', async t => {
+  const { f, sent, order, preview } = await legacyReduction(t, false);
+  const body = await preview();
+  const apply = () => f.command('control', body);
+  f.flags.now += 9999;
+  await assert.rejects(apply(), /10 秒/);
+  f.flags.now++;
+  let start!: () => void, finish!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  f.flags.beforeHistory = async () => { start(); await pending; };
+  const reading = f.state();
+  await started;
+  try { await assert.rejects(apply(), /在途委托/); }
+  finally { finish(); await reading; }
+  const before = f.ledger();
+  for (const second of [
+    (a: Account) => ({ ...a, uid: '99' }),
+    (a: Account) => ({ ...a, at: a.at - 1 }),
+    (a: Account) => ({ ...a, at: a.at - 6000 }),
+    (a: Account) => structuredClone(a), // 没有完整挂单列表凭证
+    (a: Account) => ({ ...a, openOrders: [{ ...order, status: 'OPEN', terminal: false }] }),
+    (a: Account) => ({ ...a, positions: { ...a.positions, GATE: '0.000001' } }),
+    (a: Account) => ({ ...a, positionsBySymbol: { BINANCE_FUTURE_ETH_USDT: '-0.000001' } }),
+    (a: Account) => ({ ...a, positionVersion: 'changed' }),
+    () => { throw new Error('第二次回读失败'); },
+  ]) {
+    let reads = 0;
+    f.flags.accountResult = a => ++reads === 2 ? second(a) : a;
+    await assert.rejects(apply());
+    assert.equal(reads, 2);
+    assert.deepEqual(f.ledger(), before);
+  }
+  assert.equal(f.sent, sent);
+});
+
+test('CX-FLAT-HANDOFF 反证和共享组合占仓阻断，另一组合无仓且已停时保留其任务与修订', async t => {
+  const { f, sent, preview } = await legacyReduction(t, false);
+  const source = f.ledger();
+  const request = async () => {
+    f.flags.now += 10000;
+    return f.command('control', await preview());
+  };
+  for (const patch of [{ pendingPositive: true }, { pendingConflict: true }, { pendingIdentityConflict: true },
+    { koruRefusals: [] }, { koruHistoryMissing: undefined }]) {
+    f.restart(s => { Object.assign(s, structuredClone(source), patch); });
+    assert.equal((await f.state()).flatKoruHandoff, undefined);
+    await assert.rejects(request());
+    assert.equal(f.ledger().inBatch, true);
+  }
+  f.restart(s => { Object.assign(s, source); delete s.koruRefusals; }, peer => {
+    peer.job = { ...source.job!, id: randomUUID(), plan: { ...plan, short: 'OKX' }, lastOrders: [],
+      status: 'stopped', done: '1', stopRequested: true };
+    peer.owned = { ...flat(), GATE: '1', OKX: '-1' };
+  });
+  await assert.rejects(request(), /全户实仓/);
+  f.restart(undefined, peer => { peer.owned = flat(); peer.ownedBySymbol = {}; });
+  const other = async () => (await f.state()).portfolio!.pairs.find(r => r.pair.legB.venue === 'OKX')!;
+  const old = await other();
+  assert.ok(old.job?.id);
+  await request();
+  const current = await other();
+  assert.deepEqual(current.job, old.job);
+  assert.equal(current.revision, old.revision);
+  assert.equal(f.ledger().job!.status, 'stopped');
+  assert.equal(f.sent, sent);
 });
 
 async function nextOpening(f: Fixture) {

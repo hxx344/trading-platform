@@ -1,8 +1,11 @@
 import Decimal from '../vendor/decimal.mjs';
 import { autoResumeJob } from './auto-resume.ts';
+import { completeOpenOrderList } from './client.ts';
+import { hasPrivateRead, hasSubmissionEvidence } from './evidence.ts';
 import { transition } from './execution.ts';
 import { requireCurrent, residualInfo } from './guards.ts';
-import { conflict, flat, venues, type Ledger } from './ledger.ts';
+import { conflict, flat, venues, type Book, type Ledger } from './ledger.ts';
+import { isJobFok, koruBalanceKind } from './order-identity.ts';
 import { intentSymbol, isLegacyExecution, isValidCrossExSymbol, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
 import { unsettled } from './portfolio-risk.ts';
@@ -47,7 +50,27 @@ function stoppedHedge(s: Ledger) {
       o.reduceOnly === !open && qty(o.filled).gt(0) && o.average !== null && qty(o.average).eq(hedge.gateAvgPrice));
 }
 
-function ownership(before: Map<string, Ledger>, target: string | undefined, at: number, conflictRead: boolean) {
+// 旧批次的拒单原号不能重建。最后一笔必须确为本绑定、本任务已入账的只减终态。
+// 此处只确定是否可申请人工交接，不据此认定其他委托核零或恢复自动权限。
+export function canHandoffFlatKoru(book: Book) {
+  const s = book.state, job = s.job, order = job?.lastOrders[0];
+  if (!s.koruHistoryMissing || !s.inBatch || s.koruRefusals !== undefined || s.closeReview || s.hedgeVeto ||
+      !s.binding || book.blocked || job?.status !== 'review' || job.plan.action !== 'open' || !isLegacyExecution(job.plan) ||
+      job.nextAt !== null || job.autoResume || job.genericRepair || job.conditionalExit || job.pending || job.ioc ||
+      job.pendingHedge || job.hedgeCheck || s.rebalance?.pending || s.rebalance?.config.enabled || s.adl?.arm || s.leverage ||
+      s.pendingAt != null || s.pendingReads || hasSubmissionEvidence(book.evidence) || s.iocEvidence || s.pendingOrderRegressed ||
+      s.pendingFill !== '0' || s.pendingAliases?.length || Object.keys(s.pendingTrades).length || s.pendingVetoId ||
+      !order?.terminal || !order.id || order.status !== 'FILLED' || !order.reduceOnly || order.side !== 'SELL' ||
+      order.venue !== 'GATE' || intentSymbol(order) !== legacyKoruSymbol('GATE') || !isJobFok(job.plan.mode, order) ||
+      koruBalanceKind(order.text) !== 'reduce' || !qty(order.filled).gt(0) || !qty(order.filled).eq(order.qty) ||
+      [...quantities(s.owned, s.ownedBySymbol).values()].some(value => !value.isZero())) return false;
+  // 按客户原号查执行账时同时限定任务、绑定和分组。显示用的最近 20 笔不能独自证明入账。
+  const settled = book.currentMakerExecution('text', order.text);
+  return !!settled && JSON.stringify(settled) === JSON.stringify(order) &&
+    !job.lastOrders.some(o => book.hedgeDisputed(o.text));
+}
+
+function ownership(before: Map<string, Ledger>, target: string | undefined, at: number, conflictRead: boolean, flatKoru?: string) {
   const root = before.get('primary');
   check(root?.binding?.uid && root.binding.fingerprint && root.bindingVersion, portfolioErrors.changed);
   check(target === undefined || before.has(target), portfolioErrors.changed);
@@ -77,7 +100,14 @@ function ownership(before: Map<string, Ledger>, target: string | undefined, at: 
       waiting = true;
       settled(job!.pendingHedge!.startedAt);
     }
-    check((hedge ? !unsettled({ ...s, inBatch: false, job: { ...job!, pendingHedge: null } })
+    // 仅释放本组已平旧批次的占用。其他组须全部停稳且空仓，不能同时代为交接。
+    if (flatKoru) {
+      check(!s.closeReview && !s.koruRefusals?.length && adl?.incident?.status !== 'review' &&
+        rebalance?.lastResult?.status !== 'unknown' && (id === flatKoru || !job || job.status === 'stopped' || job.status === 'completed'));
+      if (id === flatKoru) clearing.add(id);
+    }
+    check((id === flatKoru ? !unsettled({ ...s, inBatch: false })
+      : hedge ? !unsettled({ ...s, inBatch: false, job: { ...job!, pendingHedge: null } })
       : !unsettled(s) && !s.reservation) && !s.leverage && !adl?.arm && !rebalance?.config.enabled &&
       !s.pendingReads && (!conflictRead || (adl?.incident?.status !== 'review' && rebalance?.lastResult?.status !== 'unknown')) &&
       !s.pendingConflict && !s.pendingIdentityConflict && !s.pendingOrderRegressed && !s.pendingPositive &&
@@ -107,6 +137,7 @@ function ownership(before: Map<string, Ledger>, target: string | undefined, at: 
     if (adl?.incident) settled(adl.incident.completedAt ?? adl.incident.at);
     for (const [symbol, amount] of amounts) {
       if (amount.isZero()) continue;
+      check(!flatKoru, mismatch);
       const leg = pair && [pair.legA, pair.legB].find(l => l.symbol === symbol);
       check(job && leg && amount.gt(0) === (leg.side === 'LONG') &&
         (!signs.has(symbol) || signs.get(symbol) === leg.side), mismatch);
@@ -146,24 +177,33 @@ export function conflictAccount(raw: Account, states: Map<string, Ledger>, targe
 export async function verifyPortfolioHandoff(input: {
   states: () => Map<string, Ledger>;
   target?: string;
-  account: () => Promise<Account>;
+  targetBook?: Book;
+  account: (requireComplete?: boolean) => Promise<Account>;
   now: () => number;
   pause: (ms: number) => Promise<void>;
 }): Promise<(groups: Record<string, Ledger>) => void> {
-  const { states, target, account, now, pause } = input;
+  const { states, target, targetBook, account, now, pause } = input;
   const before = states();
-  const { uid, expected, clearing } = ownership(before, target, now(), false);
+  const flatKoru = target && targetBook && before.get(target) === targetBook.state &&
+    canHandoffFlatKoru(targetBook) ? target : undefined;
+  const failures = targetBook?.historyPages.failures;
+  const { uid, expected, clearing } = ownership(before, target, now(), false, flatKoru);
   check(clearing.size, portfolioErrors.changed);
   const baseline = new Map([...before].map(([id, s]) => [id, JSON.stringify(s)]));
   function unchanged(groups: Map<string, Ledger>) {
     check(groups.size === baseline.size && [...groups].every(([id, s]) =>
       baseline.get(id) === JSON.stringify(s)), portfolioErrors.changed);
+    if (flatKoru && targetBook) {
+      check(!hasPrivateRead(targetBook) && !targetBook.historyPages.pending.size &&
+        targetBook.historyPages.failures === failures && ![...targetBook.accountReads.values()].some(r => r.uid === uid));
+    }
   }
   async function read() {
     unchanged(states());
     const start = now();
-    const a = await account();
+    const a = await account(!!flatKoru);
     requireCurrent(a, now());
+    if (flatKoru) check(completeOpenOrderList(a.openOrders), '未取得核单后的完整空仓现场，请重新核对');
     check(a.uid === uid && a.peerPositionsBySymbol === undefined && a.at >= start, portfolioErrors.changed);
     verifyRemaining(a, expected);
     return { at: a.at, version: a.positionVersion };
@@ -178,13 +218,15 @@ export async function verifyPortfolioHandoff(input: {
     unchanged(new Map(Object.entries(groups)));
     const end = now();
     check(end >= second.at && end - second.at < 6000, '交接前第二次空仓读数已过期，请重新核对');
-    const message = (target === undefined ? '整户已在外部全平' : '本组已在外部平仓，保留其他组合归属') +
+    const message = (flatKoru ? '旧批次拒单原号记录缺失，已人工核对并确认全平，终止原计划'
+      : target === undefined ? '整户已在外部全平' : '本组已在外部平仓，保留其他组合归属') +
       '，两次全户实仓复核 ' + first.at + ' / ' + second.at;
     for (const id of clearing) {
       const s = groups[id]!;
       s.owned = flat();
       s.ownedBySymbol = {};
       s.inBatch = false;
+      if (id === flatKoru) delete s.koruHistoryMissing;
       delete s.closeReview;
       s.job!.pendingHedge = null;
       delete s.reservation;

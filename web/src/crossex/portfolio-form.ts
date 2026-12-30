@@ -76,6 +76,14 @@ export function portfolioLists(pairs: PortfolioRow[], routineRow?: PortfolioRow)
 
 export function handoffReady(state: State, target?: string) {
   let waiting = false;
+  // 只限服务端已核对过只减终态的本组。不能借整户交接或另一组的确认释放该批预留。
+  const flatKoru = !!target && state.flatKoruHandoff && matchesPortfolio(state, target);
+  if (flatKoru && (!state.account || state.accountError || state.portfolio?.handoffVersion == null ||
+      state.job?.status !== 'review' || state.job.autoResume || state.job.pendingHedge || !isLegacyExecution(state.job.plan) ||
+      heldRows(state).length || !state.portfolio.pairs.some(r => r.key === target && r.job?.id === state.job?.id &&
+        r.revision === state.revision && r.pending) ||
+      [state.owned, state.ownedBySymbol, state.account.positions, state.account.positionsBySymbol]
+        .some(map => Object.values(map ?? {}).some(q => !new Decimal(q).isZero())))) return false;
   return !state.pendingConflict && !state.iocConflict && !state.pendingLeverage && !state.autoRecovering &&
     !state.rebalance?.pending && !state.account?.openOrders.length && !state.portfolio?.pairs.some(row => {
       const job = row.job;
@@ -85,7 +93,9 @@ export function handoffReady(state: State, target?: string) {
         isLegacyExecution(job.plan);
       if (stoppedHedge) waiting = true;
       return job?.status === 'running' || job?.pending || job?.ioc || job?.hedgeCheck ||
-        ((row.pending || job?.pendingHedge || !new Decimal(row.reservedUsd).isZero()) && !stoppedHedge) ||
+        (flatKoru && row.key !== target && job && !endedTask(job)) ||
+        ((row.pending || job?.pendingHedge || !new Decimal(row.reservedUsd).isZero()) && !stoppedHedge &&
+          !(flatKoru && row.key === target && !job?.pendingHedge)) ||
         row.pendingLeverage || row.adl || row.rebalance;
     });
 }

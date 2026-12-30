@@ -16,6 +16,7 @@ import {
   quoteCoinOf, resolvePair,
 } from './pair.ts';
 import { calibratePositionPnl } from './pnl-calibration.ts';
+import { canHandoffFlatKoru } from './portfolio-handoff.ts';
 import { buildRebalanceView, computeRebalanceMetrics, emptyRebalanceState, observeClosePositions } from './rebalance.ts';
 import { isTradingVenue, type Account, type Job, type PairConfig, type ShortVenue, type State, type Venue } from './types.ts';
 import { sessionScope, repairs, fingerprint, reason, type ServiceReads, normL205Sym } from './service-access.ts';
@@ -246,6 +247,7 @@ export function createServiceViews(options: ViewOptions) {
       adl: adlView(account, quotes),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
+      ...(!blocked() && canHandoffFlatKoru(book) && { flatKoruHandoff: true as const }),
       ...(makerCloseReview(s.closeReview) && { balanceCloseReview: true }),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };

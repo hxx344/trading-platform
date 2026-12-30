@@ -1229,11 +1229,12 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       connected();
       return snapshot;
     },
-    handoffAccount: async () => {
+    handoffAccount: async (requireComplete = false) => {
       await ready;
       assertActive();
       const key = connected();
-      return clientFactory(key, undefined, undefined, book.state.binding!.uid, undefined, () => ['*']).account();
+      return clientFactory(key, undefined, undefined, book.state.binding!.uid, undefined, () => ['*'])
+        .account(undefined, undefined, requireComplete ? { requireComplete } : undefined);
     },
     interruptQuota() {
       if (book.state.job?.status === 'running' && book.state.job.plan.action === 'open') {

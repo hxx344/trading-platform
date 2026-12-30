@@ -821,6 +821,8 @@ export interface State {
   absentAfter: number | null;
   conflictHandoffAfter?: number | null;
   unknownIocHandoffAfter?: number | null;
+  /** 旧批次可单独申请人工全平交接。服务端仍须检查原号与两次全户实仓。 */
+  flatKoruHandoff?: true;
   pendingFill: string;
   pendingId: string | null;
   pendingPositive: boolean;

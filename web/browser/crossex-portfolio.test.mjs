@@ -2256,3 +2256,76 @@ test('CrossEx 工作台通知关闭后轮询不重现，再次向替身提交同
   await page.locator('.cxw-connection[data-ready=true]').waitFor();
   assert.equal(await blue.count(), 0);
 });
+
+test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版本变化作废，二次验证后按原号提交，1280 / 390', async t => {
+  const { page, button, confirm, open, orders } = await desk(t);
+  const text = 'koru-br-11111111-1111-4111-8111-111111111111';
+  const attempts = [];
+  let version = 10, eligible = false, verified = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const at = s.now - 90000;
+    s.activePair = s.ownedPair = binance;
+    s.flatKoruHandoff = eligible || undefined;
+    s.job = { id: 'legacy-flat', status: 'review', done: '0', batches: 0, nextAt: null, pending: null,
+      validUntil: s.now + 60000, createdAt: at - 60000, updatedAt: at, message: '重启后未能结清，请核对委托和残腿',
+      lastOrders: [{ text, id: '7', venue: 'GATE', side: 'SELL', qty: '15', filled: '15', average: '10',
+        price: '10', terminal: true, status: 'FILLED', tif: 'FOK', reduceOnly: true, at }],
+      plan: { action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 1,
+        capital: '100000', gateLeverage: '25', shortLeverage: '20', spreadBps: '80', slippageBps: '10', feeBps: '5', dividend: '0' } };
+    s.portfolio = { ...s.portfolio, handoffVersion: version, pairs: [
+      { pair: binance, key: pairKey(binance), job: s.job, pending: true, revision: s.revision, ownedA: '0', ownedB: '0',
+        saved: true, pendingLeverage: false, reservedUsd: '15', exposureUsd: '0', pnlUsd: null,
+        adl: false, rebalance: false, residual: false, spreadBps: null, at: null, notice: null },
+    ] };
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/security/step-up', async route => {
+    const body = route.request().postDataJSON();
+    verified = body.scope === 'standard' && body.password === 'fixture';
+    await route.fulfill({ json: { token: 'verified', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 } });
+  });
+  await page.route('**/api/trade-requests/v1/write/crossex/*', async route => {
+    const request = route.request();
+    attempts.push(request.postDataJSON());
+    if (!verified || request.headers()['x-pa-stepup-token'] !== 'verified') {
+      return route.fulfill({ status: 403, json: { code: 'step_up_required', scope: 'standard', methods: ['password'] } });
+    }
+    await route.fulfill({ json: { message: '已核实本组外部平仓，保留其他组归属' } });
+  });
+  await open();
+  await cxDefaultPair(page);
+  await cxTask(page);
+  const apply = button('已在外部全平');
+  await button('核对订单与持仓').waitFor();
+  assert.equal(await apply.count(), 0);
+  eligible = true;
+  await apply.click();
+  await page.getByRole('dialog').getByText(/缺少拒单原号记录.*koru-br-.*不会下单或重复入账/).waitFor();
+  await layout(page, 'flat-koru-1280');
+  version++;
+  await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') && (await r.json()).portfolio.handoffVersion === version);
+  await confirm('确认全平并永久停止');
+  await page.getByText('组合或账户已变化，请重新核对').waitFor();
+  assert.equal(attempts.length, 0);
+  await page.setViewportSize(mobile);
+  await cxTask(page);
+  await apply.click();
+  await layout(page, 'flat-koru-390');
+  await confirm('取消');
+  assert.equal(attempts.length, 0);
+  await apply.click();
+  await confirm('确认全平并永久停止');
+  const stepUp = page.locator('[data-stepup-modal]');
+  await stepUp.waitFor();
+  assert.equal(attempts.length, 1);
+  await stepUp.locator('[data-stepup-modal-input]').fill('fixture');
+  await stepUp.locator('[data-stepup-modal-submit]').click();
+  await page.getByText('已核实本组外部平仓，保留其他组归属', { exact: true }).waitFor();
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[1], attempts[0]);
+  assert.partialDeepStrictEqual(attempts[1], { confirm: true, action: 'handoff', jobId: 'legacy-flat',
+    portfolioKey: pairKey(binance), version });
+  assert.ok(attempts[1].bindingVersion && attempts[1].requestId && attempts[1].sessionScope && attempts[1].revision);
+  assert.deepEqual(orders, []);
+});

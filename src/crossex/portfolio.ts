@@ -473,7 +473,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       if (refusal) throw conflict(refusal);
       check();
       const change = await verifyPortfolioHandoff({
-        states: () => new Map(Object.entries(scopes())), ...(single && { target: idOf(engine) }),
+        states: () => new Map(Object.entries(scopes())), ...(single && { target: idOf(engine), targetBook: engine.book }),
         now, account: primary.handoffAccount,
         pause: options.pause ?? (ms => new Promise(resolve => setTimeout(resolve, ms))),
       });

@@ -317,6 +317,29 @@ test('CrossEx 整户交接只展示给现场异常的多持仓组，复核期间
   }
 });
 
+test('CX-FLAT-HANDOFF 仅已核清的本组允许申请，旧版无标记、整户、有仓、同户未决、挂单或缺版本均禁用', () => {
+  const [pair, peer] = PAIR_PRESETS;
+  const key = pairKey(pair), job = { id: 'old', status: 'review', plan: { short: 'BINANCE', action: 'open' } };
+  const row = { key, job, pair, pending: true, revision: 8, ownedA: '0', ownedB: '0', reservedUsd: '15' };
+  const other = { ...row, pair: peer, key: pairKey(peer), pending: false, job: null, reservedUsd: '0' };
+  const owned = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const state = { flatKoruHandoff: true, job, activePair: pair, revision: 8, owned,
+    account: { openOrders: [], positions: owned }, portfolio: { handoffVersion: 10, pairs: [row, other] } };
+  assert.ok(handoffReady(state, key));
+  assert.equal(handoffReady(state), false);
+  assert.equal(handoffReady(state, other.key), false);
+  for (const patch of [{ flatKoruHandoff: undefined }, { pendingConflict: true }, { autoRecovering: true },
+    { account: null }, { account: { ...state.account, openOrders: [{}] } }, { revision: 9 },
+    { account: { ...state.account, positionsBySymbol: { BINANCE_FUTURE_ETH_USDT: '0.01' } } },
+    { portfolio: { pairs: [row] } }, { job: { ...job, autoResume: {} } }]) {
+    assert.equal(handoffReady({ ...state, ...patch }, key), false);
+  }
+  for (const patch of [{ pending: true }, { ownedB: '-1' }, { job: { status: 'review' } }, { adl: true }]) {
+    const portfolio = { ...state.portfolio, pairs: [row, { ...other, ...patch }] };
+    assert.equal(handoffReady({ ...state, portfolio }, key), false);
+  }
+});
+
 test('CrossEx 分组快照缺失只凭本组冲突授权申请交接，仍需原号、期限和版本', () => {
   const state = { account: null, configured: true, accountError: '分组读取失败', portfolio: { pairs: [] },
     revision: 10, conflictUid: '31415', conflictHandoffAfter: 120000, iocConflict: true,

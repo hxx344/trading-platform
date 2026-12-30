@@ -239,8 +239,8 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
         {(status === 'running' || status === 'paused') && <button type="button" className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}><Square size={12} aria-hidden="true" />停止任务</button>}
         {isLegacyPair && status !== 'running' && !recovering && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
         {(review && !allConflicted || (!recovering && !vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
-        {status !== 'running' && !recovering && !unsettled && hasOwned(state) && <button type="button" className="button danger"
-          disabled={locked || (multiHeld && !handoffReady(state, vm.activeKey))} onClick={() => void vm.control('handoff')}>
+        {status !== 'running' && !recovering && !unsettled && (hasOwned(state) || state.flatKoruHandoff) && <button type="button" className="button danger"
+          disabled={locked || ((multiHeld || state.flatKoruHandoff) && !handoffReady(state, vm.activeKey))} onClick={() => void vm.control('handoff')}>
           {multiHeld ? '本组已在外部平仓' : '已在外部全平'}</button>}
         {vm.additionRow && <button type="button" className="button secondary" disabled={vm.additionDisabled}
           onClick={() => { vm.fillAddition(); jump('.cx-ticket'); }}>填入加仓计划</button>}

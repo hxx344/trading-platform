@@ -62,6 +62,7 @@ export interface OilJobLeg {
   attempts: number; filledQuantity: string; operation: OilOperation | null;
 }
 export interface OilJob {
+  nativeOrderPending?: true;
   endCode?: string | null; ruleWaiting?: boolean;
   nativeRulePaused?: true;
   nativeLead?: { tif: 'ioc' | 'fok' | 'gtx'; automatic: boolean; threshold?: string };

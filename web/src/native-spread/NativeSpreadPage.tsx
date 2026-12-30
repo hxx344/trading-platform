@@ -39,7 +39,7 @@ import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
 import { NativeSingleOrder } from './NativeSingleOrder.tsx';
-import { singleIssue, type SingleDraft } from './single-order-form.ts';
+import { pairBalance, singleIssue, type SingleDraft } from './single-order-form.ts';
 import { NativeCostPanel, NativeMakerHint } from './NativeCostPanel.tsx';
 import { nativeAmountIssue, nativeOpenAmount } from './native-amount.ts';
 import { ladderLines, NativeLadderEditor, NativeLadderSummary } from './NativeLadder.tsx';
@@ -197,7 +197,7 @@ function protectionText(plan: NativePreview) {
   const risk = fok ? '' : '部分成交不足对冲所下单门槛时会保留敞口，需人工处理。';
   const hedge = pair[1] === 'hyperliquid' || pair[1] === 'hl-xyz' ? 'IOC 限价'
     : lighter(pair[1]!) ? '带滑点保护的 0bp IOC'
-    : pair[1] === 'variational' ? 'OLP RFQ IOC' : 'IOC / 市价';
+    : pair[1] === 'variational' ? 'OLP RFQ IOC' : '市价';
   const depth = plan.legs[0].tif && !maker && pair.includes('binance') && pair.includes('bybit') ? '发单前按整批数量核对两所深度。' : '';
   const leverage = plan.intent.native.action === 'open' && pair.includes('binance')
     ? '实盘开仓时若 Binance 持仓限额不足，将自动降低该合约杠杆并核实后继续。保证金占用可能增加，结束后保留新倍数。' : '';
@@ -211,7 +211,7 @@ function orderText(ticket: NativeTicket) {
   const hold = rule?.openStrategy === 'sustained-30s' ? ' 且持续 30 秒' : '';
   const makerLeadVenue = ticket.firstLegMaker ? (nativeMakerLeadIsShort(ticket) ? ticket.shortVenue : ticket.longVenue) : null;
   const makerLine = makerLeadVenue
-    ? `执行模式：首腿 ${VENUE_NAMES[makerLeadVenue]} ${makerLeadVenue === 'hyperliquid' || makerLeadVenue === 'hl-xyz' ? 'Alo' : 'Post-Only'} 被动挂单 + 对冲腿 IOC。\n`
+    ? `首腿 ${VENUE_NAMES[makerLeadVenue]} ${makerLeadVenue === 'hyperliquid' || makerLeadVenue === 'hl-xyz' ? 'Alo' : 'Post-Only'} 挂单，${VENUE_NAMES[makerLeadVenue === ticket.longVenue ? ticket.shortVenue : ticket.longVenue]} 按已确认成交量对冲。\n`
     : '';
   const emergencyLine = ticket.emergencyClose ? '紧急减险平仓：豁免每小时整点后前 4 分钟的主动平仓冻结。\n' : '';
   if (ticket.increase && !rule?.timed) {
@@ -482,6 +482,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
             </thead>
             <tbody>{pairs.map(pair => {
               const unbalanced = pair.netQuantity !== '0';
+              const balance = unbalanced ? pairBalance(pair, portfolio) : null;
               const okxMismatch = hasOkxMarginMismatch(pair.long.venue, pair.long.accountMode, pair.long.marginMode)
                 || hasOkxMarginMismatch(pair.short.venue, pair.short.accountMode, pair.short.marginMode);
               const livePair = nativeLegLive(portfolio, pair.long, stale) && nativeLegLive(portfolio, pair.short, stale);
@@ -496,6 +497,9 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
               const increaseReason = disabledReason ?? (!pair.increaseBaselineId
                 ? unbalanced ? '双腿持仓不等量，请先核实敞口' : '需要持仓新鲜、归属唯一、无在途任务的等量配对'
                 : undefined);
+              const balanceReason = pending ? 'ADL 正在处理中，请先核对事件' : pair.ruleId ? '请先核清原单并停止自动规则'
+                : single ? '请先关闭当前单腿操作' : formLocked || manualPending ? '请先完成当前操作'
+                : !balance ? '请核实单腿归属和手动保留标记' : balance.row.single?.reason;
               const legCell = (side: 'long' | 'short') => {
                 const leg = pair[side], meta = legMetaLine(leg, pair.symbol);
                 return <div className="native-leg">
@@ -545,6 +549,24 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 </td>
                 <td data-label="操作" className="native-wide-col">
                   <div className="native-pair-actions">
+                    {unbalanced ? <details>
+                      <summary>手动调平</summary>
+                      {balanceReason || !balance ? <small className="trading-warning">{balanceReason}</small> :
+                        <div className="native-pair-actions">
+                          {(['reduce', 'add'] as const).map(method => {
+                            const draft = { row: balance.row, method, pairId: pair.id };
+                            const reason = singleIssue(draft, portfolio, stale);
+                            const reduce = method === 'reduce';
+                            const label = reduce ? (balance.row.side === 'long' ? '减多' : '减空') : (balance.row.side === 'long' ? '补空' : '补多');
+                            return <div className="native-cell-stack" key={method}>
+                              <button type="button" className="button secondary" disabled={!!reason} title={reason || undefined} onClick={() => setSingle(draft)}>
+                                {VENUE_NAMES[reduce ? balance.row.venue : balance.peer.venue]} {label} {formatNativeQty(balance.gap)} {pair.base}
+                              </button>
+                              {reason && <small>{reason}</small>}
+                            </div>;
+                          })}
+                        </div>}
+                    </details> : null}
                     <button type="button" className="button secondary" disabled={!!increaseReason} title={increaseReason} onClick={() => onPrefill(pair, 'increase')}>带入加仓</button>
                     <button type="button" className="button secondary" disabled={!!disabledReason} title={disabledReason} onClick={() => onPrefill(pair, 'close')}>带入平仓</button>
                   </div>
@@ -988,10 +1010,9 @@ function Ticket({
   const crossSettle = VENUE_SETTLE[form.longVenue] !== VENUE_SETTLE[form.shortVenue];
   const emptyLadderFallback = useMemo(() => emptyLadder(), []);
   const ladder = form.mode === 'auto' && form.sizingMode === 'ladder' ? form.ladder ?? emptyLadderFallback : null;
-  const canUseFirstLegMaker = !timed && !ladder && (supportsFirstLegMaker(form.longVenue) || supportsFirstLegMaker(form.shortVenue));
-  const makerLeadPreviewVenue = form.firstLegMaker && canUseFirstLegMaker
-    ? (nativeMakerLeadIsShort({ longVenue: form.longVenue, shortVenue: form.shortVenue, firstLegMaker: true }) ? form.shortVenue : form.longVenue)
-    : null;
+  const canUseFirstLegMaker = !ladder && (supportsFirstLegMaker(form.longVenue) || supportsFirstLegMaker(form.shortVenue));
+  const makerSide = form.firstLegMaker ? nativeMakerLeadIsShort({ ...form, firstLegMaker: true }) ? 'short' : 'long' : '';
+  const hedgeVenue = makerSide === 'short' ? form.longVenue : form.shortVenue;
   const planLongLeg = plan ? (plan.legs.find(leg => leg.side === 'long') ?? plan.legs[0]) : null;
   const planShortLeg = plan ? (plan.legs.find(leg => leg.side === 'short') ?? plan.legs[1]) : null;
   return <section ref={panelRef} className="trading-panel execution-panel ns-ticket" id="native-ticket" tabIndex={-1} aria-labelledby="native-ticket-title" onKeyDown={event => {
@@ -1125,8 +1146,8 @@ function Ticket({
             </div>
             <small className="muted">{portions.issue || `配对量 ${portions.matched} ${base}，按共同步长 ${portions.step} 向下取整，最小可平量 ${portions.minimum} ${base}。仅回填每腿${timed ? '总量' : '数量'}，仍需预览和确认。`}</small>
           </div>}
-          {form.increase || (timed && form.mode === 'open') ? <label className="execution-choice ns-span-all">首腿挂单交易所
-            <select value={form.makerLeadSide ?? ''} onChange={event => {
+          {canUseFirstLegMaker && <label className="execution-choice ns-span-all">首腿挂单交易所
+            <select value={makerSide} onChange={event => {
               const side = event.target.value;
               const makerLeadSide = side === 'long' || side === 'short' ? side : undefined;
               setForm(prev => ({ ...prev, makerLeadSide, firstLegMaker: makerLeadSide ? true : undefined }));
@@ -1141,11 +1162,9 @@ function Ticket({
                 </option>;
               })}
             </select>
-          </label> : canUseFirstLegMaker && <label className="ns-checkbox-line ns-span-all">
-            <input type="checkbox" checked={Boolean(form.firstLegMaker)} onChange={event => set('firstLegMaker', event.target.checked || undefined)} />
-            <span>首腿被动只挂单（HL Alo / Aster &amp; CEX Post-Only）+ 对冲腿 IOC{makerLeadPreviewVenue ? ` · 首腿 ${VENUE_NAMES[makerLeadPreviewVenue]}` : ''}</span>
+            {makerSide && <small>{VENUE_NAMES[hedgeVenue]} 按已核实的成交差额{hedgeVenue === 'binance' || hedgeVenue === 'bitget' ? '市价' : ''}对冲</small>}
           </label>}
-          {!plan && !unavailable && (canUseFirstLegMaker || form.increase || (timed && form.mode === 'open')) && <NativeMakerHint form={form}
+          {!plan && !unavailable && canUseFirstLegMaker && <NativeMakerHint form={form}
             quantity={amount ? amount.quantity : form.timed?.maxQuantity ?? form.quantity} details={stale ? null : details} now={marketNow} />}
           {form.mode === 'close' && !timed && <label className="ns-checkbox-line ns-span-all">
             <input type="checkbox" checked={Boolean(form.emergencyClose)} onChange={event => set('emergencyClose', event.target.checked || undefined)} />
@@ -1263,7 +1282,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
           cleaned = switched ? { ...rest, quantity: '' } : rest;
         }
       }
-      if (cleaned.firstLegMaker && ((cleaned.timed && cleaned.mode !== 'open') || (cleaned.mode === 'auto' && cleaned.sizingMode === 'ladder')
+      if (cleaned.firstLegMaker && (changedVenues || (cleaned.mode === 'auto' && cleaned.sizingMode === 'ladder')
         || (!supportsFirstLegMaker(cleaned.longVenue) && !supportsFirstLegMaker(cleaned.shortVenue)))) {
         const { firstLegMaker: _drop, makerLeadSide: _side, ...rest } = cleaned;
         cleaned = rest;
@@ -1534,7 +1553,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
             <p>金额梯度 · {rule.closeOnly ? '只平不开' : spec?.openStrategy === 'sustained-30s' ? '持续 30 秒开仓' : '即时开仓'} · 已完成 {rule.completed} {rule.closeOnly || rule.phase === 'ended' ? '轮' : ladder.repeat ? '轮 · 持续循环' : `/ ${spec?.rounds} 轮`}</p>
             <NativeLadderSummary ladder={ladder} base={rBase} />
           </> : <p>{spec?.funding ? nativeFundingSummary(spec) : `开仓 ≥ ${spec?.openPercent}%${spec?.openStrategy === 'sustained-30s' ? ' 持续 30 秒' : ''} · 平仓 ≤ ${spec?.closePercent}%`} · 已完成 {rule.completed} / {spec?.rounds} 轮</p>}
-          {!spec?.timed && <p>{rule.ticket.firstLegMaker ? '首腿 Alo / Post-Only 被动挂单 + 对冲腿 IOC · ' : ''}{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>}
+          {!spec?.timed && <p>{rule.ticket.firstLegMaker && `首腿挂单 ${VENUE_NAMES[nativeMakerLeadIsShort(rule.ticket) ? rule.ticket.shortVenue : rule.ticket.longVenue]} · `}{!ladder && `每腿目标 ${rule.ticket.quantity} ${rBase} · `}{rule.positionVerified === true ? `上次核对每腿 ${rule.held} ${rBase}` : '两腿实际持仓待核对'} · 开仓上限 {spec?.maxLegUsdt} U（{rSettle}）</p>}
           {spec?.funding?.negativeExitPeriods && (rule.fundingExitStreak?.count ?? 0) > 0 && <p>连续退出采样 {rule.fundingExitStreak!.count} / {spec.funding.negativeExitPeriods} 次（每 60 秒一桶）</p>}
           {rule.fundingSwitch && <p className="ns-switch-hint">{rule.fundingSwitch.note}</p>}
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}

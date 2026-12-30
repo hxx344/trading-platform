@@ -66,7 +66,7 @@ export function NativeSingleOrder({ draft, portfolio, stale, live, onClose, onRe
     <div className="execution-builder">
     {!plan && message?.tone !== 'ok' && !issue && <div className="ns-form-grid">
       {add && <label className="execution-choice ns-span-all">补齐交易所 · {row.side === 'long' ? '卖出开空' : '买入开多'}
-        <select disabled={busy} value={target} onChange={event => setTarget(event.target.value as Venue)}>
+        <select disabled={busy || !!draft.pairId} value={target} onChange={event => setTarget(event.target.value as Venue)}>
           {row.single!.targets.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} · {portfolio.accounts.find(a => a.venue === venue)?.accountId} · {VENUE_SETTLE_ASSET[venue]} 结算</option>)}
         </select>
       </label>}

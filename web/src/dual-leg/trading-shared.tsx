@@ -284,7 +284,11 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
             : job.nativeLead.tif.toUpperCase() + (leg.venue === 'lighter' || leg.venue === 'rh-lighter' ? ' 保护市价' : leg.venue === 'variational' ? ' 询价' : ' 限价')}
             {((index === 0 && job.nativeLead) || leg.orderType === 'local-chase') && leg.operation?.limitPrice ? ' · 委托价 ' + leg.operation.limitPrice : ''}
             {index === 1 && leg.orderType === 'local-chase' && leg.operation?.limitPrice === null ? ' · 剩余已转市价' : ''}
-            {' · 账户 '}{leg.accountId}{strategyText(leg)}</small>{leg.operation?.note ? <small>{leg.operation.note}</small> : null}</td>
+            {' · 账户 '}{leg.accountId}{strategyText(leg)}</small>
+            {job.market === 'native' && leg.operation && <small>本笔委托 {leg.operation.quantity} · 已核实 {leg.operation.filledQuantity}
+              {leg.operation.remoteId ? ` · 订单号 ${leg.operation.remoteId}` : ''}
+            </small>}
+            {leg.operation?.note ? <small>{leg.operation.note}</small> : null}</td>
         <td data-label="价格保护界限"><span>{leg.orderType === 'local-chase' && leg.limitPrice ? <>{leg.limitPrice}{priceUnit(leg.venue)}<small>自填追价界限</small></> : leg.priceBound ? leg.priceBound + priceUnit(leg.venue) : '—'}{estimate(index)}</span></td>
       </tr>)}</tbody>
     </table></div>
@@ -300,8 +304,8 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
     </div> : null}
     {actions.acknowledge ? <div className="execution-reconcile" role="group" aria-label="人工处理">
       <strong>需要人工处理</strong>
-      <p>{single ? '请按原委托编号核对单腿成交、持仓与挂单，处理完后释放相关合约。' : rebalance ? '请在交易所核对海力士 ADR 与正股的持仓与挂单，处理完后释放合约；释放前这两个合约不能再下单。' : '请在交易所核对两腿敞口与挂单，处理完后释放合约；释放前这两个合约不能再下单。'}</p>
-      <div className="execution-actions"><button type="button" className="button secondary" data-oil-ack={job.id} disabled={busy} onClick={() => onAction(job, 'acknowledge')}>已人工处理，释放合约</button></div>
+      <p>{job.nativeOrderPending ? '原委托仍待核实，暂不能释放合约或调平。请按原单号核实成交与余单。' : single ? '请按原委托编号核对单腿成交、持仓与挂单，处理完后释放相关合约。' : rebalance ? '请在交易所核对海力士 ADR 与正股的持仓与挂单，处理完后释放合约；释放前这两个合约不能再下单。' : '请在交易所核对两腿敞口与挂单，处理完后释放合约；释放前这两个合约不能再下单。'}</p>
+      <div className="execution-actions"><button type="button" className="button secondary" data-oil-ack={job.id} disabled={busy || job.nativeOrderPending} onClick={() => onAction(job, 'acknowledge')}>已人工处理，释放合约</button></div>
     </div> : null}
     <footer><span>{job.locked ? single ? '单腿任务占用中，相关合约暂不能再下单。' : rebalance ? '合约锁占用中：ADR 与正股合约暂不能再下单。' : '合约锁占用中：这两个合约暂不能再下单。' : '合约锁已释放。'}{job.acknowledgedAt ? `已人工处理 ${stamp(job.acknowledgedAt)}。` : ''}</span><span>停止只撤销余单，已成交仓位保留。</span></footer>
     <details className="execution-events"><summary>执行记录与编号（{job.events.length}）</summary><p>任务编号：{job.id} · 最迟结束：{stamp(job.deadlineAt)}（北京时间）</p>

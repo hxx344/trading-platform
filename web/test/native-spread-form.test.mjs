@@ -779,9 +779,11 @@ test('挂单建议按开平买卖方向、允许的首腿、整批对冲深度�
   assert.equal(nativeMakerSuggestion(form, '2', data, NOW).price, '99');
   assert.equal(nativeMakerSuggestion({ ...form, mode: 'close' }, '2', data, NOW).price, '100');
   data.short.topBids[0].quantity = '1.999999999999999999';
-  assert.equal(nativeMakerSuggestion(form, '2', data, NOW), null, '普通委托不能擅自改选空腿');
+  assert.equal(nativeMakerSuggestion(form, '2', data, NOW).side, 'short');
+  assert.equal(form.makerLeadSide, undefined, '建议不自动改写委托');
   assert.equal(nativeMakerSuggestion({ ...form, increase: {} }, '2', data, NOW).side, 'short');
   data.short.topBids.push({ price: '100.89', quantity: '1' });
+  data.long.topAsks[0].quantity = '1';
   assert.equal(nativeMakerSuggestion(form, '2', data, NOW), null);
   data.short.topBids[1].price = '100.9';
   assert.equal(nativeMakerSuggestion(form, '2', data, NOW).side, 'long');
@@ -792,11 +794,13 @@ test('挂单建议按开平买卖方向、允许的首腿、整批对冲深度�
   const passive = nativeOpenAmount({ ...short.form, firstLegMaker: true }, short.data, NOW);
   assert.equal(passive.price, '102.1', '空腿先挂单时留出追挂上限');
   assert.equal(passive.quantity, '1.99');
-  const none = nativeCostFixture('bybit', 'bitget');
+  const bg = nativeCostFixture('bybit', 'bitget');
+  assert.equal(nativeMakerSuggestion(bg.form, '2', bg.data, NOW).side, 'short');
+  const none = nativeCostFixture('bybit', 'gate');
   assert.equal(nativeMakerSuggestion(none.form, '2', none.data, NOW), null);
 });
 
-test('普通分时开仓双边选挂，按首批数量和对冲档建议，变回单次或平仓不携带旧授权', () => {
+test('普通分时开平双边选挂，按首批数量和对冲档建议，变回单次不携带旧授权', () => {
   const { form, data } = nativeCostFixture();
   const timed = setNativeTimed({ ...form, quantity: '2', firstLegMaker: true }, true);
   assert.equal(timed.firstLegMaker, undefined);
@@ -811,9 +815,9 @@ test('普通分时开仓双边选挂，按首批数量和对冲档建议，变�
   assert.throws(() => checkNativePreview(sent, { ...sent, quantity: '2', makerLeadSide: 'long' }), /不一致/);
   const single = setNativeTimed(maker, false);
   assert.deepEqual([single.makerLeadSide, single.firstLegMaker, single.timed], [undefined, undefined, undefined]);
-  assert.throws(() => makeNativeTicket({ ...maker, mode: 'close' }), /挂单/);
+  assert.equal(makeNativeTicket({ ...maker, mode: 'close' }).makerLeadSide, 'short');
   assert.throws(() => makeNativeTicket({ ...maker, shortVenue: 'bybit' }), /挂单/);
-  assert.equal(nativeMakerSuggestion({ ...maker, mode: 'close' }, '2', data, NOW), null);
+  assert.equal(nativeMakerSuggestion({ ...maker, mode: 'close' }, '2', data, NOW).batch, '2');
 });
 
 test('挂单建议按整批对冲最差档核对开仓最小名义额，等于门槛可用，平仓不套开仓门槛', () => {

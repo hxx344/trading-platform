@@ -2,7 +2,7 @@ import { VENUE_SETTLE_ASSET } from '../../../src/contracts.ts';
 import { cmp, decimal, fromUnits, units } from '../../../src/decimal.ts';
 import type { NativePortfolioView } from '../../../src/dual-leg/native-portfolio.ts';
 import { verifiedEquityBase } from '../../../src/live/native-symbols.ts';
-import { nativeMakerLeadIsShort, supportsFirstLegMaker } from '../../../src/native-contracts.ts';
+import { supportsFirstLegMaker } from '../../../src/native-contracts.ts';
 import type { NativeLegDetail, NativeSpreadDetails } from '../../../src/native-spread/details.ts';
 import { timedQuantity } from '../../../src/native-spread/timed.ts';
 import { contractFeeMaxAgeMs, publicFeeCheckedAt } from '../../../src/vendor/perpetual-fees.ts';
@@ -17,17 +17,16 @@ const bps = units('10000');
 const percent = units('100');
 
 export function nativeMakerSuggestion(form: NativeForm, quantity: string | null, details: NativeSpreadDetails | null, now: number) {
-  if (!quantity || (form.timed && form.mode !== 'open') || (form.mode === 'auto' && form.sizingMode === 'ladder')) return null;
+  if (!quantity || (form.mode === 'auto' && form.sizingMode === 'ladder')) return null;
   try {
     const { data, minimum, step, sizing, books, bps: band } = nativeSizingMarket(form, details, now);
     const timed = form.timed ? makeNativeTicket(form).automation?.timed : undefined;
-    const batch = timed ? timedQuantity(timed, sizing, timed.totalQuantity, books) : decimal(quantity.trim(), 'positive');
+    const batch = timed ? timedQuantity(timed, sizing, timed.totalQuantity, form.mode === 'open' ? books : undefined) : decimal(quantity.trim(), 'positive');
     const qty = units(batch);
     if (qty % step || qty > units(sizing.maxQuantity) || qty < (form.mode === 'close' ? units(sizing.minQuantity) : minimum)) return null;
-    const defaultSide = nativeMakerLeadIsShort({ ...form, firstLegMaker: true, makerLeadSide: undefined }) ? 'short' : 'long';
     const candidates = sides.flatMap(side => {
       // Only offer sides selectable in the current ticket.
-      if ((!form.increase && !timed && side !== defaultSide) || !supportsFirstLegMaker(data[side].venue)) return [];
+      if (!supportsFirstLegMaker(data[side].venue)) return [];
       const maker = data[side], hedge = data[side === 'long' ? 'short' : 'long'];
       const buy = (form.mode !== 'close') === (side === 'long');
       const own = units(buy ? maker.bid! : maker.ask!);

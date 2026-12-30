@@ -15,7 +15,7 @@ export function copyRule(ticket: NativeTicket): NativeForm {
   const { ladder, funding } = a;
   const asInput = (value?: number) => value == null ? '' : String(value);
   return { ...base, mode: 'auto', quantity: ladder ? '' : ticket.quantity, open: a.openPercent, close: a.closePercent,
-    budget: a.maxLegUsdt, openStrategy: a.openStrategy, firstLegMaker: ticket.firstLegMaker,
+    budget: a.maxLegUsdt, openStrategy: a.openStrategy, firstLegMaker: ticket.firstLegMaker, makerLeadSide: ticket.makerLeadSide,
     sizingMode: ladder ? 'ladder' : 'fixed',
     ...(ladder && { ladder: { levels: ladder.levels.map(({ openPercent, closePercent, targetUsdt }) =>
       ({ ...blankLevel(), openPercent, closePercent, targetUsdt })), minOrderUsdt: ladder.minOrderUsdt,

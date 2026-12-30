@@ -120,7 +120,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
   const update = (rule: Rule, control = false) => {
     const revision = rule.revision ?? 0;
     const next = control || revision ? { ...rule, revision: revision + 1 } : rule;
-    const generation = (next.revision || (rule.ticket.automation.timed && rule.ticket.firstLegMaker) ||
+    const generation = (next.revision || rule.ticket.makerLeadSide ||
       (inFlight(rule.phase) && !rule.stopping && (rule.ticket.automation.timed || rule.ticket.automation.funding ||
         rule.ticket.automation.ladder || rule.ticket.automation.openStrategy === 'sustained-30s' || rule.ticket.firstLegMaker)))
       ? currentGeneration() : undefined;
@@ -198,7 +198,7 @@ export function createNativeRules(db: DatabaseSync, hooks: NativeRuleHooks) {
         rule.fundingIdentity = signal.identity;
       }
       try {
-        db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule, rule.ticket.automation.timed && rule.ticket.firstLegMaker ? currentGeneration() : undefined));
+        db.prepare('INSERT INTO native_spread_rules(id,request,session,ended,json) VALUES (?,?,?,0,?)').run(rule.id, body.requestId, session, encodeRule(rule, rule.ticket.makerLeadSide ? currentGeneration() : undefined));
       } catch (error) { rethrowCommandWrite(error); }
       return { rule: view(rule), duplicate: false };
     });

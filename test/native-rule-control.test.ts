@@ -459,6 +459,24 @@ test('编辑资金费条件保留规则身份和整点冻结，确认与库写�
   openAnnPct: 10, closeAnnPct: 2, exitSpreadCapPercent: '0.4', settlementFreeze: true,
 } } }));
 
+for (const funding of [undefined, { openAnnPct: 10, closeAnnPct: 2, exitSpreadCapPercent: '0.4', settlementFreeze: true }]) {
+  test('自选挂单方经暂停、改参和重启后不变，持续触发与资金费条件保留 · ' + (funding ? '资金费' : '普通'), () => setup(async h => {
+    pause(h);
+    restart(h);
+    assert.equal(stored(h).selectedMaker.side, 'long');
+    assert.equal(current(h).paused, 'all');
+    apply(h, { ...changes, ...(funding ? { funding: { openAnnPct: 14, closeAnnPct: 4, exitSpreadCapPercent: '0.3' } } : {}) });
+    restart(h);
+    apply(h);
+    restart(h);
+    const { ticket, phase } = current(h);
+    assert.deepEqual([phase, ticket.firstLegMaker, ticket.makerLeadSide, ticket.automation.openStrategy],
+      ['waiting', true, 'long', 'sustained-30s']);
+    assert.equal(ticket.automation.funding?.openAnnPct, funding ? 14 : undefined);
+    assert.equal(ticket.automation.funding?.settlementFreeze, funding ? true : undefined);
+  }, { ...fixed, firstLegMaker: true, makerLeadSide: 'long', automation: { ...fixed.automation, openStrategy: 'sustained-30s', funding } }));
+}
+
 test('分时挂单暂停和维护后仍按原首腿和方向恢复，停用会作废继续预览', () => setup(async h => {
   pause(h);
   restart(h);

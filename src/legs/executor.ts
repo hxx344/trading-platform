@@ -1549,6 +1549,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   /** A person has handled an attention job's exposure outside the executor; only then are its symbols free again. */
+  function pendingBitgetPair(job: Job, ops: Operation[]) {
+    return job.market === 'native' && job.legs.some(leg => leg.venue === 'bitget') && ops.some(op => !SETTLED.has(op.state));
+  }
   function acknowledge(jobId: string, requestId: string, session: string): ReturnType<typeof jobView> {
     if (!isExecutionRequestId(requestId)) reject('request_id', '请求编号无效');
     const kind = 'acknowledge', payload = digest({ kind, jobId });
@@ -1557,7 +1560,9 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const job = readJob(jobId);
       if (job.status !== 'attention') reject('not_attention', '只有待人工处理的任务需要确认', 409);
       // Releasing the account while a strategy nobody tracks may be running would let it trade unseen.
-      if (opsOf(jobId).some(isOrphanStrategy)) reject('strategy_unresolved', '追价策略创建结果未知：须先填写策略编号认领、在观察窗后确认未创建或强制释放，才能确认人工处理', 409);
+      const ops = opsOf(jobId);
+      if (ops.some(isOrphanStrategy)) reject('strategy_unresolved', '追价策略创建结果未知：须先填写策略编号认领、在观察窗后确认未创建或强制释放，才能确认人工处理', 409);
+      if (pendingBitgetPair(job, ops)) reject('native_order_pending', '原委托仍待核实，不能释放合约或调平，请先核对成交与余单', 409);
       recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       job.acknowledgedAt = now(); saveJob(job);
       db.prepare('DELETE FROM locks WHERE job_id = ?').run(jobId);
@@ -2275,9 +2280,13 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return current.state as OpState;
     });
     if (settled === 'open' && report?.status === 'acknowledged') await reconcile(job, readOp(op.id));
-    // One immediate follow-up per initial order. Polling still owns unresolved
-    // evidence and later attempts; no wake on a query, cancellation or retry.
+    // A later positive terminal fill also needs prompt hedging or settlement.
+    // Unconfirmed retries and zero fills must not feed a dispatch loop.
     if (attemptOf(op) === 0) wakeNative(job);
+    else if (job.market === 'native' && job.legs[0].nativeLead) {
+      const latest = readOp(op.id);
+      if (SETTLED.has(latest.state) && cmp(latest.filledQuantity, '0') > 0) wakeNative(job);
+    }
   }
   type AckCheck = { report: StrategyReport } | { orphan: string } | { unread: string };
   /**
@@ -3137,7 +3146,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (error instanceof WriterLostError) throw error;
       return;
     }
-    if (cmp(target, posted) !== 0) await cancel(job, op, `追价改价 ${posted} → ${target}`);
+    if (cmp(target, posted) !== 0) {
+      await cancel(job, op, `追价改价 ${posted} → ${target}`);
+      // Re-enter the ordinary guards only after the old order's terminal report was persisted.
+      if (job.market === 'native' && job.legs[0].nativeLead && SETTLED.has(readOp(op.id).state)) wakeNative(job);
+    }
   }
 
   /**
@@ -3461,8 +3474,12 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const groupLegs = isPair(job) && job.group ? fillLegs(job, ops) : null;
     const latePriceReject = job.market === 'native' && job.status === 'attention' && ops.length === 1 && ops[0]!.leg === 0 &&
       ops[0]!.state === 'rejected' && ops[0]!.reasonCode === 'price_moved' && isZero(ops[0]!.filledQuantity);
+    const lateBitget = job.market === 'native' && job.status === 'attention'
+      && ops.some(op => op.venue === 'bitget' && op.cancelSent >= budgets.cancelAttempts)
+      && ops.every(op => SETTLED.has(op.state));
     const reason = job.legs.some(legacyGate)
       ? ['旧版 Gate 任务，历史配平结果未核实，请按交易所实际成交复核', job.reason].filter(Boolean).join('。')
+      : lateBitget ? ['原委托后续已核清，未自动补单。请按最新成交核对两侧仓位', job.reason && '转人工时的记录：' + job.reason].filter(Boolean).join('。')
       : latePriceReject ? [job.reason, '原单后续已核实为价格保护拒单，首腿零成交。已转人工，不自动重发'].filter(Boolean).join('。') : job.reason;
     return {
       id: job.id, endCode: job.endCode ?? null, ...(job.legs[0].nativeLead ? { nativeLead: { ...job.legs[0].nativeLead } } : {}),
@@ -3472,6 +3489,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       ...(job.nativeRulePaused ? { nativeRulePaused: true as const } : {}),
       /** A strategy create without an answer waits for adoption, a confirmation of not-created or a release. */
       strategyPending: ops.some(isOrphanStrategy),
+      ...(job.status === 'attention' && pendingBitgetPair(job, ops) ? { nativeOrderPending: true as const } : {}),
       /** current: the batch of the latest lead order (0 before the first), 1-based. */
       batches: job.batches ? { count: job.batches.length, current: ops.some(item => item.leg === 0) ? Math.max(...ops.filter(item => item.leg === 0).map(item => item.batch ?? 0)) + 1 : 0, intervalMs: job.batchIntervalMs ?? 0 } : null,
       legs: job.legs.map(leg => {

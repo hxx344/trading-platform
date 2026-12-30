@@ -34,11 +34,12 @@ export function protectNativePlan(plan: PairPreview, books: readonly [Quote, Quo
     if (threshold !== undefined && !meetsThreshold(plan.intent.action, longShortBooks, threshold)) {
       reject('price_moved', '重新预览时毛价差已越过阈值，等待新盘口', 409);
     }
+    // Keep the persisted timedMaker guard for all automatic batches with an explicitly selected maker.
     const timedMaker = automatic && plan.intent.native?.makerLeadSide && !plan.intent.native.increase;
-    if (timedMaker && threshold === undefined) reject('native_threshold', '分时挂单缺少价差保护，未发送', 409);
+    if (timedMaker && threshold === undefined) reject('native_threshold', '自动挂单缺少价差保护，未发送', 409);
     lead.nativeLead = { tif: 'gtx', automatic, ...(threshold !== undefined ? { threshold } : {}), ...(timedMaker ? { timedMaker: true } : {}) };
     const makerMode = lead.venue === 'hyperliquid' || lead.venue === 'hl-xyz' ? 'Alo 被动只挂单' : 'Post-Only 被动只挂单';
-    plan.notes.push(`首腿采用 ${makerMode} 挂在己方盘口，确认实际成交后仅按新增净成交差额发对冲腿 IOC。`);
+    plan.notes.push(`首腿采用 ${makerMode} 挂在己方盘口，确认实际成交后仅按新增净成交差额市价对冲。`);
     if (mismatch) {
       plan.notes.push('首腿部分成交时可能不足对冲所下单门槛，剩余敞口需要人工处理。');
     }
@@ -65,10 +66,10 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
   const open = job.action === 'open';
   const makerLead = policy.tif === 'gtx' || lead.orderType === 'local-chase';
   const pinMaker = makerLead && (lead.nativeIncrease || policy.timedMaker);
-  if (policy.timedMaker && policy.threshold === undefined) reject('native_threshold', '分时挂单缺少价差保护，未发送', 409);
+  if (policy.timedMaker && policy.threshold === undefined) reject('native_threshold', '自动挂单缺少价差保护，未发送', 409);
   if (pinMaker && policy.threshold !== undefined
     && !meetsThreshold(job.action, lead.side === 'long' ? books : [books[1], books[0]], policy.threshold)) {
-    reject('price_moved', (lead.nativeIncrease ? '分时加仓' : '分时开仓') + '毛价差已越过阈值，未发送首腿挂单', 409);
+    reject('price_moved', (lead.nativeIncrease ? '分时加仓' : open ? '开仓' : '平仓') + '毛价差已越过阈值，未发送首腿挂单', 409);
   }
   const quote = (leg: PlannedLeg) => {
     const top = books[leg.index];
@@ -93,12 +94,12 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
     const sweep = depth?.sweep(books[0], lead.orderSide, lead.quantity);
     const buy = lead.orderSide === 'buy';
     const active = sweep?.worst ?? (buy ? books[0].ask : books[0].bid);
-    if (!open || !makerLead || !lead.priceBound || (buy ? cmp(active, lead.priceBound) > 0 : cmp(active, lead.priceBound) < 0)) {
-      reject('price_moved', '分时首腿在保护价内的可成交深度不足，未发送', 409);
+    if (!makerLead || !lead.priceBound || (buy ? cmp(active, lead.priceBound) > 0 : cmp(active, lead.priceBound) < 0)) {
+      reject('price_moved', '首腿在保护价内的可成交深度不足，未发送', 409);
     }
-    const long = buy ? active : b.worst, short = buy ? b.worst : active;
-    if (!meetsThreshold('open', [{ bid: long, ask: long }, { bid: short, ask: short }], policy.threshold!)) {
-      reject('price_moved', '分时开仓两腿整批可成交价差未达到阈值，未发送', 409);
+    const [long, short] = lead.side === 'long' ? [active, b.worst] : [b.worst, active];
+    if (!meetsThreshold(job.action, [{ bid: long, ask: long }, { bid: short, ask: short }], policy.threshold!)) {
+      reject('price_moved', '两腿整批可成交价差未达到阈值，未发送', 409);
     }
   }
   if (open && units(hedge.quantity) * units(hedge.instrument.contractSize) * units(b.worst) < units(hedge.instrument.minNotional) * scale ** 2n) {
@@ -131,7 +132,7 @@ export function protectedExecution(job: Pick<PairJob, 'legs' | 'action'>, books:
   // send guard to it so a depth update rechecks that price on either side.
   if (pinMaker) {
     if (lead.chaseCeiling && cmp(a.worst, lead.chaseCeiling) > 0) {
-      reject('price_moved', (lead.nativeIncrease ? '卖一已超过加仓挂单上限，未发送' : '卖一已超过开仓挂单上限，未发送'), 409);
+      reject('price_moved', (lead.nativeIncrease ? '卖一已超过加仓挂单上限，未发送' : '卖一已超过挂单上限，未发送'), 409);
     }
     limit = a.worst;
   }

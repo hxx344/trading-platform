@@ -825,7 +825,7 @@ test('普通分时开仓选择空腿挂单，切回单次清空，在手机确�
   assert.equal(await venue.locator('option[value="long"]').getAttribute('disabled'), '');
   await venue.selectOption('short');
   await button('单次').click();
-  assert.equal(await venue.count(), 0);
+  assert.equal(await venue.inputValue(), '');
   await button('分时').click();
   assert.equal(await venue.inputValue(), '');
   await venue.selectOption('short');
@@ -929,7 +929,7 @@ test('配对分时加仓在两种宽度共用费率区间，确认按新增总�
   await button('确定发送').click();
   await form.getByText(/分时加仓已启动/).waitFor();
   await page.locator('#native-rules').getByText(/首腿挂单 Binance/).waitFor();
-  assert.equal(await venue.count(), 0);
+  assert.equal(await venue.inputValue(), '');
   await h.ex.tickNative();
   await h.ex.tickJobs();
   const first = [...h.binance.orders.values()][0].request;

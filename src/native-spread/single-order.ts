@@ -45,6 +45,11 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
   const key = randomBytes(32);
   const { now, singleOrderChecks: checks } = pair;
   const { budgets } = executor;
+  // A previous manual hand-off can release the lock before the venue reports a final outcome.
+  const unresolved = db.prepare(`SELECT 1 FROM operations o JOIN jobs j ON j.id=o.job_id
+    WHERE o.settled=0 AND json_extract(j.json,'$.acknowledgedAt') IS NOT NULL
+      AND json_extract(j.json,'$.legs[' || o.leg || '].accountKey')=?
+      AND json_extract(j.json,'$.legs[' || o.leg || '].symbol')=? LIMIT 1`);
   function supported(venue: Venue) {
     const cap = connectors.get(venue)?.capabilities;
     return !!(cap?.clientOrderId && cap.queryByClientOrderId && cap.cancelable !== false && cap.maxClientOrderIdLength >= checks.clientIdLength);
@@ -73,6 +78,7 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
       const deny = (reason: string) => { item.single = { baselineId: '', targets: [], reduce: false, reason }; };
       if (item.manual || item.manualStale) { deny('请先核实并取消手动保留标记'); continue; }
       if (item.ruleId || occupied.has(item.symbol)) { deny('同合约由自动规则占用'); continue; }
+      if (bindings.some(b => unresolved.get(accountKey(b), item.symbol))) { deny('原委托尚未核清，请先核对原单'); continue; }
       if (!complete) { deny('等待全部执行账户刷新持仓'); continue; }
       const rows = related(portfolio, item);
       const source = rows.find(row => row.venue === item.venue);
@@ -119,6 +125,7 @@ export function createNativeSingleOrder({ db, executor, pair, connectors, depth,
     const bound = positions();
     for (const { binding } of bound) {
       const key = accountKey(binding);
+      if (unresolved.get(key, symbol)) reject('symbol_locked', '原委托尚未核清，请先核对原单', 409);
       if (mark.get(key, symbol, nativeVenueSymbol(binding.venue, symbol))) reject('native_manual', '同合约存在手动保留标记，请先核实', 409);
       const held = lock.get(key + ':' + symbol);
       if (held && held.job_id !== jobId) reject('symbol_locked', '同合约仍有在途或待核任务', 409);

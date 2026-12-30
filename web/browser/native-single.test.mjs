@@ -8,6 +8,82 @@ import { SimulatedVenue } from '../../src/sim-venue.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS } from '../../src/simulation.ts';
 import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
+test('Bitget 与 Binance 自选挂单方，配对差额在桌面及手机可选择减空或补多，确认前不发送', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const symbol = 'BTCUSDT';
+  let h, bg;
+  const site = await serve(t, async harness => {
+    h = harness;
+    h.ex.close();
+    const now = () => h.clock.now;
+    bg = new SimulatedVenue('bitget', now);
+    bg.listInstrument(h.binance.instruments.get(symbol), { bid: '98000', ask: '98001' });
+    bg.openAccount('BG1114', { [symbol]: 'one-way' });
+    h.ex = createExecutor({ store: h.store, now, nativeRules: createNativeRules, connectors: [h.binance, bg] });
+    assert.ok(h.ex.acquire());
+    h.ex.registerAccount(SIM_BINDINGS[0]);
+    h.ex.registerAccount({ venue: 'bitget', environment: 'simulated', accountId: 'BG1114', accountMode: 'one-way', credentialVersion: 1 });
+    await h.ex.refreshNativePortfolio();
+    return { executor: h.ex };
+  }, { nativeSpread: true });
+  const page = await openPage(t, browser, site, viewport);
+  await page.clock.setFixedTime(new Date(h.clock.now));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  const button = name => page.getByRole('button', { name, exact: true });
+  const check = async (size, name, element) => {
+    await element.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+    if (process.env.TP_NATIVE_SCREENSHOTS) await page.screenshot({ path: join(process.env.TP_NATIVE_SCREENSHOTS, size.width + '-' + name + '.png') });
+  };
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/bitget/binance');
+  const venue = page.locator('#native-ticket').getByLabel('首腿挂单交易所');
+  await page.getByLabel('每腿数量（BTC）').fill('0.01');
+  for (const [size, side, name] of [[viewport, 'long', 'Bitget'], [mobile, 'short', 'Binance']]) {
+    await page.setViewportSize(size);
+    await venue.selectOption(side);
+    await check(size, 'maker', venue);
+    await button('预览双腿委托').click();
+    const review = page.getByRole('region', { name: '原生交易预览' });
+    await review.getByText(new RegExp('首腿被动挂单 · ' + name)).waitFor();
+    assert.match(await review.innerText(), /按实际成交量以市价对冲/);
+    assert.equal(h.ex.nativeState().jobs.length, 0);
+    await button('返回修改').click();
+  }
+  bg.setPosition('BG1114', symbol, 'long', '0.007', '98000');
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.01', '99001');
+  await h.ex.refreshNativePortfolio();
+  await page.reload();
+  const balance = page.getByText('手动调平', { exact: true });
+  await balance.click();
+  for (const [size, action, name, order] of [[viewport, 'Binance 减空', '减仓', /Binance .*买入平空 0.003 BTC（只减仓）/],
+    [mobile, 'Bitget 补多', '补齐', /Bitget .*买入开多 0.003 BTC/]]) {
+    await page.setViewportSize(size);
+    const choose = button(action + ' 0.003 BTC');
+    await check(size, 'balance', choose);
+    await choose.click();
+    const panel = page.getByRole('region', { name: '单腿' + name });
+    assert.equal(await panel.getByLabel('单腿数量').inputValue(), '0.003');
+    await button('预览单腿' + name).click();
+    await panel.getByText(order).waitFor();
+    await check(size, 'balance-review', panel);
+    assert.equal(h.ex.nativeState().jobs.length, 0);
+    if (name === '减仓') await button('关闭单腿操作').click();
+    else {
+      await button('确认单腿补齐').click();
+      assert.match(await page.getByRole('dialog').innerText(), order);
+      assert.equal(h.ex.nativeState().jobs.length, 0);
+      await button('确定发送').click();
+      await panel.getByText(/已受理/).waitFor();
+      assert.equal((await settle(h, h.ex.nativeState().jobs[0].id)).status, 'completed');
+    }
+  }
+  assert.equal(bg.position('BG1114', symbol, 'long'), '0.01');
+  assert.equal(h.binance.calls.place, 0);
+  assert.equal(bg.calls.place, 1);
+});
+
 test('原生未配平单腿只回填，桌面补齐和手机只减均先预览再确认，保留人工标记', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());

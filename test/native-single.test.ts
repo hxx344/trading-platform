@@ -252,6 +252,27 @@ test('回执丢失重启按原号核实，查无不能解除两端锁或触发�
   assert.equal(h.bybit.calls.place, 1);
 }));
 
+test('人工接管释放锁后，未决原单仍拦截同账户同合约手动调平，核实后按实际剩余缺口恢复', () => fixture(async (h, id) => {
+  const plan = await h.ex.nativePreview(request(id, 'add', '0.01'), SESSION);
+  const job = h.ex.confirm(cmd(plan.id), SESSION).job;
+  h.bybit.inject({ operation: 'place', mode: 'lost-response' });
+  await h.ex.tickJobs();
+  h.bybit.inject({ operation: 'query', mode: 'read-fail', times: 2 });
+  h.advance(200_000);
+  await h.ex.tickJobs();
+  assert.equal(h.ex.jobView(job.id).status, 'attention');
+  assert.equal(h.ex.acknowledge(job.id, randomUUID(), SESSION).locked, false);
+  const pending = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  assert.match(pending.single!.reason!, /原委托尚未核清/);
+  assert.equal(pending.single!.baselineId, '');
+  await assert.rejects(h.ex.nativePreview(request(id, 'reduce', '0.01'), SESSION));
+  await h.ex.tickJobs();
+  const resolved = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0]!;
+  assert.equal(resolved.quantity, '0.01');
+  assert.ok(resolved.single!.baselineId);
+  assert.deepEqual([h.bybit.arrived.place, h.binance.arrived.place], [1, 0]);
+}));
+
 test('已成回报早于现场持仓，保留锁等候有界核查，超时交人工', () => fixture(async (h, id) => {
   const plan = await h.ex.nativePreview(request(id), SESSION);
   const job = h.ex.confirm(cmd(plan.id), SESSION).job;

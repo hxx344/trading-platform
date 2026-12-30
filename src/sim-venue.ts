@@ -61,7 +61,7 @@ export class SimulatedVenue implements VenueConnector {
       cancelByClientOrderId: clientOrderId,
       maxClientOrderIdLength: clientOrderId ? 36 : 0,
       requestValidityMs,
-      ...(venue === 'bybit' ? { chase: true as const } : !isCexVenue(venue) ? {} : { postOnly: true as const }),
+      ...(venue === 'bybit' ? { chase: true as const } : isCexVenue(venue) || venue === 'bitget' ? { postOnly: true as const } : {}),
       ...(venue === 'variational' || venue === 'lighter' || venue === 'rh-lighter' ? { cancelable: false } : {}),
     };
   }

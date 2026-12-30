@@ -1,5 +1,5 @@
 // Bitget 实盘连接器（docs/native-spread.md《Aster 与 Bitget 场所》）：经典账户 V2 与统一账户 V3 的 USDT-FUTURES，单向持仓、全仓，加密 1:1 合约与
-// 已核对的股票 / ETF 合约。只发 IOC 限价单与市价单（可只减仓），按客户订单号（clientOid）查单与撤单；不做双向持仓、挂单和 WS。
+// 已核对的股票 / ETF 合约。只发 IOC、Post-Only 限价单与市价单（可只减仓），按原号查撤；不做双向持仓和 WS。
 // 应答分类：发送前的任何失败是 not-sent；凭据被拒、时间戳过期与参数类错误码是明确拒绝；限流、超时、断线、5xx、读不懂的应答与
 // 其余错误码一律 uncertain，不重发（L039）。查单只有明确的查无错误码才算查无；成交量由委托详情与成交明细两头核对（L093、L212）。
 import { OrderOwnerConflict, VenueError, checkOrderOwner, type AccountBalanceSnapshot, type CallOptions, type ConnectorCapabilities, type NativePositionRow, type NativePositionsOptions, type NativePositionsSnapshot, type OrderLookupOptions, type OrderReport, type OrderRequest, type OrderStatus, type PlaceOptions, type SendOptions, type VenueConnector } from '../connector.ts';
@@ -55,6 +55,19 @@ const NOT_FOUND: unique symbol = Symbol('bitget-not-found');
 const ORDER_STATES: Record<string, OrderStatus> = { live: 'new', partially_filled: 'partially-filled', filled: 'filled', canceled: 'canceled' };
 const TERMINAL_STATES = new Set(['filled', 'canceled']);
 const WORKING_STATES = new Set(['live', 'partially_filled']);
+const bitgetForce = (request: OrderRequest) => request.timeInForce === 'gtx' ? 'post_only' : 'ioc';
+
+// Only for fills scoped to one verified order. An empty response is never evidence of the order's status.
+// The caller must still match the entire sequence to cumExecQty and avgPrice, including the zero-fill case.
+function orderFillPage(data: unknown, page: number) {
+  if (isRecord(data) && data.list == null && (data.cursor == null || data.cursor === '')
+    && Object.keys(data).every(key => key === 'list' || key === 'cursor')) return { rows: [], next: undefined };
+  try { return utaPage(data, 'fills'); }
+  catch (error) {
+    if (error instanceof ShapeError) throw new ShapeError(`成交明细第 ${page} 页：${error.message}`);
+    throw error;
+  }
+}
 /** 计划委托类型：普通计划委托、止盈止损、追踪委托，任意挂单均按外部活动委托隔离（P1-7）。 */
 const PLAN_TYPES = ['normal_plan', 'profit_loss', 'track_plan'] as const;
 
@@ -270,12 +283,22 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   }
 
   /** 一笔委托的全部成交：按 endId 翻页，合计数量与按最小单位加权的均价；游标不前进或超过页数上限都按读取失败。 */
-  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, clientOid: string, side: 'buy' | 'sell', signal: AbortSignal): Promise<{ quantity: string; averagePrice: string | null }> {
+  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, clientOid: string, side: 'buy' | 'sell', signal: AbortSignal, expected: string,
+    getPage: (params: Record<string, string>) => Promise<unknown>, first?: PromiseSettledResult<unknown>): Promise<{ quantity: string; averagePrice: string | null }> {
     let size = 0n, value = 0n, cursor: string | undefined;
     const seen = new Set<string>();
     const checkCursor = createPageCursorGuard('成交明细翻页不前进');
+    let byOrderOnly = false;
     for (let page = 0; page < MAX_FILL_PAGES; page++) {
-      const uta = key.uta ? utaPage(await read(key, UTA.fills, { ...utaPageParams(cursor), orderId }, signal), 'fills') : null;
+      const params = byOrderOnly ? { orderId, ...(cursor ? { cursor } : {}) } : { ...utaPageParams(cursor), orderId };
+      if (page === 0 && first?.status === 'rejected') throw first.reason;
+      let uta = key.uta ? orderFillPage(page === 0 && first?.status === 'fulfilled' ? first.value : await getPage(params), page + 1) : null;
+      // A positive order detail cannot be settled from an empty first page. Retry once with Bitget's
+      // orderId-only query and keep the same filter on subsequent pages. Never merge two result sets.
+      if (uta && page === 0 && !uta.rows.length && !isZero(expected)) {
+        byOrderOnly = true;
+        uta = orderFillPage(await getPage({ orderId }), 1);
+      }
       const data = uta ? { fillList: uta.rows, endId: uta.next } : record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '成交明细');
       const rows = data.fillList === null || data.fillList === undefined ? [] : list(data.fillList, '成交明细', PAGE_SIZE);
       for (const item of rows) {
@@ -302,16 +325,35 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
    * 明细的合计一致；两头对不上（含索引滞后）、满页或读不懂都按读取失败，等下一次再读，不采信任何一边。均价取逐笔加权，
    * 与详情里的 priceAvg 相差超过一个价格步长视为矛盾。
    */
-  async function findOrder(key: BitgetKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
+  async function findOrder(binding: AccountBinding, key: BitgetKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
     const clientOid = toClientOid(request.clientOrderId);
     if (!clientOid || !bitgetSymbolOf(request.symbol)) throw new VenueError('read-failed', 'Bitget 查单：合约或客户订单号无效');
     const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
     try {
       const spec = await market.spec(request.symbol, signal);
       const lookup: Record<string, string> = byId ? { orderId: remoteId! } : { clientOid };
-      const data = key.uta ? await read(key, UTA.detail, lookup, signal, true)
-        : await read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...lookup }, signal, true);
-      if (data === NOT_FOUND) return null;
+      const beforeRead = () => {
+        const current = credentialsOf(binding, false);
+        if (!current.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret
+          || current.passphrase !== key.passphrase || signal.aborted) throw new VenueError('read-failed', 'Bitget 核单中账户已更换或请求已取消');
+      };
+      const getPage = async (params: Record<string, string>) => (await readReply(key, UTA.fills, params, signal, { beforeRead })).data;
+      const detail = key.uta ? readReply(key, UTA.detail, lookup, signal, { allowNotFound: true, beforeRead }).then(r => r.data)
+        : read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...lookup }, signal, true);
+      // Overlap one read for an exact exchange ID only. Let ownership conflicts take precedence over page errors.
+      let data: unknown, first: PromiseSettledResult<unknown> | undefined;
+      if (key.uta && byId) {
+        const [info, page] = await Promise.allSettled([detail, getPage({ ...utaPageParams(), ...lookup })]);
+        if (info.status === 'rejected') throw info.reason;
+        data = info.value;
+        first = page;
+      } else data = await detail;
+      if (data === NOT_FOUND) {
+        if (first?.status === 'rejected') throw first.reason;
+        if (first && orderFillPage(first.value, 1).rows.length) throw new ShapeError('委托查无但存在成交明细，稍后重读');
+        if (key.uta) beforeRead();
+        return null;
+      }
       // 同号异主必须先于品种、状态和持仓模式判定，否则普通读错可能触发对异单的撤单。
       const raw = record(data, '委托详情');
       const id = checkedOrderId(raw.orderId, byId ? remoteId : null);
@@ -325,7 +367,9 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (row.reduceOnly !== (request.reduceOnly ? 'YES' : 'NO')) throw new ShapeError('委托的只减仓标记与请求不一致');
       if (request.type === 'limit') {
         if (cmp(bitgetDecimal(row.price, '委托价格'), request.limitPrice!) !== 0) throw new ShapeError('委托价格与请求不一致');
-        if (typeof row.force !== 'string' || row.force.toLowerCase() !== 'ioc') throw new ShapeError('委托不是 IOC');
+        if (typeof row.force !== 'string' || row.force.toLowerCase() !== bitgetForce(request)) {
+          throw new ShapeError(request.timeInForce === 'gtx' ? '委托不是 Post-Only' : '委托不是 IOC');
+        }
       }
       const quantity = bitgetDecimal(row.size, '委托数量'), filled = nonnegativeOrZero(row.baseVolume, '成交数量');
       if (cmp(quantity, request.quantity) !== 0) throw new ShapeError('委托数量与请求不一致');
@@ -334,10 +378,12 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (!Object.hasOwn(ORDER_STATES, state)) throw new ShapeError(`委托状态 ${state.slice(0, 32) || '缺失'} 无法识别`);
       const terminal = TERMINAL_STATES.has(state);
       if (state === 'filled' && cmp(filled, quantity) !== 0) throw new ShapeError('全部成交的委托成交数量不足');
-      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request.side, signal);
+      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request.side, signal, filled, getPage, first);
+      if (key.uta) beforeRead();
       if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
       const listed = row.priceAvg === undefined || row.priceAvg === null || row.priceAvg === '' ? null : bitgetDecimal(row.priceAvg, '成交均价', 'nonnegative');
       const averagePrice = fills.averagePrice;
+      if (key.uta && averagePrice === null && listed !== null && !isZero(listed)) throw new ShapeError('零成交委托有非零均价，稍后重读');
       if (averagePrice !== null && listed !== null && !isZero(listed) && cmp(absolute(sub(averagePrice, listed)), spec.tickSize) > 0) throw new ShapeError('委托的成交均价与成交明细不一致');
       let status: OrderStatus = ORDER_STATES[state]!;
       if (!terminal) status = isZero(filled) ? 'new' : 'partially-filled';
@@ -385,7 +431,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   const capabilities: ConnectorCapabilities = {
     // 执行器的 34 位客户订单号去掉短横线后作为 clientOid 发出（至多 32 位）。
     transport: 'live', clientOrderId: true, queryByClientOrderId: true, cancelByClientOrderId: true, maxClientOrderIdLength: 34,
-    requestValidityMs: BITGET_REQUEST_VALIDITY_MS,
+    requestValidityMs: BITGET_REQUEST_VALIDITY_MS, postOnly: true,
   };
 
   const connector: VenueConnector = {
@@ -516,7 +562,10 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (!clientOid) return refuse('客户订单号格式无效');
       if (!bitgetSymbolOf(request.symbol)) refuse(`${request.symbol} 不是可执行合约`);
       try { bitgetDecimal(request.quantity, '数量'); if (request.limitPrice !== null) bitgetDecimal(request.limitPrice, '限价'); } catch { refuse('数量或价格无效'); }
-      if (request.type === 'market' ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc') : request.limitPrice === null || request.timeInForce !== 'ioc') refuse('只支持 IOC：限价单须带价格并标明 IOC，市价单不带价格');
+      if (request.type === 'market' ? request.limitPrice !== null || (request.timeInForce !== undefined && request.timeInForce !== 'ioc')
+        : request.type !== 'limit' || request.limitPrice === null || (request.timeInForce !== 'ioc' && request.timeInForce !== 'gtx')) {
+        refuse('限价单须带价格并标明 IOC 或 Post-Only，市价单不带价格');
+      }
       if (positionMode !== undefined && positionMode !== 'one-way') refuse('持仓模式与已确认的委托不一致');
       if (positionSideOf(request.side, request.reduceOnly) !== request.positionSide) refuse('仓位方向与买卖方向、只减仓标记不一致');
       const key = credentialsOf(binding, true);
@@ -532,7 +581,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       // 单向持仓不传 tradeSide；全仓、USDT 保证金。
       const body: Record<string, string> = {
         symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, marginMode: 'crossed', marginCoin: 'USDT', size: request.quantity, side: request.side,
-        orderType: request.type, ...(request.type === 'limit' ? { price: request.limitPrice!, force: 'ioc' } : {}), clientOid, reduceOnly: request.reduceOnly ? 'YES' : 'NO',
+        orderType: request.type, ...(request.type === 'limit' ? { price: request.limitPrice!, force: bitgetForce(request) } : {}), clientOid, reduceOnly: request.reduceOnly ? 'YES' : 'NO',
       };
       const { reply, outcome } = await call(key, 'POST', key.uta ? UTA.place : '/api/v2/mix/order/place-order', key.uta ? utaPlace(body) : body, signal, guard(binding, key, beforeSend));
       if (outcome !== 'ok') throw writeFailure(reply, outcome, '委托', { clientOid, symbol: spec.venueSymbol });
@@ -550,7 +599,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (ackOnly && ack) return ack;
       // 受理应答不带成交信息（含 IOC 部分成交）：成交量一律由查单与成交明细确认。
       let report: OrderReport | null;
-      try { report = await findOrder(key, request, signal, 'read-failed', orderId); }
+      try { report = await findOrder(binding, key, request, signal, 'read-failed', orderId); }
       catch (error) {
         if (error instanceof OrderOwnerConflict) throw new OrderOwnerConflict('uncertain', error.message);
         if (error instanceof VenueError && error.kind === 'read-failed') {
@@ -565,7 +614,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
-      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
+      return findOrder(binding, credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
@@ -596,7 +645,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         }
       }
       let report: OrderReport | null;
-      try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }
+      try { report = await findOrder(binding, key, request, signal, 'uncertain', remoteId); }
       catch (error) {
         if (error instanceof OrderOwnerConflict) throw error;
         throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);

@@ -1191,6 +1191,106 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /重复/));
 });
 
+test('Bitget 经典与 UTA 只挂单不降级，核对限价、有效期及撤余期间的追加成交', async () => {
+  const maker = order({ timeInForce: 'gtx' });
+  const classic = setup();
+  assert.equal(classic.connector.capabilities.postOnly, true);
+  classic.venue.addOrder('1001', { force: 'post_only', state: 'live', priceAvg: '0', baseVolume: '0' });
+  assert.equal((await classic.connector.place(binding(), maker, send())).status, 'new');
+  assert.equal(classic.venue.last('/api/v2/mix/order/place-order').body!.force, 'post_only');
+  await assert.rejects(classic.connector.query(binding(), order(), send()), kind('read-failed', /IOC/));
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills', post = '/api/v3/trade/place-order';
+  const ack = { orderId: '1001', clientOid: CLIENT_OID }, lookup = { ...send(), remoteId: '1001' };
+  venue.queue(post, () => venue.ok(ack));
+  assert.equal((await connector.place(binding(), maker, { ...send(), ackOnly: true })).status, 'acknowledged');
+  assert.deepEqual([venue.last(post).body!.orderType, venue.last(post).body!.price, venue.last(post).body!.timeInForce],
+    ['limit', '3000.5', 'post_only']);
+  for (const value of [utaDetail, { ...utaDetail, timeInForce: 'post_only', price: '3000.4' }]) {
+    venue.queue(detail, () => venue.ok(value));
+    await assert.rejects(connector.query(binding(), maker, lookup), kind('read-failed'));
+  }
+  const placed = { ...utaDetail, timeInForce: 'post_only' };
+  venue.queue(detail, () => venue.ok({ ...placed, orderStatus: 'new', cumExecQty: '0', avgPrice: '0' }));
+  venue.queue(fills, () => venue.ok({}));
+  assert.equal((await connector.query(binding(), maker, lookup))?.status, 'new');
+  venue.queue(detail, () => venue.ok({ ...placed, orderStatus: 'partially_filled', cumExecQty: '0.2' }));
+  venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, execQty: '0.2' }], cursor: '22' }));
+  venue.queue(fills, () => venue.ok({ list: null }));
+  assert.equal((await connector.query(binding(), maker, lookup))?.filledQuantity, '0.2');
+  venue.queue('/api/v3/trade/cancel-order', () => venue.ok(ack));
+  venue.queue(detail, () => venue.ok({ ...placed, orderStatus: 'cancelled', cumExecQty: '0.3' }));
+  venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, execQty: '0.2' }, { ...utaFill, execId: '23', execQty: '0.1' }] }));
+  const canceled = await connector.cancel(binding(), maker, lookup);
+  assert.deepEqual([canceled.status, canceled.filledQuantity, venue.count(post)], ['canceled', '0.3', 1]);
+  await assert.rejects(connector.place(binding(), order({ type: 'market', timeInForce: 'gtx', limitPrice: null }), send()), kind('not-sent'));
+});
+
+test('Bitget UTA 仅已知交易所编号并行首屏，查无与成交冲突、换户和异单不结清', async () => {
+  let version = 1;
+  const { venue, connector } = setup(() => key({ uta: true, credentialVersion: version }), 2000);
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const lookup = { ...send(), remoteId: '1001' };
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  venue.queue(detail, async () => { await gate; return venue.ok(utaDetail); });
+  venue.queue(fills, () => { release(); return venue.ok({ list: [utaFill] }); });
+  assert.equal((await connector.query(binding(), order(), lookup))?.status, 'filled');
+  assert.deepEqual([venue.count(detail), venue.count(fills)], [1, 1]);
+  venue.queue(detail, () => venue.fail('25204', 'absent'));
+  venue.queue(fills, () => venue.ok({ list: [utaFill] }));
+  await assert.rejects(connector.query(binding(), order(), lookup), kind('read-failed', /查无但存在成交/));
+  venue.queue(detail, () => venue.ok({ ...utaDetail, clientOid: 'manual-1' }));
+  venue.queue(fills, () => venue.fail('50000', 'down', 500));
+  await assert.rejects(connector.query(binding(), order(), lookup), OrderOwnerConflict);
+  venue.queue(detail, () => venue.fail('25204', 'absent'));
+  assert.equal(await connector.query(binding(), order(), send()), null);
+  assert.equal(venue.count(fills), 3);
+  venue.queue(detail, () => venue.ok(utaDetail));
+  venue.queue(fills, () => { version++; return venue.ok({ list: [utaFill], cursor: '22' }); });
+  await assert.rejects(connector.query(binding(), order(), lookup), kind('read-failed', /账户已更换/));
+  assert.equal(venue.count(fills), 4);
+  assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('Bitget UTA 市价单逐笔空末页仅在原单与累计成交一致时结清，缺证不重发', async () => {
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const request = order({ type: 'market', limitPrice: null }), lookup = { ...send(), remoteId: '1001' };
+  const filled = { ...utaDetail, orderType: 'market', qty: '7', cumExecQty: '7', avgPrice: '5.5015' };
+  const fill = { ...utaFill, execQty: '7', execPrice: '5.5015' };
+  venue.queue(detail, () => venue.ok(filled));
+  venue.queue(fills, () => venue.ok({}));
+  venue.queue(fills, () => venue.ok({ list: [fill], cursor: '22' }));
+  venue.queue(fills, () => venue.ok({ list: null }));
+  assert.equal((await connector.query(binding(), { ...request, quantity: '7' }, lookup))?.filledQuantity, '7');
+  assert.deepEqual(venue.calls.filter(c => c.path === fills).map(c => c.query.toString()).slice(-2), ['orderId=1001', 'cursor=22&orderId=1001']);
+  for (const last of [{}, { list: null }, { cursor: '', list: null }, { list: [] }]) {
+    venue.queue(detail, () => venue.ok(filled));
+    venue.queue(fills, () => venue.ok({ list: [fill], cursor: '22' }));
+    venue.queue(fills, () => venue.ok(last));
+    const result = await connector.query(binding(), { ...request, quantity: '7' }, lookup);
+    assert.deepEqual([result?.status, result?.filledQuantity, result?.averagePrice], ['filled', '7', '5.5015']);
+    assert.equal(venue.last(fills).query.get('cursor'), '22');
+  }
+  for (const last of [{ list: null, cursor: 'more' }, { list: null, hasMore: true }, { list: {} }, { unexpected: [] }]) {
+    venue.queue(detail, () => venue.ok(filled));
+    venue.queue(fills, () => venue.ok({ list: [fill], cursor: '22' }));
+    venue.queue(fills, () => venue.ok(last));
+    await assert.rejects(connector.query(binding(), { ...request, quantity: '7' }, lookup), kind('read-failed', /第 2 页/));
+  }
+  for (const first of [{}, { list: null }, { list: [{ ...fill, execQty: '6' }] }, { list: [{ ...fill, execPrice: '6' }] }]) {
+    venue.queue(detail, () => venue.ok(filled));
+    venue.queue(fills, () => venue.ok(first));
+    if (!('list' in first) || first.list === null) venue.queue(fills, () => venue.ok({}));
+    await assert.rejects(connector.query(binding(), { ...request, quantity: '7' }, lookup), kind('read-failed'));
+  }
+  venue.queue(detail, () => venue.ok({ ...filled, orderStatus: 'cancelled', cumExecQty: '0' }));
+  venue.queue(fills, () => venue.ok({}));
+  await assert.rejects(connector.query(binding(), { ...request, quantity: '7' }, lookup), kind('read-failed', /非零均价/));
+  assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
+});
+
 test('Bitget UTA 异单先于模式、品种和状态核对，逐笔续页不可信时不结算', async () => {
   const { venue, connector } = utaSetup();
   const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';

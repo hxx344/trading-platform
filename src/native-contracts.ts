@@ -25,7 +25,9 @@ export interface NativeFundingGuard {
 }
 export const DEX_FUNDING_RULE_VENUES: readonly Venue[] = ['hyperliquid', 'hl-xyz', 'lighter', 'rh-lighter', 'variational', 'aster'];
 export const FUNDING_RULE_VENUES: readonly Venue[] = ['binance', 'bybit', 'okx', 'bitget', 'gate', 'aster', 'hyperliquid', 'hl-xyz', 'lighter', 'rh-lighter', 'variational'];
-export const FIRST_LEG_MAKER_VENUES: readonly Venue[] = ['hyperliquid', 'hl-xyz', 'aster', 'binance', 'okx'];
+// Tickets issued before explicit selection used this exact list to pick a leg. Keep that order on recovery.
+const LEGACY_MAKER_VENUES: readonly Venue[] = ['hyperliquid', 'hl-xyz', 'aster', 'binance', 'okx'];
+export const FIRST_LEG_MAKER_VENUES: readonly Venue[] = [...LEGACY_MAKER_VENUES, 'bitget'];
 export const supportsFirstLegMaker = (venue: Venue): boolean => FIRST_LEG_MAKER_VENUES.includes(venue);
 export interface NativeTimed {
   totalQuantity: string;
@@ -48,7 +50,7 @@ export interface NativeTicket extends NativePair {
   quantity: string;
   slippageBps: number;
   firstLegMaker?: true;
-  /** 分时开仓或配对加仓选择挂单场所，不改变原多空方向。 */
+  /** 指定挂单方，不改变原多空方向。旧规则未指定时保留旧选择。 */
   makerLeadSide?: 'long' | 'short';
   emergencyClose?: true;
   /** 绑定服务端已核实的双腿底仓，单次或分时数量均只计新增。 */
@@ -56,8 +58,11 @@ export interface NativeTicket extends NativePair {
   automation?: NativeAutomation;
 }
 export function nativeMakerLeadIsShort(ticket: Pick<NativeTicket, 'longVenue' | 'shortVenue' | 'firstLegMaker' | 'makerLeadSide'>): boolean {
-  return Boolean(ticket.firstLegMaker && (ticket.makerLeadSide ? ticket.makerLeadSide === 'short'
-    : !supportsFirstLegMaker(ticket.longVenue) && supportsFirstLegMaker(ticket.shortVenue)));
+  if (!ticket.firstLegMaker) return false;
+  if (ticket.makerLeadSide) return ticket.makerLeadSide === 'short';
+  if (LEGACY_MAKER_VENUES.includes(ticket.longVenue)) return false;
+  if (LEGACY_MAKER_VENUES.includes(ticket.shortVenue)) return true;
+  return !supportsFirstLegMaker(ticket.longVenue) && supportsFirstLegMaker(ticket.shortVenue);
 }
 
 function parseLadder(value: unknown): NativeLadder {
@@ -109,7 +114,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   }
   const firstLegMaker = row.firstLegMaker === true;
   if (firstLegMaker && !supportsFirstLegMaker(longVenue) && !supportsFirstLegMaker(shortVenue)) {
-    return reject('native_maker', '首腿被动挂单（Alo / Post-Only）需要至少一腿为 Hyperliquid、HL-XYZ、Aster、Binance 或 OKX');
+    return reject('native_maker', '首腿被动挂单（Alo / Post-Only）需要至少一腿为 Hyperliquid、HL-XYZ、Aster、Binance、OKX 或 Bitget');
   }
   if (row.emergencyClose !== undefined && typeof row.emergencyClose !== 'boolean') {
     return reject('invalid_value', '紧急减险平仓标记无效');
@@ -132,7 +137,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
     ticket.increase = { baselineId: text(increase.baselineId, '配对基线', UUID), held: decimalField(increase.held, '每腿现有数量') };
   }
   if (row.makerLeadSide !== undefined) {
-    if (!firstLegMaker || action !== 'open' || (!ticket.increase && !isTimed)) reject('native_maker', '仅分时开仓或配对加仓的被动挂单可指定首腿');
+    if (!firstLegMaker) reject('native_maker', '仅被动挂单可指定首腿');
     const side = oneOf(row.makerLeadSide, ['long', 'short'] as const, '首腿挂单交易所');
     if (!supportsFirstLegMaker(side === 'short' ? shortVenue : longVenue)) reject('native_maker', '所选首腿不支持被动只挂单');
     ticket.makerLeadSide = side;
@@ -141,7 +146,7 @@ export function parseNativeTicket(input: unknown): NativeTicket {
   }
   if (row.automation === undefined) return ticket;
   if (isTimed) {
-    if (firstLegMaker && (action !== 'open' || !ticket.makerLeadSide)) reject('native_maker', '分时只挂单仅限开仓，并须指定挂单腿');
+    if (firstLegMaker && !ticket.makerLeadSide) reject('native_maker', '分时只挂单须指定挂单腿');
     const rule = exactKeys(row.automation, ['timed']);
     const params = exactKeys(rule.timed, ['totalQuantity', 'maxQuantity', 'intervalSec', 'spreadPercent',
       ...(action === 'open' ? ['maxLegUsdt'] : [])]);

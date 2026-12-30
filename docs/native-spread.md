@@ -2,6 +2,8 @@
 
 ## 跨所套利统一工作台（R3）
 
+FIX2 增量（基线 `c9eda4ae`）。在 `NativeSpreadPage.tsx` 将手动持仓标记与 ADL 确认的可用状态对齐原生写入资格，监控只读时禁用并显示原因。用 `native-accounts.test.mjs` 验证只读入口不发送请求，保留现有暂停、取消标记与正常操作。CrossEx 目录拒读时的页签清理和实际扫盘限额测试见 [CrossEx](crossex.md#跨所套利统一工作台r3)。不改执行、账户或权限规则，回滚仍为 `v0.435.0`。
+
 FIX1 增量（基线 `aea56dee`）
 
 - `App.tsx` 与 `ArbitrageDesk.tsx` 分开传入原生可见条件和写入条件。`NativeSpreadPage.tsx` 与 `dual-leg/trading-shared.tsx` 在手动标记、ADL 确认、任务停发和人工交接二次验证后复核页面代次与最新目标。离页、失权、交接依据变动或原单仍待核时不得沿用旧确认，保留原号核验。浏览器替身覆盖离页、目标变化和同号重放。

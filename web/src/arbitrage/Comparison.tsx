@@ -15,6 +15,7 @@ import { useDiscardNativeDraftOnDenial } from '../native-spread/native-tab-draft
 import { advanceNativePortfolio } from '../native-spread/native-spread-form.ts';
 import { readAccessDenied, type ResourceSnapshot } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { useCrossCatalogGuard } from './cross-tab.ts';
 import { useActiveCross } from './active.ts';
 import { crossEstimate } from './comparison-cross.ts';
 import { commonMinimum, comparisonSkew, type Estimate, type Row, validQuantity } from './comparison-depth.ts';
@@ -138,6 +139,7 @@ function Results({ mapped, ...props }: Omit<TableProps, 'native'>) {
   const read = useCallback((signal: AbortSignal) => api<CatalogResponse>(path, { signal, timeoutMs: 20_000 }), [path]);
   const catalog = useLiveResource<CatalogResponse>(path + '#comparison',
     { intervalMs: 60_000, read, clearOnError: clearCatalog, onExpired });
+  useCrossCatalogGuard(readAccessDenied(catalog.error));
   const local = useCoarseNow(500, state.receivedAt);
   const portfolio = state.data?.portfolio && ready(state)
     ? advanceNativePortfolio(state.data.portfolio, state.receivedAt, local) : null;

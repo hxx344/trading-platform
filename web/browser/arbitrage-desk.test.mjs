@@ -341,6 +341,48 @@ test('P2-B3 带参 CrossEx 页签返回遇目录 403 或 423 清除草稿，临�
   assert.deepEqual(control.writes, []);
 });
 
+test('P2-B4 原生切换或对比目录拒读后清除 CrossEx 金额，503 保留且重试不发单', async t => {
+  const { page, site, control } = await fixture(t);
+  const amount = page.getByLabel('主腿参考金额');
+  await page.goto(site.origin + '/' + destination);
+  for (const [action, status] of [['CrossEx', 403], ['双通道对比', 423], ['双通道对比', 503]]) {
+    await amount.fill('1420');
+    await channel(page, '原生跨所');
+    await page.locator('.ns-desk').waitFor();
+    await page.route('**/api/crossex/catalog?*', route =>
+      json(route, { message: '核对目录失败' }, status), { times: 1 });
+    await channel(page, action);
+    await dialog(page).getByText('核对目录失败').waitFor();
+    await button(dialog(page), '关闭窗口').click();
+    await channel(page, 'CrossEx');
+    await amount.waitFor();
+    assert.equal(await amount.inputValue(), status === 503 ? '1420' : '', action + ' ' + status);
+  }
+  assert.deepEqual(control.writes, []);
+});
+
+test('P2-B4 在 CrossEx 对比时目录拒读，当前草稿不会随账户刷新写回页签', async t => {
+  const { page, site, control } = await fixture(t);
+  await page.goto(site.origin + '/' + destination);
+  const amount = page.getByLabel('主腿参考金额');
+  await amount.fill('1650');
+  await page.route('**/api/crossex/catalog?*', route =>
+    json(route, { message: '禁止读取目录' }, 403), { times: 1 });
+  await channel(page, '双通道对比');
+  await dialog(page).getByText('禁止读取目录').waitFor();
+  await button(dialog(page), '关闭窗口').click();
+  assert.equal(await amount.inputValue(), '');
+  const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?'));
+  await button(page.locator('.cxw-top'), '刷新').click();
+  await next;
+  await channel(page, '原生跨所');
+  await page.locator('.ns-desk').waitFor();
+  await channel(page, 'CrossEx');
+  await amount.waitFor();
+  assert.equal(await amount.inputValue(), '');
+  assert.deepEqual(control.writes, []);
+});
+
 test('站内返回只恢复同账户普通输入，预览和待核原号不跨通道，关页清理', async t => {
   const { page, site, control } = await fixture(t);
   await page.goto(site.origin + '/' + entry);

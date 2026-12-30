@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseSymbolInfo } from '../../src/crossex/pair.ts';
+import { D, walkBook } from '../../src/crossex/pair-pricing.ts';
+import { lighterOrderIssue } from '../../src/crossex/lighter-rules.ts';
 import { nativeEstimate } from '../src/arbitrage/comparison-native.ts';
 import { catalogPair, crossEstimate } from '../src/arbitrage/comparison-cross.ts';
 import { commonMinimum, comparisonSkew } from '../src/arbitrage/comparison-depth.ts';
@@ -218,6 +220,41 @@ test('P2-D5 四个盘口按最早和最晚时刻核对，任意腿相差超过�
   assert.equal(comparisonSkew(a, b), true);
   c.gate.at = now - 1900;
   assert.equal(comparisonSkew(a, row(c.estimate())), false);
+});
+
+test('P2-D6 末档名义达标仍按实际扫盘金额核对原生最低额与 Lighter 上限，价格步长冲突时停算', () => {
+  const quantity = new D('1.5');
+  const n = nativeData();
+  const buy = walkBook(n.data.long.topAsks.map(({ price, quantity }) => [price, quantity]), quantity);
+  assert.equal(buy.last.times(quantity).toFixed(), '151.5');
+  assert.equal(buy.value.toFixed(), '149.5');
+  assert.ok(row(n.estimate('1.5')).spread);
+  n.data.long.spec.minNotional = '150';
+  const under = row(n.estimate('1.5'));
+  assert.equal(under.spread, undefined);
+  assert.equal(under.minimum, '1.6');
+  assert.ok(row(n.estimate(under.minimum)).spread);
+
+  const cross = crossData(mapSelection({ channel: 'native-spread',
+    pair: { symbol: 'HYPEUSDT', longVenue: 'hyperliquid', shortVenue: 'lighter' } }));
+  addLimits(cross);
+  const { short, estimate } = cross;
+  const sell = walkBook(short.bids, quantity);
+  assert.equal(sell.last.times(quantity).toFixed(), '151.5');
+  assert.equal(sell.value.toFixed(), '153.5');
+  assert.ok(row(estimate('1.5')).spread);
+  short.bookSpec.lighter.maxQuote = '152';
+  assert.equal(lighterOrderIssue(short, '1.5', sell.last.toFixed(), false), undefined);
+  const over = row(estimate('1.5'));
+  assert.equal(over.spread, undefined);
+  assert.match(over.issue, /成交金额超过单笔名义上限/);
+  assert.equal(over.capacity, '1.4');
+  assert.ok(row(estimate(over.capacity)).spread);
+  short.bookSpec.tick = '0.1';
+  assert.notEqual(short.bookSpec.tick, short.rule.tick);
+  assert.match(estimate('1.4').error, /交易规格待核/);
+  short.bookSpec.tick = short.rule.tick;
+  assert.ok(row(estimate('1.4')).spread);
 });
 
 test('native depth is walked in base quantity, fee is percent and balances stay separate', () => {

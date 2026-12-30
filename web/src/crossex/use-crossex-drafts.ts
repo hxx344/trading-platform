@@ -1,6 +1,6 @@
 import { CrossTabContext, RestoreCrossInputs } from '../arbitrage/cross-tab.ts';
 import { readAccessDenied } from '../live-resource.ts';
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, PairConfig, PortfolioRow, Preview, RebalancePreview, ShortVenue,
 } from '../../../src/crossex/types.ts';
 import { isMakerMode } from '../../../src/crossex/types.ts';
@@ -63,19 +63,25 @@ export function useCrossExDrafts(inputs: ReturnType<typeof useCrossExInputs>, re
     ? JSON.stringify([sessionScope, state.bindingVersion, accountId]) : '';
   // An import always starts with a clean ticket. A returning tab may restore plain
   // opening fields only after the selected account, session and both legs match.
+  const discard = useCallback(() => {
+    firstRead.current = false;
+    drafts.current.clear();
+    updateDraft(current => entryDraft(activePairOfDraft(current)));
+    revision.current++;
+    setPreview(null);
+    setBalancePreview(null);
+    setRebalancePreview(null);
+  }, [drafts, updateDraft, revision, setPreview, setBalancePreview, setRebalancePreview]);
   useLayoutEffect(() => {
-    if (denied || retired) {
-      firstRead.current = false;
-      drafts.current.clear();
-      updateDraft(entryDraft(activePair));
-      revision.current++;
-      setPreview(null);
-      setBalancePreview(null);
-      setRebalancePreview(null);
-    }
-  }, [denied, retired]);
+    if (!tab) return;
+    tab.discardActive = discard;
+    return () => { tab.discardActive = null; };
+  }, [tab, discard]);
+  useLayoutEffect(() => { if (denied || retired) discard(); }, [denied, retired, discard]);
+  const renderedRevision = revision.current;
   useLayoutEffect(() => {
-    if (!tab || denied || retired || !state || switchingShort || resource.status !== 'ready') return;
+    // A child catalog panel can revoke this draft in the same layout pass.
+    if (renderedRevision !== revision.current || !tab || denied || retired || !state || switchingShort || resource.status !== 'ready') return;
     if (tab.scope && (tab.scope !== accountScope && (accountScope || !state.configured)
       || previousScope.current && previousScope.current !== sessionScope
       || previousBinding.current && previousBinding.current !== state.bindingVersion)) tab.clear();

@@ -153,25 +153,25 @@ function attentionFixture() {
     notional: '44500', unrealizedPnl: '0', leverage: '5', liquidationPrice: null, updatedAt: now, quoteCurrency: 'USDT',
     marginMode: 'cross', ruleId: null, manual: true, manualStale: false,
   };
-  return { makeJob, manualLeg };
+  const incident = {
+    id: '33428f3b-c7f8-4dd8-8ecc-b6ae21239266', symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit',
+    previousShortQuantity: '3', confirmedShortQuantity: '2', targetReduceQuantity: '1', reducedQuantity: '0',
+    remainingQuantity: '1', sendAttempts: 3, maxSendAttempts: 3, status: 'manual_review', acknowledgedAt: null,
+    attempts: [], updatedAt: now, reason: '减仓待人工处理',
+  };
+  return { makeJob, manualLeg, incident };
 }
 
 // 每种操作都在独立登录上下文触发真实 API 客户端的 403 → 校验 → 原号重放路径。
 async function delayedVerification(t, action, change) {
   const site = await serve(t);
   const page = await openPage(t, browser, site, viewport);
-  const { makeJob, manualLeg } = attentionFixture();
+  const { makeJob, manualLeg, incident } = attentionFixture();
   const job = makeJob('11428f3b-c7f8-4dd8-8ecc-b6ae21239266', {
     locked: true, acknowledgedAt: null,
     ...(action === 'stop' ? { status: 'running', deadlineAt: Date.now() + 60_000, reason: null }
       : { nativeManualOnly: true, nativeReview: 'review-v1' }),
   });
-  const incident = {
-    id: '33428f3b-c7f8-4dd8-8ecc-b6ae21239266', symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit',
-    previousShortQuantity: '3', confirmedShortQuantity: '2', targetReduceQuantity: '1', reducedQuantity: '0',
-    remainingQuantity: '1', sendAttempts: 3, maxSendAttempts: 3, status: 'manual_review', acknowledgedAt: null,
-    attempts: [], updatedAt: Date.now(), reason: '减仓待人工处理',
-  };
   const position = { ...manualLeg, manual: false };
   await mountMockApi(page, {
     jobs: ['stop', 'acknowledge'].includes(action) ? [job] : [],
@@ -250,6 +250,48 @@ test('P0-1 原生任务交接在原页验证成功，仅重放相同请求一次
 test('P0-1 原生任务停发在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'stop', 'unchanged'));
 test('P0-1 原生手动持仓标记在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'manual', 'unchanged'));
 test('P0-1 原生 ADL 确认在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'adl', 'unchanged'));
+
+test('P2-UI5 仅启用合约价差监控时，原生手动持仓标记与 ADL 确认提示只读并禁止写入', async t => {
+  const site = await serve(t);
+  const page = await openPage(t, browser, site, viewport);
+  const { manualLeg, incident } = attentionFixture();
+  await mountMockApi(page, {
+    unmatched: [
+      manualLeg,
+      { ...manualLeg, symbol: 'ETHUSDT', venueSymbol: 'ETHUSDT', base: 'ETH', manual: false },
+      { ...manualLeg, symbol: 'CAPUSDT', venueSymbol: 'CAPUSDT', base: 'CAP', manual: false, manualStale: true },
+    ],
+    adl: { enabled: true, pendingReviewCount: 1, incidents: [incident] },
+  });
+  await page.route('**/api/shell', route => json(route, {
+    ...SHELL, modules: { nativeSpread: false }, monitor: { perpetual: { enabled: true, revision: 1 } },
+  }));
+  const writes = [];
+  await page.route('**/api/**', route => {
+    const req = route.request();
+    if (req.method() === 'GET') return route.fallback();
+    writes.push(new URL(req.url()).pathname);
+    return json(route, {}, 403);
+  });
+  await page.goto(site.origin + '/#/native-spread');
+  const positions = page.getByRole('table', { name: '未配平单腿敞口' });
+  const controls = [
+    positions.getByRole('button', { name: '标记为手动', exact: true }),
+    positions.getByRole('button', { name: '按当前数量重新确认' }),
+    positions.getByRole('row').filter({ hasText: 'BTCUSDT' }).getByRole('button', { name: '取消标记' }),
+    positions.getByRole('row').filter({ hasText: 'CAPUSDT' }).getByRole('button', { name: '取消标记' }),
+    page.locator('#native-adl').getByRole('button', { name: '确认已人工核对' }),
+  ];
+  for (const button of controls) {
+    await button.waitFor();
+    assert.ok(await button.isDisabled(), await button.innerText());
+    await button.evaluate(node => node.click());
+  }
+  await page.locator('#native-positions').getByText(/原生交易.*只读/).waitFor();
+  await page.locator('#native-adl').getByText(/原生交易.*只读/).waitFor();
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(writes, []);
+});
 
 describe('standalone native accounts module & streamlined native spread page', { concurrency: 2 }, () => {
   for (const venue of ['okx', 'variational']) {

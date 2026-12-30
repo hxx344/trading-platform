@@ -5,7 +5,7 @@ import type { NativeSpreadDetails } from '../../../src/native-spread/details.ts'
 import { instrument } from '../native-spread/native-amount.ts';
 import { NativeTabContext, useDiscardNativeDraftOnDenial } from '../native-spread/native-tab-draft.ts';
 import { catalogPair } from './comparison-cross.ts';
-import { CrossTabContext } from './cross-tab.ts';
+import { useCrossCatalogGuard } from './cross-tab.ts';
 import { useActiveCross } from './active.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 import { nativeSpreadHref } from '../native-pair-route.ts';
@@ -56,7 +56,6 @@ function nativeIssue({ native: pair, contracts }: Mapped, data: NativeSpreadDeta
 
 function Check({ mapped, target, onExpired, go }: Omit<Props, 'selection'> & { mapped: Mapped }) {
   const tab = useContext(NativeTabContext);
-  const crossTab = useContext(CrossTabContext);
   const active = useActiveCross();
   const { native, contracts } = mapped;
   const { symbol, longVenue, shortVenue } = native;
@@ -65,6 +64,7 @@ function Check({ mapped, target, onExpired, go }: Omit<Props, 'selection'> & { m
     new URLSearchParams({ symbol, longVenue, shortVenue }), { intervalMs: 5000, timeoutMs: 18_000, onExpired });
   useDiscardNativeDraftOnDenial(details.error);
   const catalog = useCrossExEntry(contracts, onExpired, 'ranking');
+  const crossTab = useCrossCatalogGuard(catalog.denied);
   // Only elapsed time comes from the browser. Both timestamps are supplied by the service.
   const state = useLiveResource<{ portfolio?: { now: number } }>('/api/native-spread/state',
     { intervalMs: 3000, onExpired, enabled: target === 'crossex' });

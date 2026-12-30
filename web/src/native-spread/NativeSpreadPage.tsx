@@ -400,8 +400,9 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
   </section>;
 });
 
-const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh, captureNative }: {
+const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh, captureNative, writeDisabledReason }: {
   captureNative: () => () => boolean;
+  writeDisabledReason: string | undefined;
   portfolio: NativePortfolioView; rates: PairRates; stale: boolean; now: number; formLocked: boolean; live: boolean;
   onPrefill: (pair: NativeSpreadPositionPair, action: 'increase' | 'close') => void; onExpired: () => void; onRefresh: () => Promise<unknown> | void;
 }) {
@@ -602,6 +603,7 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
           <h3>未配平单腿敞口</h3>
           <span>{summary.unmatchedCount} 条待核 · {summary.manualCount} 条已标记手动 · 待核项需确认是否手工保留或补齐对冲</span>
         </div>
+        {writeDisabledReason && <p className="trading-footnote">{writeDisabledReason}，无法更改手动持仓标记。</p>}
         {manualError ? <p className="execution-message warning" role="alert">手动持仓标记失败：{manualError}</p> : null}
         <div className="trading-position-scroll">
           <table className="trading-position-table native-table-wide" aria-label="未配平单腿敞口">
@@ -620,12 +622,9 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
             <tbody>{unmatched.map((item, index) => {
               const modeMismatch = hasOkxMarginMismatch(item.venue, item.accountMode, item.marginMode);
               const rowKey = singleRowKey(item);
-              const manualDisabled = item.ruleId ? '自动规则占用的单腿不能标记为手动持仓'
-                : stale ? '执行状态已过期，请等待连接恢复'
-                : !item.manual && !summary.complete ? '部分账户持仓尚未同步完成，请等待完整后再标记'
-                : manualPending ? '正在提交上一条标记' : undefined;
-              const clearStaleDisabled = stale ? '执行状态已过期，请等待连接恢复'
-                : manualPending ? '正在提交上一条标记' : undefined;
+              const clearStaleDisabled = writeDisabledReason ?? (manualPending ? '正在提交上一条标记' : undefined);
+              const manualDisabled = clearStaleDisabled ?? (item.ruleId ? '自动规则占用的单腿不能标记为手动持仓'
+                : !item.manual && !summary.complete ? '部分账户持仓尚未同步完成，请等待完整后再标记' : undefined);
               const singleButton = (method: SingleDraft['method']) => {
                 const draft = { method, row: item };
                 const reason = single ? '请先关闭当前单腿操作' : formLocked || manualPending ? '请先完成当前操作'
@@ -1366,7 +1365,10 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
   const portfolio = useMemo(() => advanceNativePortfolio(desk.data?.portfolio ?? emptyPortfolio, desk.receivedAt, localNow),
     [desk.data?.portfolio, desk.receivedAt, localNow]);
   const staleStatus = !desk.data || desk.status !== 'ready' || !!desk.resuming || !!desk.error || !Number.isFinite(desk.receivedAt);
-  const captureNative = useNativeWriteScope(writable && !staleStatus && !desk.data?.error, desk.data);
+  const writeDisabledReason = !writable ? '原生交易暂不可用，当前只读'
+    : staleStatus ? '执行状态已过期，请等待连接恢复'
+    : desk.data?.error ? '执行状态异常，当前只读' : undefined;
+  const captureNative = useNativeWriteScope(!writeDisabledReason, desk.data);
   const currentAdl = useRef(desk.data?.adl);
   currentAdl.current = desk.data?.adl;
   const accepted = useCallback((id: string | null) => {
@@ -1575,6 +1577,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
           <p>多腿被减时买回空仓，空腿被减时卖出多仓。每次只减已核实的差额，最多三档保护限价。</p>
         </div>
       </header>
+      {writeDisabledReason && pendingAdlCount > 0 && <p className="trading-footnote">{writeDisabledReason}，无法确认 ADL 事件。</p>}
       {adlError ? <p className="execution-message warning" role="alert">确认 ADL 事件失败：{adlError}</p> : null}
       {state.adl.incidents.map(inc => {
         const incBase = baseOfSymbol(inc.symbol);
@@ -1595,7 +1598,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
               </p>
             </div>
             {inc.status === 'manual_review' && !inc.acknowledgedAt ? <div className="execution-actions">
-              <button type="button" className="button secondary" disabled={stale || adlAckId === inc.id} onClick={() => void acknowledgeAdl(inc)}>
+              <button type="button" className="button secondary" disabled={!!writeDisabledReason || !!adlAckId} title={writeDisabledReason} onClick={() => void acknowledgeAdl(inc)}>
                 {adlAckId === inc.id ? '确认中…' : '确认已人工核对'}
               </button>
             </div> : null}
@@ -1607,7 +1610,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
       })}
     </section> : null}
 
-    <PositionsPanel captureNative={captureNative} portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
+    <PositionsPanel captureNative={captureNative} writeDisabledReason={writeDisabledReason} portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel" id="native-rules" tabIndex={-1}><header className="trading-panel-heading"><h2>自动规则</h2>

@@ -2,6 +2,11 @@
 
 ## 跨所套利统一工作台（R3）
 
+FIX2 增量（基线 `c9eda4ae`）
+
+- 通道切换和双通道对比也核对 CrossEx 目录读取权限。拒读时同步清空 CrossEx 页签及当前开仓草稿，禁止旧输入随轮询恢复。临时 503 保留重试与普通输入。修改 `arbitrage/` 下的切换、对比与页签状态及 CrossEx 草稿处理，用 `arbitrage-desk.test.mjs` 核查无写入。
+- 在 `web/test/arbitrage-comparison.test.mjs` 单独验证末档限价满足名义额、实际扫盘额不满足的多空反例和 Lighter 价格步长冲突。沿用现有计算与限额，不改执行、权限或原号恢复协议，回滚仍为 `v0.435.0`。
+
 FIX1 增量（基线 `aea56dee`）
 
 - `web/src/arbitrage/` 下的比较计算和展示分别核对两腿报价币与结算币。Hyperliquid 与 Lighter 同以 USDC 结算时仍须检查各标的实际报价币。无法统一时两列均提示限制，保留可核实的合约切换。四个盘口最早与最晚相差超过两秒时仅供单独查看。

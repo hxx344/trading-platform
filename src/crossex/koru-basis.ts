@@ -1,3 +1,4 @@
+import { stopAutoResume } from './auto-resume-stop.ts';
 import { makerBase } from './client.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
@@ -41,6 +42,30 @@ export function captureMakerGate(book: Book, link: MakerLink) {
   book.update(s => { s.job!.autoResume!.koruBasis!.gate = digest(JSON.stringify([binding.uid, 'GATE', id])); });
 }
 
+// 只有可归属、已反映本腿成交的新鲜持仓才能确定换仓。短暂缺行和成交前快照只阻止本次只减。
+function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
+  const source = s.job?.autoResume?.koruBasis;
+  const expected = venue === 'GATE' ? source?.gate : source?.short;
+  const actual = closePositionId(account, venue);
+  if (!source || !expected || !actual || !account.positionVersion || account.uid !== s.binding?.uid ||
+      source.binding !== s.bindingVersion || source.job !== s.job?.id) return 'missing';
+  const lastFill = venue === 'GATE' ? source.gateAt : source.shortAt;
+  if (lastFill && (makerBase(account)?.positionUpdates[venue] ?? 0) < lastFill) return 'lag';
+  return actual === expected ? 'same' : 'changed';
+}
+
+// 核清在途单后、按数量判断残腿之前先保留换仓反证。后续同轮再读或重启不能用旧号恢复授权。
+export function checkKoruResidualIdentity(book: Book, account: Account, at: number, giveUp?: (reason: string) => void) {
+  const s = book.state, job = s.job;
+  if (!job?.autoResume?.koruBasis || s.closeReview || job.pending || job.ioc || matched(s.owned, job.plan.short)) return;
+  const venue = job.plan.action === 'open' ? 'GATE' : job.plan.short;
+  if (koruPositionStatus(s, account, venue) !== 'changed') return;
+  const reason = venue + ' 持仓编号或创建时间已变化';
+  if (giveUp) giveUp(reason);
+  else stopAutoResume(book, reason, at);
+  throw conflict(book.state.job!.message);
+}
+
 export function requireKoruReduction(s: Ledger, account: Account, venue: LegacyVenue) {
   const job = s.job!, { plan } = job, source = job.autoResume?.koruBasis;
   const opening = plan.action === 'open', pair = resolvePair(plan);
@@ -60,12 +85,7 @@ export function requireKoruReduction(s: Ledger, account: Account, venue: LegacyV
       !before.plus(opening ? progress : progress.neg()).eq(new D(s.owned[plan.short]).neg())) {
     throw conflict('本批原单与只减持仓进度不符，请人工核对');
   }
-  const expected = opening ? source.gate : source.short;
-  if (!expected || !account.positionVersion || closePositionId(account, venue) !== expected) {
-    throw conflict(venue + ' 持仓编号或创建时间缺失或变化，请人工核对');
-  }
-  const lastFill = opening ? source.gateAt : source.shortAt;
-  if (lastFill && (makerBase(account)?.positionUpdates[venue] ?? 0) < lastFill) {
-    throw conflict(venue + ' 持仓更新时间早于已确认成交');
-  }
+  const status = koruPositionStatus(s, account, venue);
+  if (status === 'lag') throw conflict(venue + ' 持仓更新时间早于已确认成交');
+  if (status !== 'same') throw conflict(venue + ' 持仓编号或创建时间缺失或变化，请人工核对');
 }

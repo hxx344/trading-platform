@@ -48,6 +48,103 @@ test('CX-POS-KORU 关闭回补后重启也不得只减同量换号的空仓', as
   assert.match(job!.message, /持仓编号或创建时间/);
 });
 
+test('CX-POS-KORU 确认只减目标已换仓后，迟到的原仓快照跨重启不能恢复自动发单', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (const restore of [false, true]) {
+    const f = await exchange(t);
+    const { attempts } = await closeGap(f, restore);
+    f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+    f.ids.BINANCE = '9521';
+    f.restart();
+    t.mock.timers.tick(500);
+    await f.service.tick();
+    const stopped = f.ledger().job!;
+    assert.equal(attempts.length, 0);
+    f.ids.BINANCE = '11';
+    f.restart();
+    t.mock.timers.tick(4000);
+    await f.service.tick();
+    const { job, owned } = f.ledger();
+    assert.deepEqual(attempts, [], stopped.message);
+    assert.match(stopped.message, /BINANCE 持仓编号或创建时间.*已停止自动恢复/);
+    assert.equal(stopped.autoResume, undefined);
+    assert.equal(job!.autoResume, undefined);
+    assert.equal(job!.status, 'review');
+    assert.equal(job!.done, '9.8');
+    assert.deepEqual(job!.pendingHedge, stopped.pendingHedge);
+    assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+  }
+});
+
+test('只减核仓短暂读取失败或持仓更新落后于原成交时不发单，新鲜同仓可继续只减', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f, false);
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.hooks.positionsFailure = Response.json({}, { status: 503 });
+  await f.service.tick();
+  assert.equal(attempts.length, 0);
+  assert.ok(f.ledger().job!.autoResume);
+  f.hooks.positionsFailure = undefined;
+  f.hooks.restPosition = o => ({ ...o, update_time: o.create_time });
+  t.mock.timers.tick(1000);
+  await f.service.tick();
+  assert.equal(attempts.length, 0);
+  assert.ok(f.ledger().job!.autoResume);
+  assert.match(f.ledger().job!.message, /早于已确认成交/);
+  f.hooks.restPosition = o => o;
+  t.mock.timers.tick(1000);
+  await f.service.tick();
+  assert.deepEqual(attempts.map(o => [o.side, o.qty, o.reduce_only]), [['BUY', '0.2', 'true']]);
+  assert.equal(f.ledger().job!.done, '10');
+});
+
+test('只减待核原号重启后先核零，首次核仓确认换仓不能被同轮旧读数覆盖', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t, undefined, { pause: async () => {} });
+  const { attempts } = await closeGap(f, false);
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.flags.onMaker = o => { o.state = 'CANCELLED'; };
+  f.flags.missing = 'FOK';
+  await f.service.tick();
+  const pending = f.ledger().job!.pending!;
+  assert.equal(pending.text, attempts[0].text);
+  f.restart();
+  f.flags.missing = '';
+  f.flags.onMaker = o => f.fill(o, o.qty);
+  let reads = 0;
+  f.hooks.beforePositions = async () => { f.ids.BINANCE = ++reads === 1 ? '9521' : '11'; };
+  t.mock.timers.tick(500);
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.equal(attempts.length, 1, job!.message);
+  assert.equal(job!.pending, null);
+  assert.equal(job!.lastOrders[0].text, pending.text);
+  assert.equal(job!.lastOrders[0].filled, '0');
+  assert.equal(job!.autoResume, undefined);
+  assert.match(job!.message, /BINANCE 持仓编号或创建时间/);
+  assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+});
+
+test('人工核对时仓量尚未同步但已证实换仓，保留残腿且不得由后续旧快照恢复只减', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  const { attempts, id } = await closeGap(f, true);
+  f.ids.BINANCE = '9521';
+  f.hooks.restPosition = row => row.symbol.startsWith('BINANCE') ? { ...row, position_qty: '-20' } : row;
+  await assert.rejects(f.service.command('control',
+    { requestId: 'manual-change-check', confirm: true, jobId: id, action: 'reconcile' }, 'session'), /BINANCE 持仓编号/);
+  assert.equal(f.ledger().job!.autoResume, undefined);
+  f.ids.BINANCE = '11';
+  f.hooks.restPosition = row => row;
+  f.restart();
+  t.mock.timers.tick(4000);
+  await f.service.tick();
+  assert.equal(attempts.length, 0);
+  assert.equal(f.ledger().job!.autoResume, undefined);
+  assert.deepEqual(f.ledger().owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+});
+
 for (const restore of [false, true]) {
   test('平仓原空仓身份不变，重启后只减一次且保持回补选择 ' + restore, async t => {
     const f = await exchange(t);
@@ -88,7 +185,7 @@ for (const fault of ['旧账本', '首读缺号', '丢失创建时间', '同号�
     await f.service.tick();
     const { job, owned } = f.ledger();
     assert.deepEqual(attempts, [], job!.message);
-    assert.equal(job!.autoResume!.restoreClose, undefined);
+    assert.equal(job!.autoResume?.restoreClose, undefined);
     assert.equal(job!.done, '9.8');
     assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
     assert.match(job!.message, /持仓身份依据|持仓编号或创建时间/);
@@ -997,7 +1094,15 @@ test('开仓补齐失败后重启，同量换号的 Gate 多仓不可自动只�
     await f.service.tick();
     t.mock.timers.tick(1000);
   }
-  assert.match(assertNoRepair(f).message, /GATE 持仓编号或创建时间/);
+  const stopped = assertNoRepair(f);
+  assert.match(stopped.message, /GATE 持仓编号或创建时间/);
+  assert.equal(stopped.autoResume, undefined);
+  f.ids.GATE = '10';
+  f.flags.asset = '100000';
+  f.restart();
+  t.mock.timers.tick(4000);
+  await f.service.tick();
+  assert.equal(assertNoRepair(f).autoResume, undefined);
 });
 
 test('普通 Maker 分批开仓补齐后继续原计划，第二批完成不重复补齐', async t => {

@@ -4,9 +4,9 @@ import type { CloseAttempt } from './auto-resume-policy.ts';
 import { MAX_REDUCES, TRIES_PER_STRATEGY } from './batch-budget.ts';
 import { makerBase } from './client.ts';
 import { executeAcceptedBalance, type Runtime } from './execution.ts';
-import { D, requireBalanceReady, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
+import { D, requireBalanceReady, requireCurrent, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, type Ledger } from './ledger.ts';
-import { requireKoruReduction } from './koru-basis.ts';
+import { checkKoruResidualIdentity, requireKoruReduction } from './koru-basis.ts';
 import { settleKoruReduction } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import type { Quote } from './market.ts';
@@ -170,9 +170,13 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
       readTarget(target), readKoruAccount(api, book, plan, { audit, auditOpen, trackClose: !!closeGrant }),
     ]);
     if (accountRead.status === 'rejected') throw accountRead.reason;
-    if (quoteRead.status === 'rejected') throw quoteRead.reason;
-    let quote = quoteRead.value, account = accountRead.value;
     if (!alive()) return;
+    let account = accountRead.value;
+    // 盘口失败或下一轮读回旧号都不能抹去本次已核实的换仓，也不能切换策略继续修复。
+    requireCurrent(account, now());
+    checkKoruResidualIdentity(book, account, now(), giveUp);
+    if (quoteRead.status === 'rejected') throw quoteRead.reason;
+    let quote = quoteRead.value;
     if (opening && strategy === 'hedge' && belowHedgeMinimum(quote, plan, local.residualQty, plan.slippageBps)) {
       const reducing = await reduceQuote;
       if (!alive()) return;

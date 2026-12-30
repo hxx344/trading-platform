@@ -18,7 +18,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
-import { recordKoruBasis } from './koru-basis.ts';
+import { checkKoruResidualIdentity, recordKoruBasis } from './koru-basis.ts';
 import { koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -285,7 +285,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
   return order;
 }
 
-export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => void> {
+export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string) => void): Promise<(s: Ledger) => void> {
   const { book, now } = runtime;
   const closeReview = book.state.closeReview;
   if (book.state.rebalance?.pending) {
@@ -317,6 +317,7 @@ export async function verifyReconcile(runtime: Runtime): Promise<(s: Ledger) => 
     : await client.account();
   requireCurrent(account, now());
   if (account.uid !== book.state.binding?.uid) throw conflict('账户身份不符');
+  checkKoruResidualIdentity(book, account, now(), giveUp);
   requireOwned(book.state, account, now());
   if (!matched(book.state.owned, book.state.job!.plan.short)) {
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');

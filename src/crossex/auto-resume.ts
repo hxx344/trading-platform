@@ -1,5 +1,6 @@
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { createKoruRecovery } from './auto-resume-koru.ts';
+import { stopAutoResume } from './auto-resume-stop.ts';
 import {
   afterReconcile, autoResumeJob, genericRepairStop, genericResidualAction, hasResidual, nextRepairTry,
   recoveryFailure, repairMessages, residualKey,
@@ -150,13 +151,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
   }
 
   function giveUp(reason: string) {
-    const message = reason + '，已停止自动恢复，请人工核对后继续';
-    book.update(s => {
-      delete s.job!.autoResume;
-      s.job!.message = message;
-      s.job!.updatedAt = now();
-      logCheck(s.job!, now(), reason, '已停止自动恢复，转人工核对');
-    });
+    const message = stopAutoResume(book, reason, now());
     try { notify?.('cx-auto-' + job.id + '-' + book.revision, '【CrossEx 分批任务】' + message); }
     catch { /* 通知故障不得影响账本 */ }
   }
@@ -233,7 +228,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           if (!alive()) return;
           if (runtime.link?.closeFeed) watchCloseEcho(runtime.link, pending);
         }
-        try { change = await verifyReconcile(runtime); }
+        try { change = await verifyReconcile(runtime, giveUp); }
         catch (error) {
           if (!alive() || !hasResidual(book.state)) throw error;
         }

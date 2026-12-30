@@ -51,6 +51,7 @@ function fixture(t: TestContext, route: Route) {
     afterSend(): void | Promise<void> {},
     readingPositions() {},
     beforeLookup(): void | Promise<void> {},
+    directed(_source: 'POST' | '详情' | '历史', _original: Record<string, unknown>): Response | undefined { return; },
   };
   const fake: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('/crossex/')[1];
@@ -69,7 +70,12 @@ function fixture(t: TestContext, route: Route) {
       create_time: o.update_time, update_time: o.update_time,
     })));
     if (path === 'open_orders') return Response.json(hooks.open);
-    if (path === 'history_orders') return Response.json(hooks.history);
+    if (path === 'history_orders') {
+      const text = new URL(String(url)).searchParams.get('text');
+      const original = text && [...orders.values()].find(o => o.text === text);
+      if (original) return hooks.directed('历史', original) ?? Response.json(hooks.history);
+      return Response.json(hooks.history);
+    }
     if (path === 'history_trades') return Response.json([]);
     if (path === 'orders' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
@@ -83,7 +89,7 @@ function fixture(t: TestContext, route: Route) {
         if (hooks.zero) {
           orders.set(id, { ...body, user_id: uid, order_id: id, state: 'REJECT', reason: 'TRADE_ORDER_FOK_FAILED',
             executed_qty: hooks.executedZero, executed_avg_price: '', update_time: String(at) });
-          return Response.json({ text: body.text, order_id: id });
+          return hooks.directed('POST', orders.get(id)!) ?? Response.json({ text: body.text, order_id: id });
         }
         if (hooks.reject) return Response.json({ label: 'TRADE_ORDER_FOK_FAILED' }, { status: 400 });
       }
@@ -92,8 +98,10 @@ function fixture(t: TestContext, route: Route) {
       return Response.json({ text: body.text, order_id: id });
     }
     if (path.startsWith('orders/') && sends.length > 1) await hooks.beforeLookup();
-    const order = orders.get(path.slice('orders/'.length));
-    return order ? Response.json(order) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
+    const key = path.slice('orders/'.length);
+    const order = orders.get(key) ?? [...orders.values()].find(o => o.text === key);
+    return order ? hooks.directed('详情', order) ?? Response.json(order)
+      : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
   };
   let wait = route === 'koru-bh-';
   function quote(venue: 'GATE' | 'BINANCE'): Quote {
@@ -214,6 +222,66 @@ test('CX-VETO-BEFOREID 回号前同户同合约错客户号成交须在受理号
 
 const executionFields = ['last_executed_qty', 'executed_amount', 'executed_avg_price',
   'last_executed_amount', 'last_executed_price', 'fee'];
+
+test('CX-VETO-DIRECTED 定向回执和原号查单的身份冲突只作反证，重启也不能核零补发', async t => {
+  for (const source of ['POST', '详情', '历史'] as const) {
+    const kinds = ['错客户号', '缺户', '坏户', '错户', '错客户号带量价', source === 'POST' ? '回号同时报错' : '错客户号未回号', '干净'];
+    for (const [i, kind] of kinds.entries()) {
+      await t.test(source + kind, async t => {
+        const f = fixture(t, 'koru-h-');
+        f.hooks.zero = true;
+        const lost = source !== 'POST' && kind.endsWith('未回号');
+        let reached = false;
+        f.hooks.directed = (step, original) => {
+          if (original.order_id !== '2') return;
+          if (step === 'POST' && lost) throw Error('受理回执丢失');
+          if (step === '详情' && source === '历史') {
+            return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
+          }
+          if (step !== source) return;
+          reached = true;
+          if (kind === '干净') return step === '历史' ? Response.json([original]) : undefined;
+          if (kind === '回号同时报错') return Response.json({
+            user_id: uid, text: original.text, order_id: '2', executed_amount: '100.10', label: 'TRADE_ORDER_FOK_FAILED',
+          });
+          const raw = kind === '错客户号带量价' ? {
+            ...original, text: 'other', state: 'FILLED', executed_qty: '10', executed_avg_price: original.price,
+            reason: undefined,
+          } : {
+            text: kind.startsWith('错客户号') ? 'other' : original.text, order_id: '2', symbol: short, side: 'SELL',
+            user_id: kind === '缺户' ? undefined : kind === '坏户' ? ' ' : kind === '错户' ? '99' : uid,
+            last_executed_qty: '1e0', executed_amount: '100.10',
+          };
+          return Response.json(step === '历史' ? [raw] : raw);
+        };
+        await f.first();
+        assert.equal(reached, true, f.book.state.job?.message);
+        f.hooks.directed = () => undefined;
+        f.hooks.zero = f.hooks.reject = false;
+        if (kind === '干净') {
+          await f.retry();
+          assert.equal(f.sends.length, 3);
+          assert.equal(f.book.state.job?.done, '10');
+          return;
+        }
+        if (i % 2) f.restart();
+        await f.retry(8000);
+        assert.equal(f.sends.length, 2, f.book.state.job?.message);
+        assert.equal(f.book.state.pendingId, source === 'POST' || lost ? null : '2');
+        assert.equal(f.book.state.pendingPositive, true);
+        assert.equal(f.book.state.pendingConflict, true);
+        assert.equal(f.book.state.pendingIdentityConflict, true);
+        assert.equal(f.book.state.pendingFill, '0');
+        assert.equal(f.book.state.pendingOrderAvg, null);
+        assert.equal(f.book.state.pendingHedgeTerminal, undefined);
+        assert.equal(f.book.state.pendingVetoId, undefined);
+        f.restart();
+        await f.retry(8000);
+        f.held();
+      });
+    }
+  }
+});
 
 test('CX-VETO-FIELDS 缺状态和累计量的非法执行字段在回号前后均阻止核零补发', async t => {
   for (const kind of ['回号后', '回号前', '未知状态', '无时间', '异户', '异号', '裸回号', '部分成交']) await t.test(kind, async t => {

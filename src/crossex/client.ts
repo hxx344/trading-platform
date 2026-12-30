@@ -1669,6 +1669,27 @@ export function orderUid(row: Row, expected: string, intent: Intent, source?: Ev
 // The identity of an order and the plausibility of its executions are different checks.
 // Both parsed reads and partially malformed exchange pages go through these two passes.
 export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource, fallbackId: string | null = null) {
+  // 定向回执和按原号查询只能返回本单。身份不符时仍须从原文保留反证，
+  // 不能把异常行当成公共列表里的别单，也不能据此绑定编号或认领量价。
+  if (kind && isKoruRepairIntent(watch.intent) && lines.some(({ row }) => orderSignal(row))) {
+    const { row } = lines[0];
+    const exact = lines.length === 1 && (kind === 'exact'
+      ? row.text === watch.intent.text && absent(row.label) && absent(row.error) && usable(() => id(row.order_id))
+      : usable(() => matchOrder(row, watch.intent, watch.uid, watch.orderId)));
+    if (exact) {
+      const result = classifyRows(watch, lines, kind, fallbackId);
+      if (!result.conflict && !result.other && result.seen.length === 1) return result;
+    }
+    const seen: Observation[] = lines.map(({ row, trade }) => {
+      const { at, positive } = conflictObservation(row, trade);
+      return { at, positive, conflict: true, identityConflict: true };
+    });
+    return { seen, conflict: true, other: false };
+  }
+  return classifyRows(watch, lines, kind, fallbackId);
+}
+
+function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource, fallbackId: string | null = null) {
   const { uid, orderId, intent } = watch;
   const seen: Observation[] = [];
   let other = false, conflict = false;
@@ -1804,6 +1825,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 // parameters match the intent. Neither claims a fill until the ID binds.
 export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource) {
   const aliases: Observation[] = [];
+  if (kind && isKoruRepairIntent(watch.intent)) return aliases;
   const inc = isIncrementalOrder(watch.intent) || isGenericBatchOrder(watch.intent.text);
   for (const line of lines) {
     const { row, trade } = line;

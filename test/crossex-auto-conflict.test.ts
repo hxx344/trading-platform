@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
+import { digest } from '../src/crossex/ledger.ts';
 import { exchange, type Sim } from './crossex-ws-fixture.ts';
 
 async function paired(t: TestContext, variant: 'first' | 'last' | 'split' | 'hedge' | 'partial' | 'trade' = 'first') {
@@ -16,6 +17,7 @@ async function paired(t: TestContext, variant: 'first' | 'last' | 'split' | 'hed
       t.mock.timers.tick(ms);
     },
   });
+  f.hooks.createOnFill = true;
   const id = await f.start({ qty: '400', slice: '200' });
   if (last) {
     await f.service.tick();
@@ -94,6 +96,62 @@ function manual(f: Sim) {
   assert.equal(f.flags.cancels, 0);
   assert.deepEqual(s.owned, { GATE: '200', BINANCE: '-200', OKX: '0' });
 }
+
+test('CX-KORU-CONFLICT-BASIS 满成冲突重启双读后只沿用本批原空腿，缺证、异号或错批不得续单', async t => {
+  for (const scene of ['原仓', '原有依据', '缺证', '错批', '异任务', '异绑定', '已有异号',
+    '建仓过早', '晚于首笔对冲', '双读间换回原号', '续批前换仓']) {
+    await t.test(scene, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const { f, hooks, waits } = await paired(t, 'split');
+      const prior = f.ledger(), row = prior.pendingMakerRecheck!.positions!.BINANCE!;
+      assert.deepEqual(row, [f.ids.BINANCE, f.orders[1].update_time]);
+      const expected = digest(JSON.stringify([prior.binding!.uid, 'BINANCE', row]));
+      const different = digest(JSON.stringify([prior.binding!.uid, 'BINANCE', ['799', row[1]]]));
+      if (scene === '原有依据') f.mutateLedger(s => { s.job!.autoResume!.koruBasis!.short = expected; });
+      if (scene === '缺证') f.mutateLedger(s => { delete s.pendingMakerRecheck!.positions!.BINANCE; });
+      if (scene === '错批') f.mutateLedger(s => { s.job!.autoResume!.koruBasis!.text = 'koru-m-other'; });
+      if (scene === '异任务') f.mutateLedger(s => { s.job!.autoResume!.koruBasis!.job = 'other'; });
+      if (scene === '异绑定') f.mutateLedger(s => { s.job!.autoResume!.koruBasis!.binding = 'other'; });
+      if (scene === '已有异号') f.mutateLedger(s => { s.job!.autoResume!.koruBasis!.short = different; });
+      if (scene === '建仓过早' || scene === '晚于首笔对冲') {
+        const created = scene === '建仓过早' ? String(Number(row[1]) - 1000) : f.orders[2].update_time;
+        f.mutateLedger(s => { s.pendingMakerRecheck!.positions!.BINANCE![1] = created; });
+        f.hooks.restPosition = p => p.symbol.startsWith('BINANCE_') ? { ...p, create_time: created } : p;
+      }
+      if (scene === '双读间换回原号') hooks.during = async () => {
+        f.ids.BINANCE = '799';
+        await f.state();
+        f.ids.BINANCE = row[0];
+      };
+      f.restart();
+      await f.service.tick();
+      const checked = f.ledger();
+      assert.equal(checked.job!.done, '200');
+      assert.equal(f.orders.length, 3);
+      const resume = scene === '原仓' || scene === '原有依据';
+      if (resume || scene === '续批前换仓') {
+        assert.deepEqual(waits, [3000]);
+        assert.equal(checked.job!.autoResume?.koruBasis?.short, expected, checked.job!.message);
+        assert.equal(checked.job!.pending, null);
+        assert.equal(checked.job!.batches, 1);
+        if (scene === '续批前换仓') f.ids.BINANCE = '799';
+        f.flags.onMaker = o => f.fill(o, o.qty);
+      } else {
+        assert.equal(checked.job!.status, 'review', checked.job!.message);
+        assert.equal(checked.job!.pending?.text, f.orders[0].text);
+        assert.equal(checked.job!.autoResume, undefined);
+        assert.ok(checked.pendingConflict);
+        f.restart();
+      }
+      t.mock.timers.tick(1000);
+      await f.service.tick();
+      const after = f.ledger();
+      assert.equal(f.orders.length, resume ? 5 : 3, after.job!.message);
+      assert.equal(after.job!.done, resume ? '400' : '200');
+      assert.deepEqual(after.owned, f.qty);
+    });
+  }
+});
 
 test('满成冲突在重启后仍能核实。已达目标只结束，不多发一批', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });

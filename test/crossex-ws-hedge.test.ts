@@ -498,22 +498,49 @@ test('CrossEx WS Binance MARKET hedge enforces cumulative batch open capacity ac
   assert.equal(s.job?.pendingHedge?.gateFilled, '4');
 });
 
+async function shrinkingMarket(t: import('node:test').TestContext, depth: string) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  f.flags.onMaker = o => {
+    f.push('order', o);
+    setTimeout(() => {
+      f.flags.maxMarket = '6';
+      f.flags.depth = depth;
+      t.mock.timers.tick(2600);
+      f.publish('GATE');
+      f.publish('BINANCE');
+    }, 20);
+  };
+  f.flags.onCancel = o => {
+    // 改限额触发的跟踪读取仍为空仓，随后撤余才满成。两片沿用同一帧深度。
+    t.mock.timers.tick(1);
+    f.fill(o, '10');
+  };
+  await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+  return f;
+}
+
+test('CX-KORU-PRIVATE 限额缩量后撤余满成，首片临发同毫秒读到减仓不得对冲', async t => {
+  const f = await shrinkingMarket(t, '10');
+  let readAt = 0;
+  f.hooks.beforePlace = async intent => {
+    if (intent.tif !== 'IOC') return;
+    f.qty.GATE = '7';
+    readAt = (await f.state()).account!.at;
+  };
+  const s = await f.tick();
+  assert.equal(readAt, Number(f.orders[0].update_time));
+  assert.deepEqual(f.orders.map(o => [o.type, o.executed_qty]), [['LIMIT', '10']]);
+  assert.equal(f.dispatched.length, 1);
+  assert.equal(s.job?.status, 'review', s.job?.message);
+  assert.equal(f.ledger().job?.autoResume, undefined);
+  assert.equal(s.owned.GATE, '10');
+  assert.equal(s.owned.BINANCE, '0');
+});
+
 for (const depth of ['10', '8'] as const) {
   test(`CrossEx WS dynamic maxMarket shrink splits Binance MARKET hedge on same frame depth=${depth}`, async t => {
-    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const f = await exchange(t);
-    f.flags.onMaker = o => {
-      f.push('order', o);
-      setTimeout(() => {
-        f.flags.maxMarket = '6';
-        f.flags.depth = depth;
-        t.mock.timers.tick(2600);
-        f.publish('GATE');
-        f.publish('BINANCE');
-      }, 20);
-    };
-    f.flags.onCancel = o => f.fill(o, '10');
-    await f.start({ mode: 'maker', short: 'BINANCE', qty: '10', slice: '10' });
+    const f = await shrinkingMarket(t, depth);
     const s = await f.tick();
     if (depth === '10') {
       assert.equal(s.job?.status, 'completed', s.job?.message);

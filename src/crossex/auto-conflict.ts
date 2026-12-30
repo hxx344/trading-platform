@@ -2,13 +2,14 @@ import { cleanMakerReport, completeOpenOrderList, makerBase, verifiedAssets } fr
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import { transition, type Runtime } from './execution.ts';
 import { D, matched, requireJobWindow, requirePlan } from './guards.ts';
-import { conflict, type Ledger } from './ledger.ts';
-import { coveredByOrder, validIdentity, verifySettledReports } from './maker-state.ts';
+import { koruDispatchGuard } from './koru-basis.ts';
+import { conflict, digest, type Ledger } from './ledger.ts';
+import { closePositionId, coveredByOrder, validIdentity, verifySettledReports } from './maker-state.ts';
 import { logCheck } from './open-retry.ts';
 import { OPENING_ORDER_LIMIT } from './opening-history.ts';
-import { intentSymbol, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
+import { intentSymbol, legacyKoruSymbol, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
 import { applyMakerTerminalDraft, requireIntent } from './rpi.ts';
-import { iocBatch, makerBatch, usesKoruOpenRecovery } from './types.ts';
+import { iocBatch, makerBatch, usesKoruOpenRecovery, type Order } from './types.ts';
 
 // A fully credited, paired maker needs verification only. Never let ordinary
 // maker recovery issue a DELETE for it while checking or after a failed check.
@@ -29,6 +30,30 @@ export function canCheckMakerConflict(s: Ledger) {
     new D(s.pendingFill).eq(s.job!.pending!.qty) && !s.iocEvidence && !s.leverage;
 }
 
+// 异常收尾可能只在冲突记录中保留了首次空腿推送。续批只沿用本批落盘的身份，
+// 两次实仓只能复核，不能替旧记录补证或替换已知仓号。
+function conflictBasis(s: Ledger, order: Order, hedges: Order[], firstGateFill: number) {
+  const job = s.job!, basis = job.autoResume?.koruBasis;
+  if (!s.binding?.uid || !basis || basis.job !== job.id || basis.binding !== s.bindingVersion ||
+      basis.until !== job.validUntil || basis.text !== order.text || basis.action !== 'open' ||
+      basis.pair !== pairKey(resolvePair(job.plan)) || !s.activePair || basis.pair !== pairKey(s.activePair) ||
+      basis.gateRevoked || !basis.gate || basis.firstIoc ||
+      (basis.id !== undefined && basis.id !== order.id) || (basis.filled !== undefined && basis.filled !== order.filled) ||
+      !basis.gateAt || !Number.isSafeInteger(basis.gateAt) || basis.gateAt < firstGateFill ||
+      basis.gateAt > order.at + FULL_FILL_TIME_SKEW_MS ||
+      basis.shortAt !== Math.max(...hedges.map(o => o.at)) ||
+      !new D(basis.done).plus(order.filled).eq(job.done) || !new D(basis.before).plus(order.filled).eq(s.owned.GATE)) {
+    throw conflict('挂单冲突与本批持仓依据不符');
+  }
+  const original = s.pendingMakerRecheck?.positions?.BINANCE;
+  let short = basis.short;
+  if (short === undefined) {
+    if (basis.flatShort !== true || basis.before !== '0' || !original) throw conflict('缺少本批首次建空的原仓依据');
+    short = digest(JSON.stringify([s.binding.uid, 'BINANCE', original]));
+  }
+  return { gate: basis.gate, short, flatShort: basis.flatShort, firstShortFill: Math.min(...hedges.map(o => o.at)) };
+}
+
 // The hedge has already advanced done. An automatic resolution may only book
 // a zero delta, once, and must not create a residual or authorize another send.
 export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOpen: () => void) {
@@ -41,6 +66,7 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
       intentSymbol(intent) !== legacyKoruSymbol('GATE') || done.lt(intent.qty) || done.gt(plan.qty) ||
       !new D(s.owned.GATE).eq(done.plus(job.startOwned ?? '0'))) throw conflict('挂单与开仓进度不符');
   const api = rt.client(), watch = watchEvidence(book)!;
+  const checkPosition = koruDispatchGuard(rt, reason => { throw conflict(reason); });
   const order = await api.lookup(intent, s.pendingId, watch);
   if (!order) throw conflict('未查到冲突挂单原号');
   rememberEvidence(watch, [order]);
@@ -75,6 +101,7 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
     throw conflict('同批市价对冲明细不足或与挂单成交不符');
   }
   await verifySettledReports(api, hedges);
+  const basis = conflictBasis(s, order, hedges, firstGateFill);
   function revalidate() {
     guard();
     requireJobWindow(job, now());
@@ -90,13 +117,17 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
     const samePosition = (venue: 'GATE' | 'BINANCE', firstFill: number) => {
       const original = s.pendingMakerRecheck!.positions![venue], current = base?.positions[venue];
       return validIdentity(account, venue) && !!current && Number(current[1]) <= firstFill &&
+        (venue !== 'BINANCE' || !basis.flatShort || (Number(current[1]) >= firstGateFill &&
+          !account.peerPositionsBySymbol?.[legacyKoruSymbol(venue)])) &&
         (!original || (original[0] === current[0] && original[1] === current[1]));
     };
     if (!completeOpenOrderList(account.openOrders) || !verifiedAssets(account) ||
-        !account.positionVersion || !samePosition('GATE', firstGateFill) || !samePosition('BINANCE', Math.min(...hedges.map(o => o.at))) ||
+        !account.positionVersion || !samePosition('GATE', firstGateFill) || !samePosition('BINANCE', basis.firstShortFill) ||
+        closePositionId(account, 'GATE') !== basis.gate || closePositionId(account, 'BINANCE') !== basis.short ||
         (updates?.GATE ?? 0) < gateAt || hedges.some(o => (updates?.BINANCE ?? 0) < o.at)) {
       throw conflict('未能完整核实挂单、资金及两腿持仓身份');
     }
+    checkPosition(account);
     return account;
   }
   const first = await readAccount();
@@ -109,10 +140,12 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
     revalidate();
     const at = now();
     requirePlan(book.state, second, plan, at, job.done, job.startOwned ?? '0');
+    checkPosition(second);
     if (!complete) checkOpen();
     const message = '已自动核清挂单冲突，同批对冲与两次实仓复核一致，' + (complete ? '计划已完成' : '按原间隔继续开仓');
     book.update(draft => {
       applyMakerTerminalDraft(draft, 'pending', order, at);
+      draft.job!.autoResume!.koruBasis!.short ??= basis.short;
       draft.inBatch = false;
       delete draft.job!.autoResume!.checkingConflict;
       delete draft.job!.openRetry;

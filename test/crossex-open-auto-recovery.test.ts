@@ -871,22 +871,36 @@ test('R3 批内瞬时读故障、触价上限与 OKX 断线复查：无敞口自
     assert.equal(s1.job?.status, 'running', s1.job?.message);
     assert.equal(f.ledger().job?.done, '10');
 
+    // 触价重试按交易所事件推进时间，隔离并发测试的调度耗时。
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const okx = await exchange(t);
     let okxMakerSeq = 0;
+    let lagRead = false;
+    okx.hooks.lookupReply = o => {
+      if (o === okx.orders[0] && o.state === 'OPEN' && !lagRead) {
+        lagRead = true;
+        t.mock.timers.tick(5);
+        okx.flags.shortBid = '9.95';
+        okx.publish('OKX');
+      }
+      return o;
+    };
     okx.flags.onMaker = o => {
       okxMakerSeq++;
       if (okxMakerSeq === 1) {
         const now = Date.now();
+        t.mock.timers.tick(10);
         okx.qty.GATE = '4';
         okx.push('usertrades', {
           user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
           transaction_id: '900092', price: o.price, qty: '4', create_time: String(now + 10),
         });
         okx.push('order', { ...o, state: 'OPEN', executed_qty: '0', executed_avg_price: '0', update_time: String(now + 5) });
-        setTimeout(() => { okx.flags.shortBid = '9.95'; okx.publish('OKX'); }, 15);
         return;
       }
       if (okxMakerSeq <= 5) {
+        t.mock.timers.tick(5);
+        o.update_time = String(Date.now());
         o.state = 'REJECT';
         o.reason = 'ORDER_POC_IMMEDIATE';
         okx.push('order', o);
@@ -895,13 +909,17 @@ test('R3 批内瞬时读故障、触价上限与 OKX 断线复查：无敞口自
       okx.fill(o, o.qty);
     };
     okx.flags.onCancel = o => {
-      Object.assign(o, { state: 'CANCELLED', executed_qty: '4', executed_avg_price: o.price, update_time: String(Date.now() + 20) });
+      t.mock.timers.tick(20);
+      Object.assign(o, { state: 'CANCELLED', executed_qty: '4', executed_avg_price: o.price, update_time: String(Date.now()) });
       okx.push('order', o);
       okx.flags.shortBid = '10.01';
       okx.publish('OKX');
     };
     await okx.start({ mode: 'maker', short: 'OKX', qty: '20', slice: '10', intervalSec: 1 });
     const okxS1 = await okx.tick();
+    t.mock.timers.reset();
+    assert.ok(lagRead);
+    assert.equal(okxMakerSeq, 5);
     assert.equal(okxS1.job?.status, 'running', okxS1.job?.message);
     assert.equal(okx.ledger().job?.done, '4');
     assert.deepEqual(okx.ledger().owned, { GATE: '4', BINANCE: '0', OKX: '-4' });

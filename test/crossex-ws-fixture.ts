@@ -41,6 +41,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const adlSockets: Socket[] = [];
   const tickers: Socket[] = [];
   const created = String(Date.now() - 5000);
+  const opened: Partial<Record<LegacyVenue, string>> = {};
   const qty = flat(), orders: Row[] = [], rest: string[] = [], dispatched: Row[] = [];
   const elapsed: number[] = [], reads: string[][] = [];
   const writeTimes: number[] = [], writeCounts: number[] = [];
@@ -57,6 +58,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
     beforePositions: async () => {}, positionsFailure: undefined as Response | undefined,
+    createOnFill: false,
     beforePlace: undefined as ((intent: import('../src/crossex/types.ts').Intent) => Promise<void>) | undefined,
     onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
@@ -77,7 +79,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const position = (v: LegacyVenue) => ({
     user_id: uid, symbol: symbol(v), position_id: ids[v], position_side: 'NONE', position_qty: qty[v],
     position_value: new D(qty[v]).times(10).abs().toFixed(), margin_mode: 'CROSS', isolated_margin: '0',
-    leverage: '10', max_leverage: '25', create_time: created, update_time: String(Date.now()),
+    leverage: '10', max_leverage: '25', create_time: opened[v] ?? created, update_time: String(Date.now()),
   });
   const asset = () => ({
     user_id: uid, coin: 'USDT', exchange_type: 'CROSSEX', price: '1', equity: flags.equity, futures_initial_margin: flags.initial,
@@ -107,6 +109,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   function fill(o: Row, filled: string, at = Date.now(), average?: string) {
     const v = o.exchange_type as LegacyVenue;
     const change = new D(filled).minus(o.executed_qty).times(o.side === 'BUY' ? 1 : -1);
+    if (hooks.createOnFill && qty[v] === '0' && !change.isZero()) opened[v] = String(at);
     qty[v] = new D(qty[v]).plus(change).toFixed();
     const fillPrice = average ?? o.price ?? (o.side === 'BUY' ? depth(v).asks[0][0] : depth(v).bids[0][0]);
     Object.assign(o, { state: filled === o.qty ? 'FILLED' : 'PARTIALLY_FILLED', executed_qty: filled,

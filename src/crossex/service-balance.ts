@@ -1,0 +1,281 @@
+import { randomUUID } from 'node:crypto';
+import { executeAcceptedBalance, type Runtime } from './execution.ts';
+import { executeAcceptedGenericBalance } from './generic-exec.ts';
+import { pricePairBalance } from './pair-pricing.ts';
+import { D, requireBalanceDirection, requireBalanceReady, requireOwned, requirePairBalanceReady } from './guards.ts';
+import { requireExitBalance } from './conditional-exit.ts';
+import { conflict, emptyEvidence, type Command, type Ledger } from './ledger.ts';
+import { accountLevFor, fxRateForCoin, hasNonLegacyOwned, isLegacyKoruPair, ownedSymbolMap, pairKey, quoteCoinOf, resolvePair } from './pair.ts';
+import { priceBalance } from './pricing.ts';
+import type { Account, BalancePreview, Intent, PairConfig, Receipt } from './types.ts';
+import type { GuardL205 } from './service-access.ts';
+import type { CommandJournal } from './service-command.ts';
+import type { Quote } from './market.ts';
+
+type BalanceItem = { subject: string; revision: number; view: BalancePreview };
+type BalanceOutcome = Awaited<ReturnType<typeof executeAcceptedBalance>>;
+
+interface BalanceOptions {
+  runtime: Runtime;
+  balancePreviews: Map<string, BalanceItem>;
+  connected(): void;
+  guardL205Open: GuardL205;
+  assertNotPreempted(): void;
+  cmd: Command;
+  journal: CommandJournal;
+}
+
+export function prepareBalance(options: BalanceOptions, s: Ledger, body: Record<string, unknown>, subject: string) {
+  const { balancePreviews, runtime: { book, now } } = options;
+  const item = typeof body.previewId === 'string' && balancePreviews.get(body.previewId);
+  if (!item || item.subject !== subject || item.revision !== book.revision || item.view.expiresAt <= now()) {
+    throw conflict('一键平衡预览失效，请重新预览');
+  }
+  const view = item.view;
+  if (!s.job) throw conflict('未找到对应任务记录，请刷新核对');
+  const jobPair = resolvePair(s.job.plan);
+  const isGeneric = Boolean(view.pair) || !isLegacyKoruPair(jobPair) || hasNonLegacyOwned(s);
+  return isGeneric ? genericBalance(options, s, item, jobPair) : legacyBalance(options, s, item);
+}
+
+function genericBalance(options: BalanceOptions, s: Ledger, item: BalanceItem, jobPair: PairConfig) {
+  const { runtime, balancePreviews, connected, guardL205Open, assertNotPreempted } = options;
+  const { book, market, now } = runtime;
+  const { view } = item;
+  if (!view.pair || pairKey(view.pair) !== pairKey(jobPair) || !view.symbol) {
+    throw conflict('一键平衡预览与当前组合不匹配，请重新预览');
+  }
+  if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
+  connected();
+  const targetLeg = view.symbol === view.pair.legA.symbol ? view.pair.legA : view.pair.legB;
+  const readTarget = async () => {
+    if (market.readQuoteBySymbol) {
+      return await market.readQuoteBySymbol(view.symbol!, targetLeg.side, { fresh: true, capacity: !view.reduceOnly, funding: false });
+    }
+    const snap = market.readPair ? await market.readPair(view.pair!, true) : await market.read(view.shortVenue, true);
+    return view.symbol === view.pair!.legA.symbol ? snap.gate : snap.short;
+  };
+  const price = (targetQuote: Quote, account: Account) => {
+    assertNotPreempted();
+    if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
+    if (view.account.positionVersion !== account.positionVersion) {
+      throw conflict('持仓身份已变化，请重新预览一键平衡');
+    }
+    const info = requirePairBalanceReady(book.state, account, now(), view.strategy, view.pair!);
+    requireExitBalance(book.state, view.pair!, account);
+    const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
+    if (spec.symbol !== view.symbol || spec.venue !== view.venue || spec.side !== view.side
+      || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
+      throw conflict('残腿持仓已变化，请重新预览一键平衡');
+    }
+    if (!view.reduceOnly && !new D(accountLevFor(account, view.symbol) ?? '0').eq(accountLevFor(view.account, view.symbol) ?? '-1')) {
+      throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
+    }
+    const feeBps = book.state.job!.plan.feeBps;
+    const priceNow = () => pricePairBalance(targetQuote, {
+      leg: targetLeg, strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly,
+      qty: spec.qty, slippageBps: view.slippageBps, feeBps, tif: view.tif,
+    }, now(), account);
+    const freshPricing = priceNow();
+    if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
+      throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
+    }
+    const actualLimit = view.side === 'BUY'
+      ? D.min(view.limitPrice, freshPricing.limitPrice).toFixed()
+      : D.max(view.limitPrice, freshPricing.limitPrice).toFixed();
+    const priceExceeded = view.side === 'BUY'
+      ? new D(freshPricing.worstPrice).gt(actualLimit)
+      : new D(freshPricing.worstPrice).lt(actualLimit);
+    if (view.tif === 'FOK' && priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+    if (view.tif === 'IOC' && targetQuote.rule) {
+      const buying = view.side === 'BUY';
+      const levels = buying ? targetQuote.asks : targetQuote.bids;
+      const limDec = new D(actualLimit);
+      let fillable = new D(0);
+      for (const [px, sz] of levels) {
+        if (buying ? new D(px).gt(limDec) : new D(px).lt(limDec)) break;
+        fillable = fillable.plus(sz);
+      }
+      const usable = fillable.div(targetQuote.rule.step).floor().times(targetQuote.rule.step);
+      const minRaw = !view.reduceOnly && targetQuote.rule.minNotional !== null && targetQuote.ask
+        ? D.max(targetQuote.rule.min, new D(targetQuote.rule.minNotional).div(buying ? D.min(limDec, targetQuote.ask) : limDec))
+        : new D(targetQuote.rule.min);
+      const minOrder = minRaw.div(targetQuote.rule.step).ceil().times(targetQuote.rule.step);
+      if (!usable.gt(0) || usable.lt(D.min(view.qty, minOrder))) {
+        throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+      }
+    }
+    let releaseL205Quota: (() => void) | undefined;
+    if (!view.reduceOnly) {
+      const fx = fxRateForCoin(quoteCoinOf(view.symbol) ?? 'USDT', account.assetPrices);
+      if (!fx) throw conflict('缺少计价币折 USD 汇率，请重新预览');
+      const est = Number(new D(view.qty).times(D.max(actualLimit, targetQuote.mark ?? 0, targetQuote.bid ?? 0)).times(fx).toFixed(2, D.ROUND_UP));
+      const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true,
+        view.pair, freshPricing.requiredMargin ?? String(est), 'hedge');
+      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+    }
+    const jobId = book.state.job!.id;
+    const at = now();
+    const intent: Intent = {
+      orderType: 'LIMIT',
+      tif: view.tif,
+      venue: view.venue,
+      symbol: view.symbol,
+      side: view.side,
+      qty: view.qty,
+      price: actualLimit,
+      reduceOnly: view.reduceOnly,
+      text: (view.strategy === 'reduce' ? 'cx-br-' : 'cx-bh-') + randomUUID(),
+    };
+    const beforeOwnedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
+    balancePreviews.delete(view.previewId);
+    const guardDispatch = () => {
+      requireBalanceDirection(book.state, intent.reduceOnly === true);
+      requireExitBalance(book.state, view.pair!, account);
+      requireOwned(book.state, account, now());
+      const current = priceNow();
+      if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
+        || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice) {
+        throw conflict('盘口条件已变化，请重新预览一键平衡');
+      }
+    };
+    return pendingBalance(options, {
+      jobId, at, intent, item, releaseL205Quota, checkMarket: guardDispatch, generic: true,
+      send: (guard, reject) => executeAcceptedGenericBalance(runtime, view, intent, beforeOwnedMap, guard, reject),
+    });
+  };
+  return { readTarget, price };
+}
+
+function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
+  const { runtime, balancePreviews, connected, guardL205Open, assertNotPreempted } = options;
+  const { book, market, now } = runtime;
+  const { view } = item;
+  if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
+  connected();
+  const readTarget = async () => {
+    if (market.readQuote) {
+      return await market.readQuote(view.venue, { fresh: true, capacity: !view.reduceOnly, funding: false });
+    }
+    const snap = await market.read(view.shortVenue, true);
+    return view.venue === 'GATE' ? snap.gate : snap.short;
+  };
+  const price = (targetQuote: Quote, account: Account) => {
+    assertNotPreempted();
+    if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
+    const info = requireBalanceReady(book.state, account, now(), view.strategy, view.shortVenue);
+    const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
+    if (spec.venue !== view.venue || spec.side !== view.side || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
+      throw conflict('残腿持仓已变化，请重新预览一键平衡');
+    }
+    if (!view.reduceOnly && !new D(account.leverage[view.venue]).eq(view.account.leverage[view.venue])) {
+      throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
+    }
+    const feeBps = book.state.job!.plan.feeBps;
+    const priceNow = () => priceBalance(targetQuote, {
+      strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly, qty: view.residualQty,
+      slippageBps: view.slippageBps, feeBps,
+    }, now(), account);
+    const freshPricing = priceNow();
+    if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
+      throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
+    }
+    const actualLimit = view.side === 'BUY'
+      ? D.min(view.limitPrice, freshPricing.limitPrice).toFixed()
+      : D.max(view.limitPrice, freshPricing.limitPrice).toFixed();
+    const priceExceeded = view.side === 'BUY'
+      ? new D(freshPricing.worstPrice).gt(actualLimit)
+      : new D(freshPricing.worstPrice).lt(actualLimit);
+    if (priceExceeded) throw conflict('最新盘口已超出预览保护价，请重新预览一键平衡');
+    let releaseL205Quota: (() => void) | undefined;
+    if (!view.reduceOnly) {
+      const est = Number(new D(view.qty).times(D.max(actualLimit, targetQuote.mark ?? 0, targetQuote.bid ?? 0)).toFixed(2, D.ROUND_UP));
+      const releaseFn = guardL205Open(view.shortVenue, Number.isFinite(est) && est > 0 ? est : null, true,
+        undefined, freshPricing.requiredMargin ?? String(est), 'hedge');
+      if (typeof releaseFn === 'function') releaseL205Quota = releaseFn;
+    }
+    const jobId = book.state.job!.id;
+    const at = now();
+    const intent: Intent = {
+      tif: 'FOK',
+      venue: view.venue,
+      side: view.side,
+      qty: view.qty,
+      price: actualLimit,
+      reduceOnly: view.reduceOnly,
+      text: (view.strategy === 'reduce' ? 'koru-br-' : 'koru-bh-') + randomUUID(),
+    };
+    const beforeBalance = { ...book.state.owned };
+    balancePreviews.delete(view.previewId);
+    const guardDispatch = () => {
+      requireOwned(book.state, account, now());
+      // 落盘和网络排队可能跨过盘口、规则、标记价或增仓容量的截止时间，按读取时的原始时戳再验一次。
+      const current = priceNow();
+      if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
+        || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice) {
+        throw conflict('盘口条件已变化，请重新预览一键平衡');
+      }
+    };
+    return pendingBalance(options, {
+      jobId, at, intent, item, releaseL205Quota, checkMarket: guardDispatch, generic: false,
+      send: (guard, reject) => executeAcceptedBalance(runtime, view, intent, beforeBalance, guard, reject),
+    });
+  };
+  return { readTarget, price };
+}
+
+interface BalanceDispatch {
+  jobId: string;
+  at: number;
+  intent: Intent;
+  item: BalanceItem;
+  releaseL205Quota?: () => void;
+  checkMarket(): void;
+  send(guard: () => void, reject: (msg: string) => void): Promise<BalanceOutcome>;
+  generic: boolean;
+}
+
+// 两种委托都先落原号再发单。只有通用双腿在明确未发时同步撤销 inBatch。
+function pendingBalance(
+  { runtime: { book, now }, cmd, journal, assertNotPreempted }: BalanceOptions,
+  { jobId, at, intent, item, releaseL205Quota, checkMarket, send, generic }: BalanceDispatch,
+) {
+  const pendingReceipt: Receipt = { message: '一键平衡委托已受理，结果待核对', jobId };
+  let acceptedBalance = false;
+  function dispatch() {
+    journal.accept(pendingReceipt, draft => {
+      draft.inBatch = true;
+      draft.job!.pending = intent;
+      draft.pendingAt = at;
+      Object.assign(draft, emptyEvidence());
+      draft.job!.message = '核对一键平衡 ' + intent.venue + ' 委托';
+      draft.job!.updatedAt = at;
+    });
+    acceptedBalance = true;
+    const guardDispatch = () => {
+      assertNotPreempted();
+      const cur = book.state.job;
+      if (!cur || cur.id !== jobId || cur.pending?.text !== intent.text || book.revision !== item.revision + 1) {
+        throw conflict('一键平衡状态已变化，拒绝重复发单');
+      }
+      checkMarket();
+    };
+    return send(guardDispatch, msg => {
+      book.rejectAccepted(cmd.requestId, msg, draft => {
+        if (generic) draft.inBatch = false;
+        draft.job!.pending = null;
+        draft.pendingAt = null;
+        Object.assign(draft, emptyEvidence());
+        draft.job!.message = msg;
+        draft.job!.updatedAt = now();
+      });
+      journal.rejected();
+    });
+  }
+  function release() {
+    if (releaseL205Quota && (!acceptedBalance || (!book.state.job?.pending && !book.state.job?.ioc) || journal.alreadyRecorded)) {
+      try { releaseL205Quota(); } catch { /* best effort */ }
+    }
+  }
+  return { jobId, dispatch, release };
+}

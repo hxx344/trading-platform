@@ -473,7 +473,13 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (!nativeSpreads || !portfolio) return reject('native_unavailable', nativeError ?? '请在设置中导入原油执行账户或配置 Variational 会话以启用原生跨所套利', 503);
       const round = pairExecution.invalidateHandoff();
       await portfolio.refresh({ minIntervalMs: options.minIntervalMs ?? 0 });
-      if (portfolio.boundPositions().every(s => s.positions.data && !s.positions.error)) await pairExecution.recheckNativeHandoff(round);
+      if (portfolio.boundPositions().every(s => s.positions.data && !s.positions.error)) {
+        try { await pairExecution.recheckNativeHandoff(round); }
+        catch (error) {
+          if (!(error instanceof WriterLostError)) throw error;
+          return nativeStateView();
+        }
+      }
       if (!pairExecution.draining && !pairExecution.closed && pairExecution.held && !executor.retired) {
         pruneManualMarks();
         if (adlGuard) {

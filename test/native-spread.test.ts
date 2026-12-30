@@ -2099,7 +2099,11 @@ test('Variational 原生连接器：首腿与对冲开平、动态币种、未�
     assert.equal(uJob.locked, true);
     assert.equal(marketCalls, beforeCalls + 1, '未知状态绝不重发');
     assert.match(uJob.reason ?? '', /无法按客户订单号反查|人工/);
-    await ex.acknowledge(uId, randomUUID(), SESSION);
+    assert.ok(uJob.nativeReview);
+    assert.throws(() => ex.acknowledge(uId, randomUUID(), SESSION), { code: 'native_review_changed' });
+    assert.equal(ex.jobView(uId).locked, true);
+    const handled = ex.acknowledge(uId, randomUUID(), SESSION, uJob.nativeReview);
+    assert.deepEqual([handled.locked, handled.nativeReview, marketCalls], [false, undefined, beforeCalls + 1]);
 
     forceUncertain = false;
     function reopenExecutor(afterMs: number) {
@@ -4214,8 +4218,9 @@ test('原生手动持仓边界：不完整快照禁止新标但可取消、余�
     h.store.db.prepare("UPDATE writer SET owner = 'other-writer', generation = generation + 1 WHERE id = 1").run();
     return out;
   };
-  await h.ex.refreshNativePortfolio();
+  const afterLoss = await h.ex.refreshNativePortfolio();
   bnVenue.nativePositions = readBn;
+  assert.equal(afterLoss.portfolio.unmatched.length, 0, '失锁后只能展示刷新读到的实际持仓');
   assert.equal(rows().length, 1, '刷新途中失锁时不得越权修改 native_manual_positions');
   assert.throws(() => h.ex.markNativeManual({ ...body, manual: false }, SESSION), { code: 'writer_lost', status: 503 });
 

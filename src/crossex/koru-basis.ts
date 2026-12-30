@@ -461,12 +461,16 @@ function vetoed(source: Basis, venue: LegacyVenue, account: Account) {
 
 // 读账开始时固定原批和首次建空的子单。列表不完整只保留实际出现的反证，不推断空仓、不动在途原号。
 export function watchKoruVeto(book: Book, now: () => number) {
-  const { job, binding, bindingVersion } = book.state, start = job?.autoResume?.koruBasis;
-  if (!job || !binding || !start || job.pendingHedge?.manual || job.autoResume?.generic) return;
+  // 暂停或人工继续等价差会将依据转存至原计划。读写沿用同一原批，不恢复自动授权。
+  const { job, binding, bindingVersion } = book.state, start = basisOf(job);
+  if (!job || !binding || !start || job.autoResume?.generic ||
+      (job.pendingHedge?.manual && start.manualBatch !== job.pendingHedge.batchId)) return;
   const first = openingShort(job, start);
   return (fact: PositionVeto) => {
-    const s = book.state, current = s.job, source = current?.autoResume?.koruBasis, at = now();
-    if (!source || !current || current.id !== job.id || current.pendingHedge?.manual ||
+    const s = book.state, current = s.job, source = basisOf(current), at = now();
+    if (!source || !current || current.id !== job.id || current.autoResume?.generic ||
+        source.manualBatch !== start.manualBatch ||
+        (current.pendingHedge?.manual && source.manualBatch !== current.pendingHedge.batchId) ||
         source.text !== start.text || source.job !== job.id || source.binding !== bindingVersion ||
         s.bindingVersion !== bindingVersion || fact.uid !== binding.uid || fact.uid !== s.binding?.uid ||
         source.pair !== start.pair || !s.activePair || source.pair !== pairKey(s.activePair) ||
@@ -483,7 +487,7 @@ export function watchKoruVeto(book: Book, now: () => number) {
       const previous = source.firstShort?.text === first ? source.firstShort.identity : undefined;
       if (previous === null || previous === hash) return;
       book.update(draft => {
-        draft.job!.autoResume!.koruBasis!.firstShort = { text: first, identity: previous === undefined ? hash : null };
+        basisOf(draft.job)!.firstShort = { text: first, identity: previous === undefined ? hash : null };
       });
       return;
     }
@@ -494,7 +498,7 @@ export function watchKoruVeto(book: Book, now: () => number) {
     const changed = !!hash || fields.some((value, i) => value && saved?.[i] && value !== saved[i]);
     if (!changed && fields.every((value, i) => !value || value === saved?.[i])) return;
     book.update(draft => {
-      const basis = draft.job!.autoResume!.koruBasis!;
+      const basis = basisOf(draft.job)!;
       (basis.positionVeto ??= {})[v] = changed ? null : [fields[0] || saved?.[0] || '', fields[1] || saved?.[1] || ''];
     });
   };

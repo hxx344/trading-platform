@@ -854,6 +854,65 @@ async function pausedResidual(t: TestContext, action = 'pause') {
   return { f, resume, prior: job.autoResume.koruBasis };
 }
 
+test('CX-KORU-PLAN-TRUNC 暂停和人工补对冲期间截断列表先见异号，重启不得误认原仓或续发', async t => {
+  for (const manual of [false, true]) for (const change of [true, false]) {
+    await t.test((manual ? '人工补空迟到' : '暂停原批') + (change ? '异号' : '同仓'), async t => {
+      const { f, resume } = await pausedResidual(t);
+      if (manual) {
+        await resume();
+        f.flags.hidden = true;
+        await f.service.tick();
+        assert.equal(f.ledger().job!.pending?.text, f.orders[1].text);
+      }
+      const symbol = legacyKoruSymbol(manual ? 'BINANCE' : 'GATE');
+      const [id, created] = f.flags.identities[symbol], sent = f.sent;
+      const api = createClient({ key: 'fixture', secret: 'fixture' }, async url => {
+        const path = new URL(String(url)).pathname.split('crossex/')[1];
+        if (path === 'positions') return Response.json([{
+          symbol, user_id: '42', position_qty: manual ? '-15' : '15', margin_mode: 'CROSS', position_side: 'NONE',
+          position_id: change ? '9521' : id, create_time: created, update_time: String(f.flags.now),
+        }], { headers: { 'x-pagination-total': '2' } });
+        if (path === 'positions/leverage') return Response.json({ [symbol]: '10' });
+        if (path === 'accounts') return Response.json({ user_id: '42', account_mode: 'CROSS_EXCHANGE',
+          position_mode: 'SINGLE', exchange_type: 'CROSSEX', initial_margin: '0', maintenance_margin: '0',
+          maintenance_margin_rate: '0', initial_margin_rate: '0', available_margin: '100000', margin_balance: '100000' });
+        return Response.json([]);
+      }, undefined, '42', undefined, () => [symbol]);
+      const error = await api.account(undefined, undefined, { requireComplete: true }).catch(e => e);
+      assert.ok(error instanceof Error);
+      let observed = false;
+      f.flags.beforeAccount = () => { observed = true; throw error; };
+      await f.state();
+      assert.ok(observed);
+      const prior = f.ledger();
+      assert.equal(prior.owned.BINANCE, '0');
+      assert.equal(prior.job!.autoResume?.koruBasis, undefined);
+      if (manual) {
+        assert.equal(prior.job!.koruPlanBasis!.firstShort?.text, f.orders[1].text);
+        assert.equal(prior.job!.koruPlanBasis!.short, undefined);
+      } else assert.equal(prior.job!.koruPlanBasis!.positionVeto?.GATE === null, change);
+      f.flags.beforeAccount = () => {};
+      f.flags.onPlaced = () => {};
+      f.flags.hidden = false;
+      f.restart();
+      if (manual) {
+        await f.run(40);
+        const { job } = f.ledger();
+        assert.equal(job!.pending, null);
+        assert.equal(job!.done, change ? '15' : '45', job!.message);
+        assert.equal(f.sent, sent + (change ? 0 : 4));
+        if (change) assert.equal(job!.autoResume, undefined);
+      } else {
+        const result = await resume().then(() => '', e => String(e));
+        await f.service.tick();
+        assert.equal(f.sent, sent + Number(!change), result);
+        if (change) assert.match(result, /持仓编号|持仓归属/);
+        assert.equal(f.ledger().job!.done, change ? '0' : '15');
+      }
+    });
+  }
+});
+
 test('CX-KORU-PAUSE-RECOVERY 待核暂停只撤权，换号重启和旧号回流都不能补空，同仓须明确确认', async t => {
   for (const action of ['pause', 'pause-opens', 'halt']) for (const scene of ['换仓', '同仓', '旧号回流']) {
     await t.test(action + ' ' + scene, async t => {

@@ -2,6 +2,7 @@ import { confirmedListing } from '../vendor/perpetual-price-history.ts';
 import { entryIdentity } from './entry-identity.ts';
 import { parseSymbolInfo, type ParsedSymbol } from './pair.ts';
 import { BN_PEPE_CONTRACT } from './pepe.ts';
+import { PRICE_FX_SYMBOL } from './price-window.ts';
 import { decimal, requireData, row, unique } from './public-adapter.ts';
 import type { LegSpec } from './types.ts';
 
@@ -13,10 +14,15 @@ const LIGHTER = 'https://mainnet.zklighter.elliot.ai/api/v1';
 const DERIBIT = 'https://www.deribit.com/api/v2/public';
 const KRAKEN = 'https://futures.kraken.com';
 const FAPI = { BINANCE: 'https://fapi.binance.com/fapi/v1', ASTER: 'https://fapi.asterdex.com/fapi/v3' };
+const SPOT = 'https://api.binance.com/api/v3';
+export const USDC_SPOT = {
+  venue: 'BINANCE_SPOT', symbol: PRICE_FX_SYMBOL, native: 'USDCUSDT', base: 'USDC', quote: 'USDT',
+} as const;
 
 export type PriceRequest = (url: string, body?: object) => Promise<unknown>;
 type Contract = ParsedSymbol & { native: string };
-export type PriceMarket = Contract & { listedAt: number | null; marketId?: number };
+export type PriceSource = Contract | typeof USDC_SPOT;
+export type PriceMarket = PriceSource & { listedAt: number | null; marketId?: number };
 
 export function priceContract(leg: LegSpec): Contract | null {
   const info = parseSymbolInfo(leg.symbol);
@@ -50,7 +56,7 @@ function deribitResult(raw: unknown) {
 }
 
 // 只读原生公开目录。Hyperliquid 的 CrossEx 代码不带分市场，必须先确认 tag 为空。
-export async function verifyPriceMarket(contract: Contract, request: PriceRequest, at: number): Promise<PriceMarket> {
+export async function verifyPriceMarket(contract: PriceSource, request: PriceRequest, at: number): Promise<PriceMarket> {
   const { venue, base, native, quote } = contract;
   const listed = (time: number, marketId?: number) => {
     const listedAt = confirmedListing(time, at);
@@ -58,6 +64,13 @@ export async function verifyPriceMarket(contract: Contract, request: PriceReques
     return { ...contract, listedAt, marketId };
   };
   switch (venue) {
+    case 'BINANCE_SPOT': {
+      const data = row(await request(url(SPOT + '/exchangeInfo', { symbol: native })));
+      const item = unique(data.symbols, r => r.symbol === native);
+      requireData(item.status === 'TRADING' && item.isSpotTradingAllowed === true
+        && item.baseAsset === base && item.quoteAsset === quote);
+      return { ...contract, listedAt: null };
+    }
     case 'ASTER':
     case 'BINANCE': {
       const data = row(await request(FAPI[venue] + '/exchangeInfo'));
@@ -139,9 +152,12 @@ async function page(market: PriceMarket, request: PriceRequest, step: number, st
   const { native, venue } = market;
   const minutes = step / 60_000, interval = minutes === 60 ? '1h' : minutes + 'm', limit = (end - start) / step;
   switch (venue) {
+    case 'BINANCE_SPOT':
     case 'BINANCE':
-    case 'ASTER':
-      return request(url(FAPI[venue] + '/klines', { symbol: native, interval, startTime: start, endTime: end - 1, limit }));
+    case 'ASTER': {
+      const api = venue === 'BINANCE_SPOT' ? SPOT : FAPI[venue];
+      return request(url(api + '/klines', { symbol: native, interval, startTime: start, endTime: end - 1, limit }));
+    }
     case 'GATE':
       return request(url(GATE + '/futures/usdt/candlesticks', { contract: native, interval, from: start / 1000, to: end / 1000 - 1 }));
     case 'BYBIT': {
@@ -200,7 +216,7 @@ function candle(market: PriceMarket, raw: unknown, step: number) {
   }
   requireData(Array.isArray(raw) && raw.length >= 6);
   const open = epoch(raw[0]);
-  if (venue === 'BINANCE' || venue === 'ASTER') requireData(epoch(raw[6]) === open + step - 1);
+  if (venue === 'BINANCE' || venue === 'BINANCE_SPOT' || venue === 'ASTER') requireData(epoch(raw[6]) === open + step - 1);
   if (venue === 'OKX') {
     requireData(raw[8] === '0' || raw[8] === '1');
     if (raw[8] === '0') return null;

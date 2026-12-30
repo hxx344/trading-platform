@@ -63,6 +63,64 @@ function feed() {
   return { history, calls, flags, klines };
 }
 
+test('AAVE 跨币按相同窗口读取两份永续和独立现货，交易方向与缓存不能互相污染', async () => {
+  const { history, flags, calls } = feed();
+  const config: PairConfig = {
+    ...pair('AAVE'), legA: { venue: 'OKX', symbol: 'OKX_FUTURE_AAVE_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_AAVE_USDC', side: 'SHORT' },
+  };
+  const bnFx = 'api.binance.com';
+  let badFx = false;
+  flags.override = url => {
+    const spot = url.host === bnFx;
+    if (url.host === 'www.okx.com') {
+      assert.equal(url.searchParams.get('instId'), 'AAVE-USDT-SWAP');
+      if (url.pathname.endsWith('/instruments')) return Response.json({ code: '0', data: [{
+        instId: 'AAVE-USDT-SWAP', state: 'live', instType: 'SWAP', ctType: 'linear',
+        ctValCcy: 'AAVE', settleCcy: 'USDT', listTime: String(flags.listed),
+      }] });
+      const end = Number(url.searchParams.get('after'));
+      return Response.json({ code: '0', data: [[String(end - minute), '', '', '', '92', '1', '', '', '1']] });
+    }
+    const symbol = spot ? 'USDCUSDT' : 'AAVEUSDC';
+    if (url.pathname.endsWith('/exchangeInfo')) return Response.json({ symbols: [spot
+      ? { symbol, status: 'TRADING', baseAsset: 'USDC', quoteAsset: badFx ? 'USD' : 'USDT', isSpotTradingAllowed: true }
+      : { symbol, pair: symbol, status: 'TRADING', baseAsset: 'AAVE', quoteAsset: 'USDC',
+        marginAsset: 'USDC', contractType: 'PERPETUAL', onboardDate: flags.listed }] });
+    assert.equal(url.searchParams.get('symbol'), symbol);
+    const end = Number(url.searchParams.get('endTime')) + 1;
+    const bar = (time: number, volume: string) => [time - minute, '', '', '', spot ? '1.002' : '92', volume, time - 1];
+    return Response.json([bar(end, '1'), bar(end - minute, '0'), bar(end + minute, '1')]);
+  };
+  const [result, back] = await Promise.all([history.read(config, 240), history.read(reverse(config), 240)]);
+  assert.equal(calls.length, 6);
+  const spotCalls = calls.filter(url => url.host === bnFx);
+  assert.equal(spotCalls[0].href, 'https://api.binance.com/api/v3/exchangeInfo?symbol=USDCUSDT');
+  assert.equal(spotCalls[1].pathname, '/api/v3/klines');
+  for (const url of calls.filter(url => url.pathname.endsWith('/klines'))) {
+    assert.equal(url.searchParams.get('interval'), '1m');
+    assert.equal(url.searchParams.get('limit'), '240');
+    assert.equal(Number(url.searchParams.get('startTime')), result.from);
+    assert.equal(Number(url.searchParams.get('endTime')), result.to - 1);
+  }
+  assert.deepEqual(result.a.points, [{ time: to, close: 92 }]);
+  assert.deepEqual(result.b.points, result.a.points);
+  assert.deepEqual(result.fx, { symbol: 'BINANCE_SPOT_USDC_USDT', points: [{ time: to, close: 1.002 }] });
+  assert.deepEqual(back, { ...result, a: result.b, b: result.a });
+  assert.equal((await history.read({ ...config, ratioMode: 'notional' }, 240)).fx, undefined);
+  badFx = true;
+  flags.at += minute;
+  const failed = await history.read(config, 240);
+  assert.match(failed.fx!.error!, /现货市场/);
+  assert.deepEqual(failed.fx!.points, []);
+  assert.equal(failed.a.points.at(-1)?.time, to + minute);
+  assert.equal(failed.b.points.at(-1)?.time, to + minute);
+  badFx = false;
+  flags.at += 10_000;
+  assert.equal((await history.read(config, 240)).fx?.points.at(-1)?.time, to + minute);
+  assert.equal(Number(calls.at(-1)!.searchParams.get('limit')), 240);
+});
+
 test('按需查两所历史成交，反向共享原生合约、窗口只补左右边界且保留断点', async () => {
   const { history, calls, flags, klines } = feed();
   assert.equal(calls.length, 0);

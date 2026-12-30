@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair } from '../../src/crossex/pair.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../src/crossex/pepe.ts';
+import { historyIdentity } from '../../src/crossex/price-identity.ts';
 import { PRICE_WINDOWS } from '../../src/crossex/price-window.ts';
 import { entryBasisView } from '../src/crossex/desk-insights.ts';
 import { portfolioQuote } from '../src/crossex/portfolio-form.ts';
@@ -21,6 +22,60 @@ function chart(a = [point(100)], b = [point(101)], config = pair) {
 }
 const leg = (symbol, side) => ({ symbol, side, venue: symbol.split('_')[0] });
 const custom = (a, b, ratio = '1') => ({ id: 'custom', ratio, ratioMode: 'qty', legA: leg(a, 'LONG'), legB: leg(b, 'SHORT') });
+const aave = custom('OKX_FUTURE_AAVE_USDT', 'BINANCE_FUTURE_AAVE_USDC');
+const fx = (...points) => ({ symbol: 'BINANCE_SPOT_USDC_USDT', points });
+
+test('AAVE 跨币仅在历史图用当期现货收盘价折算，方向和分母随多腿变化', () => {
+  for (const reverse of [false, true]) {
+    const config = reverse ? { ...aave, legA: { ...aave.legA, side: 'SHORT' }, legB: { ...aave.legB, side: 'LONG' } } : aave;
+    const id = historyIdentity(config);
+    assert.equal(id.fxSide, reverse ? 'long' : 'short');
+    assert.equal(id.unit, 'USDT');
+    assert.equal(tradeIdentity(config), null);
+    assert.equal(portfolioQuote({ pair: config, at: to, spreadBps: '1' }, to), 'missing');
+    const prices = [point(100, to - minute), point(100)];
+    const snapshot = { ...chart(prices, prices, config), fx: fx(point(0.99, to - minute), point(1.01)) };
+    const { rows } = tradeHistory(snapshot, id, 60);
+    assert.equal(rows.at(-2)[id.fxSide], 99);
+    assert.equal(rows.at(-2).spread, reverse ? 101.01010101 : -100);
+    assert.equal(rows.at(-1)[id.fxSide], 101);
+    assert.equal(rows.at(-1).usdc, 100);
+    assert.equal(rows.at(-1).spread, reverse ? -99.00990099 : 100);
+    const swapped = historyIdentity({ ...config, legA: config.legB, legB: config.legA });
+    assert.deepEqual(tradeHistory({ ...snapshot, a: snapshot.b, b: snapshot.a }, swapped, 60).rows, rows);
+  }
+});
+
+test('跨币缺同期汇率时保留原价，拒绝错误汇率、错位与无成交时段', () => {
+  const id = historyIdentity(aave);
+  const snapshot = chart([point(100)], [point(101)], aave);
+  for (const rates of [undefined, fx(point(1, to - minute)), { ...fx(), error: '超时' }]) {
+    const { rows, error } = tradeHistory({ ...snapshot, fx: rates }, id, 60);
+    assert.deepEqual(rows.at(-1), { time: to, long: 100, usdc: 101, fx: undefined, short: undefined, spread: undefined });
+    if (!rates?.points.length) assert.match(error, /USDC\/USDT/);
+  }
+  for (const rates of [fx(point(1, to - 1)), fx(point(0)), fx(point(-1)), fx(point(NaN)), fx(point(1), point(1)),
+    { ...fx(point(1)), error: '过期' }, { ...fx(point(1)), symbol: 'BINANCE_FUTURE_USDC_USDT' }]) {
+    assert.throws(() => tradeHistory({ ...snapshot, fx: rates }, id, 60), /成交行情/);
+  }
+  const oneLeg = tradeHistory({ ...chart([], [point(100)], aave), fx: fx(point(0.98)) }, id, 60).rows.at(-1);
+  assert.equal(oneLeg.short, 98);
+  assert.equal(oneLeg.spread, undefined);
+  assert.equal(tradeHistory({ ...chart(), fx: fx(point(0.5)) }, identity, 60).rows.at(-1).spread, 100);
+});
+
+test('历史换算按实际报价识别 USDC 腿，拒绝异标的、错误配比和无法核实的原生合约', () => {
+  const eth = 'HYPERLIQUID_FUTURE_ETH_USDC';
+  assert.equal(historyIdentity(custom(eth, 'BINANCE_FUTURE_ETH_USDT')).fxSide, null);
+  assert.equal(historyIdentity(custom(eth, 'BINANCE_FUTURE_ETH_USDC')).fxSide, 'short');
+  assert.equal(historyIdentity(custom('HYPERLIQUID_FUTURE_HYPE_USDC', 'BINANCE_FUTURE_HYPE_USDC')).fxSide, null);
+  for (const invalid of [
+    custom('KRAKEN_FUTURE_AAVE_USD', aave.legB.symbol), custom('OKX_FUTURE_AAVE_USDC', aave.legB.symbol),
+    custom('OKX_FUTURE_ETH_USDT', aave.legB.symbol), custom('GATE_FUTURE_TQQQ_USDT', 'BINANCE_FUTURE_TQQQ_USDC'),
+    { ...aave, legB: { ...aave.legB, side: 'LONG' } }, { ...aave, ratioMode: 'notional' },
+    { ...aave, ratio: '2' }, { ...aave, indexQtyRatio: '1' },
+  ]) assert.equal(historyIdentity(invalid), null);
+});
 
 test('六档窗口按已收盘右边界对齐，切换时间范围不复用旧结果', () => {
   const steps = [1, 1, 1, 5, 15, 60];
@@ -58,7 +113,7 @@ test('1000PEPE 按合约原生单位折为每 PEPE 的价格，配比和腿顺�
   }
 });
 
-test('同名异物、场所失配、异标的、异计价、名义或非等量多空均不算收盘价差', () => {
+test('同名异物、场所失配、异标的、异计价、名义或非等量多空均不直接比较原价', () => {
   for (const invalid of [
     custom('GATE_FUTURE_TQQQ_USDT', 'BINANCE_FUTURE_TQQQ_USDT'),
     custom('GATE_FUTURE_KORU_USDT', 'BINANCE_FUTURE_EWY_USDT'),

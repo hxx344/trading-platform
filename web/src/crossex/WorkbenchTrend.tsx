@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, LocateFixed, Maximize, Minus, Plus, X } from 'lucide-react';
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { historyIdentity } from '../../../src/crossex/price-identity.ts';
 import { PRICE_WINDOWS, type PriceWindow } from '../../../src/crossex/price-window.ts';
 import type { PairConfig } from '../../../src/crossex/types.ts';
 import { StatePanel } from '../StateViews.tsx';
@@ -8,7 +9,7 @@ import { useListFilters } from '../shared/use-list-filters.ts';
 import { createHoverStore, nearestTimeIndex, SvgPlot, type PlotLayer, type PlotScales } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
-import { tradeHistory, tradeIdentity, type TradeHistory, type TradeIdentity, type TradePoint } from './trade-trend.ts';
+import { tradeHistory, type TradeHistory, type TradeIdentity, type TradePoint } from './trade-trend.ts';
 import './trade-trend.css';
 
 const windows = ['15分', '1小时', '4小时', '1天', '7天', '30天'];
@@ -41,13 +42,16 @@ function axis(values: number[], count: number) {
   return niceAxis(Math.min(...values), Math.max(...values), count);
 }
 
-const Plots = memo(function Plots({ rows, label, hover }: {
-  rows: TradePoint[]; label: string; hover: ReturnType<typeof createHoverStore>;
+const Plots = memo(function Plots({ rows, base, unit, split, hover }: {
+  rows: TradePoint[]; base: string; unit: string; split: TradeIdentity['fxSide']; hover: ReturnType<typeof createHoverStore>;
 }) {
   const fill = useId();
   const last = rows.at(-1)!;
+  const label = base + '/' + unit;
+  const lowerKey = split ? 'usdc' : 'spread';
+  const lowerColor = !split ? 'var(--accent)' : split === 'long' ? 'var(--up)' : 'var(--down)';
   const quoteAxis = axis(rows.flatMap(row => [row.long, row.short]).filter(v => v != null), 5);
-  const spreadAxis = axis(rows.map(row => row.spread).filter(v => v != null), 4);
+  const lowerAxis = axis(rows.map(row => row[lowerKey]).filter(v => v != null), 4);
   const start = rows[0].time, end = last.time, span = end - start;
   const shared = {
     rows, hover, height: 125, xTick: null, xDomain: [start, end] as const,
@@ -70,7 +74,7 @@ const Plots = memo(function Plots({ rows, label, hover }: {
       })}
       {Array.from({ length: divisions + 1 }, (_, i) => {
         const time = start + span * i / divisions;
-        const [lo, hi] = timeline ? spreadAxis.domain : quoteAxis.domain;
+        const [lo, hi] = timeline ? lowerAxis.domain : quoteAxis.domain;
         return <g key={i} transform={'translate(' + x(time) + ',0)'}>
           {!labels && <line y1={y(lo)} y2={y(hi)} />}
           {labels && timeline && <text y={y(lo) + 20} textAnchor={!i ? 'start' : i === divisions ? 'end' : 'middle'}>{tick(time)}</text>}
@@ -78,7 +82,7 @@ const Plots = memo(function Plots({ rows, label, hover }: {
       })}
     </g>;
   }
-  function dots(scales: PlotScales, key: 'long' | 'short' | 'spread', color: string, offset = 0) {
+  function dots(scales: PlotScales, key: 'long' | 'short' | 'spread' | 'usdc', color: string, offset = 0) {
     const value = last[key];
     return <>
       {rows.map((row, i) => row[key] != null && rows[i - 1]?.[key] == null && rows[i + 1]?.[key] == null
@@ -89,7 +93,8 @@ const Plots = memo(function Plots({ rows, label, hover }: {
   }
   return <>
     <div className="cxh-prices">
-      <SvgPlot {...shared} label={label + ' 双腿成交收盘价'} layers={prices} yDomain={quoteAxis.domain}
+      <SvgPlot {...shared} label={label + (split ? ' 成交收盘价' : ' 双腿成交收盘价')}
+        layers={split ? prices.filter(layer => layer.key !== split) : prices} yDomain={quoteAxis.domain}
         underlay={scales => grid(scales, quoteAxis.ticks)} overlay={scales => {
           const distance = last.long == null || last.short == null ? Infinity : scales.y(last.long) - scales.y(last.short);
           const offset = Math.max(0, 10 - Math.abs(distance) / 2) * (distance < 0 ? -1 : 1);
@@ -97,17 +102,17 @@ const Plots = memo(function Plots({ rows, label, hover }: {
         }} />
     </div>
     <div className="cxh-spread">
-      <SvgPlot {...shared} label={label + ' 收盘价差 · bp'} yDomain={spreadAxis.domain}
-        margin={{ ...shared.margin, bottom: 26 }} underlay={scales => grid(scales, spreadAxis.ticks, true)}
-        layers={[
-          { kind: 'area', key: 'spread', lower: spreadAxis.domain[0], fill: 'url(#' + fill + ')' },
-          { kind: 'line', key: 'spread', width: 1.9, color: 'var(--accent)', active: true },
+      <SvgPlot {...shared} label={split ? base + '/USDC 成交收盘价' : label + ' 收盘价差 · bp'} yDomain={lowerAxis.domain}
+        margin={{ ...shared.margin, bottom: 26 }} underlay={scales => grid(scales, lowerAxis.ticks, true)}
+        layers={split ? [{ kind: 'line', key: 'usdc', width: 1.8, color: lowerColor, active: true }] : [
+          { kind: 'area', key: 'spread', lower: lowerAxis.domain[0], fill: 'url(#' + fill + ')' },
+          { kind: 'line', key: 'spread', width: 1.9, color: lowerColor, active: true },
         ]}
-        defs={<linearGradient id={fill} x1="0" y1="0" x2="0" y2="1">
+        defs={!split && <linearGradient id={fill} x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stopColor="var(--accent)" stopOpacity=".34" />
           <stop offset="100%" stopColor="var(--accent)" stopOpacity=".02" />
         </linearGradient>}
-        overlay={scales => <>{grid(scales, spreadAxis.ticks, true, true)}{dots(scales, 'spread', 'var(--accent)')}</>} />
+        overlay={scales => <>{grid(scales, lowerAxis.ticks, true, true)}{dots(scales, lowerKey, lowerColor)}</>} />
     </div>
   </>;
 });
@@ -123,20 +128,34 @@ function Inspection({ data, pair, retry }: { data: TradeHistory; pair: TradeIden
   const point = cursor == null ? rows.at(-1)! : rows[nearestTimeIndex(rows, cursor)];
   const total = rows.filter(row => row.spread != null).length;
   const missing = total !== count;
+  const fxSide = pair.fxSide;
+  // 可见区间没有任何可折算价格时，两幅图各用原币轴，仍可联动查看。
+  const split = !!fxSide && rows.some(row => row.usdc != null) && !rows.some(row => row[fxSide] != null);
+  const usdtSide = fxSide === 'short' ? 'long' : 'short';
+  const sideName = (side: 'long' | 'short') => pair[side] + (side === 'long' ? ' 多' : ' 空');
   const move = (to: number) => {
     hover.set(null);
     setUntil(to >= data.rows.length ? null : data.rows[Math.max(count, to) - 1].time);
   };
   return <>
     <div className="cxh-legend" aria-live="polite">
-      <span className="cxh-short">{pair.short} 空 <b>{quote(point.short)}</b></span>
-      <span className="cxh-long">{pair.long} 多 <b>{quote(point.long)}</b></span>
-      <span>{pair.unit}{pair.sizes && '/PEPE'}</span>
+      {split ? <span className={'cxh-' + usdtSide}>{sideName(usdtSide)} <b>{quote(point[usdtSide])}</b> USDT</span> : <>
+        <span className="cxh-short">{pair.short} 空 <b>{quote(point.short)}</b></span>
+        <span className="cxh-long">{pair.long} 多 <b>{quote(point.long)}</b></span>
+        <span>{fxSide ? '折合 USDT' : pair.unit}{pair.sizes && '/PEPE'}</span>
+        {fxSide && <small className="cxh-fx">{fxSide === 'long' ? '多' : '空'}腿原价 {quote(point.usdc)} USDC · Binance 现货 USDC/USDT {quote(point.fx)}</small>}
+      </>}
     </div>
-    <Plots rows={rows} hover={hover} label={pair.base + '/' + pair.unit} />
+    <Plots rows={rows} hover={hover} base={pair.base} unit={pair.unit} split={split ? fxSide : null} />
     <div className="cxh-difference">
-      <span title="（空腿收盘价 − 多腿收盘价）÷ 多腿收盘价 × 10,000">收盘价差 <b>{bp(point.spread)} bp</b></span>
-      {missing && <strong title={data.error || '两腿同时有收盘价的时点数'}>{point.spread == null ? '缺数' : '有效'} {total}/{count}</strong>}
+      {split ? <>
+        <span className={'cxh-' + fxSide}>{sideName(fxSide)} <b>{quote(point.usdc)}</b> USDC</span>
+        <strong title={data.error}>缺同期汇率，价差留空</strong>
+      </> : <>
+        <span title="（空腿收盘价 − 多腿收盘价）÷ 多腿收盘价 × 10,000">{fxSide ? '折算价差' : '收盘价差'} <b>{bp(point.spread)} bp</b></span>
+        {missing && <strong title={data.error || '价差所需收盘价均齐全的时点数'}>
+          {point.spread != null ? '有效' : fxSide && point.fx == null ? '缺汇率' : '缺数'} {total}/{count}</strong>}
+      </>}
       <span aria-live="polite">本地 {stamp(point.time)}</span>
     </div>
     <div className="cxh-tools">
@@ -165,14 +184,14 @@ function useTrendBody(path: string, identity: TradeIdentity | null, minutes: Pri
   useEffect(() => {
     setDelay(status === 'ready' && data && !data.error ? data.to + data.step - data.at + 10_000 : 30_000);
   }, [data, status]);
-  if (!identity) return <StatePanel kind="empty" title="当前组合无法比较成交收盘价" detail="需核实同标的、同计价币及等量多空合约。" />;
+  if (!identity) return <StatePanel kind="empty" title="当前组合无法比较成交收盘价" detail="需核实同标的、等量多空合约。跨币仅支持 USDT 与 USDC。" />;
   const failure = readFailure(resource);
   if (failure || status !== 'ready' || !data || receivedAt == null) return <StatePanel
     kind={failure ? 'error' : 'loading'} title={failure ? '未能核实成交行情' : '正在读取成交行情'} detail={failure}>
     {failure && <button type="button" onClick={refresh}>重试</button>}
   </StatePanel>;
   const stale = data.at + (now - receivedAt) > data.to + data.step + 30_000;
-  if (stale || !data.rows.some(row => row.short != null || row.long != null)) return <StatePanel kind="empty"
+  if (stale || !data.rows.some(row => row.short != null || row.long != null || row.usdc != null)) return <StatePanel kind="empty"
     title={stale ? '成交行情已过期' : '暂无成交收盘价'} detail={data.error || '本地时间截至 ' + stamp(data.to)}>
     <button type="button" onClick={refresh}>重新读取</button>
   </StatePanel>;
@@ -183,7 +202,7 @@ export function WorkbenchTrend({ pair, onExpired }: { pair: PairConfig; onExpire
   const [{ minutes }, change] = useListFilters('crossex.workbench.trend', { minutes: [60, 15, 240, 1440, 10080, 43200] });
   const [expanded, setExpanded] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
-  const identity = useMemo(() => tradeIdentity(pair), [pair]);
+  const identity = useMemo(() => historyIdentity(pair), [pair]);
   const path = '/api/crossex/price-history?pair=' + encodeURIComponent(JSON.stringify(pair)) + '&minutes=' + minutes;
   // 订阅固定在主面板，放大和收起只改变图表容器。
   const body = useTrendBody(path, identity, minutes, onExpired);
@@ -192,7 +211,7 @@ export function WorkbenchTrend({ pair, onExpired }: { pair: PairConfig; onExpire
   }, [expanded]);
   const panel = <div className="cxh-panel">
     <div className="cxh-head">
-      <h3>{expanded && identity ? identity.base + '/' + identity.unit : '价格与价差'}</h3>
+      <h3>{expanded && identity ? identity.base + '/' + (identity.fxSide ? 'USDT · USDC' : identity.unit) : '价格与价差'}</h3>
       <div role="group" aria-label="价格与价差时间范围">
         {PRICE_WINDOWS.map((value, index) => <button key={value} type="button" aria-pressed={value === minutes}
           onClick={() => change({ minutes: value })}>{windows[index]}</button>)}

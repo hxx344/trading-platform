@@ -2,7 +2,8 @@ import { anySignal } from '../any-signal.mjs';
 import { untilAborted } from '../until-aborted.ts';
 import { createHistoryRequestSpacing } from '../vendor/perpetual-request-spacing.ts';
 import { readJsonResponse } from '../vendor/response.mjs';
-import { priceContract, tradeCloses, verifyPriceMarket, type PriceMarket, type PriceRequest } from './price-history-source.ts';
+import { priceContract, tradeCloses, USDC_SPOT, verifyPriceMarket, type PriceMarket, type PriceRequest, type PriceSource } from './price-history-source.ts';
+import { historyIdentity } from './price-identity.ts';
 import { PRICE_WINDOWS, priceStepMs, type PriceChart, type PriceLeg, type PriceWindow } from './price-window.ts';
 import type { LegSpec, PairConfig } from './types.ts';
 
@@ -69,7 +70,7 @@ export function createPriceHistory(fetchImpl: typeof fetch = fetch, clock: () =>
   const space = createHistoryRequestSpacing(150);
   let active = 0;
 
-  async function refresh(entry: Entry, contract: NonNullable<ReturnType<typeof priceContract>>, range: Range, stop: AbortSignal) {
+  async function refresh(entry: Entry, contract: PriceSource, range: Range, stop: AbortSignal) {
     const { at, intervalMs, to } = range;
     const signal = anySignal([stop], 8_000);
     let checking = true;
@@ -125,15 +126,15 @@ export function createPriceHistory(fetchImpl: typeof fetch = fetch, clock: () =>
         entry.series.clear();
       }
       entry.error = signal.aborted ? '读取历史行情超时' : error instanceof HistoryError ? error.message
-        : checking ? UNSUPPORTED : '交易所历史成交记录无效或不可用';
+        : checking ? (contract === USDC_SPOT ? '无法核实 USDC/USDT 现货市场' : UNSUPPORTED) : '交易所历史成交记录无效或不可用';
       entry.retryAt = clock() + Math.min(60_000, 5000 * 2 ** Math.min(4, entry.failures++));
     }
   }
 
-  async function leg(spec: LegSpec, range: Range, signal?: AbortSignal): Promise<PriceLeg> {
+  async function leg(spec: LegSpec | typeof USDC_SPOT, range: Range, signal?: AbortSignal): Promise<PriceLeg> {
     const { symbol } = spec;
     const failed = (error: string): PriceLeg => ({ symbol, points: [], error });
-    const contract = priceContract(spec);
+    const contract = spec.venue === 'BINANCE_SPOT' ? USDC_SPOT : priceContract(spec);
     if (!contract) return failed(UNSUPPORTED);
     let entry = entries.get(symbol);
     if (entry) entries.delete(symbol);
@@ -180,9 +181,12 @@ export function createPriceHistory(fetchImpl: typeof fetch = fetch, clock: () =>
       const intervalMs = priceStepMs(minutes);
       const to = Math.floor(at / intervalMs) * intervalMs;
       const range = { at, intervalMs, from: to - minutes * 60_000, to };
-      const [a, b] = await Promise.all([leg(pair.legA, range, signal), leg(pair.legB, range, signal)]);
+      const [a, b, fx] = await Promise.all([
+        leg(pair.legA, range, signal), leg(pair.legB, range, signal),
+        historyIdentity(pair)?.fxSide ? leg(USDC_SPOT, range, signal) : undefined,
+      ]);
       signal?.throwIfAborted();
-      return { minutes, ...range, a, b };
+      return { minutes, ...range, a, b, ...(fx && { fx }) };
     },
   };
 }

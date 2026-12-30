@@ -3,6 +3,66 @@ import { test } from 'node:test';
 import { hidden, launchBrowser, mobile, nextRequest, openPage } from './fixture.mjs';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
 
+test('CrossEx AAVE 跨币四小时按同期现货折算，汇率中断保留两腿原币图', async t => {
+  const { site, flags, orders } = await tradingSite(t);
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site);
+  const a = 'OKX_FUTURE_AAVE_USDT', b = 'BINANCE_FUTURE_AAVE_USDC';
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
+    stale: false, items: [a, b].map(symbol => ({
+      venue: symbol.split('_')[0], symbol, base: 'AAVE', quote: symbol.split('_')[3], tag: '', maxLimit: null, maxMarket: null,
+    })),
+  } }));
+  let outage = false;
+  flags.priceHistory = (_, minutes) => {
+    const at = Date.now(), intervalMs = 60_000, to = Math.floor(at / intervalMs) * intervalMs, from = to - minutes * intervalMs;
+    const series = (symbol, price) => ({ symbol, points: Array.from({ length: minutes }, (_, i) => ({
+      time: from + (i + 1) * intervalMs, close: price(minutes - i - 1),
+    })) });
+    const fx = series('BINANCE_SPOT_USDC_USDT', i => 1.002 + 0.0001 * Math.sin(i / 4));
+    fx.points.splice(-2, 1);
+    return { at, minutes, from, to, intervalMs,
+      a: series(a, i => 92 + Math.sin(i / 13) * 0.6), b: series(b, i => 92 + Math.sin(i / 13) * 0.54),
+      fx: outage ? { symbol: fx.symbol, points: [], error: '现货读取超时' } : fx };
+  };
+  await page.goto(site.origin + '/#/crossex/' + a + '/' + b);
+  const chart = page.getByRole('region', { name: '价格与价差' });
+  const button = name => chart.getByRole('button', { name, exact: true });
+  const difference = chart.locator('.cxh-difference');
+  const inspect = async label => {
+    await chart.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    await layout(page, label);
+    if (process.env.TP_CROSSEX_SCREENSHOTS) await chart.screenshot({ path: 'output/playwright/' + label + '.png', caret: 'initial' });
+  };
+  await button('4小时').click();
+  await chart.getByText('有效 239/240').waitFor();
+  await difference.getByText('+20.00 bp', { exact: true }).waitFor();
+  assert.match(await chart.locator('.cxh-legend').innerText(), /空腿原价 92 USDC.*USDC\/USDT 1\.002/);
+  assert.equal(await page.locator('.cx-spreads').count(), 0);
+  await inspect('aave-fx-1280');
+  await page.setViewportSize(mobile);
+  await button('放大图表').click();
+  const spread = chart.locator('.cxh-spread svg');
+  await spread.press('ArrowLeft');
+  await chart.getByText('缺汇率 239/240').waitFor();
+  await chart.getByText('— bp', { exact: true }).waitFor();
+  await spread.press('End');
+  await difference.getByText('+20.00 bp', { exact: true }).waitFor();
+  await button('关闭放大图表').click();
+  await inspect('aave-fx-390');
+  outage = true;
+  await button('15分').click();
+  await chart.getByText('缺同期汇率，价差留空').waitFor();
+  for (const unit of ['USDT', 'USDC']) await chart.locator('svg[aria-label="AAVE/' + unit + ' 成交收盘价"]').waitFor();
+  assert.equal(await chart.locator('[data-series="spread"]').count(), 0);
+  await inspect('aave-fx-offline-390');
+  outage = false;
+  await button('重试').click();
+  await chart.getByText('有效 14/15').waitFor();
+  assert.equal(orders.length, 0);
+});
+
 test('CrossEx 首屏按需读取已收盘成交，缺口断线，切腿、断源和复访均与实时盘口分离', { timeout: 30000 }, async t => {
   const { site, orders } = await tradingSite(t);
   const browser = await launchBrowser();

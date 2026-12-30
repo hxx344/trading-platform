@@ -7,6 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
 import { aster, bybit, magma, magmaFeed } from './crossex-aster-fixture.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { logCheck } from '../src/crossex/open-retry.ts';
@@ -31,11 +32,13 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   let sent = 0, locked = false;
   const flags = {
     now: Date.now(), shortBid: '10.01', hidden: false, lost: false, limited: 0,
+    identities: {} as Record<string, [string, string]>,
     place: (_: Intent): string | Error | Promise<string> | undefined => undefined,
     lookup: async (order: Order): Promise<Order | null> => order,
     onPlaced: (_: Order) => {},
     beforePlace: async (_: Intent) => {},
   };
+  t.mock.method(Date, 'now', () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
@@ -59,7 +62,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     },
     clientFactory: (_credentials, _fetch, guard) => ({
       readBackoff: () => flags.limited,
-      async account() { return structuredClone({ ...a, at: flags.now }); },
+      async account() { return withPositionEvidence(structuredClone({ ...a, at: flags.now }), flags.identities); },
       async history() { return { orders: [], trades: [] }; },
       async subscribe() { return () => {}; },
       async place(intent) {
@@ -138,7 +141,6 @@ test('Aster 启动及继续保留容量和规格复查，预览维持完整读�
     return readPair(...args);
   };
   const f = await fixture(t, { market: feed });
-  t.mock.method(Date, 'now', () => f.flags.now);
   f.a.leverageBySymbol = { [aster]: '2', [bybit]: '2' };
   await f.start({ pair: magma, mode: 'maker', makerLeg: 'A', gateLeverage: '2', shortLeverage: '2' });
   assert.deepEqual(scopes, [undefined, 'withCapacity']);
@@ -252,6 +254,46 @@ test('平仓出现单腿只发只减仓委托，不反向补仓', async t => {
   assert.ok(f.orders.slice(before).every(o => o.reduceOnly));
   assert.equal(texts(f, 'koru-bh-').length, 0);
   assert.deepEqual(f.a.positions, { GATE: '15', BINANCE: '-15', OKX: '0' });
+});
+
+test('双 FOK 平仓对冲拒单，重启后仅能只减首腿委托时的原空仓', async t => {
+  const f = await fixture(t);
+  await f.start();
+  await f.run(60, status(f, 'completed'));
+  const key = 'BINANCE_FUTURE_KORU_USDT';
+  f.flags.identities[key] = ['11', '1600000000000'];
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await f.start({ action: 'close', qty: '30', spreadBps: '-100' });
+  await f.service.tick();
+  assert.equal(net(f), '-15');
+  const { sent } = f;
+  f.flags.place = () => undefined;
+  f.flags.identities[key] = ['121', '1600000000000'];
+  f.restart();
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  assert.match((await f.job()).message, /BINANCE 持仓编号或创建时间/);
+  assert.equal(net(f), '-15');
+  assert.equal(texts(f, 'koru-br-').length, 0);
+  assert.equal(texts(f, 'koru-bh-').length, 0);
+});
+
+test('双 FOK 开仓对冲被拒，核仓时缺失身份或重启后更换 Gate 多仓均不得回退新仓', async t => {
+  for (const missing of [true, false]) {
+    const f = await fixture(t);
+    const key = 'GATE_FUTURE_KORU_USDT';
+    f.flags.identities[key] = missing ? ['', ''] : ['10', '1600000000000'];
+    f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+    await f.start();
+    await f.service.tick();
+    assert.equal(net(f), '15');
+    f.flags.identities[key] = ['121', '1600000000000'];
+    f.restart();
+    await f.run(5);
+    assert.equal(texts(f, 'koru-br-').length, 0);
+    assert.match((await f.job()).message, /GATE 持仓编号或创建时间/);
+    assert.equal(net(f), '15');
+  }
 });
 
 const ruleMessage = '委托价格或数量不符合合约规则，委托已拒绝';

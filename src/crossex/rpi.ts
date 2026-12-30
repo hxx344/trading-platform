@@ -8,11 +8,12 @@ import type { Runtime } from './execution.ts';
 import { recordFirstLegResult } from './entry-rejects.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, closePositionId, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
+import { checkAssetFeed, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { applyKoruFill } from './koru-settlement.ts';
+import { captureMakerGate, recordKoruBasis } from './koru-basis.ts';
 import { intentSymbol, isLegacyVenue, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
@@ -78,7 +79,7 @@ function clearIntent(s: Ledger, slot: Slot) {
 // The intent and its independent evidence are durable before crossing the network boundary.
 // Even an unknown POST is followed only by a lookup using the original ID.
 async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false,
-  unexplainedPosition?: () => boolean, closeBasis?: Account) {
+  unexplainedPosition?: () => boolean, basis?: Account) {
   const { book, reads, now } = rt;
   const api = rt.client(guard);
   guard();
@@ -90,13 +91,6 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
       if ((continuingBatch ? !s.inBatch : s.inBatch) || job.pending || job.ioc) throw conflict('上批尚未核清');
       s.inBatch = true;
       job.makerFilled = '0';
-      const grant = job.autoResume?.restoreClose;
-      if (grant && closeBasis) {
-        const gate = closePositionId(closeBasis, 'GATE'), short = closePositionId(closeBasis, job.plan.short);
-        // 缺少稳定身份不妨碍原只减单，只撤下本批买开依据。
-        grant.source = gate && short && matched(s.owned, job.plan.short)
-          ? { text: intent.text, gate, short, before: s.owned.GATE, done: job.done } : undefined;
-      }
       s.pendingAt = job.updatedAt;
       Object.assign(s, emptyEvidence());
       job.message = 'Gate ' + (intent.tif === 'POC' ? '普通 Maker' : 'RPI') +
@@ -106,6 +100,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
       s.iocEvidence = emptyEvidence();
       job.message = '核对 ' + intent.venue + (isMarketOrder(intent) ? ' 市价对冲' : ' IOC 对冲');
     }
+    if (basis) recordKoruBasis(s, intent, basis);
     job[slot] = intent;
   });
   const watch = watchEvidence(book, slot)!;
@@ -166,7 +161,7 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 Maker/RPI 归属');
   applyKoruFill(s, order.venue, order.side, delta);
   job.updatedAt = at;
-  const source = job.autoResume?.restoreClose?.source;
+  const source = job.autoResume?.koruBasis;
   if (source && maker && source.text === order.text && order.terminal && matchesMaker(job, order)) {
     source.id = order.id;
     source.filled = order.filled;
@@ -225,7 +220,7 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
     applyKoruFill(s, order.venue, order.side, delta);
     job.updatedAt = at;
     job.makerFilled = order.filled;
-    const source = job.autoResume?.restoreClose?.source;
+    const source = job.autoResume?.koruBasis;
     if (source && source.text === order.text) source.gateAt = order.at;
   }, undefined, order.terminal ? order : undefined);
   if (order.terminal) {
@@ -1661,6 +1656,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     async function readPositions(advanced?: (a: Account) => boolean) {
       for (let attempt = 0; attempt < (auditAssets ? HEDGE_RECHECK_MAX + 1 : 3); attempt++) {
         let version = fast?.revision;
+        // liveAccount 返回的是去掉本单后的副本。持仓身份只从同次读取的原始对象取得。
+        let basis: Account | undefined;
         let missing = '';
         if (retry || recovering) requireHedgeRecheck();
         const a = await confirmedAccount(
@@ -1669,6 +1666,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
           previous,
           advanced,
           (acc, readStart) => {
+            basis = acc;
             fast?.checkRest(acc, readStart);
             const position = positionProof(acc, orderBase.positions, maker);
             if (recovering && !fast?.canRecheckHedge(recovering.id, acc, position === 'prefix')) {
@@ -1769,7 +1767,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             ? '对冲前账户补读通过，满成逐笔与原单相符，重新核对额度和剩余成交'
             : '对冲前账户补读通过，重新核对额度和剩余成交');
         }
-        if (version === fast?.revision || more()) return { a, version };
+        if (version === fast?.revision || more()) return { a, version, basis };
         if (attempt >= 2) await rt.pause(50);
       }
       throw conflict('账户读取期间专户持续变化，请核对归属');
@@ -1841,8 +1839,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
             ? await readShort() : quote);
           if (more()) return;
           const verifiedAccount = checked ? (checked.version === fast?.revision ? checked.a : undefined) : recovering ? undefined : fast?.account();
-          let latest = reserved ? { a: undefined, version: fast?.revision } :
-            verifiedAccount ? { a: verifiedAccount, version: fast?.revision } : await readAccount();
+          let latest = reserved ? { a: undefined, version: fast?.revision, basis: undefined } :
+            verifiedAccount ? { a: verifiedAccount, version: fast?.revision, basis: checked?.basis } : await readAccount();
           if (more()) return;
           q = link?.prices.hedge(plan) ?? q;
           const origin = q;
@@ -1920,7 +1918,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
             };
           const hedgeSentAt = now();
-          const ack = await send(rt, 'ioc', hedgeIntent, guardHedge);
+          const ack = await send(rt, 'ioc', hedgeIntent, guardHedge, false, undefined, latest.basis);
           if (!ack) recoveryVeto ||= '对冲写入回执不明';
           const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
           const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled,
@@ -1980,7 +1978,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (stopBatch || withdrawing || now() >= deadline) {
           throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');
         }
-      }, continuingBatch, split ? () => observed.gt(0) : undefined, initialBase);
+      }, continuingBatch, split ? () => observed.gt(0) : undefined, closing ? initialBase : orderBase);
       ordersPlaced++;
       firstPlacedAt ??= placedAt;
       lastPlacedAt = placedAt;
@@ -3189,6 +3187,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     rt.stopMaker = undefined;
     unsubPrices?.();
     disconnect();
+    if (link && fast) captureMakerGate(book, link);
     if (deferredFailure) recordPush(deferredFailure, recoveryVeto || '未通过原单校验，不自动续挂');
   }
 }

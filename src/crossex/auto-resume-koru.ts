@@ -6,7 +6,8 @@ import { makerBase } from './client.ts';
 import { executeAcceptedBalance, type Runtime } from './execution.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, type Ledger } from './ledger.ts';
-import { closePositionId, watchCloseEcho } from './maker-state.ts';
+import { requireKoruReduction } from './koru-basis.ts';
+import { watchCloseEcho } from './maker-state.ts';
 import type { Quote } from './market.ts';
 import { logCheck } from './open-retry.ts';
 import { closeRestoreGrant, legacyKoruSymbol, splitKoruOpen } from './pair.ts';
@@ -182,12 +183,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
     const price = () => priceKoruRepair(quote, account, now, plan, repair);
     let view: BalancePreview, intent: Intent;
     try {
-      if (closeGrant && target.reduceOnly && closeGrant.source) {
-        const expected = target.venue === 'GATE' ? closeGrant.source.gate : closeGrant.source.short;
-        if (expected && closePositionId(account, target.venue) !== expected) {
-          throw conflict(target.venue + ' 持仓编号或创建时间缺失或变化');
-        }
-      }
+      if (target.reduceOnly) requireKoruReduction(book.state, account, target.venue);
       if (strategy === 'hedge' && audit) account = audit.verify(account);
       if (restore) verifyRestorePositions(book.state, restore, account);
       const info = checkKoruBalance(book.state, plan, account, now, repair);
@@ -231,6 +227,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
         if (restoreQty && !closeRestoreGrant(book.state.job, binding)) throw conflict('平仓回补授权已撤销');
         checkCloseBackoff();
         requireOwned(book.state, account, now());
+        if (target.reduceOnly) requireKoruReduction(book.state, account, target.venue);
         if (strategy === 'hedge') audit?.beforeSend(account);
         const current = price();
         if (market.isBookCurrent?.(quote) === false || current.errors.length || current.qty !== intent.qty ||

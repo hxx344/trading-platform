@@ -32,6 +32,69 @@ async function closeGap(f: Sim, restore = true, beforeClose?: () => void) {
   return { id, attempts };
 }
 
+test('CX-POS-KORU 关闭回补后重启也不得只减同量换号的空仓', async t => {
+  const f = await exchange(t);
+  const { attempts } = await closeGap(f, false);
+  assert.equal(f.ledger().job!.autoResume!.restoreClose, undefined);
+  f.ids.BINANCE = '121';
+  f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+  f.restart();
+  await f.service.tick();
+  const { job, owned } = f.ledger();
+  assert.deepEqual(attempts, [], job!.message);
+  assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+  assert.equal(job!.done, '9.8');
+  assert.equal(job!.status, 'review');
+  assert.match(job!.message, /持仓编号或创建时间/);
+});
+
+for (const restore of [false, true]) {
+  test('平仓原空仓身份不变，重启后只减一次且保持回补选择 ' + restore, async t => {
+    const f = await exchange(t);
+    const { attempts } = await closeGap(f, restore);
+    f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+    f.restart();
+    await f.service.tick();
+    const { job, owned } = f.ledger();
+    assert.deepEqual(attempts.map(o => [o.symbol, o.side, o.qty, o.reduce_only]),
+      [['BINANCE_FUTURE_KORU_USDT', 'BUY', '0.2', 'true']], job!.message);
+    assert.equal(!!job!.autoResume!.restoreClose, restore);
+    assert.equal(job!.pending, null);
+    assert.equal(job!.done, '10');
+    assert.deepEqual(owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+  });
+}
+
+for (const fault of ['旧账本', '首读缺号', '丢失创建时间', '同号重建', '合约错配', '授权代次变化']) {
+  test('只减不得用恢复时的仓位补认本批依据 ' + fault, async t => {
+    const f = await exchange(t);
+    const { attempts } = await closeGap(f, false, () => { f.hooks.omitId = fault === '首读缺号'; });
+    f.hooks.omitId = false;
+    f.hooks.restPlace = o => { attempts.push(o); return undefined; };
+    if (fault === '同号重建' || fault === '丢失创建时间') {
+      f.hooks.restPosition = row => {
+        if (fault === '同号重建') row.create_time = String(Date.now() - 1000);
+        else delete row.create_time;
+        return row;
+      };
+    }
+    f.mutateLedger(s => {
+      const grant = s.job!.autoResume!;
+      if (fault === '旧账本') delete grant.koruBasis;
+      if (fault === '合约错配') grant.koruBasis!.pair = grant.koruBasis!.pair.replace('BINANCE', 'OKX');
+      if (fault === '授权代次变化') grant.koruBasis!.binding = 'old';
+    });
+    f.restart();
+    await f.service.tick();
+    const { job, owned } = f.ledger();
+    assert.deepEqual(attempts, [], job!.message);
+    assert.equal(job!.autoResume!.restoreClose, undefined);
+    assert.equal(job!.done, '9.8');
+    assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+    assert.match(job!.message, /持仓身份依据|持仓编号或创建时间/);
+  });
+}
+
 test('平仓回补 0.2 股仅在只减明确拒单后等量买开 Gate，不增加已平进度，下一批按实仓继续', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const f = await exchange(t);
@@ -920,6 +983,21 @@ test('普通 Maker 补齐额度不足时保留原退避与只减仓出口', asyn
   await f.service.tick();
   assert.deepEqual(f.orders.slice(1).map(o => [o.side, o.reduce_only, o.exchange_type, o.qty]), [['SELL', 'true', 'GATE', '10']]);
   assert.deepEqual(f.ledger().owned, { GATE: '0', BINANCE: '0', OKX: '0' });
+});
+
+test('开仓补齐失败后重启，同量换号的 Gate 多仓不可自动只减', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await enterAutoRepair(f);
+  assert.ok(f.ledger().job!.autoResume!.koruBasis!.gate);
+  f.flags.asset = '1';
+  f.ids.GATE = '1001';
+  f.restart();
+  for (let i = 0; i < 5; i++) {
+    await f.service.tick();
+    t.mock.timers.tick(1000);
+  }
+  assert.match(assertNoRepair(f).message, /GATE 持仓编号或创建时间/);
 });
 
 test('普通 Maker 分批开仓补齐后继续原计划，第二批完成不重复补齐', async t => {

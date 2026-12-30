@@ -697,13 +697,17 @@ export interface Job {
     residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
     // 仅新版启动或继续确认授予，旧任务重启不能从计划参数推断。
     continuousRepriceUntil?: number;
+    // KORU 首腿意图与本批原仓依据。只减独立于可选的买开授权，不从恢复时的现仓补录。
+    koruBasis?: {
+      job: string; binding: string; pair: string; action: Plan['action']; until: number;
+      text: string; before: string; done: string; gate?: string; short?: string;
+      id?: string; filled?: string; gateAt?: number; shortAt?: number; reduced?: string;
+    };
     // 仅新版平仓确认授予。base 为确认时的等股仓位加已平量，重启不能从现仓推算。
     restoreClose?: {
       binding: string; until: number; base: string; done: string; sent: number;
       reading?: true;
       limits?: { at: number; value: string }[];
-      source?: { text: string; gate: string; short: string; before: string; done: string;
-        id?: string; filled?: string; gateAt?: number; shortAt?: number };
     };
   };
   /** 单批只减平仓的追价确认。仅当前运行有效，不允许自动续跑或修复残腿。 */

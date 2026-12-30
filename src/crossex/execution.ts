@@ -17,6 +17,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, inferPendingHedge } from './koru-settlement.ts';
+import { recordKoruBasis } from './koru-basis.ts';
 import { koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -183,11 +184,12 @@ function recordFokAck(watch: EvidenceWatch, id: string | undefined) {
   return true;
 }
 
-async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
+async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, basis?: Account) {
   const { book, now } = runtime;
   book.update(s => {
     s.inBatch = true;
     s.job!.pending = intent;
+    if (basis) recordKoruBasis(s, intent, basis);
     s.job!.updatedAt = now();
     s.pendingAt = s.job!.updatedAt;
     Object.assign(s, emptyEvidence());
@@ -935,7 +937,7 @@ export async function executeHedgeTick(
         price: slice.limit,
         reduceOnly: closing,
         text: 'koru-h-' + batchId + '-' + randomBytes(8).toString('hex'),
-      });
+      }, immediate ? updated : undefined);
     } catch (error) {
       if (error instanceof OrderRejected && !error.fatal && !book.state.job?.pending) {
         return handleNonFatalReject(error.message);
@@ -1307,7 +1309,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       marketMoved = now() >= price.expiresAt;
       if (!sameJob() || marketMoved || market.isBookCurrent?.(snapshot.gate) === false
         || market.isBookCurrent?.(snapshot.short) === false) throw conflict('首腿发送条件失效');
-    }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId });
+    }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId }, account);
     firstFok = false;
     if (new D(gate.filled).isZero()) {
       if (!book.state.job?.stopRequested && runtime.killFence?.() === fence && !runtime.stopping() &&

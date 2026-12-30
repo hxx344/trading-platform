@@ -84,7 +84,7 @@ export function hedgeAudit(runtime: Runtime, checkLock: () => void) {
           throw conflict(v + ' 持仓编号或创建时间缺失或变化');
         }
         // 重启可能只剩部分成交后的撤余回执。取同场所正成交的最晚证据，旧批缓存不能替代它。
-        const source = job!.autoResume?.restoreClose?.source;
+        const source = close && job!.autoResume?.koruBasis;
         const filledAt = Math.max(link.recent?.fillTimes?.[v] ?? 0, (v === 'GATE' ? source?.gateAt : source?.shortAt) ?? 0, ...lastOrders
           .filter(o => o.venue === v && new D(o.filled).gt(0)).map(o => {
             if (source?.gateAt && source.text === o.text && source.id === o.id && source.filled === o.filled) return source.gateAt;
@@ -149,7 +149,7 @@ export async function readKoruAccount(
 // 授权和已发次数可跨重启，触发本轮回补的明确拒单只能来自当前调用栈。
 export function requireCloseRestore(s: Ledger, qty: string) {
   const job = s.job!, { plan, done } = job, grant = closeRestoreGrant(job, s.bindingVersion);
-  const source = grant?.source;
+  const source = job.autoResume?.koruBasis;
   if (!grant || !s.binding || !s.activePair || pairKey(s.activePair) !== pairKey(resolvePair(plan)) ||
       s.dividendPosition || s.leverage || s.rebalance?.pending || job.hedgeCheck || job.pending || job.ioc ||
       s.pendingReads || s.iocEvidence?.pendingReads || job.pendingHedge?.manual ||
@@ -171,7 +171,8 @@ export function requireCloseRestore(s: Ledger, qty: string) {
 
 // 只减拒单前后须仍是同一笔持仓，仓量相等不能代替持仓身份。
 export function verifyRestorePositions(s: Ledger, restore: { qty: string; prior: Account }, account: Account) {
-  const source = requireCloseRestore(s, restore.qty).source!;
+  requireCloseRestore(s, restore.qty);
+  const source = s.job!.autoResume!.koruBasis!;
   for (const v of ['GATE', 'BINANCE'] as const) {
     if (new D(s.owned[v]).isZero()) continue;
     const id = v === 'GATE' ? source.gate : source.short;

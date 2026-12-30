@@ -57,6 +57,18 @@ export function advanceKoruFok(
   job: Job, owned: Ledger['owned'], order: Order, filled: Decimal, now: number,
 ) {
   const balance = koruBalanceKind(order.text);
+  const source = job.autoResume?.koruBasis;
+  if (source && filled.gt(0)) {
+    if (order.text === source.text && order.venue === 'GATE') {
+      source.id = order.id;
+      source.filled = order.filled;
+      source.gateAt = order.at;
+    } else if (order.venue === job.plan.short) {
+      source.shortAt = Math.max(source.shortAt ?? 0, order.at);
+    } else if (balance === 'reduce' && order.venue === 'GATE') {
+      source.reduced = new D(source.reduced ?? '0').plus(filled).toFixed();
+    }
+  }
   if (balance) {
     if (filled.gt(0)) {
       const advancesOpen = job.plan.action === 'open' && balance === 'hedge' && order.venue === job.plan.short;

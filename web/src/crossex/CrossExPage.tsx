@@ -4,9 +4,9 @@ import { DeskJump } from './desk-navigation.ts';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { EXIT_FUNDING_UNAVAILABLE, supportsExit, supportsExitFunding, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useLayoutEffect, useRef, useState } from 'react';
 import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
-import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type CatalogResponse, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
+import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, genericMarketHedgeIssue, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
@@ -22,9 +22,8 @@ import { PairLeverage } from './PairLeverage.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
-import { CATALOG_ENTRY_RETRY_DELAYS_MS, catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from './crossex-entry.ts';
+import { useCrossExEntry } from './use-crossex-entry.ts';
 import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
-import { useLiveResource } from '../use-live-resource.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
@@ -381,83 +380,11 @@ function HistorySection({
 
 type PageProps = { onExpired: () => void; retired: boolean; detail?: boolean };
 
-// 稳定引用，避免 useLiveResource 重复订阅；手动重试遇 5xx 时清空旧无效目录，避免旧错误遮蔽新故障。
-const CLEAR_CATALOG_ON_ERROR = () => true;
-
-type EntryRetryState = { path: string; attempts: number; triggeredError: Error | null };
-
 export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
-  const symbols = contracts ? entrySymbols(contracts) : null;
-  const catalogPath = symbols ? catalogEntryPath(symbols) : '';
-  const catalog = useLiveResource<CatalogResponse>(catalogPath, {
-    enabled: !!symbols, intervalMs: null, timeoutMs: 20_000, clearOnError: CLEAR_CATALOG_ON_ERROR, onExpired: props.onExpired,
-  });
-  const [retry, setRetry] = useState<EntryRetryState>({ path: catalogPath, attempts: 0, triggeredError: null });
-  const retryTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const samePath = retry.path === catalogPath;
-  const attempts = samePath ? retry.attempts : 0;
-  const triggeredError = samePath ? retry.triggeredError : null;
-  const maxRetries = CATALOG_ENTRY_RETRY_DELAYS_MS.length;
-  const { status: catalogStatus, error: catalogError, data: catalogData, refresh: refreshCatalog } = catalog;
-  const retryableError = Boolean(
-    symbols && !catalogData && catalogStatus === 'error' && isRetryableCatalogError(catalogError),
-  );
-  const alreadyTriggered = Boolean(catalogError && triggeredError === catalogError);
-  const waitingNextRetry = retryableError && !alreadyTriggered && attempts < maxRetries;
-  const resumingInterruptedRetry = retryableError && alreadyTriggered;
-
-  useEffect(() => {
-    if (!waitingNextRetry || !catalogError) return undefined;
-    const delay = CATALOG_ENTRY_RETRY_DELAYS_MS[attempts];
-    if (delay === undefined) return undefined;
-    let disposed = false;
-    let waitingVisible = false;
-    const fire = () => {
-      if (disposed) return;
-      if (typeof document !== 'undefined' && document.hidden) {
-        waitingVisible = true;
-        return;
-      }
-      retryTimer.current = undefined;
-      setRetry({ path: catalogPath, attempts: attempts + 1, triggeredError: catalogError });
-      void refreshCatalog();
-    };
-    const onVisibility = () => {
-      if (!waitingVisible || (typeof document !== 'undefined' && document.hidden)) return;
-      waitingVisible = false;
-      fire();
-    };
-    const timer = setTimeout(fire, delay);
-    retryTimer.current = timer;
-    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-      if (retryTimer.current === timer) retryTimer.current = undefined;
-      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [waitingNextRetry, catalogPath, catalogError, attempts, refreshCatalog]);
-
-  function retryNow() {
-    if (retryTimer.current !== undefined) {
-      clearTimeout(retryTimer.current);
-      retryTimer.current = undefined;
-    }
-    setRetry({ path: catalogPath, attempts: 0, triggeredError: catalogError });
-    void refreshCatalog();
-  }
-
+  const { pair, detail, offline, loading, canRetry, retryNow, retryStep, maxRetries, retryBusy } = useCrossExEntry(contracts, props.onExpired, 'desk');
   if (!contracts) return <CrossExDesk {...props} />;
-  let detail = catalogError?.message;
-  if (symbols && catalogData && !catalogError) {
-    try {
-      const pair = resolveEntry(symbols, catalogData);
-      return <CrossExDesk {...props} initialPair={pair} />;
-    } catch (error) { detail = (error as Error).message; }
-  }
-  const canRecoverOnOnline = !catalogError
-    || (isRetryableCatalogError(catalogError) && (attempts < maxRetries || alreadyTriggered));
-  if (symbols && !catalogData && catalogStatus === 'offline' && canRecoverOnOnline) {
+  if (pair) return <CrossExDesk {...props} initialPair={pair} />;
+  if (offline) {
     return <StatePanel
       kind="loading"
       title="网络离线，恢复连接后自动核对 CrossEx 组合…"
@@ -469,8 +396,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
       </div>
     </StatePanel>;
   }
-  if (symbols && (catalogStatus === 'loading' || (!catalogError && catalogStatus === 'paused') || waitingNextRetry || resumingInterruptedRetry)) {
-    const retryStep = waitingNextRetry ? attempts + 1 : attempts;
+  if (loading) {
     const retrying = retryStep > 0;
     return <StatePanel
       kind="loading"
@@ -481,7 +407,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
         <button
           type="button"
           className="button secondary"
-          disabled={catalogStatus === 'loading' || resumingInterruptedRetry}
+          disabled={retryBusy}
           onClick={retryNow}
         >立即重试</button>
         <a className="button secondary" href="#/perpetual">返回合约价差</a>
@@ -491,7 +417,7 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
   }
   return <StatePanel kind="error" title="无法带入 CrossEx 组合" detail={detail ?? '请核对两腿的交易所、标的和计价币'}>
     <div className="toolbar">
-      {symbols && <button type="button" className="button secondary" onClick={retryNow}>重试</button>}
+      {canRetry && <button type="button" className="button secondary" onClick={retryNow}>重试</button>}
       <a className="button secondary" href="#/perpetual">返回合约价差</a>
       <a className="button secondary" href="#/crossex">打开默认组合</a>
     </div>

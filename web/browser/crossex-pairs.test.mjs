@@ -216,17 +216,25 @@ test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录
     if (url.pathname.startsWith('/api/crossex/') && request.method() !== 'GET') writes.push(url.pathname);
     if (url.pathname === '/api/crossex/state') pairs.push(url.searchParams.get('pair'));
   });
-  let missing = true;
-  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {
-    stale: false, error: null, items: (missing ? ['BINANCE'] : ['BINANCE', 'BYBIT']).map(venue =>
-      ({ venue, symbol: venue + '_FUTURE_ETH_USDT', base: 'ETH', quote: 'USDT' })),
-  } }));
+  const refreshes = [];
+  await page.route('**/api/crossex/catalog?*', route => {
+    const refresh = new URL(route.request().url()).searchParams.get('refresh');
+    refreshes.push(refresh);
+    return route.fulfill({ json: {
+      stale: false, error: null, items: (refreshes.length >= 3 ? ['BINANCE', 'BYBIT'] : ['BINANCE']).map(venue =>
+        ({ venue, symbol: venue + '_FUTURE_ETH_USDT', base: 'ETH', quote: 'USDT' })),
+    } });
+  });
   await page.goto(site.origin + '/#/crossex/BINANCE_FUTURE_ETH_USDT/BYBIT_FUTURE_ETH_USDT');
-  await page.getByText(/无法在 CrossEx 在售目录中唯一确认/).waitFor();
+  const missing = page.getByText('CrossEx 在售目录未收录 Bybit ETH/USDT');
+  await missing.waitFor();
   assert.deepEqual(pairs, []);
-  missing = false;
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await missing.waitFor();
+  assert.deepEqual(pairs, []);
   await page.getByRole('button', { name: '重试', exact: true }).click();
   await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  assert.deepEqual(refreshes, [null, '1', '1']);
   await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
   assert.deepEqual(JSON.parse(pairs[0]).legA, { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'LONG' });
   assert.deepEqual(JSON.parse(pairs[0]).legB, { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hash, mobile } from './fixture.mjs';
+import { hash, lateReply, mobile, nextRequest } from './fixture.mjs';
 import { openRanking } from './monitor-loading-fixture.mjs';
 
 test('合约排行从净价差切到标记价格时，排行、排序和预览使用同一口径', async t => {
@@ -48,31 +48,101 @@ test('合约价差独立启用 CrossEx，交易列与详情保留方向，失效
   assert.equal(await row.getByRole('button', { name: /导入原生套利/ }).isEnabled(), false);
   assert.equal(await page.getByRole('navigation', { name: '合约价差工作区' }).getByRole('link', { name: 'CrossEx' }).getAttribute('href'), '#/crossex');
   assert.deepEqual(paths, []);
-  const target = '#/crossex/BINANCE_FUTURE_ETH_USDT/BYBIT_FUTURE_ETH_USDT';
+  const source = page.url();
   if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/entries-1280.png' });
   await entry.click();
-  await page.getByText('无法带入 CrossEx 组合').waitFor();
-  assert.equal(new URL(page.url()).hash, target);
+  await row.getByText('合约目录不可用或已过期').waitFor();
+  assert.equal(page.url(), source);
   assert.equal(await page.locator('.cx-ticket').count(), 0);
-  await page.goBack();
   await row.locator('.perp-expand-cell button').click();
   await page.setViewportSize(mobile);
-  const detail = table.locator('.perp-detail-actions').getByRole('button', { name: /导入CrossEx/ });
+  const detail = table.locator('.perp-detail-actions').getByRole('button', { name: /重查CrossEx/ });
   await detail.waitFor();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/entries-390.png' });
+  const retry = page.waitForResponse('**/api/crossex/catalog?*&refresh=1');
   await detail.click();
-  await page.getByText('无法带入 CrossEx 组合').waitFor();
-  assert.equal(new URL(page.url()).hash, target);
+  await retry;
+  await table.locator('.perp-detail-actions').getByText('合约目录不可用或已过期').waitFor();
+  assert.equal(page.url(), source);
   assert.deepEqual(paths, Array(2).fill(['GET', '/api/crossex/catalog']));
+});
+
+test('Lighter AVNT 缺腿在原列表说明，详情重查恢复后按原方向带入，1280 / 390', async t => {
+  const { page, row, table } = await openRanking(t, { crossEx: true, lighterAvnt: true });
+  const source = page.url();
+  const queries = [], writes = [];
+  const lighter = { venue: 'LIGHTER', base: 'AVNT', quote: 'USDC', symbol: 'LIGHTER_FUTURE_AVNT_USDC' };
+  const bybit = { venue: 'BYBIT', base: 'AVNT', quote: 'USDC', symbol: 'BYBIT_FUTURE_AVNT_USDC' };
+  const symbols = [lighter.symbol, bybit.symbol];
+  page.on('request', request => {
+    if (request.url().includes('/api/crossex/') && request.method() !== 'GET') writes.push(request.url());
+  });
+  await page.route('**/api/crossex/catalog?*', route => {
+    const params = new URL(route.request().url()).searchParams;
+    queries.push([params.get('symbols'), params.get('refresh')]);
+    return route.fulfill({ json: { stale: false, items: queries.length === 1 ? [bybit] : [bybit, lighter] } });
+  });
+  const entry = row.getByRole('button', { name: /导入CrossEx：AVNT/ });
+  await entry.click();
+  const message = 'CrossEx 在售目录未收录 Lighter AVNT/USDC';
+  await row.getByText(message).waitFor();
+  assert.equal(page.url(), source);
+  assert.equal(await page.locator('.cx-ticket').count(), 0);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/avnt-1280.png' });
+  await row.locator('.perp-expand-cell button').click();
+  await page.setViewportSize(mobile);
+  const detail = table.locator('.perp-detail-actions');
+  await detail.getByText(message).scrollIntoViewIfNeeded();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+  if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/avnt-390.png' });
+  assert.deepEqual(queries, [[symbols.join(','), '1']]);
+  const read = page.waitForRequest('**/api/crossex/state?*');
+  await detail.getByRole('button', { name: /重查CrossEx/ }).click();
+  const pair = JSON.parse(new URL((await read).url()).searchParams.get('pair'));
+  assert.equal(new URL(page.url()).hash, '#/crossex/' + symbols.join('/'));
+  assert.deepEqual([pair.legA.symbol, pair.legB.symbol, pair.legA.side, pair.legB.side], [...symbols, 'LONG', 'SHORT']);
+  assert.deepEqual(queries, ['1', '1', null].map(force => [symbols.join(','), force]));
+  assert.deepEqual(writes, []);
+});
+
+test('合约核验中取消、切换报价口径或改选组合，迟到的成功目录不再跳转', async t => {
+  const { page, table } = await openRanking(t, { crossEx: true, shortlist: true });
+  const row = table.locator('tbody tr').filter({ hasText: 'ETH' }).first();
+  const source = page.url();
+  const catalog = { stale: false, items: ['BINANCE', 'BYBIT'].map(venue =>
+    ({ venue, symbol: venue + '_FUTURE_ETH_USDT', base: 'ETH', quote: 'USDT' })) };
+  const entry = row.getByRole('button', { name: /导入CrossEx/ });
+  for (const action of ['cancel', 'changeMode', 'switchPair']) {
+    const pending = await nextRequest(page, '**/api/crossex/catalog?*');
+    await entry.click();
+    const route = await pending.taken;
+    const aborted = page.waitForEvent('requestfailed', request => request === route.request());
+    if (action === 'changeMode') await page.getByLabel('排行报价口径').selectOption('mark');
+    else if (action === 'switchPair') {
+      await page.route('**/api/crossex/catalog?*', next => next.fulfill({ json: { stale: false, items: [] } }));
+      await table.getByRole('button', { name: /导入CrossEx：BNB/ }).click();
+      await table.getByText(/在售目录未收录 Binance BNB/).waitFor();
+    } else await row.getByRole('button', { name: /取消核对CrossEx/ }).click();
+    await entry.waitFor();
+    await lateReply(route, catalog);
+    await aborted;
+    assert.equal(page.url(), source);
+  }
 });
 
 test('Hyperliquid 双向导入 CrossEx 交易，价格榜与资金费详情沿用各自方向', async t => {
   const { page, row, table } = await openRanking(t, { crossEx: true, hyperliquid: true });
   const requests = [];
   await page.route('**/api/crossex/**', route => {
-    requests.push([route.request().method(), new URL(route.request().url()).pathname]);
-    return route.fulfill({ json: { stale: false, items: [] } });
+    const url = new URL(route.request().url());
+    requests.push([route.request().method(), url.pathname, url.searchParams.get('symbols')]);
+    // 点击时目录可用，落地时已缺腿，仍须独立拒绝。
+    return route.fulfill({ json: { stale: false, items: requests.length % 2 ? [
+      { venue: 'HYPERLIQUID', symbol: hl, base: 'ETH', quote: 'USDC', tag: '' },
+      { venue: 'BINANCE', symbol: bn, base: 'ETH', quote: 'USDT' },
+    ] : [] } });
   });
   const hl = 'HYPERLIQUID_FUTURE_ETH_USDC', bn = 'BINANCE_FUTURE_ETH_USDT';
   for (const funding of [false, true]) {
@@ -98,7 +168,8 @@ test('Hyperliquid 双向导入 CrossEx 交易，价格榜与资金费详情沿�
     assert.equal(await page.locator('.cx-ticket').count(), 0);
     if (!funding) await page.goBack();
   }
-  assert.deepEqual(requests, Array(2).fill(['GET', '/api/crossex/catalog']));
+  assert.deepEqual(requests, [bn + ',' + hl, hl + ',' + bn].flatMap(symbols =>
+    Array(2).fill(['GET', '/api/crossex/catalog', symbols])));
 });
 
 test('CrossEx 五所预设保留主盘，手动全选后开关和旧筛选不覆盖手选', async t => {

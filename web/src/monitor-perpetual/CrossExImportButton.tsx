@@ -1,8 +1,59 @@
-import { useId, useState } from 'react';
+import { createContext, useContext, useEffect, useId, useState, type ReactNode } from 'react';
 import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { useCrossExEntry } from '../crossex/use-crossex-entry.ts';
+import { parseRoute } from '../route-parse.ts';
 import { withoutMonitorLink } from '../monitor/monitor-link.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/native-spread-form.ts';
 import { prepareCrossExImport } from './crossex-import.ts';
+import { rankingKey } from './perpetual-ranking-order.ts';
+
+type ImportRequest = Pick<NativeSpreadImportOptions, 'priceMode' | 'opportunityKind'> & {
+  key: string; href: string; from: string;
+};
+type Entry = ReturnType<typeof useCrossExEntry>;
+const ImportContext = createContext<{
+  request: ImportRequest | null;
+  select: (request: ImportRequest | null) => void;
+  entry: Entry;
+} | null>(null);
+
+// 全表只核对用户点击的一组。列表与展开行共享结果，换方向、换约或离开列表即放弃旧请求。
+export function CrossExImportScope({ rows, options, readNow, onExpired, children }: {
+  rows: readonly PerpetualSpread[];
+  options: NativeSpreadImportOptions;
+  readNow: () => number;
+  onExpired: () => void;
+  children: ReactNode;
+}) {
+  const [request, select] = useState<ImportRequest | null>(null);
+  const row = request && request.priceMode === options.priceMode && request.opportunityKind === options.opportunityKind
+    ? rows.find(candidate => rankingKey(candidate) === request.key) : undefined;
+  const route = row && request ? parseRoute(request.href) : null;
+  const entry = useCrossExEntry(route?.page === 'crossex' ? route.contracts : undefined, onExpired, 'ranking');
+
+  useEffect(() => {
+    if (!request) return;
+    const current = row && prepareCrossExImport(row, { ...options, now: readNow() });
+    if (location.href !== request.from || !current || current.reason !== null || current.href !== request.href) {
+      select(null);
+      return;
+    }
+    if (!entry.pair || entry.loading || document.hidden) return;
+    const url = new URL(withoutMonitorLink(request.from));
+    url.hash = current.href;
+    select(null);
+    history.pushState(null, '', url);
+    window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
+  }, [request, row, options, readNow, entry.pair, entry.loading]);
+
+  return <ImportContext.Provider value={{ request, select, entry }}>{children}</ImportContext.Provider>;
+}
+
+function entryMessage(entry: Entry) {
+  if (entry.offline) return '离线，等待联网';
+  if (entry.loading) return entry.retryStep ? `重试 ${entry.retryStep}/${entry.maxRetries}` : '核对在售合约中';
+  return entry.detail ?? '合约身份不符';
+}
 
 export function CrossExImportButton({ row, pairLabel, options, readNow }: {
   row: PerpetualSpread;
@@ -11,22 +62,27 @@ export function CrossExImportButton({ row, pairLabel, options, readNow }: {
   readNow: () => number;
 }) {
   const reasonId = useId();
+  const { request, select, entry } = useContext(ImportContext)!;
   const [failure, setFailure] = useState<{ at: number; reason: string } | null>(null);
   const selection = prepareCrossExImport(row, options);
   const reason = selection.reason ?? (failure && options.now < failure.at ? failure.reason : null);
   const label = selection.marketOnly ? 'CrossEx 行情' : 'CrossEx';
+  const active = request && rankingKey(row) === request.key;
+  const checking = active && (entry.loading || entry.offline);
+  const message = reason ?? (active && !entry.pair ? entryMessage(entry) : null);
+  const action = checking ? '取消核对' : active ? '重查' : '导入';
   return <div className="scanner-native-import scanner-crossex">
-    <button type="button" disabled={!!reason} aria-label={`导入${label}：${pairLabel}`} aria-describedby={reason ? reasonId : undefined}
+    <button type="button" disabled={!!reason} aria-label={`${action}${label}：${pairLabel}`} aria-describedby={message ? reasonId : undefined}
       onClick={event => {
         event.stopPropagation();
+        if (checking) { select(null); return; }
         const at = readNow();
         const current = prepareCrossExImport(row, { ...options, now: at });
         if (current.reason !== null) { setFailure({ at, reason: current.reason }); return; }
-        const url = new URL(withoutMonitorLink(location.href));
-        url.hash = current.href;
-        history.pushState(null, '', url);
-        window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-      }}>{label}</button>
-    {reason && <small id={reasonId}>{reason}</small>}
+        if (active && request.href === current.href) { entry.retryNow(); return; }
+        select({ key: rankingKey(row), href: current.href, from: location.href,
+          priceMode: options.priceMode, opportunityKind: options.opportunityKind });
+      }}>{active ? action : label}</button>
+    {message && <small id={reasonId} role={active ? "status" : undefined}>{message}</small>}
   </div>;
 }

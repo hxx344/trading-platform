@@ -258,6 +258,26 @@ test('MAGMA 多 Bybit 空 Aster 及反向从价差和资金费带入，按在售
   }
 });
 
+test('Lighter AVNT 原生行情不能证明 CrossEx 在售，区分缺项、重复、错币与恢复', () => {
+  const meta = { base: 'AVNT', rawBase: 'AVNT', quoteCurrency: 'USDC', settlementCurrency: 'USDC' };
+  const lighter = leg('lighter', 'AVNT', meta), bybit = leg('bybit', 'AVNTPERP', meta);
+  for (const [long, short] of [[lighter, bybit], [bybit, lighter]]) {
+    const selection = prepare({ base: 'AVNT', long, short });
+    const legs = entrySymbols(parseRoute(selection.href).contracts);
+    const [a, b] = legs;
+    const missing = legs.find(x => x.venue === 'LIGHTER');
+    const other = legs.find(x => x.venue === 'BYBIT');
+    assert.equal(missing.symbol, 'LIGHTER_FUTURE_AVNT_USDC');
+    assert.equal(selection.href, '#/crossex/' + a.symbol + '/' + b.symbol);
+    const alternate = { ...missing, symbol: 'HYPERLIQUID_FUTURE_AVNT_USDC', venue: 'HYPERLIQUID', tag: '' };
+    assert.throws(() => resolveEntry(legs, live([other, alternate])), /在售目录未收录 Lighter AVNT\/USDC/);
+    assert.throws(() => resolveEntry(legs, live([other, missing, missing])), /多条 Lighter AVNT\/USDC/);
+    assert.throws(() => resolveEntry(legs, live([other, { ...missing, quote: 'USDT' }])), /合约身份不符/);
+    const pair = resolveEntry(legs, live([other, missing]));
+    assert.deepEqual([pair.legA.symbol, pair.legB.symbol, pair.legA.side, pair.legB.side], [a.symbol, b.symbol, 'LONG', 'SHORT']);
+  }
+});
+
 test('Lighter USDC 从价差入口双向选择 Bybit，确认在售合约后默认 Maker 且不携带数量', () => {
   const meta = { base: 'TRUMP', rawBase: 'TRUMP', quoteCurrency: 'USDC', settlementCurrency: 'USDC' };
   const lighter = leg('lighter', 'TRUMP', meta);

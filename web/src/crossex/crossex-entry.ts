@@ -1,4 +1,4 @@
-import { parseSymbolInfo, type ParsedSymbol } from '../../../src/crossex/pair.ts';
+import { parseSymbolInfo, VENUE_NAME, type ParsedSymbol } from '../../../src/crossex/pair.ts';
 import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts';
 import { pepeUnits } from '../../../src/crossex/pepe.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
@@ -37,10 +37,14 @@ export function resolveEntry([long, short]: [ParsedSymbol, ParsedSymbol], catalo
   for (const leg of [long, short]) {
     const matches = catalog.items.filter(item => item.symbol === leg.symbol);
     const item = matches[0];
-    if (matches.length !== 1 || !item || (sizes && item.supportCross !== true) || item.venue !== leg.venue || item.base !== leg.base || item.quote !== leg.quote
+    const name = VENUE_NAME[leg.venue] + ' ' + leg.base + '/' + leg.quote;
+    if (!item) throw new Error('CrossEx 在售目录未收录 ' + name);
+    if (matches.length !== 1) throw new Error('CrossEx 在售目录中存在多条 ' + name + ' 记录');
+    if (item.venue !== leg.venue || item.base !== leg.base || item.quote !== leg.quote
       || (leg.venue === 'HYPERLIQUID' && item.tag !== '')) {
-      throw new Error('无法在 CrossEx 在售目录中唯一确认 ' + leg.symbol);
+      throw new Error('CrossEx 在售目录中 ' + name + ' 的合约身份不符');
     }
+    if (sizes && item.supportCross !== true) throw new Error('CrossEx 未确认 ' + name + ' 支持全仓');
   }
   return {
     id: 'spread', ratioMode: 'qty', ratio: sizes?.ratio ?? '1',

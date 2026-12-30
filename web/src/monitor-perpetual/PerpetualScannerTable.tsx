@@ -17,6 +17,7 @@ import type { ScannerSort, ScannerSortColumn } from './perpetual-scanner-sort.ts
 import { annualizedFundingPercent, SCANNER_ROW_BUDGET, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
 import { formatNotionalTag } from './perpetual-truth.ts';
 import type { VarFundingPreferences, VarPairMeta } from './perpetual-variational.ts';
+import { CrossExImportScope } from './CrossExImportButton.tsx';
 import { PerpetualScannerDetailRow } from './PerpetualScannerDetail.tsx';
 import { buildScannerRowCells } from './PerpetualScannerRowCells.tsx';
 import { fundingDifference, QuoteDetails, sortableScannerColumns, type DetailTab } from './PerpetualShared.tsx';
@@ -56,6 +57,7 @@ export interface PerpetualScannerTableProps {
   activeVarStaleAfterMs: number;
   nativeSpreadAvailable: boolean;
   crossExAvailable: boolean;
+  onExpired: () => void;
   depthReport: PerpetualDepthVerifyReport | null;
   targetNotional: number;
   qualities: Map<string, OpportunityQuality>;
@@ -123,7 +125,10 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     onResetFilters, curatedActive = false, onSwitchToAllMarket, stabilityFilterActive = false, onDisableStabilityFilter, onChangePage, onFocusGroupSearch,
   } = props;
 
-  return <div className="scanner-rank-list" id="spread-results" tabIndex={-1}>
+  const nativeImportOptions: NativeSpreadImportOptions = { connected: nativeSpreadAvailable, now, staleAfterMs, priceMode: filters.priceMode, opportunityKind: fundingSort ? 'funding' : 'spread' };
+  return <CrossExImportScope rows={crossExAvailable && view === 'rank' ? rows : []}
+    options={nativeImportOptions} readNow={readNow} onExpired={props.onExpired}>
+    <div className="scanner-rank-list" id="spread-results" tabIndex={-1}>
     {view === 'rank' ? <header className="scanner-rank-head">
       <h2>{fundingSort ? (stabilityFilterActive ? '稳定资金费排行' : '资金费排行') : '价差排行'} <span>{totalItems}</span></h2>
       <div>
@@ -155,7 +160,6 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const varMeta = activeVarMetaByKey.get(rowKey);
         const isVar = Boolean(varMeta);
         const pairLabel = `${row.base}，做多 ${allVenues.get(row.long.exchange)?.name ?? row.long.exchange} ${row.long.symbol}，做空 ${allVenues.get(row.short.exchange)?.name ?? row.short.exchange} ${row.short.symbol}`;
-        const nativeImportOptions: NativeSpreadImportOptions = { connected: nativeSpreadAvailable, now, staleAfterMs, priceMode: filters.priceMode, opportunityKind: fundingSort ? 'funding' : 'spread' };
         const varNativeMeta = varMeta ? {
           varItem: varMeta.varItem, varSide: varMeta.varSide, extVenue: varMeta.extVenue,
           extSymbol: varMeta.extSymbol, extQuote: varMeta.extQuote, restAt: activeVarRestAt, restStaleAfterMs: activeVarStaleAfterMs,
@@ -210,5 +214,6 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
       {!rows.length ? <div className="perp-empty"><span aria-hidden="true">—</span><strong>{!dataStatus || dataStatus === 'connecting' ? '等待实时报价' : fundingSort ? '暂无符合条件的资金费机会' : '暂无符合条件的价差'}</strong><p>{rangeEmptyMessage || emptyMessage}</p>{quotes.length > 0 ? <div className="perp-empty-actions">{curatedActive && onSwitchToAllMarket ? <button type="button" onClick={onSwitchToAllMarket}>切全市场</button> : null}{stabilityFilterActive && onDisableStabilityFilter ? <button type="button" onClick={onDisableStabilityFilter}>暂闭30天稳健</button> : null}<button type="button" onClick={onResetFilters}>重置筛选</button></div> : null}</div> : null}
     </div>}
     <div className="perp-pagination"><span>{totalItems ? `${(visiblePage - 1) * itemPageSize + 1}–${Math.min(visiblePage * itemPageSize, totalItems)} / ${totalItems} ${view === 'rank' ? groups ? '币种' : '组合' : '报价'}` : `0 ${view === 'rank' ? groups ? '币种' : '组合' : '报价'}`}<small>每页 {itemPageSize} {groups ? '个币种' : '条'}{groups ? ` · 共 ${rankingLength} 组合` : ''}</small></span><div><button type="button" aria-label="上一页" disabled={visiblePage <= 1} onClick={() => onChangePage(visiblePage - 1)}><ChevronLeft size={16}/></button><span>{visiblePage} / {totalPages}</span><button type="button" aria-label="下一页" disabled={visiblePage >= totalPages} onClick={() => onChangePage(visiblePage + 1)}><ChevronRight size={16}/></button></div></div>
-  </div>;
+    </div>
+  </CrossExImportScope>;
 }

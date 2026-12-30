@@ -1172,6 +1172,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         onInspect={() => inspect(preview, true, isVariationalRow(preview) ? "execution" : "quality", !isVariationalRow(preview) && !preview.crossCurrency)}
         onChart={() => openChart(preview)} onAlert={() => configureAlert(preview)}/> : null}
       <PerpetualScannerTable
+        onExpired={onExpired}
         view={view}
         fundingSort={fundingSort}
         netSort={netSort}

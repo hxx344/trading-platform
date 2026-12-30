@@ -11,19 +11,24 @@ let browser;
 before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
-function perpetualVenues(listedAt, shortlist = false, hyperliquid = false) {
+function perpetualVenues(listedAt, shortlist = false, hyperliquid = false, lighterAvnt = false) {
   const funding = { ETH: 0.0025, BNB: 0.003, XRP: 0.0018, DOGE: 0.0001 };
   const selected = row => shortlist ? Object.hasOwn(funding, row.base) : row.base === 'ETH';
   const fake = fakePerpetualVenues();
   const nextFundingAt = Date.now() + 3_600_000;
+  const venues = lighterAvnt ? ['bybit', 'lighter'] : ['binance', hyperliquid ? 'hyperliquid' : 'bybit'];
+  const contract = row => lighterAvnt ? {
+    ...row, base: 'AVNT', rawBase: 'AVNT', symbol: row.exchange === 'lighter' ? 'AVNT' : 'AVNTPERP',
+    quoteCurrency: 'USDC', settlementCurrency: 'USDC',
+  } : row;
   return { ...fake,
-    exchanges: fake.exchanges.filter(venue => ['binance', hyperliquid ? 'hyperliquid' : 'bybit'].includes(venue.id)),
-    discover: async (...args) => (await fake.discover(...args)).filter(selected)
+    exchanges: fake.exchanges.filter(venue => venues.includes(venue.id)),
+    discover: async (...args) => (await fake.discover(...args)).filter(selected).map(contract)
       .map(market => market.exchange === 'hyperliquid' ? { ...market, quoteCurrency: 'USDT', settlementCurrency: 'USDC' }
         : listedAt ? { ...market, listedAt } : market),
     parse(exchange, ...args) {
-      const mid = exchange === 'binance' ? 3400 : 3434;
-      return fake.parse(exchange, ...args).filter(selected).map(quote => ({
+      const mid = exchange === 'binance' || exchange === 'lighter' ? 3400 : 3434;
+      return fake.parse(exchange, ...args).filter(selected).map(contract).map(quote => ({
         ...quote, bid: mid - 0.01, ask: mid + 0.01, mark: mid, last: mid, fundingRate: exchange === 'bybit' ? (shortlist ? funding[quote.base] : 0.0004) : 0.0001,
         ...(exchange === 'hyperliquid' ? { quoteCurrency: 'USDT', fundingRate: -0.001 } : {}),
         ...(shortlist ? { nextFundingAt } : {}),
@@ -51,10 +56,10 @@ async function waitForMarketContent(page, market, dataset) {
   }
 }
 
-async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false, hyperliquid = false, fresh = false } = {}) {
+async function openRanking(t, { settlementGap = false, listedAt, crossEx = false, shortlist = false, hyperliquid = false, lighterAvnt = false, fresh = false } = {}) {
   const site = await serve(t, async h => {
     const mon = openMonitor(parseMonitorConfig({ perpetual: {} }), h.dir,
-      { env: {}, perpetualOptions: perpetualVenues(listedAt, shortlist, hyperliquid), log() {} });
+      { env: {}, perpetualOptions: perpetualVenues(listedAt, shortlist, hyperliquid, lighterAvnt), log() {} });
     t.after(async () => { stopMonitor(mon); await settleMonitor(mon); closeMonitor(mon); });
     mon.perpetual.start();
     // The first snapshot can precede both simulated WebSocket ticks. Wait for actual quotes.
@@ -115,7 +120,8 @@ async function openRanking(t, { settlementGap = false, listedAt, crossEx = false
     await route.fulfill({ json: report });
   });
   await page.goto(site.origin + '/#/perpetual');
-  await waitForMarketContent(page, 'perpetual', 'nonempty');
+  if (lighterAvnt) await page.locator('.scanner-table-wrap tbody tr').filter({ hasText: 'AVNT' }).first().waitFor();
+  else await waitForMarketContent(page, 'perpetual', 'nonempty');
   const preview = page.getByRole('complementary', { name: '组合快速查看' });
   const table = page.locator('.scanner-table-wrap');
   const row = table.locator('tr[data-preview="true"]');

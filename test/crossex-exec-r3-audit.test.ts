@@ -4,11 +4,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { filterCatalogRows } from '../src/crossex/catalog.ts';
-import { createClient, OrderRejected, POST_ONLY_REJECTION } from '../src/crossex/client.ts';
+import { adlPositions, createClient, OrderRejected, POST_ONLY_REJECTION } from '../src/crossex/client.ts';
 import { createMarket, loadBookMultiplier, type Quote, type Rule, type Tier } from '../src/crossex/market.ts';
 import { PAIR_PRESETS, pairKey, parseLegSpec, parsePairConfig, parseSymbolInfo, supportsQuote } from '../src/crossex/pair.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import type { Account, Intent, Order, PairConfig, Plan, Venue } from '../src/crossex/types.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const defaultTiers: Tier[] = [
   { min: '0', max: '100000', maintenance: '0.01', deduction: '0', leverage: '25' },
@@ -753,11 +754,19 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
   // 1. 慢 adlAccount() 占用 commanding 期间触发 preemptInFlight() -> 计划立即迁 stopped 且后续 tick() 零发单
   {
     const dir = mkdtempSync(join(tmpdir(), 'cx-p13-cmd-'));
-    let clock = Date.parse('2026-12-26T16:00:00Z');
+    let clock = Date.now();
     const adlEntered = signal();
     const releaseAdl = signal();
     const pos = { GATE: '0', BINANCE: '0', OKX: '0' };
     let placeCalls = 0;
+    const readAccount = () => withPositionEvidence(accountOf(clock, {
+      positions: { ...pos },
+      positionsBySymbol: {
+        GATE_FUTURE_KORU_USDT: pos.GATE,
+        BINANCE_FUTURE_KORU_USDT: pos.BINANCE,
+        OKX_FUTURE_KORU_USDT: pos.OKX,
+      },
+    }));
 
     const svc = openCrossEx({
       dir,
@@ -780,16 +789,7 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         },
       },
       clientFactory: (_creds, _fetch, guard) => ({
-        async account() {
-          return accountOf(clock, {
-            positions: { ...pos },
-            positionsBySymbol: {
-              GATE_FUTURE_KORU_USDT: pos.GATE,
-              BINANCE_FUTURE_KORU_USDT: pos.BINANCE,
-              OKX_FUTURE_KORU_USDT: pos.OKX,
-            },
-          });
-        },
+        account: readAccount,
         async history() { return { orders: [], trades: [] }; },
         async place(intent) {
           guard?.();
@@ -807,20 +807,9 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         async adlAccount() {
           adlEntered.release();
           await releaseAdl.ready;
-          return {
-            account: accountOf(clock, {
-              positions: { ...pos },
-              positionsBySymbol: {
-                GATE_FUTURE_KORU_USDT: pos.GATE,
-                BINANCE_FUTURE_KORU_USDT: pos.BINANCE,
-                OKX_FUTURE_KORU_USDT: pos.OKX,
-              },
-            }),
-            positions: {
-              GATE_FUTURE_KORU_USDT: { qty: pos.GATE, identity: 'p1', created: clock - 1000, updated: clock },
-              BINANCE_FUTURE_KORU_USDT: { qty: pos.BINANCE, identity: 'p2', created: clock - 1000, updated: clock },
-            },
-          };
+          const account = await readAccount();
+          const tracked = [LEGACY_KORU_PAIR.legA.symbol, LEGACY_KORU_PAIR.legB.symbol];
+          return { account, positions: adlPositions(account, account.uid, tracked) };
         },
       }),
     });
@@ -836,11 +825,13 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
     const prev = await svc.preview(makePlan(LEGACY_KORU_PAIR, { mode: 'fok', qty: '2', slice: '1', intervalSec: 5 }), 'tester');
     await svc.command('start', { confirm: true, requestId: 'p13-start', previewId: prev.previewId, mode: 'fok' }, 'tester');
     await svc.tick();
-    assert.equal(placeCalls, 2);
+    assert.equal(placeCalls, 2, svc.readonlyState().job?.message);
     await svc.pollAdl();
 
     const st = await svc.state('BINANCE', 'tester');
     assert.equal(st.job?.status, 'running');
+    assert.deepEqual(pos, { GATE: '1', BINANCE: '-1', OKX: '0' });
+    assert.match(st.account?.positionVersion ?? '', /^[a-f0-9]{64}$/);
 
     // 发起开启 ADL 的 rebalance-config 命令并卡在慢 adlAccount()，占住单通道 commanding
     const armPromise = svc.command('rebalance-config', {
@@ -849,7 +840,7 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
       bindingVersion: st.bindingVersion,
       revision: st.revision,
       authorizationEpoch: st.portfolio?.authorizationEpoch,
-      config: { adl: true, pair: pairKey(LEGACY_KORU_PAIR), positionVersion: 'pos-v1' },
+      config: { adl: true, pair: pairKey(LEGACY_KORU_PAIR), positionVersion: st.account?.positionVersion },
     }, 'tester');
     await adlEntered.ready;
     assert.equal(svc.readonlyState().commanding, true);
@@ -865,6 +856,7 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
 
     releaseAdl.release();
     await assert.rejects(armPromise, /正在停止|状态已变化/);
+    assert.equal((await svc.state('BINANCE', 'tester')).adl?.enabled, false);
 
     // 推进时钟并连续 tick()：不得再发出第 2 批委托
     clock += 10_000;

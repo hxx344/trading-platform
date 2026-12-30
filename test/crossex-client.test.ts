@@ -9,7 +9,7 @@ import { executionReason } from '../src/crossex/open-retry.ts';
 import { readFundingHistory } from '../src/crossex/funding-history.ts';
 import { readCredentials, saveCredentials, validateCredentials } from '../src/crossex/credentials.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, privateReads, rememberEvidence, validateReport, watchEvidence } from '../src/crossex/evidence.ts';
-import { emptyEvidence, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
+import { emptyEvidence, ledgerStore, type Book, type PendingEvidence } from '../src/crossex/ledger.ts';
 import { createMarket } from '../src/crossex/market.ts';
 import { fxRateForCoin, legacyKoruPair } from '../src/crossex/pair.ts';
 import type { EvidenceWatch, Intent, Observation, Plan, ReadBatch } from '../src/crossex/types.ts';
@@ -1649,8 +1649,9 @@ test('CrossEx candidateAccount uses ReadBatch capture without throwing OrderEvid
 
   // Verify real privateReads ReadBatch records conflict from conflicting open order without blocking key rotation
   let evidence: PendingEvidence = { ...emptyEvidence(), pendingId: order.order_id };
+  const { accountReads, historyPages } = ledgerStore();
   const book = {
-    accountReads: new Map(),
+    accountReads, historyPages,
     get state() { return { binding: { uid: '19', fingerprint: 'fp' }, job: { id: 'j1', plan: {}, pending: intent } }; },
     get evidence() { return evidence; },
     blocked: false,
@@ -1662,8 +1663,12 @@ test('CrossEx candidateAccount uses ReadBatch capture without throwing OrderEvid
   assert.equal(rotated.uid, '19');
   assert.equal(evidence.pendingConflict, true);
   assert.equal(evidence.pendingId, order.order_id);
+  assert.equal(accountReads.size, 1);
   read.historyDone();
-  await reads.settle(intent.text, () => 'settled');
+  assert.equal(accountReads.size, 0);
+  assert.equal(await reads.settle(intent.text, () => 'settled'), 'settled');
+  assert.equal(evidence.pendingConflict, true);
+  assert.equal(evidence.pendingId, order.order_id);
 
   captured.length = 0;
   doneCount = 0;

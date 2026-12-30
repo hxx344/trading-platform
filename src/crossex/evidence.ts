@@ -1,6 +1,7 @@
+import { isDeepStrictEqual } from 'node:util';
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, settledReport, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
+import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -118,6 +119,24 @@ export function disputedFirstMessage(book: Book) {
   if (first && firstOrderDisputed(book, first)) return FIRST_DISPUTE;
 }
 
+// 只认本进程连续落盘的、已核实身份的逐笔。普通写入（包括仅标记 executions 争议）
+// 更换账本快照，自动切断链。不能凭首尾状态相同忽略中间的撤权或人工命令。
+const tradeWrites = new WeakMap<Book['state'], { from: number; orders: Map<string, Order> }>();
+
+export function onlySettledTrades(book: Book, start: Book['state'], revision: number) {
+  const s = book.state, writes = tradeWrites.get(s), batch = s.job?.genericRepair;
+  if (!writes || writes.from > revision || !batch?.first || !s.job?.autoResume?.generic ||
+      !start.hedgeVeto || s.hedgeVeto?.batch !== batch.batch || start.hedgeVeto.batch !== batch.batch ||
+      !isDeepStrictEqual({ ...start, hedgeVeto: { ...start.hedgeVeto, trades: s.hedgeVeto.trades } }, s)) return false;
+  for (const order of writes.orders.values()) {
+    const trades = s.hedgeVeto.trades?.[order.text];
+    if (!trades || book.hedgeDisputed(order.text) || !sumObservedTrades(trades).eq(order.filled) ||
+        Object.values(trades).some(t => !t.filled || !t.tradePrice || !t.at) ||
+        tradeAmountConflict(settledReport(order, s.hedgeVeto), trades)) return false;
+  }
+  return true;
+}
+
 // 一笔普通撤单或部分成交也会决定下一单的数量。只验证反证，绝不据此改写原账。
 function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>, trade: boolean) {
   const { binding, job, hedgeVeto } = book.state;
@@ -128,6 +147,7 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   if (conflict || !fact) return conflict;
   const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto);
   if (typeof verdict === 'boolean') return verdict;
+  const before = book.state, revision = book.revision;
   book.update(s => {
     const veto = s.hedgeVeto ??= { batch: verdict.batchId };
     if (verdict.key !== undefined) ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
@@ -137,6 +157,14 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     const checks = verdict.progress?.checks ?? verdict.averageChecks;
     if (checks) ((veto.averageChecks ??= {})[order.text] ??= {})[verdict.progress?.filled ?? order.filled] = checks;
   });
+  if (trade && verdict.key && fact.verifiedTrade && fact.orderId === order.id && batch?.first &&
+      batch.batch === verdict.batchId && order.terminal && order.status === 'FILLED' && order.filled === order.qty &&
+      book.revision === revision + 1 && book.state !== before) {
+    const prior = tradeWrites.get(before);
+    const orders = new Map(prior?.orders);
+    orders.set(order.text, order);
+    tradeWrites.set(book.state, { from: prior?.from ?? revision, orders });
+  }
   return false;
 }
 
@@ -189,6 +217,8 @@ export async function accountWithKoruVeto(
   }
 }
 
+export const HEDGE_DISPUTE = '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+
 export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
   if (book.state.koruRefusals?.length || isKoruRepair(book.state)) {
     checkKoruVeto(book, row, trade, now, watchEvidence(book));
@@ -214,7 +244,7 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
     j.status = 'review';
     j.nextAt = null;
     j.updatedAt = now;
-    j.message = firstConflict ? FIRST_DISPUTE : '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+    j.message = firstConflict ? FIRST_DISPUTE : HEDGE_DISPUTE;
   });
 }
 

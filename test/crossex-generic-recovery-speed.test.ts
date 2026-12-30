@@ -609,6 +609,117 @@ function queueHarness(t: TestContext, makerLeg: 'A' | 'B' = 'B', qty = '8000000'
   return Object.assign(h, { hedge });
 }
 
+test('CX-PEPE-LATE 对冲核仓期间仅完整同号逐笔可通过，争议、换仓、插入普通写和撤权均停止', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['late', 'early', 'price', 'qty', 'amount', 'other', 'partial', 'unverified', 'revoke', 'change', 'replace', 'old'] as const) {
+    const h = queueHarness(t);
+    let pushed = false;
+    h.state.onPlaceOrder = o => {
+      if (o.type !== 'MARKET') return h.fillOrder(o, o.qty);
+      h.hedge(o);
+      o.executed_avg_price = '0.0038296';
+      o.executed_amount = mode === 'amount' ? '191.4843107' : '191.4843108';
+      const push = () => {
+        if (pushed) return;
+        pushed = true;
+        const a = { user_id: UID, order_id: o.order_id, symbol: o.symbol, side: o.side, text: o.text, transaction_id: '501',
+          qty: '6892', price: '0.0038296', create_time: String(Date.now() - (mode === 'old' ? 31000 : 0)) };
+        const b = { ...a, transaction_id: '502', qty: mode === 'qty' ? '43109' : '43108',
+          price: mode === 'price' ? '0.0038298' : '0.0038297',
+          order_id: mode === 'other' ? '999' : o.order_id, side: mode === 'unverified' ? undefined : o.side };
+        h.pushPrivate('usertrades', a);
+        h.pushPrivate('usertrades', a);
+        if (mode === 'change') h.book.update(() => {});
+        if (mode === 'revoke') h.book.update(s => { delete s.job!.autoResume; });
+        if (mode === 'replace') h.posIdBySym[SYM_A] = '99999';
+        if (mode !== 'partial') h.pushPrivate('usertrades', b);
+      };
+      if (mode === 'early') push();
+      else h.state.onAccountRead = () => { if (!h.book.state.job?.pending) push(); };
+    };
+    await executePairBatch(h.runtime);
+    const job = h.book.state.job!;
+    const msg = mode + ' ' + job.message;
+    assert.equal(pushed, true, msg);
+    assert.deepEqual(h.orders.map(o => o.executed_qty), ['50000000', '50000'], msg);
+    assert.equal(job.done, '90330', msg);
+    assert.equal(job.batches, 5, msg);
+    assert.equal(job.lastOrders.length, 2, msg);
+    assert.equal(job.lastOrders[0]!.average, '0.0038296', msg);
+    if (mode === 'early' || mode === 'late') {
+      assert.equal(job.status, 'running', msg);
+      assert.equal(job.genericRepair, undefined, msg);
+      assert.ok(job.autoResume?.generic, msg);
+      assert.equal(job.pushChecks?.length ?? 0, 0, msg);
+    } else {
+      assert.equal(job.status, 'review', msg);
+      if (['price', 'qty', 'amount', 'other'].includes(mode)) {
+        assert.match(job.message, /对冲原号迟到回报与结算记录冲突/, msg);
+        assert.equal(job.autoResume, undefined, msg);
+        assert.ok(h.book.hedgeDisputed(h.orders[1]!.text), msg);
+        markRestart(h.book, Date.now());
+        assert.equal(autoResumeAt(h.book.state), null, msg);
+      }
+    }
+  }
+});
+
+test('CX-ASSET-QUEUE 已挂原号核对完整多币抵押回声与缺可用余额通知，显式风险和复核失败仍撤查', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['pool', 'aux', 'missing', 'debt', 'equity', 'balance', 'other-coin', 'new-coin', 'missing-low',
+    'missing-id', 'missing-error', 'missing-l205', 'missing-late', 'missing-risk', 'missing-fill'] as const) {
+    const h = queueHarness(t);
+    const single = mode.startsWith('missing');
+    const aux = h.auxZeroAssetFrame('GT', { price: '10', balance: '10', equity: '10', available_balance: '10' });
+    if (!single) {
+      h.state.extraAssets.push(aux);
+      h.state.usdtAssetOverrides = { balance: '50000', equity: '59900', upnl: '9900' };
+    } else h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    let polls = 0;
+    h.runtime.pause = async ms => {
+      t.mock.timers.tick(Math.min(ms, 50));
+      const maker = h.orders[0]!;
+      if (maker.state !== 'OPEN') return;
+      h.publishPublic();
+      if (++polls >= 3) return h.fillOrder(maker, maker.qty);
+      if (single && polls > 1) return;
+      const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+      if (single) {
+        delete data.available_balance;
+        h.state.onAccountRead = () => {
+          h.state.onAccountRead = () => {};
+          if (mode === 'missing-low') h.state.usdtAssetOverrides.available_balance = '1';
+          if (mode === 'missing-id') h.posIdBySym[SYM_A] = '999';
+          if (mode === 'missing-error') throw new Error('read failed');
+          if (mode === 'missing-l205') h.state.checkL205Error = new Error('lost');
+          if (mode === 'missing-late') t.mock.timers.tick(351);
+          if (mode === 'missing-risk') h.pushPrivate('asset', h.usdtAssetFrame({ liability: '1' }));
+          if (mode === 'missing-fill') {
+            h.fillOrder(maker, maker.qty);
+            h.pushPrivate('order', { ...maker });
+          }
+        };
+      }
+      if (mode === 'debt') data.liability = '1';
+      if (mode === 'equity') Object.assign(data, { equity: '10', upnl: '-49990' });
+      if (mode === 'balance') Object.assign(data, { balance: '1', available_balance: '1', upnl: '59899' });
+      h.pushPrivate('asset', mode === 'aux' ? aux : mode === 'other-coin' ? { ...aux, price: '9' } :
+        mode === 'new-coin' ? { ...aux, coin: 'ETH' } : data);
+    };
+    await executePairBatch(h.runtime);
+    const job = h.book.state.job!;
+    const msg = mode + ' ' + job.message + ' ' + JSON.stringify(job.makerStats);
+    const held = ['pool', 'aux', 'missing', 'missing-fill'].includes(mode);
+    assert.equal(h.state.cancelCalls, held ? 0 : 1, msg);
+    assert.equal(h.orders.length, held ? 2 : 1, msg);
+    assert.equal(job.done, held ? '90330' : '40330', msg);
+    if (mode === 'pool' || mode === 'aux') assert.equal(job.makerStats?.assetChecks?.echo, 2, msg);
+    if (mode === 'missing') assert.equal(job.makerStats?.assetChecks?.refreshed, 1, msg);
+    if (single && !held) assert.equal(job.makerStats?.assetChecks?.failed, 1, msg);
+    if (!held) assert.equal(h.orders[0]!.state, 'CANCELLED', msg);
+  }
+});
+
 for (const noise of ['本单客户号', '前单撤单回声', '卖一回摆', '买一回摆'] as const) {
   test('普通 Maker 同价排位保留 · ' + noise, async t => {
     t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });

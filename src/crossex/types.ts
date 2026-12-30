@@ -265,6 +265,7 @@ export interface Intent {
 // 只记录首撤触发条件。不会改变重挂、核单、拒单或恢复判断。
 export type MakerCancelReason = 'chase' | 'priceGuard' | 'market' | 'size' | 'risk' | 'position' | 'asset'
   | 'order' | 'trade' | 'refresh' | 'expired' | 'ttl' | 'stop' | 'disconnect' | 'fill' | 'evidence' | 'unknown';
+export type MakerAssetChecks = Partial<Record<'echo' | 'refreshed' | 'failed' | 'unverified' | 'usdt' | 'other', number>>;
 export interface MakerStats {
   since: number;
   settled: number;
@@ -272,6 +273,7 @@ export interface MakerStats {
   zeroCancelled: number;
   samePrice: number;
   zeroReasons: Partial<Record<MakerCancelReason, number>>;
+  assetChecks?: MakerAssetChecks;
 }
 export interface Order extends Intent {
   makerCancel?: MakerCancelReason;

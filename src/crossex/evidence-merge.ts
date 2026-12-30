@@ -199,7 +199,7 @@ export function mergeObservations(
   // 旧记录可能在发现矛盾前中断，即使本次只是同一终态的回声也要补记争议。
   const { pendingAverages: averages, pendingAverageChecks: checks } = saved?.prices ?? {};
   if (terminal && (changed || averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
-    if (terminalAmountConflict(terminal, intent.qty, saved?.prices ?? {}, trades)) dispute();
+    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades)) dispute();
   }
   const next: PendingEvidence = {
     pendingHedgeTerminal: terminal,

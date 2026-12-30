@@ -31,7 +31,7 @@ export function firstSubmission(
   const { legA, legB } = pair;
   const { plan, makerMode, batchId, pricing, ownedMap } = first;
   const { initialLink, initialVersion } = reads;
-  const { state, link, live, events, refreshCancelBy, ruleRevoked } = monitor;
+  const { state, link, live, events, refreshCancelBy, checkAsset, ruleRevoked } = monitor;
   if (korea && closing && (plan.korea?.exitDiscountBps != null || plan.korea?.takeProfitUsd != null)) {
     book.update(s => { s.job!.exitTriggered = true; });
   }
@@ -84,7 +84,7 @@ export function firstSubmission(
       } : undefined,
       ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
       cancelBy: conditional ? book.state.job!.validUntil : opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
-      refreshCancelBy,
+      refreshCancelBy, checkAsset, assetPending: () => state.assetUntil !== undefined, assetChecks: state.assetChecks,
       cancelReason: () => {
         if (notRunning() || now() >= job.validUntil) return 'stop';
         if (state.streamLost) return 'disconnect';

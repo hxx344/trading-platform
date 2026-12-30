@@ -2674,7 +2674,8 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     notice: '自动调仓委托 2249486671820135 被拒绝',
   };
   Object.assign(snap.job!, { makerStats: { since: 100, settled: 3, withFill: 1, zeroCancelled: 2, samePrice: 1,
-    zeroReasons: { asset: 2, order: -1, [cxIoc]: 1, chase: cxMaker }, privateId: cxMaker } });
+    zeroReasons: { asset: 2, order: -1, [cxIoc]: 1, chase: cxMaker }, privateId: cxMaker,
+    assetChecks: { echo: 4, refreshed: 1, failed: 0, usdt: -3, other: cxMaker, [cxIoc]: 2 } } });
   Object.assign(snap.job!.lastOrders[0]!, { makerCancel: cxMaker });
   const stateProj = readTokenCrossExStateView(snap);
   const histProj = readTokenCrossExLocalHistoryView({
@@ -2696,7 +2697,7 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
   }
   assert.equal(sOut.job.plan.hedgeOrderType, 'market');
   assert.deepEqual(sOut.job.makerStats, { since: 100, settled: 3, withFill: 1, zeroCancelled: 2, samePrice: 1,
-    zeroReasons: { asset: 2 } });
+    zeroReasons: { asset: 2 }, assetChecks: { echo: 4, refreshed: 1 } });
   assert.equal(sOut.job.lastOrders[0].makerCancel, undefined);
   assert.equal(hOut.orders[0].makerCancel, 'priceGuard');
   const checks = sOut.job.pushChecks;

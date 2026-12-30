@@ -141,7 +141,13 @@ function projectMakerStats(stats?: MakerStats) {
     const n = stats.zeroReasons?.[key];
     if (n !== undefined && Number.isSafeInteger(n) && n > 0) zeroReasons[key] = n;
   }
-  return { makerStats: { since, settled, withFill, zeroCancelled, samePrice, zeroReasons } };
+  const assetChecks: NonNullable<MakerStats['assetChecks']> = {};
+  for (const key of ['echo', 'refreshed', 'failed', 'unverified', 'usdt', 'other'] as const) {
+    const n = stats.assetChecks?.[key];
+    if (n !== undefined && Number.isSafeInteger(n) && n > 0) assetChecks[key] = n;
+  }
+  return { makerStats: { since, settled, withFill, zeroCancelled, samePrice, zeroReasons,
+    ...(Object.keys(assetChecks).length ? { assetChecks } : {}) } };
 }
 
 /**

@@ -2,6 +2,15 @@
 
 ## CrossEx 自动复查诊断（2026-12-30，R3）
 
+普通 Maker 分批开仓的 `job.makerStats.assetChecks` 从升级后累计，仅在原单结算时保存本次观察。只读端只返回以下正整数，次数按通知或补读计，不等于零撤单数。旧记录无该项。沿用 portfolio 范围，仅在本地读取，不返回资产原文、账户或订单身份。执行边界、回退及测试范围见[成交复核和挂单保护](crossex.md#pepe-市价成交复核与普通-maker-资产通知2026-12-31r3)。
+
+| 字段 | 含义 |
+| --- | --- |
+| `echo` | 额外识别的多币账户例行通知 |
+| `refreshed`、`failed` | 缺可用余额后的原地复核通过、未通过或中断 |
+| `unverified` | 资产快照不适用已挂单复核 |
+| `usdt`、`other` | 需撤查的 USDT 或其他资产通知 |
+
 普通 Maker 分批开仓在现有只读状态的 `job.makerStats` 中给出采集起始毫秒时间 `since`、已核首腿 `settled`、有成交首腿 `withFill`、零成交撤单 `zeroCancelled`、相邻同价零撤对数 `samePrice` 和按首个本地撤查原因统计的 `zeroReasons`。最近委托和本地历史委托均可附 `makerCancel`。原因只输出固定枚举，计数只接受非负安全整数。旧记录不回填，不增加身份或凭据字段。定义与回滚见[分批开仓](crossex.md#分批开仓保留排位与零成交撤单原因2026-12-30r3)。
 
 - 在现有 portfolio 范围的 module_state，module=crossex、view=state 里提供选中组合的近期委托与推送复查、补差拦截原因、次数和对冲方式。沿用本地账本，不请求交易所。

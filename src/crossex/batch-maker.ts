@@ -1,6 +1,6 @@
 import { isGenericHedgeText } from './order-identity.ts';
 import { ContractError } from '../contracts.ts';
-import { AccountDataError, cleanMakerReport, completeOpenOrderList, projectAccountEvidence, pushedOrder } from './client.ts';
+import { AccountDataError, cleanMakerReport, completeOpenOrderList, makerBase, projectAccountEvidence, pushedOrder } from './client.ts';
 import { InvalidOpenProtection, type Market } from './market.ts';
 import { openReadCheck } from './open-retry.ts';
 import { capturePush, watchEvidence } from './evidence.ts';
@@ -10,11 +10,11 @@ import { accountMaxLevFor, hasContinuousReprice, intentSymbol, splitOpenPlan } f
 import { computePairPricing } from './pair-pricing.ts';
 import { onlyMarketIssues } from './pricing.ts';
 import { MAKER_CHASE_DEBOUNCE_MS, MAKER_TTL_MS } from './types.ts';
-import type { Account, CrossExClient, Job, MakerCancelReason, PairConfig } from './types.ts';
+import type { Account, CrossExClient, Job, MakerAssetChecks, MakerCancelReason, PairConfig } from './types.ts';
 import type { BatchControl, FirstPlan } from './batch-entry.ts';
 import {
   isHarmlessGenericPositionPush, isHarmlessGenericAssetPush, isHarmlessGenericCloseAssetPush,
-  isHarmlessSettledOrderEcho, verifiedQueueEcho, classifyPostFirstPush, type HedgeGuardContext,
+  isHarmlessSettledOrderEcho, restingAssetNotice, verifiedQueueEcho, classifyPostFirstPush, type HedgeGuardContext,
 } from './batch-push.ts';
 import { sameSymbolPositions, type PositionHint } from './batch-settlement.ts';
 import type { OrderEvents } from './batch-terminal.ts';
@@ -82,6 +82,9 @@ export function bufferMakerReads() {
 export type MakerReads = ReturnType<typeof bufferMakerReads>;
 interface MakerState {
   streamLost: boolean;
+  assetChecks: MakerAssetChecks;
+  assetUntil?: number;
+  assetRetryAt?: number;
   reprice?: MakerCancelReason;
   currentAccount: Account;
   currentMarket: Market;
@@ -107,7 +110,7 @@ export function observeFirstOrder(
     streamLost: preLost, currentAccount: account, currentMarket: freshMarket, currentPricing: pricing,
     liveCancelBy: opening && (korea ? plan.korea : (makerMode && !plan.dividendMandate ? runtime.link : undefined))
       ? pricing.expiresAt : Infinity,
-    accountChanges: 0, foreignAccountChanges: 0, hedgeGuardCtx: null,
+    accountChanges: 0, foreignAccountChanges: 0, hedgeGuardCtx: null, assetChecks: {},
   };
   // 任一腿交易规则授权被撤销就沿原号撤查。盘口流可能已经撤盘，不能只依赖下一帧。
   const ruleRevoked = () => makerMode && [state.currentMarket.gate, state.currentMarket.short].some(q =>
@@ -133,7 +136,24 @@ export function observeFirstOrder(
   const refreshCancelBy = opening && !korea && link && market.protectionPair && !plan.dividendMandate
     ? makerRefresh(runtime, link, api, job, control, first, state, events, live, ruleRevoked)
     : undefined;
-  return { state, link, events, positionHint, observing, live, ruleRevoked, refreshCancelBy };
+  const checkAsset = (deadline: number, canWake: () => boolean) => {
+    if (state.assetUntil === undefined || !refreshCancelBy) return;
+    const until = Math.min(deadline, state.assetUntil);
+    return refreshCancelBy(until, canWake, true).then(result => {
+      state.assetUntil = undefined;
+      if (result !== null && now() < until) {
+        countAsset(state, 'refreshed');
+      } else {
+        countAsset(state, 'failed');
+        state.reprice ??= 'asset';
+      }
+    });
+  };
+  return { state, link, events, positionHint, observing, live, ruleRevoked, refreshCancelBy, checkAsset };
+}
+
+function countAsset(state: MakerState, key: keyof MakerAssetChecks) {
+  state.assetChecks[key] = (state.assetChecks[key] ?? 0) + 1;
 }
 
 type Link = NonNullable<Runtime['link']>;
@@ -145,7 +165,7 @@ function privateListener(
   const { book, now } = runtime, jobId = control.jobId;
   const { wakePending, pair, opening, closing } = control;
   const { intentFirst, firstLeg, ownedMap } = first;
-  return (channel, data) => {
+  return (channel, data, at) => {
     if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
     const { hedgeGuardCtx } = state;
     const activePending = book.state.job.pending;
@@ -186,6 +206,30 @@ function privateListener(
             ? isHarmlessGenericAssetPush(data, state.currentAccount, pair, state.currentPricing.requiredMargin, uid)
             : isHarmlessGenericCloseAssetPush(data, state.currentAccount, pair, uid);
         if (!harmless) {
+          if (channel === 'asset' && opening && !state.reprice) {
+            const t = now(), e = book.evidence, job = book.state.job;
+            const eligible = pending.tif === 'POC' && !pending.reduceOnly && !control.korea &&
+              job.plan.mode === 'maker' && splitOpenPlan(job.plan) && hasContinuousReprice(job) &&
+              live() && !book.blocked && e.pendingId && !e.pendingPositive && e.pendingFill === '0' &&
+              !e.pendingOrderRegressed && !e.pendingConflict && !e.pendingIdentityConflict &&
+              Number.isSafeInteger(at) && at >= state.currentAccount.at && at <= t + 1000 &&
+              t < state.liveCancelBy && t < job.validUntil && !(api.readBackoff?.() ?? 0);
+            const notice = eligible && restingAssetNotice(data, state.currentAccount, pair, state.currentPricing.requiredMargin, uid);
+            if (notice === 'echo') {
+              countAsset(state, 'echo');
+              return;
+            }
+            if (notice === 'refresh' && runtime.market.protectionPair && e.pendingOrderUpdate &&
+                !state.assetUntil && t >= (state.assetRetryAt ?? 0)) {
+              state.assetUntil = t + 350;
+              state.assetRetryAt = t + 1000;
+              wakePending();
+              return;
+            }
+            const meta = makerBase(state.currentAccount);
+            countAsset(state, !meta?.genericSingleUsdt && !meta?.queueCollateral ? 'unverified' :
+              data.coin === 'USDT' ? 'usdt' : 'other');
+          }
           state.reprice ??= channel;
           wakePending();
         }
@@ -323,8 +367,8 @@ function makerRefresh(
   const invalidated = () => !live() || state.reprice || notRunning() || ruleRevoked() ||
     book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
     book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0;
-  return async (deadline: number, canWake: () => boolean): Promise<number | null> => {
-    if (invalidated()) return null;
+  return async (deadline: number, canWake: () => boolean, assetOnly = false): Promise<number | null> => {
+    if (invalidated() || now() >= deadline) return null;
     let ok: boolean;
     let nextAcc: Account;
     // 在启动两个读取前先安装唤醒。推送、停发或旧截止先到时，立刻按原号
@@ -365,13 +409,13 @@ function makerRefresh(
       if (events?.wake === wakeTerminal) events.wake = undefined;
     }
     if (!ok || invalidated()) return null;
-    return extendProtection(runtime, link, job, control, first, state, nextAcc, deadline);
+    return extendProtection(runtime, link, job, control, first, state, nextAcc, deadline, assetOnly);
   };
 }
 
 function extendProtection(
   runtime: Runtime, link: Link, job: Job, control: BatchControl, first: FirstPlan,
-  state: MakerState, nextAcc: Account, deadline: number,
+  state: MakerState, nextAcc: Account, deadline: number, assetOnly: boolean,
 ) {
   const { book, now, market } = runtime;
   const { wakePending, pair: { legA, legB } } = control;
@@ -438,6 +482,17 @@ function extendProtection(
     return reprice('risk');
   }
   const nextDeadline = Math.min(nextPricing.expiresAt, book.state.job!.validUntil);
+  if (assetOnly) {
+    // 补读必须覆盖通知且真实报告可用余额，不能借本次检查推迟原撤查时钟。
+    const meta = makerBase(nextAcc), available = meta?.assets.get('CROSSEX/USDT')?.available;
+    const debit = meta && D.max(0, new D(meta.rawAvailable).minus(nextAcc.available));
+    if (!meta?.genericSingleUsdt || !available || !debit || !state.assetUntil || nextAcc.at < state.assetUntil - 350 ||
+        now() >= deadline || nextDeadline <= now() ||
+        !hasContinuousReprice(book.state.job!) || book.evidence.pendingOrderRegressed ||
+        new D(available).minus(debit).lt(nextPricing.requiredMargin) ||
+        new D(nextAcc.equity).minus(nextAcc.initialMargin).minus(debit).lt(nextPricing.requiredMargin)) return null;
+    return state.liveCancelBy;
+  }
   if (now() >= deadline || nextDeadline <= state.liveCancelBy) return null;
   state.currentAccount = cleanAcc;
   state.currentMarket = nextSnap;

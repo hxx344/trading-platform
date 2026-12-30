@@ -8,7 +8,7 @@ import { D } from './guards.ts';
 import { emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { hasContinuousReprice, intentSymbol, ownedQtyFor, resolvePair, setOwnedSymbol, splitOpenPlan } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericHedgeText, isMakerTif } from './order-identity.ts';
-import type { Job, MakerCancelReason, MakerStats, Order } from './types.ts';
+import type { Job, MakerAssetChecks, MakerCancelReason, MakerStats, Order } from './types.ts';
 
 export interface MakerReceipts {
   live: () => boolean;
@@ -29,6 +29,9 @@ export interface PendingOptions {
   waitMs?: number;
   cancelBy?: number;
   refreshCancelBy?: (deadline: number, canWake: () => boolean) => Promise<number | null>;
+  checkAsset?: (deadline: number, canWake: () => boolean) => Promise<void> | undefined;
+  assetPending?: () => boolean;
+  assetChecks?: MakerAssetChecks;
   cancelNow?: boolean;
   cancelReason?: () => MakerCancelReason;
   cancelledFor?: MakerCancelReason;
@@ -98,11 +101,15 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
 type Watch = NonNullable<ReturnType<typeof watchEvidence>>;
 
 // 只计原号核清的首腿，保留部分成交。连续同价按两个相邻的零成撤单统计，不从同价推断原因。
-function recordQueueResult(job: Job, order: Order, at: number) {
+function recordQueueResult(job: Job, order: Order, at: number, checks?: MakerAssetChecks) {
   const stats: MakerStats = job.makerStats ??= {
     since: at, settled: 0, withFill: 0, zeroCancelled: 0, samePrice: 0, zeroReasons: {},
   };
   const previous = job.lastOrders[0];
+  if (checks) for (const key of Object.keys(checks) as (keyof MakerAssetChecks)[]) {
+    const totals = stats.assetChecks ??= {};
+    totals[key] = (totals[key] ?? 0) + checks[key]!;
+  }
   if (order.filled !== '0') stats.withFill++;
   else if (order.status === 'CANCELLED') {
     stats.zeroCancelled++;
@@ -129,7 +136,7 @@ export function settleMakerTerminal(book: Book, now: () => number, terminal: Ord
     ? { ...terminal, makerCancel: opts?.cancelledFor ?? 'unknown' as const } : terminal;
   book.update(s => {
     const at = now();
-    if (track) recordQueueResult(s.job!, order, at);
+    if (track) recordQueueResult(s.job!, order, at, opts?.assetChecks);
     applyGenericTerminal(s, order, at, repricing, opts?.receipts);
   }, undefined, order);
 }

@@ -4,7 +4,7 @@ import { rejectPause } from './entry-rejects.ts';
 import { ContractError } from '../contracts.ts';
 import { confirmedRuleIssue, OrderEvidence, OrderRejected } from './client.ts';
 import {
-  disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, watchEvidence,
+  disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, onlySettledTrades, watchEvidence,
 } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireOwned } from './guards.ts';
@@ -99,7 +99,8 @@ export async function readAccountAfterGenericSettled(
 
 // 首轮和恢复共用同一收尾检查。核仓期间出现新的读取或反证时不能清掉原批索引。
 export function hedgeCloseFence(book: Book, wasGranted?: boolean) {
-  const { job, bindingVersion } = book.state, revision = book.revision;
+  const start = book.state, { job, bindingVersion } = start;
+  let revision = book.revision;
   if (!job?.genericRepair?.first) return;
   const batch = job.genericRepair.batch;
   const check = () => {
@@ -110,7 +111,12 @@ export function hedgeCloseFence(book: Book, wasGranted?: boolean) {
       throw conflict('自动修复期间账本已变化');
     }
   };
-  return { jobId: job.id, check };
+  // 新逐笔可能提前开仓时标。只在重新检查两腿仓位身份之前接纳，之后至关账一律锁定版本。
+  const beforePositions = () => {
+    if (wasGranted && book.revision !== revision && onlySettledTrades(book, start, revision)) revision = book.revision;
+    check();
+  };
+  return { jobId: job.id, check, beforePositions };
 }
 
 export async function executeAcceptedGenericBalance(
@@ -261,7 +267,7 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
 function checkRecoveredBatch(book: Book, fence: ReturnType<typeof hedgeCloseFence>) {
   const message = disputedFirstMessage(book);
   if (message) throw conflict(message);
-  fence?.check();
+  fence?.beforePositions();
 }
 
 // Only this reconciliation pass may use the post-settlement account to
@@ -285,7 +291,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
       stream?.detach();
     }
     const fence = hedgeCloseFence(book, wasGranted);
-    if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
+    if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.beforePositions);
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
     checkRecoveredBatch(book, fence);
     verifyBatchPositions(runtime, acc, 'repair');
@@ -318,7 +324,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     return { message: `已核清 ${order.id}`, account: acc, revision: book.revision };
   }
   const fence = hedgeCloseFence(book, wasGranted);
-  if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
+  if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.beforePositions);
   const acc = await api.account();
   checkRecoveredBatch(book, fence);
   verifyBatchPositions(runtime, acc, 'repair');

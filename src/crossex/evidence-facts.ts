@@ -2,7 +2,8 @@ import type Decimal from '../vendor/decimal.mjs';
 import { D } from './guards.ts';
 import type { Ledger, PendingEvidence } from './ledger.ts';
 import { sameOrderContract } from './order-contract.ts';
-import { isGenericBatchOrder, isGenericFirstText, isMarketOrder } from './order-identity.ts';
+import { iocBatch, isGenericBatchOrder, isGenericFirstText, isMarketOrder } from './order-identity.ts';
+import { BN_PEPE_CONTRACT } from './pepe.ts';
 import type { Intent, Job, Observation, Order } from './types.ts';
 
 export const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
@@ -129,9 +130,9 @@ export function reportAverages(order: FillReport, evidence: AverageEvidence) {
   return { preciseAverage, averageChecks };
 }
 
-export function terminalAmountConflict(terminal: HedgeTerminal, qty: string, prices: AverageEvidence,
+export function terminalAmountConflict(terminal: HedgeTerminal, intent: Intent, prices: AverageEvidence,
   trades: PendingEvidence['pendingTrades']) {
-  const report = { ...terminal, filled: terminalQuantity(terminal, qty) };
+  const report = { ...intent, ...terminal, filled: terminalQuantity(terminal, intent.qty) };
   return tradeAmountConflict({ ...report, ...reportAverages(report, prices) }, trades);
 }
 
@@ -143,9 +144,22 @@ function contradictsAverage({ filled, average }: Order, prices: AverageEvidence)
     prices.pendingAverageChecks?.[filled]?.some(value => conflictingAverages(average, value));
 }
 
+type ExecutionReport = FillReport & Partial<Pick<Order, 'text' | 'status' | 'venue' | 'symbol' | 'qty' | 'orderType' | 'tif'>>;
+
+// 仅这类满成原号有独立的精确累计金额可核截短均价。不能按回报的小数位数动态放宽其他合约。
+function truncatedPepeAverage(report: ExecutionReport, amount: Decimal, incomplete: boolean) {
+  if (report.venue !== 'BINANCE' || report.symbol !== BN_PEPE_CONTRACT || report.orderType !== 'MARKET' ||
+      report.tif !== 'IOC' || !report.text?.startsWith('cx-i-') || !iocBatch(report.text) ||
+      report.status !== 'FILLED' || !report.filled || report.filled !== report.qty ||
+      !report.average || !report.executedAmount) return false;
+  const total = new Exact(report.executedAmount);
+  if (incomplete ? amount.gte(total) : !amount.eq(total)) return false;
+  return total.div(report.filled).toDecimalPlaces(7, Exact.ROUND_DOWN).eq(report.average);
+}
+
 // 输入已经按原单、成交号隔离去重。数量和价格都用本合约的交易单位，
 // 不套配对乘数或计价币汇率。仅作否决，不从逐笔补写订单均价或新增成交。
-export function tradeAmountConflict(report: FillReport, trades: PendingEvidence['pendingTrades']) {
+export function tradeAmountConflict(report: ExecutionReport, trades: PendingEvidence['pendingTrades']) {
   if (!report.filled) return false;
   const qty = sumObservedTrades(trades);
   if (qty.gt(report.filled)) return true;
@@ -160,7 +174,8 @@ export function tradeAmountConflict(report: FillReport, trades: PendingEvidence[
   // 缺量或缺价时，已知金额只是下限。即使余量按零价计仍超过回报的合法舍入区间才否决。
   const average = amount.div(report.filled);
   return (!incomplete && (report.average === null || report.executedAmount === null)) ||
-    (report.average != null && !matchesReported(average, report.average, incomplete)) ||
+    (report.average != null && !matchesReported(average, report.average, incomplete) &&
+      !truncatedPepeAverage(report, amount, incomplete)) ||
     (report.preciseAverage !== undefined && !matchesReported(average, report.preciseAverage, incomplete)) ||
     !!report.averageChecks?.some(value => !matchesReported(average, value, incomplete)) ||
     (report.executedAmount != null && !matchesReported(amount, report.executedAmount, incomplete));

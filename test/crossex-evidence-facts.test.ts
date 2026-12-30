@@ -237,6 +237,44 @@ test('通用原号按交易单位核算加权均价，允许微小舍入，低�
   assert.ok(reportVerdict({ ...tiny, executedAmount: '0.00000000370370368' }, intent, small, false));
 });
 
+test('CX-PEPE-AVG 满成市价对冲只按独立累计金额兼容七位截短，逐笔、终态两序仍否决真实冲突', () => {
+  const hedge: Intent = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'BUY',
+    text: 'cx-i-' + batch + '-123456789abcdeff', orderType: 'MARKET', tif: 'IOC', price: '', qty: '50000', reduceOnly: false };
+  // 每组是与脱敏委托总量和金额相符的模拟两档成交，不代替交易所逐笔。
+  for (const [average, executedAmount, top, nextPrice] of [
+    ['0.0038296', '191.4843108', '43108', '0.0038297'],
+    ['0.003801', '190.0506346', '6346', '0.0038011'],
+    ['0.0038169', '190.8487268', '37268', '0.003817'],
+  ] as const) {
+    const filled = hedge.qty;
+    const order: Order = { ...hedge, id: orderId, status: 'FILLED', terminal: true, filled, average, executedAmount, at };
+    const terminal: Observation = { orderId, at, filled, orderAvg: average, hedgeTerminal: { status: 'FILLED', filled, average, executedAmount } };
+    const a = { orderId, tradeId: '1', filled: String(50000 - Number(top)), tradePrice: average, at };
+    const b = { orderId, tradeId: '2', filled: top, tradePrice: nextPrice, at };
+    const append = (old: PendingEvidence, rows: Observation[]) => mergeObservations(old, hedge,
+      identifyObservations(old.pendingId, rows), { ...context, genericRepair: true }) ?? old;
+    for (const rows of [[terminal, a, b], [a, b, terminal], [b, terminal, a], [a, terminal, a, b]]) {
+      const current = rows.reduce((e, row) => append(e, [row]), emptyEvidence());
+      assert.equal(current.pendingConflict, false);
+      assert.equal(reportVerdict(order, hedge, current, false), undefined);
+      assert.equal(append(current, [{ ...a, tradePrice: nextPrice }]).pendingConflict, true);
+      assert.equal(append(current, [{ ...b, filled: '1' }]).pendingConflict, true);
+      assert.equal(append(current, [{ ...b, orderId: '91' }]).pendingConflict, true);
+      assert.equal(append(current, [{ ...b, tradeId: '99' }]).pendingConflict, true);
+      assert.equal(append(current, [{ ...terminal, orderAvg: nextPrice,
+        hedgeTerminal: { ...terminal.hedgeTerminal!, average: nextPrice } }]).pendingConflict, true);
+      assert.ok(reportVerdict(order, hedge, { ...current, pendingConflict: true }, false));
+      for (const patch of [{ executedAmount: undefined }, { executedAmount: executedAmount + '01' }, { executedAmount: '0.1' },
+        { average: nextPrice }, { venue: 'OKX' }, { symbol: 'BINANCE_FUTURE_OTHER_USDT' }, { text: 'cx-m-' + batch },
+        { orderType: 'LIMIT' }, { status: 'CANCELLED' }, { qty: '50001' }, { preciseAverage: nextPrice }, { averageChecks: [nextPrice] }] as const) {
+        assert.equal(tradeAmountConflict({ ...order, ...patch }, current.pendingTrades), true, JSON.stringify(patch));
+      }
+    }
+    const short = { ...a, filled: '49999', tradePrice: '0.01' };
+    assert.equal(tradeAmountConflict(order, { short }), true);
+  }
+});
+
 test('终态与分笔到达顺序不影响反证，同号补价后才核金额，缺失价格不作全量', () => {
   const trade = { orderId, tradeId: '81', filled: '10', at };
   const terminal = { orderId, filled: '10', orderAvg: '10', at, hedgeTerminal: {

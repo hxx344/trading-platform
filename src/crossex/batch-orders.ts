@@ -204,7 +204,14 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
   const streamed = korea || !!runtime.link;
   while (true) {
     let checkedRefresh = false;
-    if (opts?.refreshCancelBy && window.liveCancelBy < hardDeadline && resting && !window.attempts &&
+    if (opts?.assetPending?.() && !window.attempts && !terminalSeen() && !book.evidence.pendingPositive && !opts.shouldStop?.()) {
+      const check = opts?.checkAsset?.(currentDeadline(), () => terminalSeen() && !!canExpedite());
+      if (check) {
+        checkedRefresh = true;
+        await check;
+      }
+    }
+    if (!checkedRefresh && opts?.refreshCancelBy && window.liveCancelBy < hardDeadline && resting && !window.attempts &&
         !terminalSeen() && now() < currentDeadline() &&
         !book.evidence.pendingPositive && !book.evidence.pendingIdentityConflict && !book.evidence.pendingConflict &&
         !opts?.cancelNow && !runtime.stopping() && !opts?.shouldStop?.() && !book.state.job?.stopRequested &&
@@ -299,6 +306,8 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     }
     const end = stopAt();
     if (now() >= end) break;
+    // 通知可能在原号查询期间到达，不能再睡一个轮询周期才发起补读。
+    if (!stopNow && !window.attempts && !terminalSeen() && opts?.assetPending?.()) continue;
     const backoff = lookupFailed || !window.attempts ? 500 : 250;
     const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : end) - now()));
     // Stop, network failure and ordinary book noise must not spin the poller (#88).

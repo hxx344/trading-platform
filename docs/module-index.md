@@ -17,6 +17,7 @@
 | CrossEx 未决 IOC 人工全平交接、部分成交撤余、残腿与尾量、ADL 和调仓保护、账户写入与命令账 | [CrossEx](crossex.md#未决交接残腿修复与调仓保护2026-12-30r3) · [原号与补差](crossex-repair.md) |
 | CrossEx 通用双腿执行行情、挂单保活中断、首腿核仓与补差及只减回退的原号复核 | [CrossEx](crossex.md#通用双腿挂单保活与残腿核对2026-12-30r3) |
 | CrossEx 新挂单复核、PEPE 市价、快速成交价差与 MCP 诊断 | [CrossEx](crossex.md#新挂单复核pepe-市价与快速成交参考2026-12-30r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) |
+| CrossEx 1000PEPE 市价均价截短、迟到逐笔与普通 Maker 资产通知 | [成交复核和挂单保护](crossex.md#pepe-市价成交复核与普通-maker-资产通知2026-12-31r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) |
 | CrossEx 普通 Maker 分批开仓同价排位、原量复核与撤单原因 | [CrossEx](crossex.md#分批开仓保留排位与零成交撤单原因2026-12-30r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) · [审查与回放](reviews/2026-12-30-crossex-maker-queue.md) |
 | CrossEx 统一工作台入口、多组合对比与带参直达 | [统一工作台入口](crossex.md#统一工作台入口2026-12-30r3) |
 | CrossEx 组合工作台、手机委托、成交历史图和实时一档 | [工作台与行情](crossex.md#统一交易工作台和按需成交行情2026-12-30r3) · [USDT 与 USDC 双腿历史价差](crossex.md#usdt-与-usdc-双腿历史价差2026-12-30r2) |

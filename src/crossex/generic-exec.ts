@@ -7,7 +7,7 @@ import { OrderRejected } from './client.ts';
 import { executionRead, type Market } from './market.ts';
 import { executionReason, logCheck, openReadCheck, readBatchInputs } from './open-retry.ts';
 import { onlyMarketIssues } from './pricing.ts';
-import { disputedFirstMessage, hasPrivateRead } from './evidence.ts';
+import { disputedFirstMessage, hasPrivateRead, HEDGE_DISPUTE } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireOwned, requirePlan } from './guards.ts';
 import { conflict, type Book } from './ledger.ts';
@@ -224,8 +224,9 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     // 关账前等待同户读取，核仓后再次检查批次、授权和首腿争议。
     const settledSecond: SettledOrder = { order: orderSecond, settledAt: now() };
     const fence = hedgeCloseFence(book, job.autoResume?.generic);
-    if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
+    if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.beforePositions);
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], dispatch.beforeSecondOwned);
+    fence?.beforePositions();
     const afterProof = verifyBatchPositions(runtime, afterAcc, 'initial', orderSecond);
     requireOwned(book.state, afterAcc, now());
     if (conditional) requireRemainingIdentity(book.state, pair, account, afterAcc);
@@ -240,8 +241,8 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       if (error instanceof OrderRejected && !s.job?.pending && !firstLegFilled) s.inBatch = false;
       s.job!.status = 'review';
       // 客户端会把临发否决统一包装成未发送，保留已落盘的具体持仓问题。
-      const positionReview = s.job!.message === POSITION_REVIEW ? POSITION_REVIEW : undefined;
-      s.job!.message = firstDispute ?? positionReview ?? executionReason(error, '执行出现异常，请核对订单与持仓');
+      const review = [POSITION_REVIEW, HEDGE_DISPUTE].includes(s.job!.message) ? s.job!.message : undefined;
+      s.job!.message = firstDispute ?? review ?? executionReason(error, '执行出现异常，请核对订单与持仓');
       logCheck(s.job!, now(), s.job!.message, '本批待核，核清前不重发');
       s.job!.nextAt = null;
       s.job!.updatedAt = now();

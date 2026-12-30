@@ -703,6 +703,8 @@ export const completeOpenOrderList = (orders: readonly Order[]) => completeOpenO
 const makerBases = new WeakMap<Account, {
   requestOrder?: number;
   auditMaker: boolean; singleUsdt: boolean; genericSingleUsdt: boolean; assetIssue?: AssetIssue; positions: PositionIds;
+  /** 仅用于核对普通 Maker 已挂零成单的重复资产通知，不授予发单额度。 */
+  queueCollateral?: boolean;
   assets: Map<string, AssetEvidence>;
   rawAvailable: string;
   equityLimit: string; maintenanceFloor: string;
@@ -1416,7 +1418,15 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
     }
   }
   const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker || collectLimits ? result : undefined);
-  makerBases.set(result, { ...assets, rawAvailable: result.available, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
+  const queueCollateral = !auditMaker && !collectLimits && !assets.genericSingleUsdt &&
+    Array.isArray(account.assets) && account.assets.length > 1 && account.assets.length <= 128 &&
+    account.assets.every(row => isRecord(row) && row.user_id === user && row.exchange_type === 'CROSSEX') &&
+    account.assets.some(row => row.coin !== 'USDT' && pooledRow(row)) &&
+    !inspectAccountAssets(account, user, result.equity, initial, maintenance, {}).assetIssue &&
+    assets.assets.has('CROSSEX/USDT') && [...assets.assets.values()].every(row =>
+      (!row.debt || row.debt === '0') && (row.key === 'CROSSEX/USDT' ||
+        (row.initial === '0' && row.maintenance === '0' && cmp(row.equity ?? '0', '0') >= 0)));
+  makerBases.set(result, { ...assets, queueCollateral, rawAvailable: result.available, auditMaker, positions: identities, positionUpdates, positionsBySymbol: identitiesBySymbol });
   if (terminal) throw new TerminalOpenOrdersError(user, result.openOrders, result);
   return result;
 }

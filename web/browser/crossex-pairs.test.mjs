@@ -12,6 +12,13 @@ async function expectVenues(page, long, short) {
 }
 
 async function pepeSite(t) {
+  // 清理按注册顺序执行。替身与浏览器必须存活到最后一次状态轮询读完并交回响应。
+  let page;
+  t.after(async () => {
+    if (!page || page.isClosed()) return;
+    await page.unrouteAll({ behavior: 'wait' });
+    await page.close();
+  });
   const { site, service, flags, orders } = await tradingSite(t);
   await service.command('setup', {
     confirm: true, requestId: 'pepe-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
@@ -19,7 +26,7 @@ async function pepeSite(t) {
   }, 'fixture');
   const browser = await launchBrowser();
   t.after(async () => browser.close());
-  const page = await openPage(t, browser, site);
+  page = await openPage(t, browser, site);
   const items = ['BINANCE', 'OKX'].map(venue => {
     const base = venue === 'BINANCE' ? '1000PEPE' : 'PEPE';
     return { venue, symbol: venue + '_FUTURE_' + base + '_USDT', base, quote: 'USDT', supportCross: true };

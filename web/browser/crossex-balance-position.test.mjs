@@ -3,17 +3,13 @@ import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { cxView, layout, tradingSite } from './crossex-fixture.mjs';
 
-test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢失身份均不发单', { timeout: 35000 }, async t => {
+async function pausedResidual(t) {
   const { site, service, positions, flags, orders } = await tradingSite(t);
   const send = (op, data) => service.command(op, { requestId: 'balance-id-' + op, confirm: true, ...data }, 'fixture');
   await send('setup', { bindingVersion: (await service.state('BINANCE')).bindingVersion,
     credentials: { key: 'fixture-key', secret: 'fixture-secret' } });
   flags.skipHedge = true;
   flags.rawHistory = true;
-  const original = { GATE_FUTURE_KORU_USDT: ['101', '1700000000000'] };
-  const reopened = { GATE_FUTURE_KORU_USDT: ['102', '1700000000000'] };
-  const missing = { GATE_FUTURE_KORU_USDT: ['', ''] };
-  flags.positionIdentities = original;
   const { previewId } = await service.preview({
     action: 'open', short: 'BINANCE', qty: '100', slice: '100', intervalSec: 60,
     spreadBps: '-30', slippageBps: '10', capital: '100000', gateLeverage: '25', shortLeverage: '20', feeBps: '7.5', dividend: '0',
@@ -28,11 +24,76 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
   assert.equal(state.job.status, 'running');
   await send('control', { action: 'pause', jobId: state.job.id });
   assert.deepEqual(positions, { GATE: '100', BINANCE: '0', OKX: '0' });
+  return { site, service, positions, flags, orders, send };
+}
+
+test('CX-POS-BALANCE-MANUAL 旧批换仓撤权后按新手动原号核仓，确认前后再换仓仍拒绝', async t => {
+  for (const phase of ['同仓', '确认前换仓', '成交后换仓', '核仓中断', '核仓中断后换仓']) await t.test(phase, async t => {
+    const { service, flags, orders, positions, send } = await pausedResidual(t);
+    const prior = orders.length;
+    flags.reopenKoru('GATE');
+    const changed = await service.state('BINANCE');
+    assert.ok(!changed.job.autoResume);
+    flags.skipHedge = false;
+    const view = await service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, 'fixture');
+    assert.equal(view.account.positionVersion, changed.account.positionVersion);
+    const confirm = () => send('balance', { previewId: view.previewId });
+    if (phase === '确认前换仓') {
+      flags.reopenKoru('GATE');
+      await assert.rejects(confirm(), /持仓身份|重新预览/);
+      assert.equal(orders.length, prior);
+      assert.equal(positions.BINANCE, '0');
+      return;
+    }
+    const interrupted = phase.startsWith('核仓中断');
+    if (phase === '成交后换仓' || interrupted) {
+      // 替身落下本次成交后、查原号前，注入核仓断线或未参与下单的 Gate 腿再次换仓。
+      const append = orders.push.bind(orders);
+      orders.push = order => {
+        const length = append(order);
+        if (interrupted) flags.accountOffline = true;
+        else flags.reopenKoru('GATE');
+        return length;
+      };
+    }
+    const receipt = await confirm();
+    if (interrupted) {
+      assert.match(receipt.message, /成交后持仓暂未能核实/);
+      assert.equal(service.readonlyState().job.status, 'review');
+      flags.accountOffline = false;
+      const reconcile = () => send('control', { requestId: 'manual-check', action: 'reconcile', jobId: changed.job.id });
+      if (phase === '核仓中断后换仓') {
+        flags.reopenKoru('GATE');
+        await assert.rejects(reconcile(), /持仓身份已变化/);
+      } else await reconcile();
+    }
+    await service.tick();
+    const after = await service.state('BINANCE');
+    assert.equal(orders.length, prior + 1);
+    assert.equal(orders.at(-1).filled, '100');
+    assert.equal(after.job.lastOrders[0].text, orders.at(-1).text);
+    assert.deepEqual(positions, { GATE: '100', BINANCE: '-100', OKX: '0' });
+    assert.deepEqual(after.owned, positions);
+    assert.ok(!after.job.autoResume);
+    if (phase === '同仓' || phase === '核仓中断') {
+      if (!interrupted) assert.match(receipt.message, /双腿已一键平衡并核实持仓/);
+      assert.equal(after.job.status, 'completed');
+    } else {
+      if (!interrupted) assert.match(receipt.message, /持仓身份已变化/);
+      assert.equal(after.job.status, 'review');
+    }
+  });
+});
+
+test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢失身份均不发单', { timeout: 35000 }, async t => {
+  const { site, service, positions, flags, orders } = await pausedResidual(t);
+  const reopened = { GATE_FUTURE_KORU_USDT: ['102', String(orders[0].at)] };
+  const missing = { GATE_FUTURE_KORU_USDT: ['', ''] };
   const prior = orders.length;
   const originalVersion = (await service.state('BINANCE')).account.positionVersion;
   flags.positionIdentities = reopened;
   const reopenedVersion = (await service.state('BINANCE')).account.positionVersion;
-  flags.positionIdentities = original;
+  delete flags.positionIdentities;
   assert.match(originalVersion, /^[a-f0-9]{64}$/);
   assert.match(reopenedVersion, /^[a-f0-9]{64}$/);
   assert.notEqual(originalVersion, reopenedVersion);
@@ -83,7 +144,7 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
     flags.positionIdentities = hedge ? missing : reopened;
     await refresh(hedge ? undefined : reopenedVersion);
     await confirm.waitFor({ state: 'hidden' });
-    flags.positionIdentities = original;
+    delete flags.positionIdentities;
     await refresh(originalVersion);
     assert.equal(await confirm.count(), 0, '恢复原读数也不能重新使用旧预览');
     await preview.click();
@@ -100,7 +161,7 @@ test('CX-POS-BALANCE 旧式一键平衡预览与确认期间同量换仓或丢�
     assert.equal(orders.length, prior);
     assert.deepEqual(positions, { GATE: '100', BINANCE: '0', OKX: '0' });
     assert.equal((await service.state('BINANCE')).owned.GATE, '100');
-    flags.positionIdentities = original;
+    delete flags.positionIdentities;
     await refresh(originalVersion);
   }
   flags.skipHedge = false;

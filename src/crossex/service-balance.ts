@@ -245,7 +245,7 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
     return pendingBalance(options, {
       jobId, at, intent, item, releaseL205Quota, checkMarket: guardDispatch, generic: false,
       basis: () => manualBalanceBasis(runtime, intent, account, raw),
-      send: (guard, reject) => executeAcceptedBalance(runtime, view, intent, beforeBalance, guard, reject),
+      send: (guard, reject) => executeAcceptedBalance(runtime, view, intent, beforeBalance, guard, reject, 'manual'),
     });
   };
   return { readTarget, price };

@@ -376,7 +376,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
       s.notice = msg;
     };
   }
-  const entry = job.pending, sentAt = book.state.pendingAt;
+  const entry = job.pending, sentAt = book.state.pendingAt, bindingVersion = book.state.bindingVersion;
   const checkPosition = koruDispatchGuard(runtime, giveUp ?? (reason => stopKoruPlan(book, reason, now())));
   let settled: SettledOrder[] = [];
   if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
@@ -399,7 +399,10 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     fence?.check();
     verifyBatchPositions(runtime, account, 'repair');
   }
-  checkKoruResidualIdentity(book, account, now(), giveUp);
+  // 仅人工核对已结清的手动原号可沿用本次核仓依据，待查单和自动恢复仍按原批复核。
+  if (!giveUp && !job.autoResume && !entry && legacyBalance && job.manualBalance && job.lastOrders[0]) {
+    requireManualOrder(book.state, job, bindingVersion, job.lastOrders[0]);
+  } else checkKoruResidualIdentity(book, account, now(), giveUp);
   requireOwned(book.state, account, now());
   verifyManualBalance(runtime, account, job);
   const source = book.state.job?.autoResume?.koruBasis ?? book.state.job?.koruPlanBasis;
@@ -893,6 +896,22 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   };
 }
 
+// 手动一键平衡有独立的预览、临发快照和原号。旧批的换仓反证仍否决自动续跑，
+// 但不能替代本次核仓。每次重读均由 readKoruSettlement 先记录本次双腿的反证。
+function requireManualOrder(s: Ledger, before: Job, bindingVersion: string, order: Order) {
+  const job = s.job, original = before.manualBalance, current = job?.manualBalance;
+  if (!s.inBatch || s.bindingVersion !== bindingVersion || job?.id !== before.id || job.autoResume ||
+      job.pending || job.ioc || s.pendingConflict || s.pendingIdentityConflict || s.rebalance?.pending ||
+      (before.pending ?? before.lastOrders[0])?.text !== order.text ||
+      !order.terminal || !order.id || job.lastOrders[0]?.id !== order.id || job.lastOrders[0].text !== order.text ||
+      !original?.intent || !original.identities || original.conflict || original.text !== order.text ||
+      original.identities.GATE === undefined || original.identities[before.plan.short] === undefined ||
+      !current?.identities || current.conflict || current.text !== original.text ||
+      current.intent !== original.intent || current.expected !== original.expected) {
+    throw conflict('一键平衡原号或持仓依据已变化，请重新核实');
+  }
+}
+
 async function waitOwned(
   runtime: Runtime,
   before: Record<LegacyVenue, string>,
@@ -900,11 +919,14 @@ async function waitOwned(
   delays: readonly number[],
   deadline: number,
   onVerified?: (account: Account, waited: boolean) => Promise<void>,
+  manual?: { job: Job; bindingVersion: string; order: Order },
 ): Promise<Account> {
   const { book, client, now, pause } = runtime;
   let account = initialAccount;
   let waited = false;
-  checkKoruResidualIdentity(book, account, now());
+  const check = () => manual ? requireManualOrder(book.state, manual.job, manual.bindingVersion, manual.order)
+    : checkKoruResidualIdentity(book, account, now());
+  check();
   for (const delay of delays) {
     const current = now();
     const binding = book.state.binding;
@@ -918,7 +940,7 @@ async function waitOwned(
     await pause(delay);
     waited = true;
     account = await readKoruSettlement(client(), runtime);
-    checkKoruResidualIdentity(book, account, now());
+    check();
   }
   if (onVerified && samePositions(account.positions, book.state.owned)) {
     requireOwned(book.state, account, now());
@@ -1227,6 +1249,7 @@ export async function executeAcceptedBalance(
   beforeBalance: Record<LegacyVenue, string>,
   guardDispatch: () => void,
   onRejected?: (message: string) => void,
+  origin: 'automatic' | 'manual' = 'automatic',
 ): Promise<
   | { status: 'rejected'; message: string; ruleIssue?: string }
   | { status: 'pending'; message: string }
@@ -1309,10 +1332,12 @@ export async function executeAcceptedBalance(
   }
   const revision = book.revision;
   try {
+    const manual = origin === 'manual' ? { job: job!, bindingVersion, order } : undefined;
     const post = await waitOwned(runtime, beforeBalance, await readKoruSettlement(runtime.client(), runtime),
-      [250, 500, 750], now() + 3000);
+      [250, 500, 750], now() + 3000, undefined, manual);
     requireOwned(book.state, post, now());
-    if (book.state.job?.manualBalance) verifyManualBalance(runtime, post, job!);
+    if (manual) requireManualOrder(book.state, manual.job, bindingVersion, order);
+    if (manual || book.state.job?.manualBalance) verifyManualBalance(runtime, post, job!);
     requireKoruVetoClear(book);
     if (!interrupted(revision) && job?.autoResume?.koruHedge === intent.text && intent.venue === job.plan.short) {
       koruDispatchGuard(runtime, reason => stopKoruPlan(book, reason, now()))(post);

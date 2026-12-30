@@ -13,7 +13,7 @@ import { openCrossEx, type CrossExL205CheckInput, type Operation } from '../src/
 import type { Account, Intent, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 import type { OpenGate } from '../src/service/loss-breaker.ts';
-import { withPositionEvidence } from './crossex-positions-fixture.ts';
+import { koruPositionHistory } from './crossex-positions-fixture.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
 
 const OPEN = { code: 'loss_breaker_open', message: '当日亏损熔断已触发，已暂停新开仓' } as const;
@@ -36,6 +36,7 @@ function executorDb(): DatabaseSync {
 
 async function fixture(t: TestContext) {
   const dir = makeTempDir('tp-breaker-cx-');
+  const positions = koruPositionHistory();
   const a: Account = {
     uid: '42', at: 0, available: '100000', equity: '100000', initialMargin: '0', positions: flat(), openOrders: [], risks: {},
     leverage: { GATE: '10', BINANCE: '10', OKX: '10' }, openBlocked: null,
@@ -46,6 +47,7 @@ async function fixture(t: TestContext) {
     place: (_: Intent): string | Error | undefined => undefined,
     onPlaced: (_: Order) => {},
   };
+  t.mock.method(Date, 'now', () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
@@ -69,10 +71,8 @@ async function fixture(t: TestContext) {
     checkL205(input) { checks.push(input); return l205.crossExCheck(input); },
     notifyOnce: (key, text) => { if (!keys.has(key)) { keys.add(key); notices.push(text); } },
     clientFactory: (_credentials, _fetch, guard) => ({
-      async account(_watch, _expected, options) {
-        const account = structuredClone({ ...a, at: flags.now });
-        return options?.requireComplete && Object.values(account.positions).some(qty => qty !== '0')
-          ? withPositionEvidence(account) : account;
+      async account() {
+        return positions.read(structuredClone({ ...a, at: flags.now }));
       },
       async history() { return { orders: [], trades: [] }; },
       async subscribe() { return () => {}; },
@@ -85,7 +85,9 @@ async function fixture(t: TestContext) {
           average: filled === '0' ? null : intent.price || flags.shortBid, status: filled === intent.qty ? 'FILLED' : 'CANCELLED' };
         orders.push(order);
         const v = intent.venue as LegacyVenue;
-        a.positions[v] = new D(a.positions[v]).plus(new D(filled).times(intent.side === 'BUY' ? 1 : -1)).toFixed();
+        const before = a.positions[v];
+        a.positions[v] = new D(before).plus(new D(filled).times(intent.side === 'BUY' ? 1 : -1)).toFixed();
+        positions.fill(v, before, a.positions[v], order.at);
         flags.onPlaced(order);
         return order.id;
       },

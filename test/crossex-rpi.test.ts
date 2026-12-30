@@ -12,7 +12,7 @@ import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
-import { withPositionEvidence } from './crossex-positions-fixture.ts';
+import { koruPositionHistory } from './crossex-positions-fixture.ts';
 
 const plan: Plan = {
   mode: 'rpi', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 3,
@@ -25,6 +25,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     leverage: { GATE: '10', BINANCE: '10', OKX: '10' }, openBlocked: null,
   };
   const orders: Order[] = [], canceled: string[] = [];
+  const positions = koruPositionHistory();
   const flags = {
     now: Date.now(), locked: false, writer: true, connected: false, failWs: false, refuse: false, postLost: false,
     ioc: '', iocUnknown: false, ackOnly: false, noDetail: false, bid: '10.01', gateBid: '9.99', stale: false,
@@ -41,6 +42,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     onOpenOrders: null as ((active: Order[]) => Order[]) | null,
     onPause: null as ((ms: number) => void | Promise<void>) | null,
   };
+  t.mock.method(Date, 'now', () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? flags.gateBid : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
@@ -55,7 +57,9 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
   function fill(o: Order, qty: string, terminal = qty === o.qty) {
     const delta = new D(qty).minus(o.filled);
     const ov = o.venue as 'GATE' | 'BINANCE' | 'OKX';
-    a.positions[ov] = new D(a.positions[ov]).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
+    const before = a.positions[ov];
+    a.positions[ov] = new D(before).plus(o.side === 'BUY' ? delta : delta.neg()).toFixed();
+    positions.fill(ov, before, a.positions[ov], flags.now);
     const execPrice = o.price || (o.side === 'SELL' ? flags.bid : '10.02');
     Object.assign(o, { terminal, filled: qty, average: qty === '0' ? null : execPrice, at: flags.now,
       status: terminal ? qty === o.qty ? 'FILLED' : 'CANCELLED' : 'PARTIALLY_FILLED' });
@@ -83,13 +87,13 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
       },
     },
     clientFactory: (_credentials, _fetch, guard) => ({
-      async account(_watch, _expected, options) {
+      async account() {
         await flags.onAccount();
         const active = (flags.page?.orders ?? orders).filter(o => !o.terminal);
         const list = flags.onOpenOrders ? flags.onOpenOrders([...active, ...a.openOrders]) : [...active, ...a.openOrders];
         if (list.some(o => o.terminal)) throw new TerminalOpenOrdersError(a.uid, structuredClone(list));
         const account = structuredClone({ ...a, at: flags.now, openOrders: list });
-        return options?.requireComplete && !account.positionVersion ? withPositionEvidence(account) : account;
+        return account.positionVersion ? account : positions.read(account);
       },
       async history() { await flags.onHistory(); return structuredClone(flags.page ?? { orders, trades: [] }); },
       async subscribe(uid, notify, lost) {
@@ -1334,7 +1338,7 @@ test('已有归属配对持仓发起 RPI 继续开仓：1s 跟踪、增量对冲
     }
   };
   const withdrawn = await f.tick(3000);
-  assert.equal(withdrawn.job!.status, 'paused');
+  assert.equal(withdrawn.job!.status, 'paused', withdrawn.job!.message);
   assert.match(withdrawn.job!.message, /风险档位|杠杆/);
   assert.equal(withdrawn.job!.done, '7');
   assert.equal(f.orders.length, beforeOrders + 1);
@@ -1814,12 +1818,14 @@ test('resolve-conflict 失败路径全覆盖、部分成交转待补残腿与双
   // Trying ioc first must fail
   await assert.rejects(f2.control('resolve-conflict', {
     slot: 'ioc', pendingText: bnOrd.text, uid: '42', revision: sBoth.revision,
+    positionVersion: sBoth.account!.positionVersion,
     expectedGate: '10', expectedBinance: '-4', expectedOkx: '0',
   }), /先核清 Gate 挂单/);
 
   // Resolving pending first succeeds (Binance -4 lies within [0, -4])
   await f2.control('resolve-conflict', {
     slot: 'pending', pendingText: gateOrd.text, uid: '42', revision: sBoth.revision,
+    positionVersion: sBoth.account!.positionVersion,
     expectedGate: '10', expectedBinance: '-4', expectedOkx: '0',
   });
   const afterGate = await f2.state();
@@ -1831,6 +1837,7 @@ test('resolve-conflict 失败路径全覆盖、部分成交转待补残腿与双
   // Now resolving ioc succeeds with strict 3-venue equality and leaves 6-share residual
   await f2.control('resolve-conflict', {
     slot: 'ioc', pendingText: bnOrd.text, uid: '42', revision: afterGate.revision,
+    positionVersion: afterGate.account!.positionVersion,
     expectedGate: '10', expectedBinance: '-4', expectedOkx: '0',
   });
   const afterBoth = await f2.state();
@@ -1972,6 +1979,7 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
   const sClose = await fClose.state();
   await fClose.control('resolve-conflict', {
     slot: 'pending', pendingText: closeGate.text, uid: '42', revision: sClose.revision,
+    positionVersion: sClose.account!.positionVersion,
     expectedGate: '0', expectedBinance: '-6', expectedOkx: '0',
   });
   const afterCloseGate = await fClose.state();
@@ -1981,6 +1989,7 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
 
   await fClose.control('resolve-conflict', {
     slot: 'ioc', pendingText: closeBn.text, uid: '42', revision: afterCloseGate.revision,
+    positionVersion: afterCloseGate.account!.positionVersion,
     expectedGate: '0', expectedBinance: '-6', expectedOkx: '0',
   });
   const afterCloseBoth = await fClose.state();
@@ -2063,6 +2072,7 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
   };
   await assert.rejects(fRace.control('resolve-conflict', {
     slot: 'ioc', pendingText: raceInit.job!.ioc!.text, uid: '42', revision: raceState1.revision,
+    positionVersion: raceState1.account!.positionVersion,
     expectedGate: '10', expectedBinance: '-10', expectedOkx: '0',
   }), /委托或账本已变化/);
 
@@ -2098,6 +2108,7 @@ test('resolve-conflict 平仓双槽/全成结清、并发 revision 漂移、sett
   };
   await assert.rejects(fRace.control('resolve-conflict', {
     slot: 'ioc', pendingText: raceInit.job!.ioc!.text, uid: '42', revision: raceState2.revision,
+    positionVersion: raceState2.account!.positionVersion,
     expectedGate: '10', expectedBinance: '-10', expectedOkx: '0',
   }), /第二次实仓读数已过期/);
   await stalledRead;

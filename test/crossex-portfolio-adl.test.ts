@@ -15,6 +15,8 @@ import { openCrossEx } from '../src/crossex/service.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
+import { recordKoruBasis } from '../src/crossex/koru-basis.ts';
+import { advanceKoruFok, applyKoruFill } from '../src/crossex/koru-settlement.ts';
 import { digest, flat, ledgerStore, openLedger, type Book } from '../src/crossex/ledger.ts';
 import { hedgeQuality } from '../src/crossex/hedge-quality.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -1757,21 +1759,39 @@ test('重启后补七股仍须核实两腿报价、配比、实际杠杆、全�
 
 test('KORU 仅按七股缺口预留，卖出保护价低于标记价不低估名义，额度否决不得发送', async t => {
   const f = fixture(t), { book, runtime } = f.a;
+  t.mock.method(Date, 'now', runtime.now);
   const pair = legacyKoruPair('BINANCE');
   const api = runtime.client(), account = await api.account();
+  // 原有三股配对仓，增仓七股已成，按发单前原仓核验本批缺口。
+  const identities: Record<string, [string, string]> = {
+    [pair.legA.symbol]: ['71', String(runtime.now() - 2000)],
+    [pair.legB.symbol]: ['72', String(runtime.now() - 2000)],
+  };
+  const snapshot = (positions: Account['positions']) => withPositionEvidence({ ...account, positions: { ...positions },
+    positionsBySymbol: undefined, peerPositionsBySymbol: undefined }, identities);
+  const before = await snapshot({ ...flat(), GATE: '3', BINANCE: '-3' });
+  const gate: Order = { venue: 'GATE', side: 'BUY', reduceOnly: false, tif: 'FOK',
+    text: 'koru-f-45600000-0000-4000-8000-000000000001', id: '73', qty: '7', price: '100.01',
+    filled: '7', average: '100.01', terminal: true, status: 'FILLED', at: runtime.now() };
   book.update(s => {
     delete s.adl;
     delete s.ownedBySymbol;
     s.activePair = pair;
-    s.owned = { ...flat(), GATE: '10', BINANCE: '-3' };
+    s.owned = { ...before.positions };
     s.job = makeJob(pair, runtime.now());
     s.job.plan.mode = 'fok';
-    s.job.status = 'review';
-    s.job.done = '10';
+    s.job.plan.slice = gate.qty;
+    s.job.startOwned = '3';
     grantAutoResume(s.job);
+    recordKoruBasis(s, gate, before);
+    applyKoruFill(s, 'GATE', gate.side, new D(gate.filled));
+    advanceKoruFok(s.job, s.owned, gate, new D(gate.filled), runtime.now());
+    s.job.lastOrders = [gate];
+    s.job.status = 'review';
   });
-  runtime.client = () => ({ ...api, account: async () => ({ ...account, positions: book.state.owned,
-    positionsBySymbol: undefined, peerPositionsBySymbol: undefined }) });
+  const after = { ...flat(), GATE: '10', BINANCE: '-3' };
+  assert.deepEqual(book.state.owned, after);
+  runtime.client = () => ({ ...api, account: async () => snapshot(after) });
   const quotes = await runtime.market.read('BINANCE', true);
   runtime.market.read = async () => ({ gate: { ...quotes.gate, symbol: pair.legA.symbol },
     short: { ...quotes.short, symbol: pair.legB.symbol } });

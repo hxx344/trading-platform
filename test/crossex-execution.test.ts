@@ -23,7 +23,7 @@ import { crossExModule } from '../src/crossex/module.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Control, CrossExClient, EvidenceWatch, Intent, Order, Plan, ReadWatch, Trade, Venue } from '../src/crossex/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
-import { withPositionEvidence } from './crossex-positions-fixture.ts';
+import { koruPositionHistory } from './crossex-positions-fixture.ts';
 
 const plan: Plan = {
   action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 15,
@@ -39,6 +39,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     leverage: { GATE: '25', BINANCE: '20', OKX: '12' }, openBlocked: null,
   };
   const orders: Order[] = [];
+  const positions = koruPositionHistory();
   const flags = {
     now: Date.now(), unknown: false, missing: false, externalLock: false, locked: false, setCalls: 0, setting: 'ok',
     seen: 0, delayed: false, rejectHedge: false, gateFill: '', shortBid: '10.01', stale: false, expired: false,
@@ -57,8 +58,10 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     reads: {} as Partial<Pick<CrossExClient, 'lookup' | 'history' | 'account' | 'historyPage' | 'fundingPage'>>,
     lookup: undefined as ((order: Order) => Order) | undefined,
     syncNonFatalHedge: false,
+    zero: undefined as ((intent: Intent) => Pick<Order, 'status' | 'rejection'> | undefined) | undefined,
     adl: {} as Partial<Pick<CrossExClient, 'adlOrders' | 'adlDetail' | 'adlAccount' | 'adlRank'>>,
   };
+  t.mock.method(Date, 'now', () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
@@ -82,13 +85,13 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     market: { async read(short) { await flags.onMarket?.(); return { gate: quote('GATE'), short: quote(short) }; } },
     clientFactory: (_credentials, _fetch, guard) => ({
       ...flags.adl,
-      async account(watch, _expected, options) {
+      async account(watch) {
         if (flags.reads.account) return flags.reads.account(watch);
         flags.seen++;
         if (flags.readFailed) throw new Error('offline');
         await flags.onAccount?.();
         const account = structuredClone({ ...a, positions: flags.delayed ? flat() : a.positions, at: flags.now - flags.accountAge });
-        return options?.requireComplete && !account.positionVersion ? withPositionEvidence(account) : account;
+        return account.positionVersion || account.uid !== '42' ? account : positions.read(account);
       },
       async history(watch) {
         if (flags.reads.history) return flags.reads.history(watch);
@@ -111,15 +114,19 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
           throw new OrderRejected('目标价位流动性不足，FOK/IOC 未成交', false);
         }
         if (intent.venue !== 'GATE' && flags.rejectHedge) throw new OrderRejected('交易所拒绝');
-        const filled = intent.venue === 'GATE' && flags.gateFill ? flags.gateFill : intent.qty;
+        // 零成交从下单时生效，查单、历史与实仓必须一致。
+        const zero = flags.zero?.(intent);
+        const filled = zero ? '0' : intent.venue === 'GATE' && flags.gateFill ? flags.gateFill : intent.qty;
         const order: Order = {
           ...intent, id: String(orders.length + 1), at: flags.now, terminal: true, filled,
           average: filled === '0' ? null : (intent.price || '10'),
-          status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
+          status: filled === intent.qty ? 'FILLED' : 'CANCELLED', ...zero,
         };
         orders.push(order);
         const lv = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-        a.positions[lv] = String(Number(a.positions[lv]) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+        const before = a.positions[lv];
+        a.positions[lv] = String(Number(before) + Number(filled) * (intent.side === 'BUY' ? 1 : -1));
+        positions.fill(lv, before, a.positions[lv], order.at);
         await flags.onPlace?.();
         if (flags.unknown) throw new Error('connection lost');
         return order.id;
@@ -170,9 +177,22 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
   const tick = async (ms = 0) => { flags.now += ms; await service.tick(); };
   const setup = async (value: typeof credentials | null) =>
     send('setup', { credentials: value, bindingVersion: (await read()).bindingVersion });
+  // 投影后的 Order 不保留原始核零状态。用与查单相同的终态回放历史，供拒单反证核对。
+  function zeroFok(zero: NonNullable<typeof flags.zero>) {
+    flags.zero = zero;
+    flags.reads.history = privateReads({
+      history_orders: () => orders.map(o => ({
+        user_id: a.uid, symbol: o.venue + '_FUTURE_KORU_USDT', text: o.text, order_id: o.id,
+        side: o.side, type: 'LIMIT', time_in_force: 'FOK', position_side: 'NONE', reduce_only: String(o.reduceOnly),
+        state: o.status, price: o.price, qty: o.qty, executed_qty: o.filled, executed_avg_price: o.average ?? '0',
+        update_time: String(o.at),
+      })),
+      history_trades: [],
+    }).history;
+  }
   await setup(credentials);
   return {
-    a, send, read, flags, orders, dir, tick, start, control, setup, get service() { return service; },
+    a, send, read, flags, orders, positions, zeroFok, dir, tick, start, control, setup, get service() { return service; },
     setBookCurrent(current: boolean) { opts.market!.isBookCurrent = () => current; },
     adlMarket() {
       opts.market!.readPair = async p => ({
@@ -332,6 +352,45 @@ test('CrossEx 首腿后的风险档变化、滞后空仓、明确拒绝、部分
   assert.equal(hedged.job!.done, '15');
   assert.equal(hedged.job!.status, 'running');
 });
+
+for (const change of ['原仓', '同量换仓', '缺少原仓身份'] as const) {
+  test('双 FOK 首腿成交后等待价差，再次核仓只允许原仓补空 ' + change, async t => {
+    const f = await fixture(t);
+    f.flags.onPlace = async () => { if (f.orders.length === 1) f.flags.shortBid = '8'; };
+    await f.start({ qty: '30', slice: '15' });
+    await f.tick();
+    const prior = await f.read();
+    assert.equal(prior.job!.pendingHedge!.lastKind, 'spread');
+    assert.ok(prior.account!.positionVersion);
+    assert.equal(f.orders.length, 1);
+    f.flags.now += 2000;
+    if (change === '同量换仓') {
+      f.positions.fill('GATE', '15', '0', f.flags.now);
+      f.positions.fill('GATE', '0', '15', f.flags.now);
+    } else if (change === '缺少原仓身份') delete f.positions.rows.GATE;
+    const snapshot = await f.read();
+    assert.deepEqual(snapshot.account!.positions, prior.account!.positions);
+    if (change === '缺少原仓身份') assert.equal(snapshot.account!.positionVersion, undefined);
+    else {
+      assert.ok(snapshot.account!.positionVersion);
+      assert.equal(snapshot.account!.positionVersion === prior.account!.positionVersion, change === '原仓');
+    }
+    f.flags.shortBid = '10.01';
+    await f.tick();
+    const after = await f.read();
+    if (change === '原仓') {
+      assert.equal(f.orders.length, 2);
+      assert.deepEqual(after.owned, { GATE: '15', BINANCE: '-15', OKX: '0' });
+      assert.equal(after.job!.done, '15');
+    } else {
+      assert.equal(f.orders.length, 1, after.job!.message);
+      assert.deepEqual(after.owned, prior.owned);
+      assert.equal(after.job!.done, '0');
+      assert.equal(after.job!.status, 'review');
+      assert.match(after.job!.message, /GATE 持仓编号或创建时间/);
+    }
+  });
+}
 
 test('CrossEx 先看到部分成交再收到零成交撤单时，重启也不能抛弃已有证据', async t => {
   const f = await fixture(t);
@@ -787,7 +846,8 @@ async function holding(t: TestContext) {
   assert.deepEqual(state.owned, heldPair);
   assert.equal(state.job?.status, 'completed');
   f.a.available = '502.69';
-  const change = { uid: '42', venue: 'BINANCE', expectedPosition: '-151.8', revision: state.revision, expectedLeverage: '5', leverage: '20' };
+  const change = { uid: '42', venue: 'BINANCE', expectedPosition: '-151.8', revision: state.revision,
+    positionVersion: state.account!.positionVersion, expectedLeverage: '5', leverage: '20' };
   return { f, change };
 }
 
@@ -902,6 +962,8 @@ test('CrossEx 调杠杆禁止执行中、暂停和待核对，平后再开同量
   await f.tick();
   const current = await f.read();
   assert.deepEqual(current.owned, heldPair);
+  assert.ok(change.positionVersion && current.account!.positionVersion);
+  assert.notEqual(current.account!.positionVersion, change.positionVersion);
   await assert.rejects(f.send('leverage', change), /重新确认杠杆/);
   await f.start({ ...openPair, action: 'close' });
   f.flags.rejectHedge = true;
@@ -987,7 +1049,8 @@ test('CrossEx 带仓未决自动核实要求同仓同 UID，非目标结果仅�
     if (auto) await f.tick(30_000);
     else {
       f.a.leverage.BINANCE = '5';
-      const settle = { uid: '42', pendingRequestId: 'pending', observed: '5', revision: (await f.read()).revision };
+      const settle = { uid: '42', pendingRequestId: 'pending', observed: '5', revision: (await f.read()).revision,
+        positionVersion: change.positionVersion };
       f.flags.now += 89_999;
       await assert.rejects(f.send('settle-leverage', settle), /120 秒/);
       f.flags.now++;
@@ -2063,10 +2126,10 @@ test('CrossEx 页面私有读取始终未返回时有界退出，保留未决委
   const read = f.read();
   await entered.ready;
   f.flags.onHistory = undefined;
-  const started = Date.now();
+  const started = performance.now();
   try {
     await f.tick();
-    assert.ok(Date.now() - started < 10000);
+    assert.ok(performance.now() - started < 10000);
     const state = await f.read();
     assert.equal(state.job?.status, 'review');
     assert.ok(state.job?.pending);
@@ -2326,7 +2389,7 @@ test('CrossEx 成交后持仓快照短暂滞后自动退避重试成功，外部
   f.flags.reads.account = async () => {
     f.flags.seen++;
     const positions = lagReads > 0 ? (lagReads--, structuredClone(laggedPositions)) : structuredClone(f.a.positions);
-    return structuredClone({ ...f.a, positions, at: f.flags.now });
+    return f.positions.read(structuredClone({ ...f.a, positions, at: f.flags.now }));
   };
   await f.start({ qty: '15' });
   marketReads = 0;
@@ -2966,6 +3029,7 @@ test('CrossEx 未决杠杆期间运行或暂停只减平仓任务时，调度按
   f.flags.setting = 'lost';
   await f.send('leverage', {
     uid: '42', venue: 'BINANCE', expectedPosition: '-45', revision: opened.revision, expectedLeverage: '5', leverage: '20',
+    positionVersion: opened.account!.positionVersion,
   }, 'pending-run');
   await f.start({ action: 'close', qty: '45', slice: '15', intervalSec: 15, gateLeverage: '5', shortLeverage: '5' });
   const delays: number[] = [];
@@ -3146,6 +3210,7 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、重启恢复
   // 4. 带仓调 Binance 杠杆 20× -> 10×，按新杠杆继续开仓 20 股，再全部平仓
   await f.send('leverage', {
     uid: '42', venue: 'BINANCE', leverage: '10', expectedLeverage: '20', expectedPosition: '-40', revision: partialClose.revision,
+    positionVersion: partialClose.account!.positionVersion,
   }, 'lev-add-open');
   assert.equal(f.a.leverage.BINANCE, '10');
   await f.start({ qty: '20', slice: '20', shortLeverage: '10', spreadBps: '-50' });
@@ -3180,6 +3245,7 @@ test('CrossEx 已有持仓继续开仓拦截异空腿、外部仓、未决杠杆
   f.flags.setting = 'lost';
   await f.send('leverage', {
     uid: '42', venue: 'BINANCE', leverage: '10', expectedLeverage: '20', expectedPosition: '-15', revision: beforeLev.revision,
+    positionVersion: beforeLev.account!.positionVersion,
   }, 'pend-lev');
   await assert.rejects(f.service.preview({ ...plan, qty: '15', slice: '15' }, subject), /杠杆变更结果待核对/);
   const closePreview = await f.service.preview({ ...plan, action: 'close', qty: '15', slice: '15' }, subject);
@@ -3188,6 +3254,7 @@ test('CrossEx 已有持仓继续开仓拦截异空腿、外部仓、未决杠杆
   const settledState = await f.read();
   await f.send('settle-leverage', {
     pendingRequestId: 'pend-lev', uid: '42', observed: '20', revision: settledState.revision,
+    positionVersion: settledState.account!.positionVersion,
   }, 'settle-pend-lev');
 
   // 持有已有仓位时加开出现未决委托（即使查无创建记录），因非全空仓仍禁止 archive-missing
@@ -3253,18 +3320,12 @@ test('CrossEx 对冲 FOK 拒单与价差不足自动等待补对冲：退避、�
   assert.equal(f.orders.length, 1);
   // 价差回归但首次 FOK 0-fill REJECT（非致命）-> 指数退避后第二次自动成交
   f.flags.shortBid = '10.01';
-  let hedgeTries = 0;
-  f.flags.lookup = order => {
-    if (order.venue === 'BINANCE' && hedgeTries === 0) {
-      hedgeTries++;
-      f.a.positions.BINANCE = '0';
-      return { ...order, filled: '0', average: null, status: 'REJECT', rejection: '目标价位流动性不足，FOK/IOC 未成交' };
-    }
-    return order;
-  };
+  f.zeroFok(order => order.venue === 'BINANCE'
+    ? { status: 'REJECT', rejection: '目标价位流动性不足，FOK/IOC 未成交' } : undefined);
   await f.tick(2000);
+  f.flags.zero = undefined;
   const afterRej = await f.read();
-  assert.equal(afterRej.job!.status, 'running');
+  assert.equal(afterRej.job!.status, 'running', afterRej.job!.message);
   assert.equal(afterRej.job!.pendingHedge!.consecutiveRejects, 1);
   assert.equal(afterRej.job!.pendingHedge!.attempts, 1);
   // 退避 2s 内不发单，满 2s 后发新单成交并完成剩余第 2 批
@@ -3282,10 +3343,8 @@ test('CrossEx 对冲 FOK 拒单与价差不足自动等待补对冲：退避、�
 
   // 2. 致命终态拒单（如保证金不足）立即转 review，不继续退避重试
   const fFatal = await fixture(t);
-  fFatal.flags.lookup = order => order.venue === 'BINANCE'
-    ? { ...order, filled: '0', average: null, status: 'REJECT', rejection: '可用保证金不足，委托被拒' }
-    : order;
-  fFatal.flags.onPlace = async () => { if (fFatal.orders.length === 2) fFatal.a.positions.BINANCE = '0'; };
+  fFatal.zeroFok(order => order.venue === 'BINANCE'
+    ? { status: 'REJECT', rejection: '可用保证金不足，委托被拒' } : undefined);
   await fFatal.start({ qty: '15', slice: '15' });
   await fFatal.tick();
   const fatalState = await fFatal.read();
@@ -3295,10 +3354,8 @@ test('CrossEx 对冲 FOK 拒单与价差不足自动等待补对冲：退避、�
 
   // 3. 连续 10 次非致命 FOK 0-fill 后封顶转 review，防止死循环
   const fCap = await fixture(t);
-  fCap.flags.lookup = order => order.venue === 'BINANCE'
-    ? { ...order, filled: '0', average: null, status: 'REJECT', rejection: '目标价位流动性不足，FOK/IOC 未成交' }
-    : order;
-  fCap.flags.onPlace = async () => { if (fCap.orders.length >= 2) fCap.a.positions.BINANCE = '0'; };
+  fCap.zeroFok(order => order.venue === 'BINANCE'
+    ? { status: 'REJECT', rejection: '目标价位流动性不足，FOK/IOC 未成交' } : undefined);
   await fCap.start({ qty: '15', slice: '15' });
   await fCap.tick(); // attempt 1
   for (let i = 0; i < 9; i++) await fCap.tick(30_000);
@@ -3373,6 +3430,8 @@ test('CrossEx 旧版 v0.313.1 残腿现场（175.8 / -174.8，无 pendingHedge�
       db.prepare('UPDATE ledger SET payload=? WHERE id=1').run(JSON.stringify(saved));
     } finally { db.close(); }
     f.a.positions = { GATE: '175.8', BINANCE: '-174.8', OKX: '0' };
+    f.positions.fill('GATE', '0', '175.8', f.flags.now);
+    f.positions.fill('BINANCE', '0', '-174.8', f.flags.now);
     f.restart();
   };
 
@@ -3452,16 +3511,11 @@ test('CrossEx 一键平衡边界：平仓残腿、FOK 0成交可重试、同步�
   // FOK 0-fill -> 回到 review，仓位不变，可再次预览
   f.flags.rejectHedge = false;
   const bp2 = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, subject);
-  let zeroOnce = true;
-  f.flags.lookup = order => {
-    if (zeroOnce && order.text.startsWith('koru-br-')) {
-      zeroOnce = false;
-      f.a.positions.BINANCE = '-15';
-      return { ...order, filled: '0', average: null, status: 'CANCELLED', rejection: '目标价位流动性不足，FOK/IOC 未成交' };
-    }
-    return order;
-  };
+  f.zeroFok(order => order.text.startsWith('koru-br-')
+    ? { status: 'CANCELLED', rejection: '目标价位流动性不足，FOK/IOC 未成交' } : undefined);
   const zeroRes = await f.send('balance', { previewId: bp2.previewId }, 'bal-zero-1');
+  f.flags.zero = undefined;
+  assert.equal(f.orders.at(-1)!.filled, '0');
   assert.match(zeroRes.message, /FOK 未成交/);
   assert.equal((await f.read()).job!.pending, null);
   assert.deepEqual((await f.read()).owned, { GATE: '0', BINANCE: '-15', OKX: '0' });
@@ -3628,17 +3682,12 @@ test('CrossEx R3 复核回归：L205 配额不泄漏、postHedge 读失败不撕
   await fBalQuota.tick();
   await fBalQuota.control('pause');
   fBalQuota.flags.shortBid = '10.01';
-  let zeroBal = true;
-  fBalQuota.flags.lookup = order => {
-    if (zeroBal && order.text.startsWith('koru-bh-')) {
-      zeroBal = false;
-      fBalQuota.a.positions.BINANCE = '0';
-      return { ...order, filled: '0', average: null, status: 'CANCELLED', rejection: '目标价位流动性不足，FOK/IOC 未成交' };
-    }
-    return order;
-  };
+  fBalQuota.zeroFok(order => order.text.startsWith('koru-bh-')
+    ? { status: 'CANCELLED', rejection: '目标价位流动性不足，FOK/IOC 未成交' } : undefined);
   const bpQ1 = await fBalQuota.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
   await fBalQuota.send('balance', { previewId: bpQ1.previewId }, 'bal-q-1');
+  fBalQuota.flags.zero = undefined;
+  assert.equal(fBalQuota.orders.at(-1)!.filled, '0');
   assert.equal(activeReserved, 0, 'balance hedge FOK 零成后应立即释放 L205 配额');
   const bpQ2 = await fBalQuota.service.balancePreview({ strategy: 'hedge', slippageBps: '10' }, subject);
   await fBalQuota.send('balance', { previewId: bpQ2.previewId }, 'bal-q-2');
@@ -3744,6 +3793,7 @@ test('CrossEx 双 FOK 冲突解困：异号实仓偏差拦截 resolve-conflict�
   await f2.send('control', {
     jobId: held2.job!.id, action: 'resolve-conflict',
     slot: 'pending', pendingText: text2, uid: '42', revision: held2.revision,
+    positionVersion: held2.account!.positionVersion,
     expectedGate: '15', expectedBinance: '0', expectedOkx: '0',
   });
   const settled2 = await f2.read();
@@ -5033,20 +5083,22 @@ async function adlFixture(t: TestContext, arm = true, batch = false, mode: Pick<
   await f.tick();
   assert.equal(f.orders.length, 2);
   f.adlMarket();
-  f.a.positionVersion = 'pair-v1';
   const pair = legacyKoruPair('BINANCE'), a = pair.legA.symbol, b = pair.legB.symbol;
   const events: AdlOrder[] = [];
-  const snapshot = async (): Promise<AdlSnapshot> => ({
-    account: structuredClone({ ...f.a, at: f.flags.now }),
-    positions: { [a]: { identity: '1', updated: f.flags.now }, [b]: { identity: '2', updated: f.flags.now } },
-  });
+  const snapshot = async (): Promise<AdlSnapshot> => {
+    const account = structuredClone({ ...f.a, at: f.flags.now });
+    return {
+      account: account.positionVersion ? account : await f.positions.read(account),
+      positions: { [a]: { identity: '1', updated: f.flags.now }, [b]: { identity: '2', updated: f.flags.now } },
+    };
+  };
   f.flags.adl.adlAccount = snapshot;
   f.flags.adl.adlOrders = async () => events;
   f.flags.adl.adlDetail = async () => events[0]!;
   f.flags.adl.adlRank = async symbol => ({ symbol, highest: true, exchange: symbol === a ? '1' : '4', internal: '5' });
   await f.service.pollAdl();
   const current = await f.read();
-  const config = { config: { adl: true, pair: pairKey(pair), positionVersion: f.a.positionVersion },
+  const config = { config: { adl: true, pair: pairKey(pair), positionVersion: current.account!.positionVersion },
     bindingVersion: current.bindingVersion, revision: current.revision };
   if (arm) await f.send('rebalance-config', config);
   const hit = (short = false, qty = 4) => {
@@ -5054,7 +5106,9 @@ async function adlFixture(t: TestContext, arm = true, batch = false, mode: Pick<
     events.push({ id: String(777 + events.length), symbol: short ? b : a, side: short ? 'BUY' : 'SELL',
       created: f.flags.now - 50, at: f.flags.now, filled: String(qty) });
     const venue = short ? 'BINANCE' : 'GATE';
-    f.a.positions[venue] = String(Number(f.a.positions[venue]) + (short ? qty : -qty));
+    const before = f.a.positions[venue];
+    f.a.positions[venue] = String(Number(before) + (short ? qty : -qty));
+    f.positions.fill(venue, before, f.a.positions[venue], f.flags.now);
   };
   return { f, a, b, config, alerts, events, snapshot, checks, hit };
 }
@@ -5930,7 +5984,7 @@ test('ADL 在首腿已成、旧账户快照返回前到达，禁止本批迟建�
   const { f, hit } = await adlFixture(t, true, true);
   let interrupted = false;
   f.flags.reads.account = async () => {
-    const snapshot = structuredClone({ ...f.a, at: f.flags.now });
+    const snapshot = await f.positions.read(structuredClone({ ...f.a, at: f.flags.now }));
     if (!interrupted && f.orders.length === 3) {
       interrupted = true;
       hit(false, 15);
@@ -5950,7 +6004,7 @@ test('ADL 证据缺页打断已暂停的在途批次，旧快照不能再开对�
   const jobId = (await f.read()).job!.id;
   let interrupted = false;
   f.flags.reads.account = async () => {
-    const snapshot = structuredClone({ ...f.a, at: f.flags.now });
+    const snapshot = await f.positions.read(structuredClone({ ...f.a, at: f.flags.now }));
     if (!interrupted && f.orders.length === 3) {
       await f.send('control', { jobId, action: 'pause' });
       f.flags.adl.adlOrders = async () => { throw new AccountDataError('partial page'); };
@@ -5979,6 +6033,7 @@ test('ADL 指数口径切换立即撤销旧标记价授权，未重新开启前�
   f.restart();
   f.a.positions = { ...s.owned };
   f.a.positionsBySymbol = { ...s.ownedBySymbol };
+  f.a.positionVersion = 'pair-v1';
   f.flags.adl.adlAccount = async () => ({ ...(await snapshot()), positions: {
     [a]: { identity: '1', updated: f.flags.now }, [b]: { identity: '2', updated: f.flags.now },
   } });

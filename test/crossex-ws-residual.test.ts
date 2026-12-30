@@ -162,11 +162,39 @@ for (const restore of [false, true]) {
   });
 }
 
-for (const fault of ['旧账本', '首读缺号', '丢失创建时间', '同号重建', '合约错配', '授权代次变化']) {
+test('只减不得用恢复时的仓位补认本批依据 首读缺号', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t);
+  await f.start({ qty: '20', slice: '20' });
+  await f.service.tick();
+  assert.equal(f.ledger().job!.status, 'completed');
+  assert.equal(f.dispatched.length, 2);
+  await f.start({ action: 'close', qty: '20', slice: '10' }, false);
+  f.hooks.omitId = true;
+  await f.service.tick();
+  const assertStopped = () => {
+    const { job, owned } = f.ledger();
+    assert.equal(f.dispatched.length, 2, job!.message);
+    assert.equal(f.rest.filter(r => r === 'POST orders').length, 0);
+    assert.deepEqual(owned, { GATE: '20', BINANCE: '-20', OKX: '0' });
+    assert.equal(job!.status, 'review');
+    assert.equal(job!.pending, null);
+    assert.equal(job!.done, '0');
+    assert.equal(job!.autoResume, undefined);
+    assert.match(job!.message, /持仓编号或创建时间.*已停止自动恢复/);
+  };
+  assertStopped();
+  f.hooks.omitId = false;
+  f.restart();
+  t.mock.timers.tick(12000);
+  await f.service.tick();
+  assertStopped();
+});
+
+for (const fault of ['旧账本', '残腿缺原空仓依据', '丢失创建时间', '同号重建', '合约错配', '授权代次变化']) {
   test('只减不得用恢复时的仓位补认本批依据 ' + fault, async t => {
     const f = await exchange(t);
-    const { attempts } = await closeGap(f, false, () => { f.hooks.omitId = fault === '首读缺号'; });
-    f.hooks.omitId = false;
+    const { attempts } = await closeGap(f, false);
     f.hooks.restPlace = o => { attempts.push(o); return undefined; };
     if (fault === '同号重建' || fault === '丢失创建时间') {
       f.hooks.restPosition = row => {
@@ -178,6 +206,7 @@ for (const fault of ['旧账本', '首读缺号', '丢失创建时间', '同号�
     f.mutateLedger(s => {
       const grant = s.job!.autoResume!;
       if (fault === '旧账本') delete grant.koruBasis;
+      if (fault === '残腿缺原空仓依据') delete grant.koruBasis!.short;
       if (fault === '合约错配') grant.koruBasis!.pair = grant.koruBasis!.pair.replace('BINANCE', 'OKX');
       if (fault === '授权代次变化') grant.koruBasis!.binding = 'old';
     });
@@ -189,6 +218,7 @@ for (const fault of ['旧账本', '首读缺号', '丢失创建时间', '同号�
     assert.equal(job!.done, '9.8');
     assert.deepEqual(owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
     assert.match(job!.message, /持仓身份依据|持仓编号或创建时间/);
+    assert.doesNotMatch(job!.message, /重新预览一键平衡/);
   });
 }
 
@@ -917,25 +947,29 @@ test('残腿落账后立即补齐，本地从发现到发单不超过 0.1 秒', 
   assert.ok(sorted[10] <= 100 && sorted[18] <= 250, JSON.stringify(sorted));
 });
 
-async function enterAutoRepair(f: Sim) {
+const repairGap = (existing: boolean) => existing
+  ? { GATE: '20', BINANCE: '-10', OKX: '0' }
+  : { GATE: '10', BINANCE: '0', OKX: '0' };
+
+async function enterAutoRepair(f: Sim, existing = false) {
   const id = await f.start({ qty: '20' });
   f.flags.denied = 'IOC';
   await f.service.tick();
   const { job, owned } = f.ledger();
   assert.equal(job!.status, 'review', job!.message);
   assert.ok(job!.autoResume);
-  assert.deepEqual(owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+  assert.deepEqual(owned, repairGap(existing));
   f.flags.denied = '';
   return id;
 }
 
-function assertNoRepair(f: Sim) {
+function assertNoRepair(f: Sim, existing = false) {
   const { job, owned } = f.ledger();
   assert.equal(f.rest.filter(r => r === 'POST orders').length, 0, job!.message);
-  assert.equal(f.dispatched.length, 2);
+  assert.equal(f.dispatched.length, existing ? 4 : 2);
   assert.equal(job!.pending, null);
   assert.equal(job!.status, 'review');
-  assert.deepEqual(owned, { GATE: '10', BINANCE: '0', OKX: '0' });
+  assert.deepEqual(owned, repairGap(existing));
   return job!;
 }
 
@@ -1017,8 +1051,12 @@ for (const [kind, reason] of [
   ['identity', /持仓编号/], ['stale', /早于已确认成交/], ['idle', /available_balance/], ['overlap', /推送已变化/], ['disconnect', /连接/],
 ] as const) {
   test('普通 Maker 自动补齐逐币核仓拦截 ' + kind, async t => {
+    // 固定准备阶段的行情时钟，断链等故障只在已核实首腿成交及 IOC 被拒后注入。
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await exchange(t);
     await enterAutoRepair(f);
+    assert.deepEqual(f.dispatched.map(o => o.time_in_force), ['POC', 'IOC'], f.ledger().job!.message);
+    t.mock.timers.tick(10);
     assert.equal(f.flags.margin, '100000');
     if (kind === 'available') f.flags.asset = '1';
     if (kind === 'balance') f.hooks.restAssets = row => {
@@ -1057,19 +1095,33 @@ test('原批次中另一币种待核不能覆盖较低的 USDT 额度', async t 
   assert.match(assertNoRepair(f).message, /可用保证金不足|available_balance/);
 });
 
-for (const kind of ['low', 'conflict'] as const) {
+for (const kind of ['low', 'conflict', 'conflict-with-position'] as const) {
   test('普通 Maker 原批次结束时仍未核实的资产推送阻止下一轮补齐 ' + kind, async t => {
     const f = await exchange(t);
+    const existing = kind === 'conflict-with-position';
+    if (existing) {
+      await f.start({});
+      await f.service.tick();
+      assert.equal(f.ledger().job!.status, 'completed');
+      assert.deepEqual(f.ledger().owned, { GATE: '10', BINANCE: '-10', OKX: '0' });
+    }
     f.hooks.onPlaceSend = o => {
       if (o.time_in_force === 'IOC') {
         const change = kind === 'low' ? { available_balance: '1' } : { error: 'private-test-code' };
         f.push('asset', { ...f.asset(), ...change });
       }
     };
-    await enterAutoRepair(f);
+    await enterAutoRepair(f, existing);
+    const prior = f.ledger().job!;
+    if (kind !== 'low') {
+      assert.match(prior.message, /资产推送.*错误或拒绝/);
+      assert.doesNotMatch(prior.message, /private-test-code/);
+    }
     await f.service.tick();
-    const job = assertNoRepair(f);
-    assert.match(job.message, kind === 'low' ? /可用保证金不足|available_balance/ : /错误或拒绝/);
+    const job = assertNoRepair(f, existing);
+    if (existing) assert.ok(prior.autoResume?.koruBasis?.gate && prior.autoResume.koruBasis.short);
+    assert.match(job.message, kind === 'low' ? /可用保证金不足|available_balance/ : /资产推送.*错误或拒绝/);
+    assert.doesNotMatch(job.message, /private-test-code/);
   });
 }
 

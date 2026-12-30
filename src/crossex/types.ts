@@ -3,6 +3,14 @@ import type { Pricing } from './pricing.ts';
 import type { PrivatePush, PrivateSocket } from './private-stream.ts';
 import type { ExecutionPrices } from './maker-market.ts';
 import type { HistorySummary, LegExecution, PairedExecution } from './history.ts';
+import { isMakerMode, type MakerMode, type MakerTif } from './order-identity.ts';
+
+export {
+  adlRebalancePrefix, batchPrefix, incremental, iocBatch, isAdlRebalanceOrderText, isFokMode,
+  isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isJobFok,
+  isMakerMode, isMakerTif, isMarketOrder, isRebalanceOrderText, makerBatch, MAKER_MODES,
+  rebalancePrefix, type MakerMode,
+} from './order-identity.ts';
 
 export const ALL_VENUES = [
   'GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'DERIBIT', 'LIGHTER', 'ASTER', 'KRAKEN',
@@ -227,17 +235,6 @@ export const MAKER_WAIT_MARKET_MS = 15_000;
 export const MAKER_MAX_ORDERS_PER_BATCH = 40, MAKER_BATCH_MAX_MS = 180_000;
 export const MAKER_MAX_ENTRY_BOUNCES = 3, MAKER_POST_ONLY_BOUNCE_WINDOW_MS = 2000;
 export const MAKER_POST_ONLY_COOLDOWN_MS = 5000, MAKER_MAX_POST_ONLY_COOLDOWNS = 2;
-export const MAKER_MODES = {
-  maker: { tif: 'POC', prefix: 'koru-m-', cxPrefix: 'cx-m-', label: '普通 Maker' },
-  rpi: { tif: 'RPI', prefix: 'koru-r-', cxPrefix: 'cx-r-', label: 'RPI' },
-} as const;
-export type MakerMode = keyof typeof MAKER_MODES;
-type MakerTif = typeof MAKER_MODES[MakerMode]['tif'];
-export const isMakerMode = (mode: unknown): mode is MakerMode => mode === 'maker' || mode === 'rpi';
-export const isFokMode = (mode: unknown): mode is 'fok' | undefined => mode === undefined || mode === 'fok';
-export const isMakerTif = (tif: unknown): tif is MakerTif => tif === 'POC' || tif === 'RPI';
-export const incremental = (tif: unknown): tif is MakerTif | 'IOC' => isMakerTif(tif) || tif === 'IOC';
-export const isMarketOrder = (intent?: Pick<Intent, 'orderType'> | null) => intent?.orderType === 'MARKET';
 export const usesMarketHedge = (plan: Pick<Plan, 'mode' | 'short' | 'pair' | 'makerLeg'>) => {
   if (!isMakerMode(plan.mode) || plan.makerLeg === 'B') return false;
   if (!plan.pair) return plan.short === 'BINANCE';
@@ -252,46 +249,6 @@ export const usesQueuePricing = (plan: Plan) =>
 export const makerQueueWaitMs = (plan: Plan) => Math.min(6000, Math.max(1200, plan.intervalSec * 100));
 // 平仓可排位，但不能因此获得开仓的触价等待和重连续挂权限。
 export const usesKoruOpenRecovery = (plan: Plan) => plan.action === 'open' && usesQueuePricing(plan);
-export const isIncrementalOrder = (intent?: Pick<Intent, 'tif' | 'orderType'> | null) =>
-  incremental(intent?.tif) || isMarketOrder(intent);
-
-// Reserve even malformed batch references so they never fall through to FOK matching.
-export const batchPrefix = /^(?:koru|cx)-[mri]-/;
-export const rebalancePrefix = /^cx-reb-/;
-export const adlRebalancePrefix = /^cx-reb-adl-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
-export const isRebalanceOrderText = (text: string) => rebalancePrefix.test(text);
-export const isAdlRebalanceOrderText = (text: string) => adlRebalancePrefix.test(text);
-// Delayed hedges and balance orders are FOK even on a maker job. Legacy
-// dual-FOK jobs may omit the TIF. Never archive a maker/IOC/market hedge or rebalance as missing FOK.
-export function isJobFok(mode: unknown, intent: Pick<Intent, 'tif' | 'text' | 'orderType'>) {
-  if (isMarketOrder(intent) || batchPrefix.test(intent.text) || rebalancePrefix.test(intent.text)) return false;
-  if (isFokMode(mode)) return intent.tif === undefined || intent.tif === 'FOK';
-  return isMakerMode(mode) && intent.tif === 'FOK' && /^(?:koru|cx)-(?:h|br|bh)-/.test(intent.text);
-}
-export function makerBatch(text: string, tif: unknown) {
-  if (!isMakerTif(tif)) return;
-  const mode = tif === 'POC' ? 'maker' : 'rpi';
-  const { prefix, cxPrefix } = MAKER_MODES[mode];
-  for (const p of [prefix, cxPrefix]) {
-    if (!text.startsWith(p)) continue;
-    const id = text.slice(p.length);
-    if (/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(id)) return { mode, id, prefix: p.startsWith('cx-') ? 'cx' : 'koru' } as const;
-  }
-}
-export const iocBatch = (text: string) =>
-  text.match(/^(?:koru|cx)-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
-
-export const isGenericLimitIoc = (intent: Intent) => intent.tif === 'IOC' &&
-  (intent.orderType ?? 'LIMIT') === 'LIMIT' && intent.text.startsWith('cx-i-') && !!iocBatch(intent.text);
-
-export const isGenericFirstText = (text: string) => /^cx-[mrf]-/.test(text);
-
-// 手动平衡也用 cx-br-，但没有自动回退的子单后缀。旧对冲原号保留既有识别范围。
-export function isGenericChildOrder(text: string, batch?: string) {
-  if (/^cx-[ih]-/.test(text)) return batch === undefined || text.slice(5).startsWith(batch + '-');
-  const rollback = /^cx-br-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/.exec(text);
-  return !!rollback && (batch === undefined || rollback[1] === batch);
-}
 
 export interface Credentials { key: string; secret: string }
 export interface Intent {

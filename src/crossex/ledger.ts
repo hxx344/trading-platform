@@ -8,7 +8,9 @@ import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { isGenericChildOrder, isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
-import { intentSymbol, ownedSymbolMap } from './pair.ts';
+import { koruBalanceKind } from './order-identity.ts';
+import { sameOrderContract } from './order-contract.ts';
+import { ownedSymbolMap } from './pair.ts';
 import type { PairLeverageProgress } from './pair-leverage.ts';
 import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
 import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
@@ -107,7 +109,7 @@ export interface Ledger extends PendingEvidence {
 }
 export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
   const intent = s.job?.pending;
-  if (!s.job?.autoResume?.restoreClose || !intent || intent.tif !== 'FOK' || !/^koru-b[rh]-/.test(intent.text) ||
+  if (!s.job?.autoResume?.restoreClose || !intent || intent.tif !== 'FOK' || !koruBalanceKind(intent.text) ||
       !s.pendingAt || (order && (order.text !== intent.text || order.filled !== '0'))) return;
   // 同进度至多 40 次只减复查和 3 次回补，显示用的 20 条成交记录不能覆盖全部原号。
   s.closeZeros = [{ intent, at: s.pendingAt, id: order?.id, key, reservation: s.reservation },
@@ -925,8 +927,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     hasBatchHedgeId(batch: string, report: Order) {
       assertOpen();
       if (!db || !state.job) return true;
-      const reused = (order: Order) => order.id === report.id && order.venue === report.venue &&
-        intentSymbol(order) === intentSymbol(report);
+      const reused = (order: Order) => order.id === report.id && sameOrderContract(order, report);
       // 回退单在首腿合约只减，不能复用该批首腿已入账的受理号。
       const first = state.job.genericRepair?.first;
       return !!(first && reused(first)) || batchHedges(batch).some(reused);

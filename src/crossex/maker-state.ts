@@ -9,6 +9,8 @@ import type { Market, Quote } from './market.ts';
 import { intentSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, resolvePair, splitKoruOpen, splitOpenPlan } from './pair.ts';
 import { makerFilledGateCost, makerOrderIM, makerReservation, marketHedgeDebit, reserveChange, type MarketHedgeRisk } from './pricing.ts';
 import { canReconnect, type PrivatePush } from './private-stream.ts';
+import { mentionsOrderText } from './order-identity.ts';
+import { sameOrderContract } from './order-contract.ts';
 import { iocBatch, makerBatch, usesKoruOpenRecovery, usesMarketHedge, type Account, type CrossExClient, type Intent, type Job, type LegacyVenue, type Order } from './types.ts';
 
 type Open = NonNullable<CrossExClient['openMaker']>;
@@ -320,7 +322,7 @@ export async function connectMaker(open: Open, job: string, binding: string, aud
       return;
     }
     if (link && channel === 'order' && link.closeEcho &&
-        (row.text === link.closeEcho.text || row.client_order_id === link.closeEcho.text)) {
+        mentionsOrderText(row, link.closeEcho.text)) {
       link.closeEcho.push(row, at, clock());
       link.version++;
       return;
@@ -446,7 +448,7 @@ export async function verifySettledReports(api: CrossExClient, orders: Order[], 
     if (!checked?.terminal || (checkingPush && !cleanMakerReport(checked)) ||
         !sameTerminal(checked, original) || checked.at < original.at ||
         !Number.isSafeInteger(checked.at) || checked.text !== original.text || checked.side !== original.side ||
-        checked.venue !== original.venue || intentSymbol(checked) !== intentSymbol(original) ||
+        !sameOrderContract(checked, original) ||
         checked.tif !== original.tif || checked.reduceOnly !== original.reduceOnly ||
         (checked.orderType ?? 'LIMIT') !== (original.orderType ?? 'LIMIT') ||
         !new D(checked.qty).eq(original.qty) || !sameDecimal(checked.price, original.price)) {
@@ -1073,7 +1075,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     }
     const slot = (['pending', 'ioc'] as const).find(slot => {
       const watch = watchEvidence(book, slot);
-      return watch && (row.text === watch.intent.text || row.client_order_id === watch.intent.text ||
+      return watch && (mentionsOrderText(row, watch.intent.text) ||
         (watch.orderId && watch.orderId === row.order_id));
     });
     if (!slot) {

@@ -2,6 +2,8 @@ import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, col
 import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
+import { isGenericBatchOrder, isGenericFirstOfBatch, mentionsOrderText } from './order-identity.ts';
+import { otherOrderContract } from './order-contract.ts';
 import { intentSymbol } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
@@ -95,7 +97,7 @@ function merge(book: Book, slot: Slot, rows: readonly Observation[], readDelta =
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let nonTrade = old.pendingNonTradeUpdate ?? old.pendingUpdate, partialUnsafe = !!old.pendingPartialUnsafe;
   const partialAmounts = { ...old.pendingPartialAmounts };
-  const trackPartial = slot === 'pending' && (isGenericFirstText(intent.text) || isGenericChildOrder(intent.text));
+  const trackPartial = slot === 'pending' && isGenericBatchOrder(intent.text);
   let partialChanged = false;
   if (trackPartial && ((old.pendingNonTradeUpdate === undefined && old.orderEvidence) ||
       (old.pendingOrderUpdate && !Object.hasOwn(partialAmounts, old.pendingOrderFill ?? '0')))) partialUnsafe = true;
@@ -254,9 +256,9 @@ function settledFirst({ job, inBatch, bindingVersion, hedgeVeto }: Book['state']
   if (!inBatch || !hedgeVeto || job.ioc || job.pendingHedge) return;
   const [last, prior] = job.lastOrders;
   const first = last && isGenericFirstText(last.text) ? last : prior;
-  if (!first?.terminal || !isGenericFirstText(first.text) || first.text.slice(5) !== hedgeVeto.batch || first.filled === '0') return;
+  if (!first?.terminal || !isGenericFirstOfBatch(first.text, hedgeVeto.batch) || first.filled === '0') return;
   const child = job.pending ?? (first !== last ? last : undefined);
-  if (child && !isGenericChildOrder(child.text, first.text.slice(5))) return;
+  if (child && !isGenericChildOrder(child.text, hedgeVeto.batch)) return;
   return first;
 }
 
@@ -317,14 +319,13 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   const batch = job?.genericRepair;
   const first = settledFirst(book.state);
   if (!binding || !job || !first || orderUid(row, binding.uid, first) === 'other') return;
-  const matches = (text: string) => row.text === text || row.client_order_id === text;
+  const matches = (text: string) => mentionsOrderText(row, text);
   const refused = batch && hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
   const firstConflict = (matches(first.text) || row.order_id === first.id) &&
     contradictsHedge(book, first, row, trade);
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
   const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
-    (matches(o.text) || (row.order_id === o.id && (row.symbol == null || row.symbol === intentSymbol(o)) &&
-      (row.exchange_type == null || row.exchange_type === o.venue))) && contradictsHedge(book, o, row, trade));
+    (matches(o.text) || (row.order_id === o.id && !otherOrderContract(row, o))) && contradictsHedge(book, o, row, trade));
   if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text))) return;
   book.update(s => {
     const j = s.job!;

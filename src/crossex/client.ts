@@ -14,6 +14,9 @@ import { parseTiers } from './market.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { canRestoreClose, intentSymbol, limitOnlyVenue, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
+import { isGenericBalanceHedgeText, isGenericBatchOrder, isGenericHedgeText, isGenericReduceText,
+  koruBalanceKind, mentionsOrderText } from './order-identity.ts';
+import { confirmedOtherContract, otherOrderContract, sameOrderContract } from './order-contract.ts';
 import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
 import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
 
@@ -1399,8 +1402,8 @@ function validIntent(intent: Intent): void {
   if (intent.tif === undefined || intent.tif === 'FOK') check(!batchPrefix.test(intent.text));
   else if (isMakerTif(intent.tif)) check(makerBatch(intent.text, intent.tif));
   else check(intent.tif === 'IOC' && (iocBatch(intent.text) ||
-    (intent.reduceOnly && /^cx-br-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}(?:-[0-9a-f]{16})?$/.test(intent.text)) ||
-    (limitOnlyVenue(intent.venue) && !intent.reduceOnly && /^cx-bh-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(intent.text))));
+    (intent.reduceOnly && isGenericReduceText(intent.text)) ||
+    (limitOnlyVenue(intent.venue) && !intent.reduceOnly && isGenericBalanceHedgeText(intent.text))));
   amount(intent.qty, 'positive');
   amount(intent.price, 'positive');
 }
@@ -1428,7 +1431,7 @@ function matchOrder(raw: unknown, intent: Intent, uid?: string, orderId?: string
   check(order.orderType === undefined && (order.tif ?? 'FOK') === (intent.tif ?? 'FOK'));
   check((orderId == null || order.id === orderId) && order.text === intent.text && order.side === intent.side && order.reduceOnly === intent.reduceOnly &&
     order.qty === amount(intent.qty) && order.price === amount(intent.price), 'CrossEx 委托回报与原请求不一致');
-  if (raw.time_in_force === 'FOK' && order.terminal && order.filled === '0' && /^koru-b[rh]-/.test(intent.text) &&
+  if (raw.time_in_force === 'FOK' && order.terminal && order.filled === '0' && koruBalanceKind(intent.text) &&
       (raw.attribute == null || raw.attribute === 'COMMON') && absent(raw.label) && absent(raw.error) &&
       !paramConflict(raw, intent, false)) {
     const exact = JSON.stringify([order.text, order.id, order.at, order.status, raw.reason ?? null]);
@@ -1534,12 +1537,12 @@ function observation(row: Row, trade: boolean): Observation {
 
 export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
-  const generic = isGenericChildOrder(intent.text) || isGenericFirstText(intent.text);
+  const generic = isGenericBatchOrder(intent.text);
   const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
-      (row.symbol != null && row.symbol !== intentSymbol(intent)) || (row.side != null && row.side !== intent.side) ||
-      (row.exchange_type != null && row.exchange_type !== intent.venue) || (row.business_type != null && row.business_type !== 'FUTURE') ||
+      otherOrderContract(row, intent) || (row.side != null && row.side !== intent.side) ||
+      (row.business_type != null && row.business_type !== 'FUTURE') ||
       ((inc || generic) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
       (generic && !absent(row.attribute) && row.attribute !== 'COMMON') ||
       (row.position_side != null && row.position_side !== 'NONE' && !(inc && trade && row.position_side === '')) ||
@@ -1567,15 +1570,14 @@ export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
 }
 
 type EvidenceSource = 'detail' | 'history' | 'exact';
-const genericOrder = (intent: Intent) => isGenericFirstText(intent.text) || isGenericChildOrder(intent.text);
 
 // 按原号查单的两种来源必须核户。写回执与已核户的列表投影允许省略 UID，
 // 但通用批次的显式坏身份只能否决，不能当成另一有效账户直接排除。
 export function orderUid(row: Row, expected: string, intent: Intent, source?: EvidenceSource) {
   if (row.user_id == null) {
-    return source === 'detail' || (source === 'history' && genericOrder(intent)) ? 'invalid' : 'ok';
+    return source === 'detail' || (source === 'history' && isGenericBatchOrder(intent.text)) ? 'invalid' : 'ok';
   }
-  if (genericOrder(intent) && !usable(() => id(row.user_id))) return 'invalid';
+  if (isGenericBatchOrder(intent.text) && !usable(() => id(row.user_id))) return 'invalid';
   return row.user_id === expected ? 'ok' : 'other';
 }
 
@@ -1585,7 +1587,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
   const { uid, orderId, intent } = watch;
   const seen: Observation[] = [];
   let other = false, conflict = false;
-  const byText = (row: Row) => row.text === intent.text || row.client_order_id === intent.text;
+  const byText = (row: Row) => mentionsOrderText(row, intent.text);
   const candidates = new Set<string>();
   if (!orderId) for (const { row, trade } of lines) {
     if (!byText(row) || orderUid(row, uid, intent, kind) !== 'ok' || paramConflict(row, intent, trade)) continue;
@@ -1605,13 +1607,9 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
     }
     // Exchange IDs are scoped to a contract. An exact text, unlike a bare
     // matching ID from another contract, must retain parameter conflicts.
-    if (child && !byText(row) && !kind && ((row.symbol != null && row.symbol !== intentSymbol(intent)) ||
-        (row.exchange_type != null && row.exchange_type !== intent.venue))) continue;
-    if (first && !kind && !byText(row)) {
-      const otherContract = parseSymbolInfo(row.symbol);
-      if (otherContract && otherContract.symbol !== intentSymbol(intent) &&
-          (row.exchange_type == null || row.exchange_type === otherContract.venue) &&
-          (row.business_type == null || row.business_type === 'FUTURE')) continue;
+    if (!kind && !byText(row)) {
+      if (child && otherOrderContract(row, intent)) continue;
+      if (first && confirmedOtherContract(row, intent)) continue;
     }
     if (owner === 'invalid' || paramConflict(row, intent, trade)) {
       seen.push(strict ? { conflict: true, identityConflict: true } : {});
@@ -1657,7 +1655,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
         const filled = row.state === 'FILLED' ? intent.qty : cumulative;
         const average = usable(() => amount(row.executed_avg_price, 'positive'));
         fact.hedgeTerminal = { status: row.state, ...(filled && { filled }), ...(average && { average }) };
-        if (child && !intent.text.startsWith('cx-br-')) fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
+        if (isGenericHedgeText(intent.text)) fact.routerOutcome = routerFailure(row) ? 'busy' : 'other';
       }
     }
     if (!trade && child) {
@@ -1706,11 +1704,11 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 // parameters match the intent. Neither claims a fill until the ID binds.
 export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource) {
   const aliases: Observation[] = [];
-  const inc = isIncrementalOrder(watch.intent) || genericOrder(watch.intent);
+  const inc = isIncrementalOrder(watch.intent) || isGenericBatchOrder(watch.intent.text);
   for (const line of lines) {
     const { row, trade } = line;
     const owner = orderUid(row, watch.uid, watch.intent, kind);
-    if (owner === 'other' || row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
+    if (owner === 'other' || mentionsOrderText(row, watch.intent.text)) continue;
     const orderId = usable(() => id(row.order_id));
     if (!orderId) continue;
     if (!inc && (!absent(row.text) || !absent(row.client_order_id) ||
@@ -1812,7 +1810,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     const samePrice = (a: Intent, b: Intent) =>
       isMarketOrder(a) ? a.price === '' && b.price === '' : cmp(a.price, b.price) === 0;
     if ((uid && uid !== watch.uid) || (intent && (!('intent' in watch) || watch.intent.text !== intent.text ||
-        watch.intent.venue !== intent.venue || intentSymbol(watch.intent) !== intentSymbol(intent) ||
+        !sameOrderContract(watch.intent, intent) ||
         watch.intent.side !== intent.side ||
         (watch.intent.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT') ||
         (watch.intent.tif ?? 'FOK') !== (intent.tif ?? 'FOK') ||
@@ -2599,13 +2597,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         data = history[0];
       }
       try {
-        if (genericOrder(intent)) {
+        if (isGenericBatchOrder(intent.text)) {
           check(isRecord(data) && orderUid(data, id(uid ?? watch?.uid), intent, reply ? 'detail' : 'history') === 'ok');
         }
         const order = matchOrder(data, intent, uid, orderId);
         if (uid && order.status === 'CANCELLED' && order.filled !== '0' && order.filled !== order.qty &&
-            genericOrder(intent) && !isMarketOrder(intent) && cleanMakerReport(order)) partialCancels.set(order, uid);
-        if (uid && isRecord(data) && /^cx-[ih]-/.test(intent.text) && order.terminal && order.filled === '0' &&
+            isGenericBatchOrder(intent.text) && !isMarketOrder(intent) && cleanMakerReport(order)) partialCancels.set(order, uid);
+        if (uid && isRecord(data) && isGenericHedgeText(intent.text) && order.terminal && order.filled === '0' &&
             data.type === 'LIMIT' && (data.time_in_force === 'IOC' || data.time_in_force === 'FOK') &&
             (data.attribute == null || data.attribute === 'COMMON') && (absent(data.position_mode) || data.position_mode === 'SINGLE') &&
             !paramConflict(data, intent, false) && routerFailure(data)) routerFailures.add(order);

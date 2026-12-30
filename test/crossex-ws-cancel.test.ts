@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { D } from '../src/crossex/guards.ts';
 import { type Ledger } from '../src/crossex/ledger.ts';
 import { symbol, result, exchange, bookTicker } from './crossex-ws-fixture.ts';
 
@@ -521,31 +522,38 @@ for (const first of ['FILLED', 'CANCELLED'] as const) {
   });
 }
 
+function lateCancel(f: Awaited<ReturnType<typeof exchange>>, first: 'cancelled' | 'average' | 'consistent' | 'conflict') {
+  let deliver: (() => void) | undefined;
+  const events: string[] = [];
+  f.flags.onMaker = o => {
+    f.push('order', o);
+    setImmediate(() => f.tickers.at(-1)!.push(bookTicker(o.price, '10.02')));
+  };
+  f.flags.onCancel = () => {};
+  f.hooks.cancelReply = () => ({ result: { code: '100005', label: 'TRADE_ORDER_NOT_FOUND_ERROR' } });
+  f.hooks.deliverCancelReply = send => { deliver = send; };
+  f.hooks.lookupReply = o => {
+    if (o.type !== 'LIMIT' || !deliver) return o;
+    events.push('detail');
+    if (events.length === 1) {
+      const before = { ...o, state: 'CANCELLED' };
+      f.qty.GATE = o.qty;
+      Object.assign(o, { state: 'FILLED', executed_qty: o.qty, executed_avg_price: o.price });
+      setImmediate(() => { events.push('reply'); deliver!(); });
+      if (first === 'cancelled') return before;
+      // 较细均价能舍入为第二次查单的值，可核实成交，但两次终态原值仍有差异。
+      if (first === 'average') return { ...o, executed_avg_price: new D(o.price).minus('0.000000001').toFixed() };
+      if (first === 'conflict') return { ...o, executed_avg_price: '9.99' };
+    }
+    return o;
+  };
+  return events;
+}
+
 for (const first of ['cancelled', 'average', 'consistent'] as const) {
   test('KORU 分批撤单查无回执晚于首次 REST 终态 ' + first, { timeout: 8000 }, async t => {
     const f = await exchange(t);
-    let deliver: (() => void) | undefined;
-    const events: string[] = [];
-    f.flags.onMaker = o => {
-      f.push('order', o);
-      setImmediate(() => f.tickers.at(-1)!.push(bookTicker(o.price, '10.02')));
-    };
-    f.flags.onCancel = () => {};
-    f.hooks.cancelReply = () => ({ result: { code: '100005', label: 'TRADE_ORDER_NOT_FOUND_ERROR' } });
-    f.hooks.deliverCancelReply = send => { deliver = send; };
-    f.hooks.lookupReply = o => {
-      if (o.type !== 'LIMIT' || !deliver) return o;
-      events.push('detail');
-      if (events.length === 1) {
-        const before = { ...o, state: 'CANCELLED' };
-        f.qty.GATE = o.qty;
-        Object.assign(o, { state: 'FILLED', executed_qty: o.qty, executed_avg_price: o.price });
-        setImmediate(() => { events.push('reply'); deliver!(); });
-        if (first === 'cancelled') return before;
-        if (first === 'average') return { ...o, executed_avg_price: '9.99' };
-      }
-      return o;
-    };
+    const events = lateCancel(f, first);
     await f.start({ qty: '20', slice: '10' });
     await f.service.tick();
     const s = f.ledger();
@@ -557,6 +565,37 @@ for (const first of ['cancelled', 'average', 'consistent'] as const) {
     if (first !== 'consistent') assert.match(s.job.message, /原单终态.*不符/);
   });
 }
+
+test('CX-AMOUNT-AVG 撤单查无后才发现同量均价冲突，保留原号且重启不再发单', async t => {
+  const f = await exchange(t);
+  const events = lateCancel(f, 'conflict');
+  const ioc = f.flags.onIoc;
+  f.flags.onIoc = o => {
+    events.push('ioc');
+    return ioc(o);
+  };
+  await f.start({ qty: '20', slice: '10' });
+  await f.service.tick();
+  // 首次查单报 9.99，IOC 已成交后才收到撤单查无及 9.999 的反证。
+  assert.deepEqual(events.slice(0, 4), ['detail', 'ioc', 'reply', 'detail']);
+  assert.equal(f.orders[0].executed_avg_price, '9.999');
+  function checkConflict() {
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.equal(s.pendingConflict, true);
+    assert.equal(s.pendingId, f.orders[0].order_id);
+    assert.equal(s.job.pending?.text, f.orders[0].text);
+    assert.equal(s.pendingAverages?.['10'], '9.99');
+    assert.equal(s.job.done, '10');
+    assert.deepEqual(s.owned, f.qty);
+    assert.deepEqual(f.orders.map(o => [o.type, o.qty]), [['LIMIT', '10'], ['MARKET', '10']]);
+    assert.equal(f.dispatched.length, 2);
+  }
+  checkConflict();
+  f.restart();
+  await f.service.tick();
+  checkConflict();
+});
 
 for (const kind of [
   'rest', 'split', 'zero', 'partial', 'contrary', 'timeout', 'network', 'auth', 'unknown', 'missing', 'lookup-error',

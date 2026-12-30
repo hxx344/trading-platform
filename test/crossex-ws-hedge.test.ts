@@ -281,11 +281,26 @@ for (const scenario of ['third-leg', 'unowned-short', 'trade-only-old-asset', 't
   });
 }
 
-test('CrossEx WS fills missing identity fields once and blocks a subsequent same-size replacement', async t => {
+test('CX-KORU-GUARD 已持仓的平仓预检缺号时不发首腿，也不等私推补证', async t => {
   const f = await exchange(t);
   await f.start();
   assert.equal((await f.tick()).job?.status, 'completed');
   f.hooks.omitId = true;
+  await f.start({ action: 'close' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.match(s.job.message, /持仓编号/);
+  assert.equal(f.dispatched.length, 2);
+  assert.equal(f.orders.length, 2);
+  assert.deepEqual(s.owned, f.qty);
+  assert.equal(s.owned.BINANCE, '-10');
+});
+
+test('CrossEx WS fills missing identity fields once and blocks a subsequent same-size replacement', async t => {
+  const f = await exchange(t);
+  await f.start();
+  assert.equal((await f.tick()).job?.status, 'completed');
+  // 空仓首次成交绑定身份，平仓预检必须仍能读到原号，之后才注入同量换仓。
   await f.start({ action: 'close' });
   f.flags.onMaker = o => {
     f.push('position', f.position('BINANCE'));
@@ -294,7 +309,9 @@ test('CrossEx WS fills missing identity fields once and blocks a subsequent same
   };
   const s = await f.tick();
   assert.equal(s.job?.status, 'review');
+  assert.match(s.job.message, /BINANCE 持仓编号或创建时间已变化/);
   assert.equal(f.dispatched.length, 3);
+  assert.equal(f.orders.length, 3);
   assert.equal(s.owned.BINANCE, '-10');
 });
 

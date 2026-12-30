@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { executionPrices } from '../src/crossex/maker-market.ts';
 import { type Row, uid, plan, symbol, result, Socket, exchange } from './crossex-ws-fixture.ts';
@@ -548,27 +548,45 @@ test('CrossEx 同毫秒中间仓位不能掩盖新回退、同量换仓、原单
   }
 });
 
+async function twoRpiSlices(t: TestContext) {
+  const f = await exchange(t);
+  await f.start({ mode: 'rpi', qty: '40', slice: '10' });
+  for (let i = 1; i <= 2; i++) {
+    assert.equal((await f.tick()).job?.done, String(i * 10));
+    t.mock.timers.tick(1100);
+    f.publish('GATE');
+    f.publish('BINANCE');
+  }
+  return f;
+}
+
+test('CX-KORU-PUSH-TIME 跨批前持仓快照丢失交易所时间时暂停且不发下一腿', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await twoRpiSlices(t);
+  f.hooks.restPosition = p => ({ ...p, update_time: '' });
+  const s = await f.tick();
+  assert.equal(s.job?.status, 'paused', s.job?.message);
+  assert.match(s.job.message, /交易所时间/);
+  assert.equal(f.orders.length, 4);
+  assert.equal(f.dispatched.length, 4);
+  assert.equal(s.job.done, '20');
+  assert.equal(s.owned.BINANCE, '-20');
+  assert.deepEqual(s.owned, f.qty);
+});
+
 test('CrossEx 跨批迟到帧缺乏来源时间、身份、成交区间证明或收紧档位时不能放行对冲', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   for (const kind of ['missing-time', 'equal-time', 'newer', 'id', 'outside', 'invalid', 'limit'] as const) {
-    const f = await exchange(t);
-    await f.start({ mode: 'rpi', qty: '40', slice: '10' });
-    for (let i = 1; i <= 2; i++) {
-      assert.equal((await f.tick()).job?.done, String(i * 10));
-      t.mock.timers.tick(1100);
-      f.publish('GATE');
-      f.publish('BINANCE');
-    }
+    const f = await twoRpiSlices(t);
     const at = Date.now() - 1100;
-    if (kind === 'missing-time' || kind === 'equal-time') {
-      f.hooks.restPosition = p => ({ ...p, update_time: kind === 'missing-time' ? '' : String(at) });
-    }
+    if (kind === 'equal-time') f.hooks.restPosition = p => ({ ...p, update_time: String(at) });
     f.flags.skipPosition = true;
     f.flags.onMaker = o => {
       f.fill(o, o.qty);
       const p = f.position('BINANCE');
       f.push('position', { ...p, position_qty: kind === 'outside' ? '-10' : '-15', position_value: kind === 'outside' ? '100' : '150',
-        position_id: kind === 'id' ? '987' : p.position_id, update_time: String(at + (kind === 'newer' ? 1 : 0)),
+        position_id: kind === 'id' ? '987' : p.position_id,
+        update_time: kind === 'missing-time' ? '' : String(at + (kind === 'newer' ? 1 : 0)),
         max_leverage: kind === 'limit' ? '1' : kind === 'invalid' ? 'bad' : '25' });
     };
     const s = await f.tick();

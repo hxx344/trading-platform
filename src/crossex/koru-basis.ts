@@ -350,7 +350,13 @@ export function koruDispatchGuard(rt: Observer, revoke: (reason: string) => void
       if (!qty.eq(accountPosFor(latest, symbol)) || !qty.eq(latest.positions[v])) throw conflict('全户持仓数量已变化');
       if (qty.isZero() || (closeReduction && v === 'GATE' && source?.gateRevoked)) continue;
       const raw = closePositionId(latest, v);
-      if (!raw || originalId(account, v) !== raw) throw missing(v);
+      if (!raw || originalId(account, v) !== raw) {
+        const base = makerBase(raw ? account : latest), pair = base?.positions[v];
+        if (pair?.[0] && pair[1] && !base?.positionUpdates[v]) {
+          throw conflict(v + ' 持仓更新缺少有效的交易所时间，请人工核对');
+        }
+        throw missing(v);
+      }
       if (koruPositionStatus(s, latest, v) === 'lag') throw conflict(v + ' 持仓更新时间早于已确认成交');
       // 首次建仓已可核实。即使交易所重用了上个空仓前的仓号，也不能再放行一次身份变化。
       const origin = window.legs.get(v)!;

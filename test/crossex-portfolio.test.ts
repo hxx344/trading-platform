@@ -172,14 +172,15 @@ async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, seco
   await f.launch(positionPair);
   await f.svc.tick();
   const {uid} = f.a;
-  const position = { id: '701', idB: '702', from: f.a.at - 1000, fundingA: '0', fundingB: '0' };
+  const position = { id: '701', idB: '702', from: f.a.at - 1000, fromB: '', other: 800, fundingA: '0', fundingB: '0' };
   const portfolioKey = pairKey(positionPair);
   const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async url => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
     const rows = Object.entries(f.a.positionsBySymbol!).map(([symbol, qty], i) => ({
       symbol, position_qty: qty, user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
-      position_id: symbol === positionPair.legA.symbol ? position.id : symbol === positionPair.legB.symbol ? position.idB : String(800 + i),
-      create_time: String(position.from), update_time: String(f.a.at), leverage: '5', max_leverage: '25',
+      position_id: symbol === positionPair.legA.symbol ? position.id : symbol === positionPair.legB.symbol ? position.idB : String(position.other + i),
+      create_time: (symbol === positionPair.legB.symbol && position.fromB) || String(position.from),
+      update_time: String(f.a.at), leverage: '5', max_leverage: '25',
       mark_price: symbol === positionPair.legA.symbol ? '20' : '5', funding_fee: symbol === positionPair.legA.symbol ? position.fundingA : position.fundingB,
     })).filter(p => p.position_qty !== '0');
     return Response.json(path === 'positions/leverage' ? f.a.leverageBySymbol : path === 'positions' ? rows :
@@ -253,6 +254,213 @@ test('历史资金费核对期间新增共享腿，即使本组执行版本没�
   assert.deepEqual(result.total, {});
   assert.equal(result.ownershipPending, true);
   assert.equal(result.periods[0]?.verified, false);
+});
+
+const splitBatch = { qty: '10', slice: '5', intervalSec: 1 };
+const peerB = { ...btc, legA: { ...btc.legA, venue: 'OKX' as const, symbol: 'OKX_FUTURE_BTC_USDT' } };
+
+async function splitResidual(t: TestContext, action: 'open' | 'close', shared = false, fill = '0') {
+  const ctx = await exitFixture(t);
+  const { f, job } = ctx;
+  if (shared) {
+    f.a.leverageBySymbol![peerB.legA.symbol] = '5';
+    await f.launch(peerB);
+    await f.svc.tick();
+    assert.equal(f.a.positionsBySymbol![btc.legB.symbol], '-20');
+  }
+  if (action === 'open') {
+    await f.launch(btc, 'close');
+    await f.svc.tick();
+    assert.equal((await job()).status, 'completed');
+  }
+  f.flags.fills = ['5', fill];
+  await f.launch(btc, action, splitBatch);
+  await f.svc.tick();
+  const prior = await job();
+  assert.equal(prior.status, 'review', prior.message);
+  assert.equal(prior.genericRepair?.hedged, fill);
+  const calls = f.flags.calls;
+  const recover = async () => {
+    f.restart();
+    f.a.at += 5000;
+    await f.svc.tick();
+    return job();
+  };
+  return { ...ctx, calls, recover, prior };
+}
+
+test('CX-POS-REPAIR 平仓残腿同量换号后重启不得只减新空仓或共享腿', async t => {
+  for (const shared of [false, true]) {
+    const { f, position, calls, recover, prior } = await splitResidual(t, 'close', shared);
+    position.idB = '799';
+    const after = await recover();
+    assert.equal(f.flags.calls, calls, JSON.stringify(f.orders.at(-1)));
+    assert.equal(after.autoResume, undefined);
+    assert.match(after.message, /持仓身份/);
+    assert.equal(after.status, 'review');
+    assert.deepEqual(after.genericRepair, { ...prior.genericRepair, residualChecks: 1 });
+    assert.equal(f.a.positionsBySymbol![btc.legB.symbol], shared ? '-20' : '-10');
+    await recover();
+    assert.equal(f.flags.calls, calls);
+  }
+});
+
+test('CX-POS-REPAIR 新开首腿换号或部分对冲腿换创建时间后重启不得再增空', async t => {
+  for (const partial of [false, true]) {
+    const { f, position, calls, recover } = await splitResidual(t, 'open', false, partial ? '2' : '0');
+    if (partial) position.fromB = String(position.from + 1);
+    else position.id = '799';
+    const after = await recover();
+    assert.equal(f.flags.calls, calls, JSON.stringify(f.orders.at(-1)));
+    assert.equal(after.autoResume, undefined);
+    assert.equal(after.genericRepair?.hedged, partial ? '2' : '0');
+    assert.equal(after.done, '5');
+  }
+});
+
+test('CX-POS-REPAIR 新开首腿首次核仓失败或创建时间晚于成交不得追认', async t => {
+  for (const missing of [true, false]) {
+    const { f, position, job } = await exitFixture(t);
+    await f.launch(btc, 'close');
+    await f.svc.tick();
+    await f.launch(btc, 'open', splitBatch);
+    const calls = f.flags.calls;
+    f.flags.onRead = async () => {
+      if (f.flags.calls === calls) return;
+      if (missing) throw new Error('核仓中断');
+      f.a.at += 50;
+      position.from = f.a.at;
+    };
+    await f.svc.tick();
+    f.flags.onRead = undefined;
+    assert.equal(f.flags.calls, calls + 1);
+    assert.equal((await job()).genericRepair?.first?.filled, '5');
+    position.id = '799';
+    f.restart();
+    f.a.at += 5000;
+    await f.svc.tick();
+    assert.equal(f.flags.calls, calls + 1);
+    assert.equal((await job()).autoResume, undefined);
+  }
+});
+
+test('CX-POS-REPAIR 缺少已知编号、取价中换仓或外部归零后重开均永久停止本批修复', async t => {
+  for (const mode of ['lost', 'during-quote', 'flat', 'shared-only']) {
+    const { f, position, calls, recover } = await splitResidual(t, mode === 'shared-only' ? 'open' : 'close', mode === 'shared-only');
+    if (mode === 'lost') position.idB = '';
+    if (mode === 'during-quote') f.flags.onMarket = async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      position.idB = '801';
+    };
+    if (mode === 'flat') f.a.positionsBySymbol![btc.legB.symbol] = '0';
+    if (mode === 'shared-only') position.idB = '810';
+    const after = await recover();
+    assert.equal(f.flags.calls, calls, mode);
+    assert.equal(after.autoResume, undefined, mode);
+    assert.equal(after.genericRepair?.hedged, '0');
+    f.flags.onMarket = undefined;
+    position.idB = '702';
+    f.a.positionsBySymbol![btc.legB.symbol] = '-10';
+    await recover();
+    assert.equal(f.flags.calls, calls, mode);
+  }
+});
+
+test('CX-POS-REPAIR 共享腿只减不碰其他组，补差新建空腿部分成交后重启只补剩余', async t => {
+  const shared = await splitResidual(t, 'close', true);
+  shared.position.other++;
+  await shared.recover();
+  assert.equal(shared.f.flags.calls, shared.calls + 1);
+  const close = shared.f.orders.at(-1)!;
+  assert.deepEqual([close.symbol, close.side, close.qty, close.reduceOnly], [btc.legB.symbol, 'BUY', '5', true]);
+  assert.equal(shared.f.a.positionsBySymbol![btc.legB.symbol], '-15');
+  assert.equal((await shared.f.state(peerB)).account!.positionsBySymbol![btc.legB.symbol], '-10');
+
+  for (const replace of [false, true]) {
+    const { f, position, calls, recover, prior } = await splitResidual(t, 'open');
+    assert.equal(prior.genericRepair?.positions?.b, null);
+    f.flags.fills = ['2'];
+    const partial = await recover();
+    assert.equal(partial.genericRepair?.hedged, '2', partial.message);
+    assert.ok(partial.genericRepair?.positions?.b);
+    assert.equal(partial.genericRepair?.positions?.a, prior.genericRepair?.positions?.a);
+    if (replace) position.idB = '711';
+    const after = await recover();
+    assert.equal(f.flags.calls, calls + (replace ? 1 : 2), after.message);
+    assert.deepEqual(f.orders.slice(calls).map(o => [o.qty, o.filled]), replace ? [['5', '2']] : [['5', '2'], ['3', '3']]);
+    assert.equal(after.genericRepair?.hedged, replace ? '2' : '5');
+  }
+});
+
+test('CX-POS-REPAIR 起点缺证不能事后认领，正常尾批首腿已平仍可只减另一腿', async t => {
+  for (const missing of [false, true]) {
+    const { f, position, job } = await exitFixture(t);
+    if (missing) position.idB = '';
+    await f.launch(btc, 'close', splitBatch);
+    f.flags.fills = missing ? ['5', '0'] : ['5', '5', '5', '0'];
+    await f.svc.tick();
+    if (!missing) {
+      f.a.at += 2000;
+      await f.svc.tick();
+      assert.equal(f.a.positionsBySymbol![btc.legA.symbol], '0');
+    }
+    const prior = await job(), calls = f.flags.calls;
+    assert.equal(prior.genericRepair?.hedged, '0', prior.message);
+    const read = f.flags.readAccount!;
+    let lagged = false;
+    if (!missing) f.flags.readAccount = async (...args) => {
+      if (lagged || f.flags.calls === calls) return read(...args);
+      lagged = true;
+      f.a.positionsBySymbol![btc.legB.symbol] = '-5';
+      try { return await read(...args); }
+      finally { f.a.positionsBySymbol![btc.legB.symbol] = '0'; }
+    };
+    position.idB = '702';
+    f.restart();
+    f.a.at += 5000;
+    await f.svc.tick();
+    assert.equal(f.flags.calls, missing ? calls : calls + 1);
+    if (missing) {
+      assert.equal((await job()).autoResume, undefined);
+      assert.equal(f.a.positionsBySymbol![btc.legB.symbol], '-10');
+    } else {
+      assert.equal(lagged, true);
+      assert.equal((await job()).genericRepair?.hedged, '5');
+      assert.ok((await job()).autoResume);
+      assert.equal(f.a.positionsBySymbol![btc.legB.symbol], '0');
+      assert.equal(f.orders.at(-1)?.reduceOnly, true);
+    }
+  }
+});
+
+test('CX-POS-REPAIR 首腿数量滞后期间已见共享合约换号，随后读回旧号仍不得续发', async t => {
+  const { f, position, job } = await exitFixture(t);
+  f.a.leverageBySymbol![peerB.legA.symbol] = '5';
+  await f.launch(peerB);
+  await f.svc.tick();
+  await f.launch(btc, 'close', splitBatch);
+  const calls = f.flags.calls, read = f.flags.readAccount!;
+  let changed = false;
+  f.flags.readAccount = async (...args) => {
+    if (changed || f.flags.calls !== calls + 1) return read(...args);
+    changed = true;
+    position.idB = '712';
+    f.a.positionsBySymbol![btc.legA.symbol] = '10';
+    try { return await read(...args); }
+    finally {
+      position.idB = '702';
+      f.a.positionsBySymbol![btc.legA.symbol] = '5';
+    }
+  };
+  await f.svc.tick();
+  assert.equal(changed, true);
+  assert.equal(f.flags.calls, calls + 1);
+  assert.equal((await job()).autoResume, undefined);
+  f.restart();
+  f.a.at += 5000;
+  await f.svc.tick();
+  assert.equal(f.flags.calls, calls + 1);
+  assert.equal(f.a.positionsBySymbol![btc.legB.symbol], '-20');
 });
 
 test('条件退出要确认绝对期限，1/3/7 天仅限等待，撤权和暂停禁止续期或修改', async t => {

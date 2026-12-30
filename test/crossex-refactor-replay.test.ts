@@ -15,6 +15,7 @@ import type { Quote } from '../src/crossex/market.ts';
 import { ownedQtyFor } from '../src/crossex/pair.ts';
 import { pricePairBalance } from '../src/crossex/pair-pricing.ts';
 import { projectAccount } from '../src/crossex/portfolio-account.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
 import type { Account, Intent, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
 
@@ -69,11 +70,13 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
   const hedgeFills: string[] = [];
   const fault = { timeout: false, hideHedge: false, hideCancelled: false };
   let missingAfterCancel = false;
-  const account = (): Account => projectAccount({
+  const rawAccount = (): Account => ({
     uid, at, equity: '50000', initialMargin: '100', available: '40000', leverage: { GATE: '5', BINANCE: '5', OKX: '5' },
     positions: flat(), positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' },
     assetPrices: { USDT: '1' }, assetCoins: ['USDT'], openOrders: [], risks: {}, openBlocked: null, positionVersion: 'v1',
-  }, { self: () => book.state, peers: () => [peer], observe() {}, availableDebit: () => '0' });
+  });
+  const scope = { self: () => book.state, peers: () => [peer], observe() {}, availableDebit: () => '0' };
+  const account = () => projectAccount(rawAccount(), scope);
   const read = async () => ({ gate: quote(pair.legA, at), short: quote(pair.legB, at) });
   function report(i: Intent, id: string, filled: string, terminal: boolean) {
     const delta = Number(filled) - Number(orders.get(i.text)?.filled ?? 0);
@@ -114,7 +117,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
       missingAfterCancel = true;
     },
     client: guard => ({
-      async account() { return account(); },
+      async account() { return projectAccount(await withPositionEvidence(rawAccount()), scope); },
       async place(i, watch, ws) {
         if (!transport) {
           // 普通异常不提供未发证明，执行器须按结果未知处理。
@@ -279,20 +282,29 @@ for (const mode of ['maker', 'rpi'] as const) {
   });
 }
 
-test('撤余后持续查无，实仓已增加也不发对冲，重启核清迟到终态才补齐一次', async t => {
+async function recoverCancelled(t: TestContext, withPeer: boolean) {
   const r = replay(t);
+  if (withPeer) {
+    r.peer.ownedBySymbol = { [a]: '9', [shared.legB.symbol]: '-9' };
+    Object.assign(r.positions, r.peer.ownedBySymbol);
+  }
   r.fault.hideCancelled = true;
   await executePairBatch(r.runtime());
   assert.deepEqual(r.progress(), ['review', '0', 0, '0', '0'], r.job.message);
   const [first] = r.sends;
   assert.equal(r.sends.length, 1);
-  assert.equal(r.positions[a], '4');
+  assert.equal(r.positions[a], withPeer ? '13' : '4');
   assert.equal(r.job.pending?.text, first.text);
   assert.deepEqual(r.book.currentExecutions(10), []);
   assert.deepEqual(r.cancels, Array(3).fill([first.text, '101']));
   r.restart();
   r.fault.hideCancelled = false;
   await r.resume();
+  return { r, first };
+}
+
+test('撤余后持续查无，实仓已增加也不发对冲，重启核清迟到终态才补齐一次', async t => {
+  const { r, first } = await recoverCancelled(t, true);
   assert.deepEqual(r.sends.map(i => [i.tif, i.qty]), [['POC', '6'], ['IOC', '4']], r.job.message);
   assert.deepEqual(r.progress(), ['review', '4', 1, '4', '-4']);
   assert.equal(r.job.pending, null);
@@ -300,6 +312,28 @@ test('撤余后持续查无，实仓已增加也不发对冲，重启核清迟�
   assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4']);
   assert.deepEqual(r.book.currentExecutions(10).map(o => o.text), [first.text, r.sends[1].text]);
   assert.equal(r.sends.length, 2);
+  assert.equal(r.positions[a], '13');
+});
+
+test('CX-POS-REPAIR 空仓首腿重启才核清原号时仅记成交，交接后可手动只减', async t => {
+  const { r, first } = await recoverCancelled(t, false);
+  assert.deepEqual(r.progress(), ['review', '4', 0, '4', '0']);
+  assert.equal(r.job.pending, null);
+  assert.match(r.job.message, /持仓身份/);
+  assert.equal(r.job.genericRepair?.first?.text, first.text);
+  assert.equal(r.job.genericRepair?.positions?.a, null);
+  assert.equal(r.job.autoResume, undefined);
+  r.restart();
+  assert.equal(autoResumeAt(r.book.state), null);
+  await reconcileGenericPending(r.runtime());
+  assert.deepEqual(r.book.currentExecutions(10).map(o => [o.text, o.filled]), [[first.text, '4']]);
+  assert.equal(r.sends.length, 1);
+  const { view, intent, before } = confirmManualReduce(r, '4');
+  const outcome = await executeAcceptedGenericBalance(r.runtime(), view, intent, before, () => {});
+  assert.equal(outcome.status, 'done', outcome.message);
+  assert.deepEqual(r.sends, [first, intent]);
+  assert.deepEqual(r.progress(), ['paused', '0', 0, '0', '0']);
+  assert.equal(r.job.autoResume, undefined);
 });
 
 test('两批同量同价，第二批对冲已成但回执丢失，跨重启只查该批原号并仅推进一次', async t => {
@@ -412,15 +446,19 @@ async function prepareManualReduce(t: TestContext) {
   risk.leave('peer');
   r.restart();
   assert.equal(autoResumeAt(r.book.state), null);
+  return { r, c, ...confirmManualReduce(r, '2') };
+}
+
+function confirmManualReduce(r: ReturnType<typeof replay>, qty: string) {
   const account = r.account();
   const info = requirePairBalanceReady(r.book.state, account, r.now(), 'reduce', pair);
   const spec = info.reduceOrder;
-  assert.deepEqual([spec.symbol, spec.side, spec.qty, spec.reduceOnly], [a, 'SELL', '2', true]);
+  assert.deepEqual([spec.symbol, spec.side, spec.qty, spec.reduceOnly], [a, 'SELL', qty, true]);
   const bp = pricePairBalance(quote(pair.legA, r.now()), {
     ...spec, leg: info.excessLeg, strategy: 'reduce', slippageBps: '10', feeBps: '5',
   }, r.now(), account);
   assert.deepEqual(bp.errors, []);
-  assert.equal(bp.qty, '2');
+  assert.equal(bp.qty, qty);
   const view = {
     ...spec, strategy: 'reduce', pair, previewId: randomUUID(), expiresAt: r.now() + 30_000, revision: r.book.revision,
     qty: bp.qty, tif: 'FOK', limitPrice: bp.limitPrice!, worstPrice: bp.worstPrice!, slippageBps: '10',
@@ -435,7 +473,7 @@ async function prepareManualReduce(t: TestContext) {
     s.pendingAt = r.now();
     s.inBatch = true;
   });
-  return { r, c, view, intent, before };
+  return { view, intent, before };
 }
 
 test('撤销自动修复后手动只减本组多出的 2，保留共享多腿的另组 9，不复用自动补差授权', async t => {

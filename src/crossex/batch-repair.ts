@@ -1,5 +1,6 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { batchBelongsTo, repairExposure } from './batch-rules.ts';
+import { verifyBatchPositions } from './batch-positions.ts';
 import { hasRepairBudget, MAX_GENERIC_REPAIR_SLICES, MAX_ROUTER_FAILURES } from './batch-budget.ts';
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
 import { validAsterQuote } from './aster-rules.ts';
@@ -254,15 +255,18 @@ function repairGuard(
     if (cur.job?.genericRepair?.batch !== batch.batch || cur.job.id !== job.id || cur.bindingVersion !== batch.binding ||
         cur.job.validUntil !== batch.until || cur.job.autoResume?.until !== batch.until || cur.job.autoResume.generic !== true ||
         hasPrivateRead(book) || cur.pendingId || cur.pendingPositive || cur.pendingConflict || cur.pendingIdentityConflict ||
-        (rejected && (cur.leverage || cur.job.genericRepair.hedged !== batch.hedged ||
-          cur.job.genericRepair.reduced !== batch.reduced || cur.job.genericRepair.target !== batch.target ||
-          cur.job.genericRepair.slices !== batch.slices || cur.job.genericRepair.routerRejects?.at(-1)?.text !== rejected.text)) ||
+        cur.job.genericRepair.first?.text !== repair.first.text || cur.job.genericRepair.first.id !== repair.first.id ||
+        cur.job.genericRepair.hedged !== batch.hedged || cur.job.genericRepair.reduced !== batch.reduced ||
+        cur.job.genericRepair.slices !== batch.slices ||
+        (rejected && (cur.leverage || cur.job.genericRepair.target !== batch.target ||
+          cur.job.genericRepair.routerRejects?.at(-1)?.text !== rejected.text)) ||
         (cur.job.pending && cur.job.pending.text !== intent.text) || cur.job.ioc || cur.rebalance?.pending ||
         now() >= expires || (api.readBackoff?.() ?? 0) > 0 || quoteErrors(q, now(), add).length ||
         (add ? [quotes.gate, quotes.short] : [q]).some(v => market.isBookCurrent?.(v) === false || market.isMarkCurrent?.(v) === false)) {
       throw conflict('单腿修复条件已变化');
     }
     requireJobWindow(cur.job, now());
+    verifyBatchPositions(book, account, now(), 'repair');
     requireOwned(cur, account, now());
   };
 }
@@ -281,13 +285,12 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const api = client(), revision = book.revision;
   if (hasPrivateRead(book)) await runtime.reads.settleJob(job.id, authorize);
   authorize();
-  const [quotes, account] = await Promise.all([
-    // Repair can reduce an opening leg. Match the actual intent below (reduceOnly: !add).
-    market.readPair ? market.readPair(pair, true, false, executionRead(plan, !add)) : market.read(plan.short, true),
-    api.account(),
-  ]);
+  // 自动修复没有首轮的持续私流监测，账户必须在本次取价后采样。
+  const quotes = await (market.readPair ? market.readPair(pair, true, false, executionRead(plan, !add)) : market.read(plan.short, true));
+  const account = await api.account();
   authorize();
   if (book.revision !== revision) throw conflict('自动修复期间账本已变化');
+  verifyBatchPositions(book, account, now(), 'repair');
   requireOwned(s, account, now());
   const price = priceRepair(now, repair, quotes);
   if (!price) return;
@@ -304,8 +307,12 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     const after = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }],
       ownedSymbolMap(s.owned, s.ownedBySymbol));
     authorize();
+    const proof = verifyBatchPositions(book, after, now(), 'repair', order);
     requireOwned(book.state, after, now());
-    book.update(d => { d.inBatch = false; });
+    book.update(d => {
+      if (proof) d.job!.genericRepair!.positions = proof;
+      d.inBatch = false;
+    });
     if (!new D(order.filled).gt(0)) throw conflict('自动修复委托未成交，继续复核');
     if (!new D(order.filled).eq(gap)) {
       return rollback ? 'partial_reduced' as const : 'partial_hedged' as const;

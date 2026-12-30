@@ -1,8 +1,10 @@
 import type Decimal from '../vendor/decimal.mjs';
-import { isPairCleanlyMatched } from './batch-rules.ts';
+import { isPairCleanlyMatched, type GenericRepair } from './batch-rules.ts';
+import { verifyBatchPositions } from './batch-positions.ts';
 import { requireRemainingIdentity } from './conditional-exit.ts';
-import { makerBase, projectAccountEvidence } from './client.ts';
+import { makerBase } from './client.ts';
 import { firstOrderDisputed } from './evidence.ts';
+import { projectPortfolioEvidence } from './portfolio-account.ts';
 import type { Market, Tier } from './market.ts';
 import { openReadCheck } from './open-retry.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -79,6 +81,7 @@ export function hedgeSnapshot(
     const watching = observing();
     if (version !== verifiedChanges) throw conflict('对冲前账户或风险条件变化，请复核持仓');
     const next = await api.account(undefined, openReadCheck(runtime));
+    verifyBatchPositions(book, next, now(), 'initial');
     const nextMeta = makerBase(next);
     const legCheckChanged = [firstLeg.symbol, secondLeg.symbol].some(key =>
       accountLevFor(next, key) !== accountLevFor(hedgeAcc, key)
@@ -107,7 +110,7 @@ export function hedgeSnapshot(
       at: next.at,
       available: D.min(next.available, hedgeAcc.available).toFixed(),
     };
-    projectAccountEvidence(next, tightened);
+    projectPortfolioEvidence(next, tightened);
     hedgeAcc = tightened;
     verifiedForeign = seenForeign;
     hedgeGuardCtx.account = hedgeAcc;
@@ -164,6 +167,7 @@ export function hedgeSubmission(
     if (abortReason) {
       throw conflict(`对冲前行情或账户已过期（${abortReason}），${recoveryHint}`);
     }
+    verifyBatchPositions(book, snapshot.account, now(), 'initial');
   }
   return { beforeSecondOwned, needsRecheck, expired, repriceRisk, requireUndisputedFirst, guard };
 }
@@ -185,6 +189,7 @@ export function finishHedge(
   runtime: Runtime, job: Job, control: BatchControl, first: FirstPlan, monitor: MakerMonitor,
   orderFirst: Order, filledFirst: Decimal, orderSecond: Order, hedge: HedgePlan, positions: ReturnType<typeof closePositions>,
   afterMarket: Market, fence: ReturnType<typeof hedgeCloseFence>, requireUndisputedFirst: () => void,
+  afterProof: GenericRepair['positions'],
 ) {
   const { book, now } = runtime;
   const { opening, pair, korea, wantStopped } = control;
@@ -208,6 +213,7 @@ export function finishHedge(
     s.inBatch = false;
     s.job!.updatedAt = now();
     if (hedgeOk) delete s.job!.genericRepair;
+    else if (afterProof) s.job!.genericRepair!.positions = afterProof;
     if (korea && hedgeOk) delete s.job!.hedgeCheck;
     if ((korea || link) && hedgeOk) s.job!.chaseCount = 0;
     if (!hedgeOk) {

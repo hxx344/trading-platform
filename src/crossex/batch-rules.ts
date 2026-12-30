@@ -19,6 +19,8 @@ export interface GenericRepair {
   beforeA: string;
   beforeB: string;
   beforeDone: string;
+  /** null 是已核实的全户空仓，空字符串是非零仓缺证。旧账缺字段，不从重启后的实仓补造。 */
+  positions?: { scope: string; a: string | null; b: string | null };
   maxA: string;
   maxB: string;
   first?: Order;

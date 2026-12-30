@@ -1,4 +1,5 @@
 import { strict as assert } from 'node:assert';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { test } from 'node:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -159,7 +160,10 @@ test('通用首单和对冲不等无关 OKX 资金费，任何一腿开仓容量
         book, market: feed, now: Date.now, reads: privateReads(book), stopping: () => false,
         async pause() { throw new Error('unexpected pause'); }, async cancelMaker() { throw new Error('unexpected cancel'); },
         client: guard => ({
-          async account() { return { ...account, positions: { ...book.state.owned } }; },
+          async account() {
+            const current = { ...account, positions: { ...book.state.owned } };
+            return repair ? withPositionEvidence(current) : current;
+          },
           async place(intent) {
             guard?.();
             writes.push({ time: performance.now() - start, reads: calls.length, intent });

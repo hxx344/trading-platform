@@ -223,6 +223,24 @@ function debit(value: string, amount: string) {
   return cost.isZero() ? value : new D(value).minus(cost).toFixed();
 }
 
+// 本组净额为零时，公开投影会去掉其他组的持仓编号。补差仍须能核实同一合约的原始仓位。
+const fullAccounts = new WeakMap<Account, Account>();
+export function projectPortfolioEvidence(source: Account, target: Account) {
+  projectAccountEvidence(source, target);
+  if (target.peerPositionsBySymbol) fullAccounts.set(target, fullAccounts.get(source) ?? source);
+}
+
+export function positionIdentityFor(account: Account, symbol: string) {
+  const own = quantity(accountPosFor(account, symbol));
+  const peer = quantity(account.peerPositionsBySymbol?.[symbol] ?? '0');
+  const source = fullAccounts.get(account) ?? account;
+  const total = own.plus(peer);
+  if (!total.eq(accountPosFor(source, symbol)) || own.times(peer).lt(0)) return;
+  if (total.isZero()) return null;
+  if (!source.positionVersion || (!own.isZero() && !account.positionVersion)) return;
+  return makerBase(source)?.positionsBySymbol[symbol];
+}
+
 export function projectAccount(raw: Account, context: PortfolioAccountContext, adl = false): Account {
   context.observe(raw);
   const scope = ownership(context, raw.uid, adl);
@@ -238,7 +256,7 @@ export function projectAccount(raw: Account, context: PortfolioAccountContext, a
   const next = { ...raw, ...positions, openOrders, available };
   if (raw.positionDetails) next.positionDetails = projectDetails(scope.self, raw.positionDetails, legacyKoruSymbol, next);
   if (raw.positionDetailsBySymbol) next.positionDetailsBySymbol = projectDetails(scope.self, raw.positionDetailsBySymbol, key => key, next) as Record<string, PositionDetail>;
-  projectAccountEvidence(raw, next);
+  projectPortfolioEvidence(raw, next);
   return next;
 }
 

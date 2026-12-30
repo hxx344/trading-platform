@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { magma, magmaFeed } from './crossex-aster-fixture.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { gate, hl, pumpFeed, pumpPair } from './crossex-hyperliquid-fixture.ts';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -64,7 +65,7 @@ function fixture(t: TestContext, left = defaultPair) {
   const reservations: [number | null, string | undefined][] = [], purposes: (string | undefined)[] = [];
   const flags = { hidden: false, blocked: false, stale: false, changeDetail: false, fail: false, invalidStep: false,
     detail: (_o: Order): Record<string, unknown> | undefined => undefined,
-    changeQuote: (_quote: Quote) => {}, changeAccount: (_account: Account) => {},
+    changeQuote: (_quote: Quote) => {}, changeAccount: (_account: Account, _identities: Record<string, [string, string]>) => {},
     beforeSend: async () => {}, onPlace: (_o: Order) => {}, fill: (o: Order): string => o.qty, quota: 0 };
   const quote = (leg: LegSpec): Quote => ({
     venue: leg.venue, symbol: leg.symbol, at: flags.stale ? time - 6001 : time, mark: '100', markAt: time,
@@ -128,8 +129,10 @@ function fixture(t: TestContext, left = defaultPair) {
           const raw: CrossExClient = {
             account: async () => {
               const a = account();
-              flags.changeAccount(a);
-              return a;
+              const identities: Record<string, [string, string]> = {};
+              flags.changeAccount(a, identities);
+              if (!book.state.job?.autoResume?.generic) return a;
+              return withPositionEvidence(a, identities);
             },
             adlOrders: async () => structuredClone(events),
             adlRank: async () => null,
@@ -2894,6 +2897,69 @@ test('挂单满成推送先查原号，未核清仍撤余，撤单后的终态�
   }
 });
 
+test('CX-POS-REPAIR 并行取价失败仍保留新开首腿首次核仓证据，核仓同时失败不能补造', async t => {
+  for (const mode of ['same', 'lost', 'offline']) {
+    const { f, runtime, book } = await repricingFixture(t, 0, left, 'B');
+    book.update(s => {
+      setOwnedSymbol(s, hit, '0');
+      setOwnedSymbol(s, x, '0');
+      s.job!.startOwned = '0';
+    });
+    f.positions[hit] = '10';
+    f.positions[x] = '0';
+    const read = runtime.market.readPair!;
+    runtime.market.readPair = async (...args) => {
+      if (f.orders.length) throw new Error('取价失败');
+      return read(...args);
+    };
+    f.flags.changeAccount = () => { if (f.orders.length && mode === 'offline') throw new Error('核仓中断'); };
+    await executePairBatch(runtime);
+    assert.equal(f.orders.length, 1);
+    assert.equal(!!book.state.job?.genericRepair?.positions?.b, mode !== 'offline', book.state.job?.message);
+    f.flags.changeAccount = () => {};
+    f.restart();
+    if (mode === 'lost') f.flags.changeAccount = (_account, identities) => { identities[x] = ['', '']; };
+    await f.recover();
+    assert.equal(f.orders.length, mode === 'same' ? 2 : 1, f.a.book.state.job?.message);
+    if (mode !== 'same') assert.equal(f.a.book.state.job?.autoResume, undefined);
+  }
+});
+
+test('CX-POS-REPAIR 临发丢失持仓身份禁止首轮、自动补差和只减回退且重启不重发', async t => {
+  for (const phase of ['initial', 'hedge', 'rollback']) {
+    const f = fixture(t);
+    f.generic();
+    const { runtime, book } = f.a;
+    const client = runtime.client;
+    let last: Account | undefined;
+    runtime.client = guard => {
+      const api = client(guard && (() => {
+        try { guard(); } catch { throw new OrderRejected('CrossEx 临发校验失效，委托未发送'); }
+      })), read = api.account;
+      api.account = async (...args) => last = await read(...args);
+      return api;
+    };
+    f.flags.fill = o => f.orders.length === 1 ? '0' : o.qty;
+    const drop = async () => { if (f.orders.length) delete last!.positionVersion; };
+    if (phase === 'initial') f.flags.beforeSend = drop;
+    await executePairBatch(runtime);
+    const sent = phase === 'initial' ? 1 : 2;
+    if (phase !== 'initial') {
+      f.flags.beforeSend = drop;
+      await assert.rejects(repairGenericResidual(runtime, () => {}, phase === 'rollback', 3));
+    }
+    assert.equal(f.orders.length, sent, phase);
+    assert.equal(book.state.job?.pending, null);
+    assert.equal(book.state.job?.autoResume, undefined);
+    assert.match(book.state.job!.message, /持仓身份/);
+    assert.equal(book.state.job?.genericRepair?.hedged, '0');
+    assert.equal(book.state.job?.genericRepair?.reduced, '0');
+    f.restart();
+    assert.equal(autoResumeAt(f.a.book.state), null);
+    assert.equal(f.orders.length, sent);
+  }
+});
+
 test('成交后并行核仓和取价，等待两路，过慢补读，账户更新须重核且不能覆盖较低余额', async t => {
   for (const mode of ['normal', 'slow', 'account', 'quote', 'update', 'low', 'changed', 'again'] as const) {
     const { f, runtime, book } = await repricingFixture(t, 0);
@@ -2908,11 +2974,11 @@ test('成交后并行核仓和取价，等待两路，过慢补读，账户更�
       if (['update', 'low', 'changed', 'again'].includes(mode)) runtime.link!.notify!('asset', {}, runtime.now());
       return read(...args);
     };
-    f.flags.changeAccount = a => {
+    f.flags.changeAccount = (a, identities) => {
       accounts++;
       if (mode === 'account' && accounts === 2) throw new Error('no account');
       if (mode === 'low' && accounts === 2) a.available = '0';
-      if (mode === 'changed' && accounts === 3) a.positionVersion = 'different';
+      if (mode === 'changed' && accounts === 3) identities[hit] = ['991', '1600000000000'];
       if (mode === 'again' && accounts === 3) runtime.link!.notify!('position', {}, runtime.now());
     };
     await executePairBatch(runtime);

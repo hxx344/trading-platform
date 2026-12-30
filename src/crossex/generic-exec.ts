@@ -20,6 +20,7 @@ import {
 } from './batch-entry.ts';
 import { bufferMakerReads, observeFirstOrder } from './batch-maker.ts';
 import { firstSubmission, firstFailed, finishEmptyFirst } from './batch-first.ts';
+import { POSITION_REVIEW, verifyBatchPositions } from './batch-positions.ts';
 import { submitAndWait } from './batch-orders.ts';
 import { closePositions, finishHedge, hedgeSnapshot, hedgeSubmission } from './batch-hedge.ts';
 import { priceHedge, reviewHedge } from './batch-hedge-pricing.ts';
@@ -173,13 +174,15 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const marketReadAt = now();
     const parallel = observing();
     const quotes = readPairMarket();
-    if (!parallel) await quotes;
+    if (!parallel) await quotes.catch(() => {}); // 取价失败仍核实刚成交的新仓，随后统一处理两路结果。
     const beforeReads = state.accountChanges;
     const beforeForeign = state.foreignAccountChanges;
     const [prices, owner] = await Promise.allSettled([
       quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], first.preOwnedMap, undefined, undefined, positionHint),
     ]);
     if (owner.status === 'rejected') throw owner.reason;
+    const proof = verifyBatchPositions(book, owner.value, now(), 'initial', orderFirst);
+    if (proof) book.update(s => { s.job!.genericRepair!.positions = proof; });
     if (prices.status === 'rejected') throw prices.reason;
     const snapshot = hedgeSnapshot(runtime, api, control, first, monitor, hedgeGuardCtx, prices.value, owner.value);
     const { observed, verifiedChanges, recheckAccount } = snapshot;
@@ -220,19 +223,22 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const fence = hedgeCloseFence(book, job.autoResume?.generic);
     if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], dispatch.beforeSecondOwned);
+    const afterProof = verifyBatchPositions(book, afterAcc, now(), 'initial', orderSecond);
     requireOwned(book.state, afterAcc, now());
     if (conditional) requireRemainingIdentity(book.state, pair, account, afterAcc);
     const positions = closePositions(book, control);
     const afterMarket = korea && opening ? await readPairMarket() : snapshot.market;
     return finishHedge(runtime, job, control, first, monitor, orderFirst, filledFirst, orderSecond, hedge,
-      positions, afterMarket, fence, dispatch.requireUndisputedFirst);
+      positions, afterMarket, fence, dispatch.requireUndisputedFirst, afterProof);
   } catch (error) {
     const firstDispute = disputedFirstMessage(book);
     book.update(s => {
       // P2-21: 首腿已成交后对冲腿遇 OrderRejected 不得误清 inBatch，须经对账核清残腿
       if (error instanceof OrderRejected && !s.job?.pending && !firstLegFilled) s.inBatch = false;
       s.job!.status = 'review';
-      s.job!.message = firstDispute ?? executionReason(error, '执行出现异常，请核对订单与持仓');
+      // 客户端会把临发否决统一包装成未发送，保留已落盘的具体持仓问题。
+      const positionReview = s.job!.message === POSITION_REVIEW ? POSITION_REVIEW : undefined;
+      s.job!.message = firstDispute ?? positionReview ?? executionReason(error, '执行出现异常，请核对订单与持仓');
       logCheck(s.job!, now(), s.job!.message, '本批待核，核清前不重发');
       s.job!.nextAt = null;
       s.job!.updatedAt = now();

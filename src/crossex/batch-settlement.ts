@@ -1,4 +1,5 @@
 import { isPairCleanlyMatched } from './batch-rules.ts';
+import { verifyBatchPositions } from './batch-positions.ts';
 import { rejectPause } from './entry-rejects.ts';
 import { ContractError } from '../contracts.ts';
 import { confirmedRuleIssue, OrderEvidence, OrderRejected } from './client.ts';
@@ -55,6 +56,7 @@ export async function readAccountAfterGenericSettled(
       || sameSymbolPositions(account, expectedMap)) {
       break;
     }
+    verifyBatchPositions(book, account, current, 'lag');
     // 抢读省下的等待只补一次，原定复查时点则逐轮保留到末次。
     // 后续读取或限频造成越窗时，已发起的补读可以覆盖较早的时点。
     let due = current + delay;
@@ -286,6 +288,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }], beforeOwned);
     checkRecoveredBatch(book, fence);
+    verifyBatchPositions(book, acc, now(), 'repair');
     requireOwned(book.state, acc, now());
     const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
     const isMatched = !pair || isPairCleanlyMatched(book.state, pair, order);
@@ -318,6 +321,7 @@ export async function reconcileGenericAccount(runtime: Runtime) {
   if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
   const acc = await api.account();
   checkRecoveredBatch(book, fence);
+  verifyBatchPositions(book, acc, now(), 'repair');
   requireOwned(book.state, acc, now());
   const pair = book.state.job ? resolvePair(book.state.job.plan) : null;
   const isMatched = !pair || isPairCleanlyMatched(book.state, pair);

@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, runAutoResume } from '../src/crossex/auto-resume.ts';
+import { batchPositions } from '../src/crossex/batch-positions.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { OrderRejected } from '../src/crossex/client.ts';
 import { saveCredentials } from '../src/crossex/credentials.ts';
 import { privateReads } from '../src/crossex/evidence.ts';
@@ -265,8 +267,13 @@ async function rollbackReplay(t: TestContext, concurrency: 1 | 3, stale = false)
   t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
   const state = residual(eth, concurrency === 1 ? 'A' : 'B');
   if (concurrency === 1) state.portfolio = { version: 1, saved: [], limits: { concurrency, maxPairUsd: '0', maxTotalUsd: '0' } };
-  book.update(s => Object.assign(s, state), undefined, state.job!.genericRepair!.first);
   const positions = { ...state.ownedBySymbol };
+  const account = () => withPositionEvidence({ uid: '456', at: time, equity: '10000', available: '9000', initialMargin: '10',
+    positions: flat(), positionsBySymbol: { ...positions }, openOrders: [], risks: {}, openBlocked: null,
+    leverage: { GATE: '5', BINANCE: '5', OKX: '5' } });
+  const repair = state.job!.genericRepair!;
+  repair.positions = batchPositions(await account(), state.job!, repair.batch, state.bindingVersion);
+  book.update(s => Object.assign(s, state), undefined, repair.first);
   const orders: Order[] = [];
   const quote = (leg: LegSpec): Quote => ({
     venue: leg.venue, symbol: leg.symbol, at: time, mark: '100', markAt: time,
@@ -280,9 +287,7 @@ async function rollbackReplay(t: TestContext, concurrency: 1 | 3, stale = false)
     stopping: () => false, cancelMaker: async () => assert.fail(),
     market: { read: async () => ({ gate: quote(eth.legA), short: quote(eth.legB) }) },
     client: guard => ({
-      account: async () => ({ uid: '456', at: time, equity: '10000', available: '9000', initialMargin: '10',
-        positions: flat(), positionsBySymbol: { ...positions }, openOrders: [], risks: {}, openBlocked: null,
-        leverage: { GATE: '5', BINANCE: '5', OKX: '5' } }),
+      account,
       async place(intent) {
         const waiting = risk.dispatch('primary', intent, () => false);
         if (waiting) {

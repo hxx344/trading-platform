@@ -6,6 +6,8 @@ import { test, type TestContext } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
 import { nyseMarketCloseInfo } from '../src/market/nyse-calendar.ts';
 import { createCatalog, filterCatalogRows } from '../src/crossex/catalog.ts';
+import { batchPositions } from '../src/crossex/batch-positions.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { createBookStream } from '../src/crossex/books.ts';
 import { createClient, OrderEvidence, OrderRejected } from '../src/crossex/client.ts';
 import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
@@ -32,6 +34,15 @@ import { openCrossEx } from '../src/crossex/service.ts';
 import { D } from '../src/crossex/guards.ts';
 import type { Market, Quote, Rule } from '../src/crossex/market.ts';
 import type { Account, CrossExClient, Intent, Order, PairConfig, Plan } from '../src/crossex/types.ts';
+
+// 手工构造已核仓的批次时，连同当时实仓的两腿身份一起落盘。
+async function seedPositions(book: ReturnType<typeof openLedger>, account: Promise<Account>) {
+  const verified = await account;
+  book.update(s => {
+    const j = s.job!, batch = j.genericRepair!;
+    batch.positions = batchPositions(verified, j, batch.batch, s.bindingVersion);
+  });
+}
 
 function ruleOf(opts: Partial<Rule> = {}): Rule {
   return {
@@ -224,7 +235,7 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
       const runtime = (): Parameters<typeof executePairBatch>[0] => ({
         book, market: { read, readPair: read }, checkL205BeforeOpen: () => () => {},
         client: guard => ({
-          async account() { return { ...account, at: clock, positionsBySymbol: { ...positions } }; },
+          async account() { return withPositionEvidence({ ...account, at: clock, positionsBySymbol: { ...positions } }); },
           async history() { return { orders: [], trades: [] }; },
           async place(intent) {
             assert.equal(book.state.job?.pending?.text, intent.text);
@@ -257,6 +268,7 @@ test('CrossEx PEPE 双向按基础币配平，盘口价差、费用和双向 Mak
         });
         normal = true;
         credit('0.5');
+        await seedPositions(book, runtime().client().account());
         await assert.rejects(repairGenericResidual(runtime(), () => {}, false, 3), /数量规则不符/);
         assert.equal(orders.size, 1);
         credit(new D(other).div(2).toFixed());
@@ -2410,7 +2422,7 @@ test('R3: MAGMA 1:1 残腿自动补齐不受开仓 spreadBps 钳制，非 limitO
     },
     client: (): CrossExClient => ({
       async account() {
-        return accountOf(clock, { uid: '2001', positionsBySymbol: { ...positions }, leverageBySymbol: { [bybit]: '5', [binance]: '5' } });
+        return withPositionEvidence(accountOf(clock, { uid: '2001', positionsBySymbol: { ...positions }, leverageBySymbol: { [bybit]: '5', [binance]: '5' } }));
       },
       async history() { return { orders: [], trades: [] }; },
       async place(intent) {
@@ -2431,6 +2443,7 @@ test('R3: MAGMA 1:1 残腿自动补齐不受开仓 spreadBps 钳制，非 limitO
 
   // 1) 盘口低于开仓 spreadBps=80（0.9990 vs 1.0000 仅 -10bp），但在 slippageBps=200（限价 0.9791）内有 12 份深度：
   //    应当发 LIMIT/IOC（cx-i-），部分成交 12，返回 partial_hedged，且 slices=1
+  await seedPositions(book, makeRuntime().client().account());
   const r1 = await repairGenericResidual(makeRuntime(), () => {}, false, 3);
   assert.equal(r1, 'partial_hedged');
   assert.equal(placed[0]!.tif, 'IOC');
@@ -2477,6 +2490,7 @@ test('R3: MAGMA 1:1 残腿自动补齐不受开仓 spreadBps 钳制，非 limitO
     };
   });
   const rbRuntime = () => ({ ...makeRuntime(), book: book2, reads: privateReads(book2) });
+  await seedPositions(book2, rbRuntime().client().account());
   nextFill = '8';
   const rb1 = await repairGenericResidual(rbRuntime(), () => {}, true, 3);
   assert.equal(rb1, 'partial_reduced');
@@ -3023,7 +3037,7 @@ test('R3 复核补测：runAutoResume 驱动 partial_hedged/partial_reduced 与�
       }),
     },
     client: (): CrossExClient => ({
-      async account() { return accountOf(clock, { uid: '4004', positionsBySymbol: { [bybit]: '12', [binance]: '0' }, leverageBySymbol: { [bybit]: '5', [binance]: '5' } }); },
+      async account() { return withPositionEvidence(accountOf(clock, { uid: '4004', positionsBySymbol: { [bybit]: '12', [binance]: '0' }, leverageBySymbol: { [bybit]: '5', [binance]: '5' } })); },
       async history() { return { orders: [], trades: [] }; },
       async place() { throw new Error('should not place'); },
       async lookup(intent) { return orders.get(intent.text) ?? null; },
@@ -3032,6 +3046,7 @@ test('R3 复核补测：runAutoResume 驱动 partial_hedged/partial_reduced 与�
   };
   // 1) partial_reduced 后遇盘口无深度：reduced > 0 锁定 reduce=true，不误增 tries
   book.update(s => { setOwnedSymbol(s, bybit, '12'); s.job!.done = '12'; });
+  await seedPositions(book, runtime.client().account());
   await runAutoResume({ runtime, lock: async () => {}, checkLock: () => {}, guardL205: () => {} });
   assert.equal(book.state.job!.autoResume?.tries ?? 0, 0, 'partial_reduced 后遇深度不足不得误累加 tries');
 
@@ -3081,7 +3096,7 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
       client: guard => ({
         async account() {
           if (interrupted && placed.length && !book.state.job?.pending) throw new Error('模拟终态已入账、核仓中断');
-          return accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [bn]: '5', [ok]: '5' } });
+          return withPositionEvidence(accountOf(clock, { positionsBySymbol: { ...positions }, leverageBySymbol: { [bn]: '5', [ok]: '5' } }));
         },
         async history() { return { orders: [], trades: [] }; },
         async lookup(i) {
@@ -3117,6 +3132,7 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
         autoResume: { attempts: 12, until, done: '0', reduces: 0, tries: 3, generic: true } };
     });
     for (let round = 0; round < 3; round++) {
+      const beforeOrder = runtime().client().account();
       const batch = '12345678-1234-4123-8123-123456789ab' + round;
       const id = String(101 + round), filled = aFirst ? '35000' : round ? '50000000' : '35000000';
       const intent: Intent = { text: 'cx-m-' + batch, venue: 'OKX', symbol: ok, side: 'SELL', reduceOnly: false,
@@ -3135,6 +3151,7 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
           beforeA: '2000000', beforeB: '-2000000000', maxA: '50000', maxB: '50000000',
           reduced: '0', hedged: '0', reductions: 0, priorReductions: round };
       });
+      await seedPositions(book, beforeOrder);
       assert.equal(autoResumeAt(book.state), clock);
       const since = clock;
       await resume();
@@ -3237,6 +3254,7 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
   t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
   const orders = new Map<string, Order>(), attempts: Intent[] = [];
   const options = { place: 'fill', fill: '10000', hidden: false, stale: false, minA: '1', accounts: 0 };
+  const account = () => withPositionEvidence(accountOf(at, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' } }));
   const read = async (): Promise<Market> => ({
     gate: { ...quoteOf('BINANCE', a, '0.0038469', at, ruleOf({ step: '1', min: options.minA, tick: '0.0000001', maxLimit: '500000' })),
       bid: '0.0038468', ask: '0.0038469', bids: [['0.0038468', '500000']], asks: [['0.0038469', '500000']] },
@@ -3251,7 +3269,7 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
     client: guard => ({
       async account() {
         options.accounts++;
-        return accountOf(at, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' } });
+        return account();
       },
       async history() { return { orders: [], trades: [] }; },
       async lookup(i) { return options.hidden ? null : orders.get(i.text) ?? null; },
@@ -3275,7 +3293,7 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
       async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
     }),
   });
-  function seed(done = 0, firstFill = 40000, hedged = 0, priorReductions = 0) {
+  async function seed(done = 0, firstFill = 40000, hedged = 0, priorReductions = 0) {
     const base = opening ? done : 100000 - done;
     const batch = '12345678-1234-4123-8123-123456789ab' + Math.floor(done / 10000);
     const price = aFirst ? '0.0038468' : '0.0000038468';
@@ -3303,6 +3321,7 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
           hedged: String(hedged * (aFirst ? 1000 : 1)), reductions: 0, priorReductions } : undefined,
       };
     }, undefined, firstFill ? first : undefined);
+    if (firstFill) await seedPositions(book, account());
   }
   const resume = async () => {
     at = Math.max(at, autoResumeAt(book.state)!);
@@ -3317,10 +3336,32 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
     attempts, options, positions, a, b, orders };
 }
 
+test('CX-POS-REPAIR 旧账缺持仓证据、证据错批或错任务只保留原进度，不补差也不回退', async t => {
+  for (const mode of ['legacy', 'rollback', 'task', 'batch']) {
+    const f = repairReplay(t, true);
+    await f.seed(0, 40000, mode === 'rollback' ? 10000 : 0);
+    f.book.update(s => {
+      const j = s.job!, batch = j.genericRepair!;
+      if (mode === 'task') j.id = 'other';
+      else if (mode === 'batch') batch.positions!.scope = 'wrong';
+      else delete batch.positions;
+    });
+    f.restart();
+    await f.resume();
+    assert.equal(f.job.autoResume, undefined);
+    assert.match(f.job.message, /持仓身份/);
+    assert.equal(f.job.genericRepair?.first?.filled, '40000000');
+    assert.equal(f.job.genericRepair?.hedged, mode === 'rollback' ? '10000' : '0');
+    assert.deepEqual(f.attempts, []);
+    f.restart();
+    assert.equal(autoResumeAt(f.book.state), null);
+  }
+});
+
 test('通用修复预算 · 低于名义额又不整步的零头留原仓，临时缺行情不提前交接，可回退仍走只减', async t => {
   for (const mode of ['dust', 'rollback', 'stale'] as const) {
     const f = repairReplay(t, true);
-    f.seed(0, mode === 'rollback' ? 1000 : 700);
+    await f.seed(0, mode === 'rollback' ? 1000 : 700);
     f.options.stale = mode === 'stale';
     await f.resume();
     assert.equal(f.attempts.length, 0);
@@ -3344,7 +3385,7 @@ test('通用修复预算 · 回减后配平的净进度递增，冷却至少 15 
   const f = repairReplay(t, true);
   let prior = 2;
   for (const done of [0, 10000, 20000]) {
-    f.seed(done, 40000, 10000, prior);
+    await f.seed(done, 40000, 10000, prior);
     await f.resume();
     assert.equal(f.job.done, String(done + 10000), f.job.message);
     assert.equal(f.job.autoResume!.reduces, 0);
@@ -3360,7 +3401,7 @@ test('通用修复预算 · 回减后配平的净进度递增，冷却至少 15 
 test('通用修复预算 · 平仓三次正成交按净敞口发第四笔，重启只核原单，分片上限仍生效', async t => {
   for (const mode of ['normal', 'A', 'late', 'slices'] as const) {
     const f = repairReplay(t, false, mode === 'A');
-    f.seed();
+    await f.seed();
     if (mode === 'late') f.options.hidden = true;
     if (mode === 'slices') f.options.fill = '1000';
     await f.resume();
@@ -3392,7 +3433,7 @@ test('通用修复预算 · 平仓三次正成交按净敞口发第四笔，重�
 test('通用修复预算 · 仅退回本单预扣，连续拒绝有上限，未知、逐笔反证和终态核零保留次数', async t => {
   for (const mode of ['refused', 'timeout', 'trade', 'zero', 'partial', 'first'] as const) {
     const f = repairReplay(t);
-    f.seed();
+    await f.seed();
     f.options.place = mode;
     if (mode === 'zero') f.options.fill = '0';
     f.book.update(s => { s.job!.genericRepair!.reductions = 1; });
@@ -3439,7 +3480,7 @@ test('通用修复预算 · 已配平末批不足最小量时暂停保留实际�
   for (const mode of ['open', 'close', 'notional', 'stale', 'start', 'split'] as const) {
     const f = repairReplay(t, mode !== 'close');
     const done = mode === 'start' ? 0 : mode === 'split' ? 40000 : 99000;
-    f.seed(done, 0);
+    await f.seed(done, 0);
     f.options.minA = mode === 'start' ? '120000' : mode === 'split' ? '40000' : mode === 'notional' ? '1' : '2000';
     f.options.stale = mode === 'stale';
     await executePairBatch(f.runtime());
@@ -3455,9 +3496,9 @@ test('通用修复预算 · 已配平末批不足最小量时暂停保留实际�
   }
 });
 
-function pendingMaker(t: TestContext, bound: boolean) {
+async function pendingMaker(t: TestContext, bound: boolean) {
   const f = repairReplay(t, true);
-  f.seed(0, 0);
+  await f.seed(0, 0);
   const start = f.now();
   const intent: Intent = { text: 'cx-m-12345678-1234-4123-8123-123456789ab0', venue: 'OKX', symbol: f.b, side: 'SELL',
     qty: '50000000', price: '0.0000038468', tif: 'POC', reduceOnly: false, orderType: 'LIMIT' };
@@ -3471,7 +3512,7 @@ function pendingMaker(t: TestContext, bound: boolean) {
 
 async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002' | '100005' | 'conflict' | 'limited' | 'settled',
   { cancelMs = 0, limitedMs = 0, renew = false, slowLookup = false } = {}) {
-  const { f, start, intent, live } = pendingMaker(t, true);
+  const { f, start, intent, live } = await pendingMaker(t, true);
   const attempts: number[] = [], lookups: number[] = [];
   const runtime = f.runtime(), client = runtime.client;
   let limitedUntil = 0;
@@ -3543,7 +3584,7 @@ test('通用撤余窗口 · 限频跨窗保留原号，窗内解限才可查单�
 
 test('通用撤余窗口 · 无受理号也按时停查，窗内在途终态可核，迟到活单只保护性首撤', async t => {
   for (const mode of ['boundary', 'late-terminal', 'late-open', 'late-id', 'late-conflict'] as const) {
-    const { f, start, intent, live } = pendingMaker(t, false);
+    const { f, start, intent, live } = await pendingMaker(t, false);
     const runtime = f.runtime(), client = runtime.client, pause = runtime.pause;
     const lookups: number[] = [], cancels: [number, string, string][] = [];
     // 恢复查撤 5 秒，未取得受理号也不能超过另加的 3 秒撤余窗口。

@@ -341,7 +341,7 @@ test('浏览器调度按每片可用进程分配长任务，单、双和 CI 四�
   assert.deepEqual(ci.map(s => s.slice(0, 4)), ci.map((_, n) => [0, 5, 10, 15].map(i => files[i + n])));
 });
 
-test('本地源码检查要求五项真实通过，空理由跳过、待办、预期失败、空套件和缺项都不计入', async () => {
+test('本地源码检查要求全套架构和专项真实通过，空理由跳过、待办、预期失败、空套件和缺项都不计入', async () => {
   using dir = mkdtempDisposableSync(join(tmpdir(), 'tp-source-check-'));
   mkdirSync(join(dir.path, 'test'));
   mkdirSync(join(dir.path, 'node_modules/typescript/bin'), { recursive: true });
@@ -354,7 +354,8 @@ test('本地源码检查要求五项真实通过，空理由跳过、待办、�
     ['crossex-refusal-contract', 'P1-12 契约：src/crossex', 'suite'],
     ['crossex-refusal-contract', '#85 P2-1 契约：src/crossex', 'missing'],
   ] as const;
-  const execute = (valid: boolean) => {
+  const names = [...readFileSync(join(rootDir, 'test/architecture.test.ts'), 'utf8').matchAll(/^test\('([^']+)'/gm)].map(m => m[1]);
+  const execute = (valid: boolean, extra = '') => {
     for (const file of new Set(samples.map(([name]) => name))) {
       const cases = samples.filter(([name]) => name === file).map(([, title, body]) => {
         if (valid) return `test('${title}', () => {});`;
@@ -362,6 +363,10 @@ test('本地源码检查要求五项真实通过，空理由跳过、待办、�
         if (body === 'suite') return `suite('${title}', () => {});`;
         return `test('${title}', ${body});`;
       });
+      if (file === 'architecture') {
+        cases.push(...names.filter(name => !name.startsWith('架构基线')).map(name => "test('" + name + "', () => {});"), extra);
+        if (valid) cases.splice(0, 2, ...names.filter(name => name.startsWith('架构基线')).map(name => "test('" + name + "', () => {});"));
+      }
       writeFileSync(join(dir.path, 'test', file + '.test.ts'), "import { test, suite } from 'node:test';\n" + cases.join('\n'));
     }
     return promisify(execFile)(process.execPath, ['check.mjs', '--no-incremental'], {
@@ -369,9 +374,11 @@ test('本地源码检查要求五项真实通过，空理由跳过、待办、�
     });
   };
   await execute(true);
+  await assert.rejects(execute(true, "test('额外架构约束', () => { throw Error('regression'); });"));
+  await assert.rejects(execute(true, "test.todo('额外架构约束');"));
   await assert.rejects(execute(false), (err: { code: number; stderr: string }) => {
     assert.equal(err.code, 1);
-    const missing = err.stderr.split('未通过或未找到源码检查：').at(1) ?? '';
+    const missing = err.stderr.split('未通过或未找到源码检查：').slice(1).join(' ');
     for (const [, title] of samples) assert.ok(missing.replaceAll('\\', '').includes(title), title);
     return true;
   });

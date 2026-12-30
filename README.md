@@ -26,7 +26,8 @@
 
 ```bash
 pnpm install
-pnpm check       # 类型检查（服务端与页面）
+pnpm check       # 类型、架构与源码契约
+pnpm quality:test  # 按 Git 差异选择关联测试，页面可加 --browser
 pnpm build:web   # 构建服务页面到 web/dist（发布包与服务启动都需要）
 pnpm test        # 全部离线测试，不连任何交易所
 ```

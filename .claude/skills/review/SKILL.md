@@ -9,7 +9,7 @@ context: fork
 
 审查范围：$ARGUMENTS
 
-1. 读取 `AGENTS.md` 与 `docs/code-review.md`。
+1. 读取 `AGENTS.md`、`docs/code-review.md` 和 `docs/quality.md`。核对关联测试、共享入口与架构决策。P0/P1 给出稳定根因、失败路径与回归用例，复审核对登记。
 2. 确认审查范围：
    - 指定提交、分支或 PR 时，只审指定差异；若为二轮及以上增量复审（`<基线>..<修复提交>`），照 `docs/code-review.md`《修复与复核》只读增量 diff、改动函数、直接调用方与对应测试，不重开全量扫描。
    - 未指定时审查当前工作区。用 `git status --short --untracked-files=all` 列出文件，用 `git diff HEAD` 查看已跟踪文件的改动，并逐个读取 `??` 文件。无法判断哪些文件属于本次改动时，在结论里列出并说明按哪些审了。

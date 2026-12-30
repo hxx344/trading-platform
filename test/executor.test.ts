@@ -1,3 +1,4 @@
+import { tradingFaults } from './helpers/trading-faults.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -170,7 +171,7 @@ test('C04 首腿部分成交：对冲腿按实际成交量发送；步长取整�
 
 test('C04 对冲腿被交易所拒绝：不重发，首腿敞口保留并转人工', () => withHarness(async h => {
   bindAccounts(h.ex);
-  h.bybit.inject({ operation: 'place', mode: 'reject' });
+  tradingFaults.failedHedge(h);
   const { jobId } = await previewAndConfirm(h);
   const view = await settle(h, jobId);
   assert.equal(view.status, 'attention');
@@ -529,7 +530,7 @@ test('C05 同一实例内结果未写入（发送中或已落盘未标记）：�
 
 test('C05 调用超时（交易所已受理但无回答）记为未知，再按原身份核对', () => withHarness(async h => {
   bindAccounts(h.ex);
-  h.binance.inject({ operation: 'place', mode: 'hang-after-apply' });
+  tradingFaults.timeout(h);
   const { jobId } = await previewAndConfirm(h);
   await h.ex.tick();
   assert.equal(opState(h, jobId, 0), 'unknown');
@@ -592,8 +593,7 @@ test('C05 落盘后、发送前崩溃：恢复为未发送，不补发', () => w
 test('发送标记写入失败：prepared 已提交，接管记未发送且不补首腿', () => withHarness(async h => {
   bindAccounts(h.ex);
   const { jobId } = await previewAndConfirm(h);
-  h.store.db.exec(`CREATE TEMP TRIGGER interrupt_mark_sending BEFORE UPDATE ON operations
-    WHEN NEW.state='sending' BEGIN SELECT RAISE(ABORT, '模拟发送标记写入失败'); END;`);
+  tradingFaults.interruptSending(h);
   await h.ex.tickJobs();
   assert.equal(opState(h, jobId, 0), 'prepared');
   const events = h.ex.jobView(jobId).events.map(event => event.type);
@@ -826,7 +826,7 @@ test('停止：首腿限价挂单被撤销；部分成交后停止不发对冲�
 
   const second = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00' }));
   await h.ex.tick();
-  h.binance.fillResting(h.ex.jobView(second.jobId).legs[0].operation!.clientOrderId, '0.3');
+  tradingFaults.fillBeforeCancel(h, second.jobId, '0.3');
   h.ex.requestStop(second.jobId, randomUUID(), SESSION);
   const partial = await settle(h, second.jobId);
   assert.equal(partial.status, 'attention');
@@ -1154,7 +1154,7 @@ test('C06 正常关闭交还租约：新实例无需等待过期即可接管，�
 test('C06 发送前盘口过期：不发送并结束任务；账户读取暂时失败：保留任务稍后再试', () => withHarness(async h => {
   bindAccounts(h.ex);
   const first = await previewAndConfirm(h);
-  h.bybit.setBook('CLUSDT', { ageMs: 10_001 });
+  tradingFaults.ageBook(h);
   const failed = await settle(h, first.jobId);
   assert.equal(failed.status, 'failed');
   assert.match(failed.reason ?? '', /盘口已过期/);

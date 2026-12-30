@@ -2,7 +2,7 @@
 
 开发时按 [项目检查规则](../AGENTS.md#检查) 选本地验证。需要合入前的 Linux 验收时使用 [独立预验分支](release.md#合入前预验)。Windows 不用 WSL。正式发布按 [发布流程](release.md) 执行。
 
-`pnpm check` 在两个 TypeScript 项目之外并行运行 5 项源码检查，覆盖服务端中止信号、架构循环和依赖方向、CrossEx 静态及模板拒绝提示。直接选用 CI 的测试，检查失败、被跳过或未匹配都会返回非零。修改这些测试的名称或位置时同步更新 [check.mjs](../scripts/check.mjs)。主线 CI 仍执行完整分片。
+`pnpm check` 在两个 TypeScript 项目之外并行运行整份架构测试和 3 项专项源码检查，覆盖分层、模块入口、服务装配、中止信号和 CrossEx 拒绝提示。失败、跳过或缺少必需检查均返回非零。改名或迁移时同步更新 [check.mjs](../scripts/check.mjs)。[定向测试和每周质量报告](quality.md) 不改变主线全量分片。R3、跨模块及其他需预验的改动按 [候选流程](release.md#合入前预验) 核验。
 
 ## 分片与耗时
 

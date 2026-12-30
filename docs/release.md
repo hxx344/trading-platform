@@ -28,30 +28,22 @@ git merge-base --is-ancestor origin/main HEAD
 
 ## 合入前预验
 
-普通发布由最终 SHA 的主线 CI 把关，无需再跑一套分支 CI。需要在合入前验证 Linux 行为、变更安装脚本或部署激活、用户明确要求时，才单独预验。涉及安装脚本或部署激活时必须选择 `install_full=true`，等待完整安装顺序及九组真实 systemd 验收。已有相同候选 SHA、参数和环境的合格结果可复用。
+在版本提交前运行 `pnpm quality:preflight --dispatch`。已提交风险、跨模块、共享能力、工程配置、未知影响及 Linux 验收要求见 [质量治理](quality.md)。普通单模块快线不创建分支。R2/R3 均需审查记录。用户明确要求额外预验时在预验、核验和发布命令同时加 `--require`。
 
-在版本提交前将候选 SHA 推到本任务独立的非主线分支。即便本地检出 `main` 或处于分离 HEAD，也必须写明远端分支，不把当前分支名直接用作推送目标。以下为 PowerShell 示例，推送目标固定在 `codex/` 下。
+工具只向 `codex/preflight-<完整 SHA>` 推候选，确认远端后手动触发 ci.yml。涉及安装或激活的路径自动选 `install_full=true`，核验完整安装顺序、备份与恢复、五入口验签和九组真实 systemd。普通预验核验五组安装。两者均检查类型、静态检查、全部单测与浏览器分片和两种巡检。相同候选和验收范围的成功证据自动复用。
 
-```powershell
-$candidate = git rev-parse --verify HEAD
-if ($LASTEXITCODE -ne 0) { throw '无法确定候选提交' }
-$branch = "codex/preflight-$candidate"
-git push origin "${candidate}:refs/heads/$branch"
-if ($LASTEXITCODE -ne 0) { throw '预验分支推送失败' }
-```
-
-确认远端预验分支指向候选 SHA 后，安装脚本或部署激活用 `gh workflow run ci.yml --ref $branch -f install_full=true`。其他预验仅运行 `gh workflow run ci.yml --ref $branch`。不要为一次候选同时触发两种运行。
+等待完成后用 `pnpm quality:preflight` 只读核验。启动或等待中的提示只代表已安排预验。缺项、失败或未完成不得合入。
 
 按仓库、工作流、`workflow_dispatch`、分支、触发时间及 `headSha` 定位本次运行，核对实际执行的步骤，不能只取第一条结果。用 `gh run watch <id> --exit-status` 或等效工具等待。失败按 [重试规则](ci.md#失败与重试) 处理。预验通过只证明候选提交满足合入要求，不能替代正式发布门禁。
 
 ## 版本与原子推送
 
 1. 比较 `node -p "require('./package.json').version"` 与 `git describe --tags --abbrev=0 origin/main`，基准不一致先查明。标签只用于核对版本，回滚目标另查已成功发布、有可用附件且兼容当前数据的正式版。用户指定的版本须高于当前版。默认有 `feat` 升次版本，只有 `fix`、`perf`、`refactor`、`chore` 时升修订号。核对本地和远端均无同名标签。
-2. 版本提交只改 `package.json` 的 `version`，检查暂存差异。标题为 `chore(release): v<版本> <一句摘要>`，正文标 R1，记录实际核对结果和 CI 门禁。创建指向该提交的轻量标签 `git tag v<版本>`，确认本地标签和 HEAD 一致。
-3. 核对主线基准未变、全部必要检查通过，再执行唯一的正式推送。将占位符替换为实际版本。
+2. 版本提交只改 `package.json` 的 `version`，检查暂存差异。标题为 `chore(release): v<版本> <一句摘要>`，正文标 R1，记录实际核对结果和 CI 门禁，另起一行注明 `紧急修复：无` 或 `紧急修复：v<被紧急修复的版本>`。创建指向该提交的轻量标签 `git tag v<版本>`，确认本地标签和 HEAD 一致。
+3. 核对主线基准未变、全部必要检查通过，再使用下列入口。工具只接受单独升版，复核候选和本地轻量标签后执行 `git push --atomic origin HEAD:main v<版本>`。
 
 ```sh
-git push --atomic origin HEAD:main v<版本>
+pnpm quality:publish
 ```
 
 若推送失败，先查询远端分支与标签以排除已成功但回执丢失。不得删除、移动或覆盖已推送的标签。只有确认远端无此标签且本地标签为本次创建时，才可移除本地候选标签。遇主线前进，重新对齐、核对版本号与受影响的审查和检查，重新打标。代码问题已推主线时另做修复提交，用新版本发布。

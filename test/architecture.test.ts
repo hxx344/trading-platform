@@ -4,6 +4,7 @@ import { join, posix } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { approvedEntries, moduleEntries } from './module-boundaries.ts';
 import { cycleEdges, readDependencies, readSourceGraph, runtimeGraph } from './architecture-graph.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -76,6 +77,13 @@ test('架构基线：既有循环的具体文件边，含旧循环内的新增�
 test('架构基线：基础设施、交易所接入和通用执行代码的运行时依赖方向', () => {
   for (const file of [...foundation, ...contracts, ...execution]) assert.ok(source.has(file), '更新已迁移文件的层级：' + file);
   checkBaseline(upwardEdges(runtime), []);
+});
+
+test('模块依赖：跨目录运行时入口逐项评审，删除失效例外', () => {
+  checkBaseline(moduleEntries(runtime), approvedEntries);
+  assert.deepEqual(moduleEntries(new Map([
+    ['src/one/module.ts', new Set(['src/core/a.ts', 'src/two/new.ts', 'src/one/b.ts'])],
+  ])), ['one -> two/new.ts']);
 });
 
 test('执行器入口只加载通用能力和声明目录，业务选择归属声明', () => {
@@ -152,13 +160,22 @@ test('执行服务的 HTTP、运行循环和清单装配只加载公用能力', 
   const sharedModuleFiles = new Set(['src/service/module-config.ts', 'src/service/module-switch.ts']);
   const domainExecution = new Set([facade, registry]);
   const boundaryEntries = ['src/http.ts', 'src/runtime.ts', 'src/service/executor-modules.ts', 'src/module-routes.ts'];
-  for (const entry of boundaryEntries) {
+  const unexpected = (graph: ReadonlyMap<string, Set<string>>, entry: string) => {
     const reachable = new Set([entry]);
-    for (const file of reachable) for (const target of runtime.get(file) ?? []) reachable.add(target);
-    const unexpected = [...reachable].filter(file => file !== entry && (domainExecution.has(file) ||
+    for (const file of reachable) for (const target of graph.get(file) ?? []) reachable.add(target);
+    return [...reachable].filter(file => file !== entry && (domainExecution.has(file) ||
       (/^src\/[^/]+\//.test(file) && !/^src\/(core|live|vendor)\//.test(file) && !sharedModuleFiles.has(file))));
-    assert.deepEqual(unexpected, [], entry);
+  };
+  for (const entry of boundaryEntries) {
+    assert.ok(runtime.has(entry), entry);
+    assert.deepEqual(unexpected(runtime, entry), [], entry);
   }
+  // v0.420.0: a projection used a value import solely to format a pair key.
+  const fixture = new Map([
+    ['src/http.ts', new Set(['src/read-projections.ts'])],
+    ['src/read-projections.ts', new Set(['src/crossex/pair.ts'])],
+  ]);
+  assert.deepEqual(unexpected(fixture, 'src/http.ts'), ['src/crossex/pair.ts']);
 });
 
 test('发布基线：Worker 和 Python 的独立入口与实际路径', () => {

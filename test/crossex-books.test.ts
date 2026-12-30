@@ -1,3 +1,4 @@
+import { tradingFaults } from './helpers/trading-faults.ts';
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
@@ -307,8 +308,7 @@ test('已连接的 Gate 两盘遇规格切换同时失效，按新乘数独立�
   assert.equal(page.last().withdrawn.rpi, recoveredAt);
 });
 
-const bybitFrame = (type: string, u: number, ts: number, b: string[][], a: string[][], seq = u * 27) =>
-  JSON.stringify({ topic: 'orderbook.50.BTWUSDT', type, ts, data: { s: 'BTWUSDT', u, seq, b, a } });
+const { bybitFrame } = tradingFaults;
 
 test('Bybit 50 档持续合并十进制增量，重置、断档撤销、重连与迟到回调互相隔离', async t => {
   const { stream, latest, tick, sockets } = fixture(t);

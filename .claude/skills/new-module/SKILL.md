@@ -54,6 +54,7 @@ disable-model-invocation: true
 ## 6. 审查与回填
 
 - 按 code-review.md 第 5 节自审；R2 以上按《独立审查》交给只读审查者（R3 用 `r3-reviewer` 子代理），每轮新开。
-- 审查记录写 `docs/reviews/<日期>-<模块>.md`。
+- 按 [质量治理](../../../docs/quality.md) 核对共享能力和架构决策，在 `scripts/quality/impact.ts` 补充模块、关联测试和风险路径。运行 `pnpm quality:plan` 确认覆盖。
+- 审查记录写 `docs/reviews/<日期>-<模块>.md`，登记最新功能提交和 P0/P1 回归。
 - 把实际做法回填到 `docs/<模块>.md`，删掉已不成立的方案描述。
 - 提交信息按 code-review.md《提交信息》写。需要发布时用 `/release`。

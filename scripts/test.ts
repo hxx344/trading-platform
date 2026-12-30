@@ -39,7 +39,7 @@ const executorModulesTest = 'test/executor-modules.test.ts';
 
 const stdoutGuardUrl = pathToFileURL(fileURLToPath(new URL('test-stdout-guard.mjs', import.meta.url))).href;
 
-function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string, concurrency?: number): string[] {
+export function testArgs(testFiles: readonly string[], extra: readonly string[] = [], timingsOut?: string, concurrency?: number): string[] {
   // Keeps plain text off each test file's result pipe (test-stdout-guard.mjs, nodejs/node#64061).
   const guard = `--import=${stdoutGuardUrl}`;
   // CLI globs sort even explicit paths. Pass the actual CI queue to run({ files }) unchanged.

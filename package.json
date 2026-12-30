@@ -10,6 +10,11 @@
   "packageManager": "pnpm@11.25.0",
   "scripts": {
     "check": "node scripts/check.mjs",
+    "quality:plan": "node scripts/quality/impact.ts",
+    "quality:test": "node scripts/quality/impact.ts --run",
+    "quality:preflight": "node scripts/quality/preflight.ts",
+    "quality:publish": "node scripts/quality/preflight.ts --publish",
+    "quality:report": "node scripts/quality/report.mjs",
     "lint:ts": "node scripts/lint-ts.mjs",
     "build:web": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts --host 127.0.0.1",

@@ -142,21 +142,60 @@ function makePlan(pair: PairConfig, overrides: Partial<Plan> = {}): Plan {
   };
 }
 
-test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批 place 在途重叠 state() 再遇 ORDER_POC_IMMEDIATE 清空 pending 零死锁', async t => {
+test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批 place 在途重叠 state() 再遇 ORDER_POC_IMMEDIATE 清空 pending 零死锁', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-26T14:00:00Z') });
+  // 只有第一批成交会建仓。第二批读仓和拒单时沿用该合约的原仓号、建仓时间与最后成交时间。
+  function firstBatchPositions(nextId: number) {
+    const rows = new Map<string, { position_id: string; position_qty: string; create_time: string; update_time: string }>();
+    return {
+      fill(order: { symbol: string; side: string; executed_qty: string; update_time: string }) {
+        const prior = rows.get(order.symbol);
+        const delta = (order.side === 'BUY' ? 1 : -1) * Number(order.executed_qty);
+        const qty = Number(prior?.position_qty ?? '0') + delta;
+        if (qty === 0) rows.delete(order.symbol);
+        else rows.set(order.symbol, {
+          position_id: prior?.position_id ?? String(nextId++), position_qty: String(qty),
+          create_time: prior?.create_time ?? order.update_time, update_time: order.update_time,
+        });
+      },
+      read() {
+        return Array.from(rows, ([symbol, row]) => ({
+          ...row, user_id: '42', symbol, position_side: 'NONE', margin_mode: 'CROSS',
+          leverage: '20', max_leverage: '25', avg_price: '100', mark_price: '100',
+          notional_value: String(Math.abs(Number(row.position_qty)) * 100),
+          initial_margin: '5', maintenance_margin: '1', unrealized_pnl: '0',
+        }));
+      },
+    };
+  }
+
+  // 只有真实进入第 2 批 POST 才能继续。若提前停发，立即报出阻断原因，避免空等回调。
+  async function expectSecondPost(
+    path: string, svc: ReturnType<typeof openCrossEx>, tick: Promise<unknown>, entered: Promise<void>,
+  ) {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const result = await Promise.race([
+        entered.then(() => '在途'),
+        tick.then(() => 'tick 已提前结束'),
+        new Promise<string>(resolve => { timer = setTimeout(() => resolve('等待超时'), 10_000); }),
+      ]);
+      if (result !== '在途') {
+        const { job } = svc.readonlyState();
+        assert.fail(`${path} 第 2 批首腿未进入 POST，${result}，状态 ${job?.status}，${job?.message}`);
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   // 1. 通用双腿分批 Maker：第 1 批成交落入近 100 条历史，第 2 批 place() 在途重叠 state() 后抛 ORDER_POC_IMMEDIATE
   {
     const mode = 'generic';
     const dir = mkdtempSync(join(tmpdir(), `cx-p08-clean-${mode}-`));
     const pair = GENERIC_BTC_PAIR;
     const shortVenue = 'BINANCE' as const;
-    const pos: Record<string, string> = {
-      GATE_FUTURE_KORU_USDT: '0',
-      BINANCE_FUTURE_KORU_USDT: '0',
-      OKX_FUTURE_KORU_USDT: '0',
-      BYBIT_FUTURE_BTC_USDT: '0',
-      BINANCE_FUTURE_BTC_USDT: '0',
-    };
+    const positions = firstBatchPositions(500);
     const historyOrders: Record<string, unknown>[] = [];
     const historyTrades: Record<string, unknown>[] = [
       // 严格早于 sentAt - 120s 的旧无 text 历史成交也不得误阻断拒单清理
@@ -205,27 +244,7 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
         });
       }
       if (method === 'GET' && u.pathname.endsWith('/crossex/positions')) {
-        const rows = Object.entries(pos)
-          .filter(([, q]) => Number(q) !== 0)
-          .map(([sym, q], idx) => ({
-            user_id: '42',
-            symbol: sym,
-            position_id: String(500 + idx),
-            position_side: 'NONE',
-            margin_mode: 'CROSS',
-            position_qty: q,
-            leverage: '20',
-            max_leverage: '25',
-            avg_price: '100',
-            mark_price: '100',
-            notional_value: String(Math.abs(Number(q)) * 100),
-            initial_margin: '5',
-            maintenance_margin: '1',
-            unrealized_pnl: '0',
-            create_time: String(Date.now() - 1000),
-            update_time: String(Date.now()),
-          }));
-        return Response.json(rows);
+        return Response.json(positions.read());
       }
       if (method === 'GET' && u.pathname.endsWith('/crossex/open_orders')) {
         return Response.json([]);
@@ -301,8 +320,7 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
           detailMap.set(body.text, row);
           historyOrders.unshift(row);
           historyTrades.unshift(trade);
-          const delta = body.side === 'BUY' ? Number(body.qty) : -Number(body.qty);
-          pos[sym] = String(Number(pos[sym] ?? '0') + delta);
+          positions.fill(row);
           return Response.json({ order_id: id, text: body.text });
         }
         secondPostEntered.release();
@@ -376,9 +394,13 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
     // 推进到第 2 批：place() 在途重叠 state()（拉取 history_orders + history_trades）再抛 ORDER_POC_IMMEDIATE
     t.mock.timers.tick(6000);
     const tick2 = svc.tick();
-    await secondPostEntered.ready;
-    await svc.state(shortVenue, 'tester', { pair });
-    releaseSecondPost.release();
+    try {
+      await expectSecondPost('通用双腿', svc, tick2, secondPostEntered.ready);
+      assert.equal(postCount, 3, '第 2 批首腿必须已进入 POST');
+      await svc.state(shortVenue, 'tester', { pair });
+    } finally {
+      releaseSecondPost.release();
+    }
     await tick2;
 
     const afterBatch2 = await svc.state(shortVenue, 'tester', { pair });
@@ -403,11 +425,7 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
   {
     const dir = mkdtempSync(join(tmpdir(), 'cx-p08-legacy-rpi-'));
     const pair = LEGACY_OKX_PAIR;
-    const pos: Record<string, string> = {
-      GATE_FUTURE_KORU_USDT: '0',
-      BINANCE_FUTURE_KORU_USDT: '0',
-      OKX_FUTURE_KORU_USDT: '0',
-    };
+    const positions = firstBatchPositions(300);
     const historyOrders: Record<string, unknown>[] = [];
     const historyTrades: Record<string, unknown>[] = [
       {
@@ -449,13 +467,7 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
         return Response.json({ GATE_FUTURE_KORU_USDT: '20', BINANCE_FUTURE_KORU_USDT: '20', OKX_FUTURE_KORU_USDT: '20' });
       }
       if (method === 'GET' && u.pathname.endsWith('/crossex/positions')) {
-        const rows = Object.entries(pos).filter(([, q]) => Number(q) !== 0).map(([sym, q], idx) => ({
-          user_id: '42', symbol: sym, position_id: String(300 + idx), position_side: 'NONE', margin_mode: 'CROSS',
-          position_qty: q, leverage: '20', max_leverage: '25', avg_price: '100', mark_price: '100',
-          notional_value: String(Math.abs(Number(q)) * 100), initial_margin: '5', maintenance_margin: '1', unrealized_pnl: '0',
-          create_time: String(Date.now() - 1000), update_time: String(Date.now()),
-        }));
-        return Response.json(rows);
+        return Response.json(positions.read());
       }
       if (method === 'GET' && u.pathname.endsWith('/crossex/open_orders')) return Response.json([]);
       if (method === 'GET' && u.pathname.endsWith('/crossex/history_orders')) {
@@ -520,8 +532,7 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
           detailMap.set(row.text, row);
           historyOrders.unshift(row);
           historyTrades.unshift(trade);
-          const delta = row.side === 'BUY' ? Number(row.qty) : -Number(row.qty);
-          pos[sym] = String(Number(pos[sym] ?? '0') + delta);
+          positions.fill(row);
           return Response.json({ order_id: id, text: row.text });
         }
         secondPlaceInFlight.release();
@@ -584,9 +595,13 @@ test('P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 批成交后第 2 批
 
     t.mock.timers.tick(6000);
     const tick2 = svc.tick();
-    await secondPlaceInFlight.ready;
-    await svc.state('OKX', 'tester', { pair });
-    releaseSecondPlace.release();
+    try {
+      await expectSecondPost('旧 KORU', svc, tick2, secondPlaceInFlight.ready);
+      assert.equal(postCount, 3, '旧 KORU 第 2 批首腿必须已进入 POST');
+      await svc.state('OKX', 'tester', { pair });
+    } finally {
+      releaseSecondPlace.release();
+    }
     await tick2;
 
     const after2 = await svc.state('OKX', 'tester', { pair });

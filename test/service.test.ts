@@ -669,8 +669,9 @@ test('服务进程：没有任何模块也启动，页面导入接口可用；�
   };
   // An older version's balance samples (here a directory in their place) are left alone: this version never opens them.
   mkdirSync(join(dir, 'data', 'samples.sqlite'), { recursive: true });
+  let run: Awaited<ReturnType<typeof start>> | undefined;
   try {
-    let run = await start();
+    run = await start();
     const cookie = (await fetch(await link(), { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
     const state = await (await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { cookie } })).json() as Record<string, unknown>;
     assert.deepEqual([state.transport, state.accounts, Object.hasOwn(state, 'transfers')], ['live', [], false]);
@@ -689,8 +690,8 @@ test('服务进程：没有任何模块也启动，页面导入接口可用；�
       [
         ['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'],
         ['news', 'on'], ['varScreener', 'on'], ['crossExKoru', 'on'],
-        ['optionsIv', 'on'], ['fundingArb', 'on'], ['tokenRegime', 'on'], ['capYt', 'on'],
-        ['dailyReport', 'on'], ['replay', 'on'], ['analytics', 'on'], ['onchainDiscount', 'on'],
+        ['optionsIv', 'on'], ['fundingArb', 'on'], ['tokenRegime', 'on'], ['onchainDiscount', 'on'], ['capYt', 'on'],
+        ['dailyReport', 'on'], ['replay', 'on'], ['analytics', 'on'],
       ],
     );
     const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
@@ -701,12 +702,18 @@ test('服务进程：没有任何模块也启动，页面导入接口可用；�
     const request = JSON.parse(readFileSync(join(importDir, 'request.json'), 'utf8')) as { id: string; action: string };
     assert.deepEqual(request, { ...request, id: ((await submitted.json()) as { id: string }).id, action: 'preview' });
     await run.shutdown(); await run.done;
+    run = undefined;
     remove(join(dir, 'data', 'access-url'));
     run = await start();
     await link();
     assert.equal((await fetch(`http://127.0.0.1:${port}/api/state`, { headers: { cookie } })).status, 200, '重启后原 cookie 仍有效');
     await run.shutdown(); await run.done;
+    run = undefined;
   } finally {
+    if (run) {
+      await run.shutdown().catch(() => undefined);
+      await run.done.catch(() => undefined);
+    }
     process.removeAllListeners('SIGINT'); process.removeAllListeners('SIGTERM');
     rmSync(dir, { recursive: true, force: true });
   }

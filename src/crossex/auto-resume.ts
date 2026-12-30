@@ -643,10 +643,9 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     a.at = at;
     delete a.nextAt;
   });
-  const { attempts } = book.state.job!.autoResume!;
   try { requireJobWindow(job, now()); }
   catch { return giveUp('本次确认已满 24 小时或时钟异常'); }
-  if (attempts > MAX_ATTEMPTS) return giveUp('同一进度自动恢复 ' + MAX_ATTEMPTS + ' 次仍未通过');
+  if (book.state.job!.autoResume!.attempts > MAX_ATTEMPTS) return giveUp('同一进度自动恢复 ' + MAX_ATTEMPTS + ' 次仍未通过');
   try {
     await lock();
     if (checkingConflict) {
@@ -812,6 +811,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (['paused', 'review'].includes(book.state.job!.status)) giveUp(reason);
       return;
     }
+    // 核清首腿后进度可能已推进，提示和通知均使用当前进度的实际次数。
+    const { attempts } = book.state.job!.autoResume!;
     const hurried = urgent(book.state), delay = delayMs(book.state, attempts);
     const retry = closeBackoff > 0 && residual ? closeBackoff
       : closeRuleIssue && residual ? Math.min(delay, CLOSE_RULE_RETRY_MAX_MS) : delay;

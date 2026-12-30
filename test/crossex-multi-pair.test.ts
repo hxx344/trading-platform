@@ -3102,9 +3102,10 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
         async proveMissing() {}, async setLeverage() {},
       }),
     });
+    const notices: string[] = [];
     const resume = async () => {
       clock = Math.max(clock, autoResumeAt(book.state)!);
-      await runAutoResume({ runtime: runtime(), lock: async () => {}, checkLock() {}, guardL205() {} });
+      await runAutoResume({ runtime: runtime(), lock: async () => {}, checkLock() {}, guardL205() {}, notify(_, text) { notices.push(text); } });
     };
     book.update(s => {
       s.binding = { uid: '1001', fingerprint: 'fixture' };
@@ -3143,6 +3144,9 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
       assert.equal(first.autoResume?.residualAt, since);
       if (aFirst) {
         assert.equal(first.done, '35000');
+        assert.equal(first.autoResume?.attempts, 1);
+        assert.match(first.message, /自动恢复（1\/40）/);
+        assert.deepEqual(notices, []);
         clock += 3100;
         await resume();
         assert.equal(book.state.job!.autoResume?.tries, 2);

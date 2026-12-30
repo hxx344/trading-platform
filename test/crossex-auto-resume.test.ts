@@ -304,14 +304,27 @@ test('双 FOK 开仓对冲被拒，核仓时缺失身份或重启后更换 Gate 
   for (const missing of [true, false]) {
     const f = await fixture(t);
     const key = 'GATE_FUTURE_KORU_USDT';
-    f.flags.identities[key] = missing ? ['', ''] : ['10', '1600000000000'];
+    // 首腿核仓先通过，才能真正发出对冲并收到交易所拒单。
+    f.flags.onPlaced = o => {
+      if (o.venue === 'GATE') f.flags.identities[key] = ['10', String(o.at)];
+    };
     f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
     await f.start();
     await f.service.tick();
     assert.equal(net(f), '15');
-    f.flags.identities[key] = ['121', '1600000000000'];
+    assert.equal(f.sent, 2);
+    assert.ok(f.ledger().koruRefusals?.some(r => r.intent.text.startsWith('koru-h-')));
+    // 拒单后首次核仓缺证时，下一次才看到同量新仓，不能借新身份回退。
+    const replacement: [string, string] = ['121', String(f.flags.now)];
+    f.flags.identities[key] = missing ? ['', ''] : replacement;
+    if (missing) f.flags.accountResult = snapshot => {
+      f.flags.identities[key] = replacement;
+      return snapshot;
+    };
     f.restart();
     await f.run(5);
+    assert.equal(f.sent, 2);
+    if (missing) assert.ok(f.ledger().job!.pushChecks?.some(c => /GATE 持仓编号或创建时间缺失/.test(c.reason)));
     assert.equal(texts(f, 'koru-br-').length, 0);
     assert.match((await f.job()).message, /GATE 持仓编号或创建时间/);
     assert.equal(net(f), '15');

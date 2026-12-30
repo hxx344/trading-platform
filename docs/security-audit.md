@@ -2,6 +2,8 @@
 
 ## 24 小时持久交易模式、覆盖调杠杆与策略参数及顶栏锁定（2026-12-30，R3）
 
+[独立审查与验证记录](reviews/2026-12-30-trading-mode-24h.md)
+
 - **用户可见行为**：
   - 交易模式有效期延长至 **24 小时**，取消 30 分钟无操作自动锁定，授权摘要持久化至独立安全库 `security-audit.sqlite` 的 `trading_grants` 表；服务正常升级或重启、浏览器刷新后在剩余 24 小时内继续有效，使用不续期。
   - 交易模式（以及主动取消勾选后的 5 分钟本页内存 `trade` 令牌）统一覆盖 **日常交易 + 调杠杆 + 策略参数修改**，取消原有冗余的「同时验证交易、调杠杆和改策略」双复选框与三令牌机制：
@@ -15,7 +17,7 @@
   - 测试与文档：`test/security-audit.test.ts`、`test/native-rule-control.test.ts`、`test/exdiv-bitget-koru-wiring.test.ts`、`test/control-transport.test.ts`、`web/test/api.test.mjs`、`web/browser/security-audit.test.mjs`、`docs/security-audit.md`、`docs/module-index.md`、`docs/frontend.md`。
 - **失败路径与回滚版本**：
   - `trading_grants` 仅存单向 SHA-256 摘要（绝不落盘明文证明或会话值），使用墙钟与单调时钟双校验防系统校时延期；写入失败返回 `503 trading_grant_failed` 且不发 Cookie；跨会话、缺/错 `_trade` Cookie、更换 User-Agent 立即拒绝并撤权（不影响独立 `_update` 授权）；在途异步验证遇登出/退出/策略变更抛 `step_up_revoked`；修改登录密码、2FA 绑定/关闭、重置恢复码、外部删改/损坏 `totp.json` 或切换 `requireWithout2fa` 均推进共享因子代次，即使旧表行删除失败也在本进程与重启后 fail-closed 拒绝。
-  - 无 `config.json` 或业务状态库迁移；核清在途操作后可直接无损回滚至已核实正式版 **`v0.429.1`**（旧版忽略 `trading_grants` 表，自动恢复原 6 小时内存交易模式）。
+  - 无 `config.json` 或业务状态库迁移；核清在途操作后可直接无损回滚至已核实正式版 **`v0.429.2`**（亦兼容 `v0.429.1`；旧版忽略 `trading_grants` 表，自动恢复原 6 小时内存交易模式）。
 - **范围外事项**：
   - 不改动登录会话 30 天 / 7 天规则、2FA 绑定与恢复码算法、防爆破限速算法、只读令牌权限边界、交易业务确认与实盘风控、部署脚本及服务器升级方式；不向任何客户端存储写入凭据、令牌或浏览器证明。
 

@@ -223,11 +223,16 @@ function privateListener(
                 !state.assetUntil && t >= (state.assetRetryAt ?? 0)) {
               state.assetUntil = t + 350;
               state.assetRetryAt = t + 1000;
+              events?.armAssetTimeout?.(state.assetUntil, () => {
+                state.assetUntil = undefined;
+                state.reprice ??= 'asset';
+                countAsset(state, 'failed');
+              });
               wakePending();
               return;
             }
             const meta = makerBase(state.currentAccount);
-            countAsset(state, !meta?.genericSingleUsdt && !meta?.queueCollateral ? 'unverified' :
+            countAsset(state, !meta?.genericSingleUsdt && meta?.queueAvailable === undefined ? 'unverified' :
               data.coin === 'USDT' ? 'usdt' : 'other');
           }
           state.reprice ??= channel;
@@ -484,13 +489,17 @@ function extendProtection(
   const nextDeadline = Math.min(nextPricing.expiresAt, book.state.job!.validUntil);
   if (assetOnly) {
     // 补读必须覆盖通知且真实报告可用余额，不能借本次检查推迟原撤查时钟。
-    const meta = makerBase(nextAcc), available = meta?.assets.get('CROSSEX/USDT')?.available;
+    const meta = makerBase(nextAcc), primary = meta?.assets.get('CROSSEX/USDT');
     const debit = meta && D.max(0, new D(meta.rawAvailable).minus(nextAcc.available));
-    if (!meta?.genericSingleUsdt || !available || !debit || !state.assetUntil || nextAcc.at < state.assetUntil - 350 ||
+    const required = D.max(pricing.requiredMargin ?? 0, state.currentPricing.requiredMargin ?? 0, nextPricing.requiredMargin);
+    if (!meta?.genericSingleUsdt || !primary?.available || !primary.balance || !debit ||
+        !nextAcc.maintenanceMargin || new D(nextAcc.maintenanceMargin).gt(nextAcc.initialMargin) ||
+        !state.assetUntil || nextAcc.at < state.assetUntil - 350 ||
         now() >= deadline || nextDeadline <= now() ||
         !hasContinuousReprice(book.state.job!) || book.evidence.pendingOrderRegressed ||
-        new D(available).minus(debit).lt(nextPricing.requiredMargin) ||
-        new D(nextAcc.equity).minus(nextAcc.initialMargin).minus(debit).lt(nextPricing.requiredMargin)) return null;
+        D.min(meta.rawAvailable, primary.available, primary.balance,
+          new D(nextAcc.equity).minus(nextAcc.initialMargin)).minus(debit).lt(required)) return null;
+    state.currentAccount = cleanAcc;
     return state.liveCancelBy;
   }
   if (now() >= deadline || nextDeadline <= state.liveCancelBy) return null;

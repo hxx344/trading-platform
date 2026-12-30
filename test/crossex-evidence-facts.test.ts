@@ -272,6 +272,8 @@ test('CX-PEPE-AVG 满成市价对冲只按独立累计金额兼容七位截短�
     }
     const short = { ...a, filled: '49999', tradePrice: '0.01' };
     assert.equal(tradeAmountConflict(order, { short }), true);
+    assert.equal(tradeAmountConflict({ ...order, average: '0.0038296', executedAmount: '191.48' },
+      { regular: { ...a, filled, tradePrice: '0.00382960000001' } }), false, '正常舍入保持原规则');
   }
 });
 

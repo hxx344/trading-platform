@@ -138,13 +138,22 @@ export function restingAssetNotice(
       !cleanMakerFields(data) || data.attribute != null || !margin || !STRICT_NONNEG.test(margin) || !account.maintenanceMargin ||
       quoteCoinOf(pair.legA.symbol) !== 'USDT' || quoteCoinOf(pair.legB.symbol) !== 'USDT') return;
   const need = new D(margin);
-  if (!need.gt(0) || new D(account.available).lt(need) || account.openBlocked) return;
+  if (!need.gt(0) || new D(account.available).lt(need) || account.openBlocked ||
+      new D(account.maintenanceMargin).gt(account.initialMargin)) return;
+  const debit = D.max(0, new D(meta.rawAvailable).minus(account.available));
+  // 抵押币复报也要满足全户、逐币折算和主币上限。扣去其他组合预留后才能比较。
+  if (meta.queueAvailable !== undefined) {
+    const primary = meta.assets.get('CROSSEX/USDT');
+    if (!primary?.available || !primary.equity || !primary.balance ||
+        D.min(meta.queueAvailable, primary.available, primary.balance,
+          new D(primary.equity).minus(D.max(account.initialMargin, primary.initial))).minus(debit).lt(need)) return;
+  }
   const row = assetEvidence(data);
   const base = meta.assets.get(row.key);
   if (!base) return;
   if (data.coin !== 'USDT') {
     // 其他抵押品只认完整同值副本，估值、债务、余额和冻结任一变化都需撤核。
-    if (!meta.queueCollateral || (inspectAuxiliary(data, uid) && inspectPoolRow(data, uid))) return;
+    if (meta.queueAvailable === undefined || (inspectAuxiliary(data, uid) && inspectPoolRow(data, uid))) return;
     if (row.balance === base.balance && row.available === base.available && row.equity === base.equity &&
         row.debt === base.debt && row.initial === base.initial && row.maintenance === base.maintenance &&
         row.price === base.price) return 'echo' as const;
@@ -155,7 +164,6 @@ export function restingAssetNotice(
       !['balance', 'upnl', 'equity', 'futures_initial_margin', 'futures_maintenance_margin',
         'borrowing_initial_margin', 'borrowing_maintenance_margin'].every(k =>
           typeof data[k] === 'string' && (k === 'upnl' ? STRICT_DECIMAL : STRICT_NONNEG).test(data[k] as string))) return;
-  const debit = D.max(0, new D(meta.rawAvailable).minus(account.available));
   const equity = D.min(row.equity, base.equity, account.equity);
   const im = D.max(row.initial, base.initial, account.initialMargin);
   const loss = D.max(0, new D(base.equity).minus(row.equity));
@@ -163,14 +171,14 @@ export function restingAssetNotice(
   if (new D(row.maintenance).gt(row.initial) || new D(row.balance).lt(base.balance) ||
       equity.lte(D.max(row.maintenance, base.maintenance, account.maintenanceMargin)) ||
       equity.minus(im).minus(debit).lt(need) || new D(base.available).minus(debit).lt(need) ||
-      new D(account.available).minus(loss).minus(extra).lt(need)) return;
+      new D(meta.queueAvailable ?? meta.rawAvailable).minus(debit).minus(loss).minus(extra).lt(need)) return;
   if (meta.genericSingleUsdt && !Object.hasOwn(data, 'available_balance')) {
     // WS 省略可用余额时，不从其他字段推断余额。只允许立即重读全户。
     if (Object.keys(data).every(k => ['user_id', 'coin', 'exchange_type', 'price', 'balance', 'upnl', 'equity',
       'futures_initial_margin', 'futures_maintenance_margin', 'borrowing_initial_margin',
       'borrowing_maintenance_margin', 'liability', 'update_time', 'create_time'].includes(k))) return 'refresh' as const;
   }
-  if (meta.queueCollateral && row.available && new D(row.available).gte(base.available) &&
+  if (meta.queueAvailable !== undefined && row.available && new D(row.available).gte(base.available) &&
       !inspectPoolRow(data, uid)) return 'echo' as const;
 }
 

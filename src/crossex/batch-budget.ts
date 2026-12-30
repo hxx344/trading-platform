@@ -78,8 +78,9 @@ function countSlice(repair: GenericRepair, refund: boolean) {
 
 // 在清空未决证据前交接原号的量价片段。只有已核实的委托可记账。
 export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
-  const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
-    tradeId && (filled || tradePrice) ? [[id, { filled, tradePrice, at }]] : []);
+  const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at, orderId, verifiedTrade }]) =>
+    tradeId && (filled || tradePrice) ? [[id, { filled, tradePrice, at,
+      ...(verifiedTrade && orderId === order.id && { verifiedTrade, orderId, tradeId }) }]] : []);
   const amount = order.executedAmount === undefined ? s.pendingHedgeTerminal?.executedAmount : undefined;
   const { prices } = averageEvidence(s, order.qty);
   const { preciseAverage, averageChecks } = reportAverages(order, prices);

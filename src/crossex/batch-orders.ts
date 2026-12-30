@@ -177,6 +177,32 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
   const { events, pollSleep, canExpedite, terminalSeen, waitForTerminal } = polling;
   const window = cancellationWindow(runtime, watch, jobId, waitMs, opts);
   const { currentDeadline, hardDeadline, cancel, tryCancel, stopAt } = window;
+  const binding = book.state.bindingVersion;
+
+  // 原号读取和读取失败后的退避不能被普通唤醒打断。余额通知若在此时到达，
+  // 到期按同一撤单窗口保护原号，仍等待在途结果并串行核实，绝不并发重查。
+  async function guardAssetWait<T>(wait: () => Promise<T>) {
+    if (!events || !opts?.checkAsset || window.attempts) return wait();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelling: ReturnType<typeof cancel> | undefined;
+    events.armAssetTimeout = (until, expire) => {
+      const id = book.evidence.pendingId;
+      if (!id || timer) return;
+      timer = setTimeout(() => {
+        if (window.attempts || !opts.assetPending?.() || book.state.bindingVersion !== binding ||
+            book.evidence.pendingId !== id || book.evidence.pendingIdentityConflict ||
+            (terminalSeen() && canExpedite())) return;
+        expire();
+        cancelling = cancel(id);
+      }, Math.max(0, Math.min(currentDeadline(), until) - now()));
+    };
+    try { return await wait(); }
+    finally {
+      clearTimeout(timer);
+      events.armAssetTimeout = undefined;
+      if (cancelling) await cancelling;
+    }
+  }
 
   function checkResting(order: Order, resting: Order | undefined, deferredOpen: boolean) {
     const latest = events?.terminal;
@@ -204,10 +230,11 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
   const streamed = korea || !!runtime.link;
   while (true) {
     let checkedRefresh = false;
+    let checkedAsset = false;
     if (opts?.assetPending?.() && !window.attempts && !terminalSeen() && !book.evidence.pendingPositive && !opts.shouldStop?.()) {
       const check = opts?.checkAsset?.(currentDeadline(), () => terminalSeen() && !!canExpedite());
       if (check) {
-        checkedRefresh = true;
+        checkedRefresh = checkedAsset = true;
         await check;
       }
     }
@@ -219,6 +246,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
       nextRefreshAt = now() + 1000;
       checkedRefresh = true;
       const extended = await opts.refreshCancelBy(currentDeadline(), () => terminalSeen() && !!canExpedite());
+      if (opts.assetPending?.() && !terminalSeen() && !book.evidence.pendingPositive && !opts.shouldStop?.()) continue;
       const maxUntil = book.state.job?.validUntil ?? Infinity;
       if (now() < currentDeadline() && extended !== null && extended > window.liveCancelBy) {
         window.liveCancelBy = Math.min(extended, hardDeadline, maxUntil);
@@ -232,7 +260,7 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     const full = terminalSeen() && events?.terminal?.status === 'FILLED' && canExpedite();
     if (streamed && known && !book.evidence.pendingIdentityConflict && !window.attempts &&
         (now() >= deadline || (!full && (book.evidence.pendingPositive ||
-          (resting?.id === known && opts?.shouldStop?.() && (checkedRefresh || canExpedite())))))) {
+          ((checkedAsset || resting?.id === known) && opts?.shouldStop?.() && (checkedRefresh || canExpedite())))))) {
       await cancel(known);
     }
     // 丢回执时可能一直没有受理号。未能首撤也要在每次新查原号之前核对截止。
@@ -250,7 +278,8 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     if (terminalSeen()) polling.consumed = true;
     try {
       try {
-        order = await client.lookup(watch.intent, watch.orderId, watch);
+        const lookup = () => client.lookup(watch.intent, watch.orderId, watch);
+        order = opts?.checkAsset ? await guardAssetWait(lookup) : await lookup();
       } catch (error) {
         if (error instanceof OrderEvidence) {
           if (!error.unrelated) watch.record([{}]);
@@ -311,7 +340,8 @@ async function resolveMaker(runtime: Runtime, client: CrossExClient, waitMs: num
     const backoff = lookupFailed || !window.attempts ? 500 : 250;
     const waitStepMs = Math.min(backoff, Math.max(0, (streamed && !stopNow ? deadline : end) - now()));
     // Stop, network failure and ordinary book noise must not spin the poller (#88).
-    if (lookupFailed) await pollSleep(waitStepMs);
+    if (lookupFailed && opts?.checkAsset && !stopNow) await guardAssetWait(() => pollSleep(waitStepMs));
+    else if (lookupFailed) await pollSleep(waitStepMs);
     else await waitForTerminal(waitStepMs, stopNow ? pollSleep : interruptibleSleep);
   }
   // 最后一轮等待或慢查期间才取得受理号时，仍按当前身份保护性首撤一次。

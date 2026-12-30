@@ -131,14 +131,15 @@ export function onlySettledTrades(book: Book, start: Book['state'], revision: nu
   for (const order of writes.orders.values()) {
     const trades = s.hedgeVeto.trades?.[order.text];
     if (!trades || book.hedgeDisputed(order.text) || !sumObservedTrades(trades).eq(order.filled) ||
-        Object.values(trades).some(t => !t.filled || !t.tradePrice || !t.at) ||
+        Object.entries(trades).some(([key, t]) => !t.filled || !t.tradePrice || !t.at ||
+          !t.verifiedTrade || t.orderId !== order.id || !t.tradeId || key !== 'trade-' + t.tradeId) ||
         tradeAmountConflict(settledReport(order, s.hedgeVeto), trades)) return false;
   }
   return true;
 }
 
 // 一笔普通撤单或部分成交也会决定下一单的数量。只验证反证，绝不据此改写原账。
-function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>, trade: boolean) {
+function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>, trade: boolean, vetoOnly: boolean) {
   const { binding, job, hedgeVeto } = book.state;
   const batch = job!.genericRepair;
   const watch = { uid: binding!.uid, intent: order, orderId: order.id, record() {} };
@@ -148,16 +149,18 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto);
   if (typeof verdict === 'boolean') return verdict;
   const before = book.state, revision = book.revision;
+  const trusted = !vetoOnly && trade && fact.verifiedTrade && fact.orderId === order.id && fact.tradeId
+    ? { verifiedTrade: fact.verifiedTrade, orderId: fact.orderId, tradeId: fact.tradeId } : undefined;
   book.update(s => {
     const veto = s.hedgeVeto ??= { batch: verdict.batchId };
-    if (verdict.key !== undefined) ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
+    if (verdict.key !== undefined) ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = { ...verdict.next, ...trusted };
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
     if (verdict.preciseAverage) (veto.preciseAverages ??= {})[order.text] = verdict.preciseAverage;
     if (verdict.progress) ((veto.progressAverages ??= {})[order.text] ??= {})[verdict.progress.filled] = verdict.progress.average;
     const checks = verdict.progress?.checks ?? verdict.averageChecks;
     if (checks) ((veto.averageChecks ??= {})[order.text] ??= {})[verdict.progress?.filled ?? order.filled] = checks;
   });
-  if (trade && verdict.key && fact.verifiedTrade && fact.orderId === order.id && batch?.first &&
+  if (trusted && verdict.key && batch?.first &&
       batch.batch === verdict.batchId && order.terminal && order.status === 'FILLED' && order.filled === order.qty &&
       book.revision === revision + 1 && book.state !== before) {
     const prior = tradeWrites.get(before);
@@ -219,7 +222,7 @@ export async function accountWithKoruVeto(
 
 export const HEDGE_DISPUTE = '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
 
-export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
+export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number, vetoOnly = false) {
   if (book.state.koruRefusals?.length || isKoruRepair(book.state)) {
     checkKoruVeto(book, row, trade, now, watchEvidence(book));
     if (!book.state.hedgeVeto?.koruGate) return;
@@ -231,10 +234,10 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   const matches = (text: string) => mentionsOrderText(row, text);
   const refused = batch && hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
   const firstConflict = (matches(first.text) || (row.order_id === first.id && !confirmedOtherContract(row, first))) &&
-    contradictsHedge(book, first, row, trade);
+    contradictsHedge(book, first, row, trade, vetoOnly);
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
   const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
-    (matches(o.text) || (row.order_id === o.id && !otherOrderContract(row, o))) && contradictsHedge(book, o, row, trade));
+    (matches(o.text) || (row.order_id === o.id && !otherOrderContract(row, o))) && contradictsHedge(book, o, row, trade, vetoOnly));
   if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text))) return;
   book.update(s => {
     const j = s.job!;
@@ -361,7 +364,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     try {
       const rows = evidenceRows(data, trade);
       if (settledFirst(book.state) || book.state.koruRefusals?.length || isKoruRepair(book.state)) {
-        for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
+        for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now(), true);
       }
       // 单批 IOC 落盘后即须接收反证，不能等 POST 失败转入待核再开始观察。
       if (!job.pending || (!isGenericFirstText(job.pending.text) &&

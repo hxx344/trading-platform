@@ -4,7 +4,7 @@ import { rejectPause } from './entry-rejects.ts';
 import { ContractError } from '../contracts.ts';
 import { confirmedRuleIssue, OrderEvidence, OrderRejected } from './client.ts';
 import {
-  disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, onlySettledTrades, watchEvidence,
+  disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, HEDGE_DISPUTE, onlySettledTrades, watchEvidence,
 } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireOwned } from './guards.ts';
@@ -263,10 +263,12 @@ export async function reconcileGenericPending(runtime: Runtime): Promise<string>
   return (await reconcileGenericAccount(runtime)).message;
 }
 
-// 允许原号核清二腿，但仓位相等不能消除本批首腿已存的争议。
+// 持仓数量相等不能消除本批任一原号已存的成交争议。
 function checkRecoveredBatch(book: Book, fence: ReturnType<typeof hedgeCloseFence>) {
   const message = disputedFirstMessage(book);
   if (message) throw conflict(message);
+  const batch = book.state.job?.genericRepair?.batch;
+  if (batch && book.batchHedges(batch).some(o => book.hedgeDisputed(o.text))) throw conflict(HEDGE_DISPUTE);
   fence?.beforePositions();
 }
 

@@ -151,6 +151,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   const orders: Array<Row & { order_id: string; text: string; symbol: string; side: string; qty: string; price: string; state: string; executed_qty: string; executed_avg_price: string; update_time: string }> = [];
   const state = {
     available: opts?.available ?? '50000',
+    portfolioDebit: opts?.portfolioDebit,
     equity: '60000',
     initialMargin: '1000',
     maintenanceMargin: '200',
@@ -470,11 +471,11 @@ function makeRealPepeHarness(t: TestContext, opts?: {
       setLeverage: raw.setLeverage.bind(raw),
       openMaker: raw.openMaker?.bind(raw),
     };
-    if (!opts?.portfolioDebit) return wrapped;
+    if (!state.portfolioDebit) return wrapped;
     return portfolioClient(wrapped, {
       self: () => book.state,
       peers: () => [],
-      availableDebit: () => opts.portfolioDebit!,
+      availableDebit: () => state.portfolioDebit!,
       observe(a) { state.observedAccounts.push(a.at); },
     });
   };
@@ -591,8 +592,9 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   };
 }
 
-function queueHarness(t: TestContext, makerLeg: 'A' | 'B' = 'B', qty = '8000000') {
+function queueHarness(t: TestContext, makerLeg: 'A' | 'B' = 'B', qty = '8000000', portfolioDebit?: string) {
   const h = makeRealPepeHarness(t, {
+    portfolioDebit,
     planOverrides: {
       qty, slice: '50000', intervalSec: 2, spreadBps: '1', slippageBps: '10',
       makerLeg, hedgeOrderType: 'market',
@@ -661,6 +663,203 @@ test('CX-PEPE-LATE 对冲核仓期间仅完整同号逐笔可通过，争议、�
         assert.equal(autoResumeAt(h.book.state), null, msg);
       }
     }
+  }
+});
+
+test('CX-TRADE-SOURCE 早到缺身份、旧库无凭据和同户跨组反证均不能拼成可信逐笔', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['trusted', 'no-side', 'no-id', 'legacy', 'peer', 'peer-conflict'] as const) {
+    const h = queueHarness(t);
+    const source = queueHarness(t);
+    source.book.update(s => { s.bindingVersion = h.book.state.bindingVersion; s.job!.id = 'job-pepe-peer'; });
+    const peer = privateReads(source.book, Date.now, undefined, () => [h.book]);
+    let pushed = false;
+    h.state.onPlaceOrder = o => {
+      if (o.type !== 'MARKET') return h.fillOrder(o, o.qty);
+      h.hedge(o);
+      o.executed_avg_price = '0.0038296';
+      o.executed_amount = '191.4843108';
+      const a = { user_id: UID, order_id: o.order_id, symbol: o.symbol, side: o.side, text: o.text, transaction_id: '501',
+        qty: '6892', price: '0.0038296', create_time: String(Date.now()) };
+      const b = { ...a, transaction_id: '502', qty: '43108', price: mode === 'peer-conflict' ? '0.0038298' : '0.0038297' };
+      if (!mode.startsWith('peer')) h.pushPrivate('usertrades', { ...a,
+        side: mode === 'no-side' ? undefined : a.side, order_id: mode === 'no-id' ? undefined : a.order_id });
+      if (mode === 'legacy') h.book.update(s => { delete s.pendingTrades['trade-501']!.verifiedTrade; });
+      h.state.onAccountRead = () => {
+        if (pushed || h.book.state.job?.pending) return;
+        pushed = true;
+        if (mode.startsWith('peer')) peer.routerVeto([a, b], true);
+        else h.pushPrivate('usertrades', b);
+      };
+    };
+    await executePairBatch(h.runtime);
+    const job = h.book.state.job!;
+    const label = mode + ' ' + job.message;
+    assert.ok(pushed, label);
+    assert.equal(job.status, mode === 'trusted' ? 'running' : 'review', label);
+    assert.equal(job.done, '90330', label);
+    assert.equal(h.state.placeCalls, 2, label);
+    if (mode === 'peer-conflict') assert.match(job.message, /对冲原号迟到回报与结算记录冲突/, label);
+    else if (mode !== 'trusted') assert.match(job.message, /账本已变化/, label);
+  }
+});
+
+test('CX-HEDGE-DISPUTE 重启后持仓同量不能清除已入账二腿的真实争议', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = queueHarness(t);
+  h.state.onPlaceOrder = o => {
+    if (o.type !== 'MARKET') return h.fillOrder(o, o.qty);
+    h.hedge(o);
+    h.state.onAccountRead = () => {
+      if (h.book.state.job?.pending) return;
+      h.state.onAccountRead = () => {};
+      h.pushPrivate('usertrades', { user_id: UID, order_id: o.order_id, symbol: o.symbol, side: o.side, text: o.text,
+        transaction_id: '501', qty: o.qty, price: '0.0038298', create_time: String(Date.now()) });
+    };
+  };
+  await executePairBatch(h.runtime);
+  const batch = h.book.state.job!.genericRepair!.batch;
+  const id = h.orders[1]!.text;
+  markRestart(h.book, Date.now());
+  assert.ok(h.book.hedgeDisputed(id));
+  await assert.rejects(reconcileGenericAccount(h.runtime), /对冲原号迟到回报与结算记录冲突/);
+  assert.equal(h.book.state.job?.status, 'review');
+  assert.equal(h.book.state.job?.genericRepair?.batch, batch);
+  assert.equal(h.book.state.job?.autoResume, undefined);
+  assert.ok(h.book.hedgeDisputed(id));
+  assert.equal(h.state.placeCalls, 2);
+});
+
+test('CX-ASSET-POOL 抵押币同值回声仍须扣除其他组合预留并核全户和逐币上限', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['account', 'asset', 'enough'] as const) {
+    const h = queueHarness(t, 'B', '8000000', '10000');
+    const aux = h.auxZeroAssetFrame('GT', { price: '10', balance: '10', equity: '10', available_balance: '10' });
+    h.state.extraAssets.push(aux);
+    if (mode === 'account') h.state.equity = '40000';
+    const low = mode === 'asset';
+    h.state.usdtAssetOverrides = { balance: '50000', equity: low ? '39900' : '59900', upnl: low ? '-10100' : '9900' };
+    let sent = false;
+    h.runtime.pause = async ms => {
+      t.mock.timers.tick(Math.min(50, ms));
+      const maker = h.orders[0]!;
+      if (maker.state !== 'OPEN') return;
+      if (sent) return h.fillOrder(maker, maker.qty);
+      sent = true;
+      h.pushPrivate('asset', aux);
+    };
+    await executePairBatch(h.runtime);
+    const job = h.book.state.job!;
+    assert.ok(sent, mode + ' ' + job.message);
+    assert.equal(h.state.cancelCalls, mode === 'enough' ? 0 : 1, mode + ' ' + job.message);
+    assert.equal(h.orders.length, mode === 'enough' ? 2 : 1);
+    assert.equal(job.makerStats?.assetChecks?.echo ?? 0, mode === 'enough' ? 1 : 0);
+  }
+});
+
+async function supplementRisk(t: TestContext, mode: 'reserve' | 'maintenance') {
+  const h = queueHarness(t, 'B', '8000000', '0');
+  h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+  let polls = 0;
+  h.runtime.pause = async ms => {
+    t.mock.timers.tick(Math.min(50, ms));
+    const maker = h.orders[0]!;
+    if (maker.state !== 'OPEN') return;
+    if (++polls > 2) return h.fillOrder(maker, maker.qty);
+    if (polls === 2) {
+      h.pushPrivate('asset', h.usdtAssetFrame({ balance: '50000', equity: '40000', upnl: '-10000' }));
+      return;
+    }
+    const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+    delete data.available_balance;
+    if (mode === 'reserve') h.state.portfolioDebit = '10000';
+    else h.state.maintenanceMargin = '59999';
+    h.pushPrivate('asset', data);
+  };
+  await executePairBatch(h.runtime);
+  const job = h.book.state.job!;
+  assert.equal(h.state.cancelCalls, 1, mode + ' ' + job.message);
+  assert.equal(h.orders.length, 1);
+  assert.equal(h.orders[0]!.state, 'CANCELLED');
+  return { polls, checks: job.makerStats?.assetChecks };
+}
+
+test('CX-ASSET-RESERVE 补读后按最新他组预留核对下一条 USDT 通知', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const { polls, checks } = await supplementRisk(t, 'reserve');
+  assert.equal(polls, 2);
+  assert.equal(checks?.refreshed, 1);
+  assert.equal(checks?.usdt, 1);
+});
+
+test('CX-ASSET-MAINT 补读发现维持保证金高于初始保证金须立即撤查', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const { polls, checks } = await supplementRisk(t, 'maintenance');
+  assert.equal(polls, 1);
+  assert.equal(checks?.failed, 1);
+  assert.equal(checks?.refreshed, undefined);
+});
+
+test('CX-ASSET-DEADLINE 缺余额打断保活先补读，原号慢查在途仍按通知后 350 毫秒保护首撤', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const mode of ['refresh', 'lookup', 'terminal'] as const) {
+    const h = queueHarness(t);
+    h.state.usdtAssetOverrides = { balance: '50000', upnl: '10000' };
+    const data = h.usdtAssetFrame(h.state.usdtAssetOverrides);
+    delete data.available_balance;
+    const pause = h.runtime.pause;
+    h.runtime.pause = async ms => { await pause(ms); h.publishPublic(); };
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    let sent = 0, cancelled = 0, lookups = 0, checks = 0;
+    const cancel = h.state.onCancelOrder;
+    h.state.onCancelOrder = o => { cancelled = Date.now(); cancel(o); };
+    h.state.onAccountRead = () => {
+      if (mode !== 'refresh' || !h.state.protectionCalls) return;
+      if (++checks === 1) {
+        sent = Date.now();
+        h.pushPrivate('asset', data);
+        return stalled;
+      }
+      h.state.usdtAssetOverrides.available_balance = '1';
+    };
+    const client = h.runtime.client;
+    h.runtime.client = guard => {
+      const api = client(guard);
+      const lookup = api.lookup.bind(api);
+      api.lookup = async (...args) => {
+        if (++lookups === 2 && mode !== 'refresh') {
+          sent = Date.now();
+          h.pushPrivate('asset', data);
+          await stalled;
+        } else if (mode === 'refresh' && sent && !cancelled) t.mock.timers.tick(900);
+        return lookup(...args);
+      };
+      return api;
+    };
+    const batch = executePairBatch(h.runtime);
+    await drainCallbacks();
+    assert.ok(sent, mode);
+    if (mode === 'refresh') {
+      assert.ok(checks >= 2);
+      assert.equal(cancelled, sent);
+    } else {
+      if (mode === 'terminal') {
+        const maker = h.orders[0]!;
+        h.fillOrder(maker, maker.qty);
+        h.pushPrivate('order', { ...maker });
+      }
+      t.mock.timers.tick(349);
+      assert.equal(h.state.cancelCalls, 0);
+      t.mock.timers.tick(1);
+      await drainCallbacks();
+      assert.equal(cancelled, mode === 'terminal' ? 0 : sent + 350, mode);
+      assert.equal(lookups, 2);
+    }
+    release();
+    await batch;
+    assert.equal(h.state.cancelCalls, mode === 'terminal' ? 0 : 1, mode);
+    assert.equal(h.state.placeCalls, mode === 'terminal' ? 2 : 1, mode);
   }
 });
 

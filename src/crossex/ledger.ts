@@ -84,7 +84,8 @@ export interface Ledger extends PendingEvidence {
     progressAverages?: Record<string, Record<string, string>>;
     /** 各进度及结清量的其他精度约束，不能改变原单的结算价。 */
     averageChecks?: Record<string, Record<string, string[]>>;
-    trades?: Record<string, Record<string, { filled?: string; at?: number; tradePrice?: string }>>;
+    trades?: Record<string, Record<string, Pick<Observation,
+      'filled' | 'at' | 'tradePrice' | 'orderId' | 'tradeId' | 'verifiedTrade'>>>;
   };
   /** 仅在本批残腿核清前有效。拒单原号不构成成交、核零或重试授权。 */
   koruRefusals?: {

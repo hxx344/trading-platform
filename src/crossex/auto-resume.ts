@@ -14,7 +14,7 @@ import { transition, verifyReconcile, type Runtime } from './execution.ts';
 import { reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
 import { D, requireJobWindow, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
-import { koruRepairBudgetIssue } from './koru-settlement.ts';
+import { koruRepairBudgetIssue, releaseKoruReduction } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import { logCheck } from './open-retry.ts';
 import { koruBalanceKind, mentionsOrderText } from './order-identity.ts';
@@ -37,6 +37,9 @@ export function grantAutoResume(job: Job, enabled = true) {
   const last = job.lastOrders[0];
   if (job.autoResume && !job.autoResume.generic && job.plan.action === 'open' && !job.pending && !job.ioc &&
       !job.pendingHedge && last?.terminal && koruBalanceKind(last.text) === 'reduce') {
+    // 新授权后的首次核对可能由用户直接发起，不能依赖调度器先初始化进度。
+    job.autoResume.done = job.done;
+    job.autoResume.reduces = 0;
     job.autoResume.koruPriorReduction = last.text;
   }
 }
@@ -328,6 +331,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (plan.action === 'open') guardL205(plan.short, null, false, resolvePair(plan));
     book.update(s => {
       delete s.job!.openRetry;
+      if (isLegacyExecution(plan)) releaseKoruReduction(s);
       delete s.job!.autoResume!.lastReductionAt;
       transition(s, 'running', '已自动核清委托和两腿持仓，继续执行', now());
     });

@@ -67,6 +67,33 @@ function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: n
   return charge.reason;
 }
 
+// 仅在核仓、冷却及开仓检查通过，重新转入 running 的事务中调用。只减次数仍按进度累计。
+export function releaseKoruReduction(s: Ledger) {
+  const job = s.job!, auto = job.autoResume!, basis = auto.koruBasis;
+  const booked = basis?.bookedReduction, last = job.lastOrders[0];
+  if (!booked || booked.text !== last?.text || booked.batch !== basis.text || auto.generic ||
+      job.plan.action !== 'open' || job.pending || job.ioc || job.pendingHedge || s.inBatch || auto.residual) return;
+  auto.koruReleasedReduction = {
+    ...booked, id: last.id, job: job.id, binding: s.bindingVersion, until: job.validUntil, done: job.done,
+  };
+}
+
+// 新批首腿同步拒绝可能没有入账终态，最近一笔仍为上批只减。新批号本身不能证明上批已结清。
+function priorReductionCleared(s: Ledger, last: Order, now: number) {
+  const job = s.job!, auto = job.autoResume!, basis = auto.koruBasis;
+  if (s.inBatch || job.pendingHedge || !matched(s.owned, job.plan.short) || auto.koruReduction ||
+      auto.lastReductionAt !== undefined || auto.residual || auto.tries || auto.done !== job.done ||
+      (basis && (basis.filled || basis.reduced || basis.bookedReduction ||
+        basis.before !== s.owned.GATE || basis.done !== job.done))) return false;
+  if (!auto.reduces && auto.koruPriorReduction === last.text) return true;
+  const prior = auto.koruReleasedReduction;
+  if (!basis || !prior || !prior.batch || prior.batch === basis.text || prior.text !== last.text || prior.id !== last.id ||
+      prior.job !== job.id || prior.binding !== s.bindingVersion || prior.until !== job.validUntil || prior.done !== job.done ||
+      !Number.isSafeInteger(prior.reduces) || prior.reduces < 1 || prior.reduces !== auto.reduces ||
+      !Number.isSafeInteger(prior.at) || prior.at <= 0) return false;
+  return prior.reason === 'dust' || (prior.reason === 'exhausted' && now >= prior.at + reopenWait(prior.reduces));
+}
+
 // 原号可能已在旧版入账，重启时不再经过结算。配平续开与残腿修复都要能核对这一笔。
 export function koruRepairBudgetIssue(s: Ledger, now: number) {
   const job = s.job, auto = job?.autoResume, last = job?.lastOrders[0];
@@ -82,7 +109,8 @@ export function koruRepairBudgetIssue(s: Ledger, now: number) {
         (auto.tries ?? 0) < zero.tries) return hedgeIssue(last);
   }
   if (kind !== 'reduce' || last.venue !== 'GATE' || !last.reduceOnly || !new D(last.filled).gt(0)) return;
-  if (!basis && !auto.koruReduction && !auto.reduces && auto.koruPriorReduction === last.text) return;
+  if (!last.terminal || !last.id) return reductionIssue(last);
+  if ((!basis || sameBatch) && priorReductionCleared(s, last, now)) return;
   const booked = basis?.bookedReduction;
   if (!sameBatch || !basis.reduced || new D(basis.reduced).lt(last.filled) ||
       auto.koruReduction || !booked || booked.text !== last.text ||

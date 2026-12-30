@@ -1741,3 +1741,139 @@ test('CX-RETRY-BOOKED 核满冷却或人工重新确认后，首腿发出前重�
     assert.equal(await nextOpening(f) - order.at, fresh ? 1000 : 16_000);
   });
 });
+
+test('CX-RETRY-NEXT-REJECT 只减冷却结束后新批 Gate 同步拒单，重启复核不把上批原号当作缺证', async t => {
+  for (const kind of ['流动性', '保证金', '人工重授']) await t.test(kind, async t => {
+    const { f, order } = await rollback(t, false);
+    const { sent } = f, prior = f.ledger().job!.autoResume!.koruBasis!.text;
+    const manual = kind === '人工重授', miss = kind === '流动性';
+    if (manual) {
+      await f.control('pause');
+      await f.control('resume', { mode: 'fok', uid: '42', remaining: '45', revision: (await f.state()).revision });
+    } else {
+      f.flags.now = order.at + 14_999;
+      await f.service.tick();
+      assert.equal(f.sent, sent);
+      f.flags.now++;
+      await f.service.tick();
+      assert.equal(f.ledger().job!.status, 'running');
+      assert.equal(f.sent, sent);
+    }
+    const label = miss ? 'TRADE_ORDER_FOK_FAILED' : 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR';
+    const rejected: string[] = [];
+    const api = createClient({ key: 'fictional-key', secret: 'fictional-secret' }, async (_, init) => {
+      rejected.push(JSON.parse(String(init!.body)).text);
+      return Response.json({ label }, { status: 422 });
+    }, () => {}, '42');
+    f.flags.place = i => api.place(i);
+    f.flags.now += 1000;
+    await f.service.tick();
+    const failed = f.ledger(), job = failed.job!;
+    assert.equal(f.sent, sent + 1);
+    assert.equal(job.status, miss ? 'running' : 'paused', job.message);
+    assert.match(job.message, miss ? /流动性不足/ : /可用保证金不足/);
+    assert.deepEqual(rejected, [job.autoResume!.koruBasis!.text]);
+    assert.notEqual(rejected[0], prior);
+    assert.equal(job.lastOrders[0].text, order.text);
+    assert.equal(job.pending, null);
+    assert.equal(failed.inBatch, false);
+    assert.deepEqual(failed.owned, flat());
+    f.flags.place = () => undefined;
+    if (miss) f.restart();
+    if (manual) {
+      await f.control('reconcile');
+      assert.ok(f.ledger().job!.autoResume, f.ledger().job!.message);
+    }
+    if (kind === '保证金') {
+      f.a.openBlocked = '账户保证金不足';
+      await f.run(30);
+      assert.equal(f.sent, sent + 1);
+      assert.ok(f.ledger().job!.autoResume);
+      f.a.openBlocked = null;
+    }
+    await f.run(120, async () => f.sent > sent + 1 || !f.ledger().job!.autoResume);
+    const resumed = f.ledger().job!;
+    assert.ok(resumed.autoResume, resumed.message);
+    assert.equal(resumed.autoResume.reduces, manual ? 0 : 1);
+    assert.equal(resumed.done, '15');
+    assert.equal(f.sent, sent + 3);
+    assert.notEqual(texts(f, 'koru-f-')[1].text, rejected[0]);
+    assert.equal(texts(f, 'koru-br-').length, 1);
+    assert.deepEqual(f.a.positions, { GATE: '15', BINANCE: '-15', OKX: '0' });
+  });
+});
+
+test('CX-RETRY-NEXT-REJECT 新批拒单后不重置已有份额与同一进度的减仓次数', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' && f.a.positions.GATE === '30' ? REFUSED : undefined;
+  await f.start({ intervalSec: 1 });
+  await f.run(45, async () => texts(f, 'koru-br-').length === 1);
+  const first = texts(f, 'koru-br-')[0], shares = { GATE: '15', BINANCE: '-15', OKX: '0' };
+  assert.deepEqual(f.ledger().owned, shares);
+  assert.equal(f.ledger().job!.autoResume!.koruReleasedReduction, undefined);
+  f.flags.now = first.at + 15_000;
+  await f.service.tick();
+  const released = f.ledger().job!.autoResume!.koruReleasedReduction!;
+  assert.deepEqual([released.text, released.done, released.reduces], [first.text, '15', 1]);
+  f.flags.place = () => REFUSED;
+  await f.run(1);
+  assert.equal(f.ledger().job!.status, 'paused');
+  f.restart();
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await f.run(60, async () => texts(f, 'koru-br-').length === 2);
+  const second = texts(f, 'koru-br-')[1], checked = f.ledger();
+  assert.deepEqual(checked.owned, shares);
+  assert.deepEqual(f.a.positions, shares);
+  assert.equal(checked.job!.done, '15');
+  assert.equal(checked.job!.autoResume!.reduces, 2);
+  assert.equal(checked.job!.autoResume!.nextAt, second.at + 30_000);
+  const { sent } = f;
+  f.restart();
+  f.flags.now = second.at + 29_999;
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  f.flags.place = () => undefined;
+  await f.run(30, status(f, 'completed'));
+  assert.deepEqual(f.a.positions, { GATE: '45', BINANCE: '-45', OKX: '0' });
+});
+
+test('CX-RETRY-NEXT-REJECT 仅换批号不能证明上笔已核清，缺证、撤权或新单未决都不续发', async t => {
+  for (const kind of ['旧账缺证', '进度错配', '原号未终态', '提前重开', '暂停', '新单待核']) await t.test(kind, async t => {
+    const { f, order } = await rollback(t, false);
+    f.flags.now = order.at + 15_000;
+    await f.service.tick();
+    if (kind === '新单待核') f.flags.lost = f.flags.hidden = true;
+    else if (kind === '提前重开') f.flags.place = () => new OrderRejected('流动性不足', false, true);
+    else f.flags.place = () => REFUSED;
+    await f.run(1);
+    const { sent } = f, next = f.ledger().job!.autoResume!.koruBasis!.text;
+    if (kind === '暂停') await f.control('pause');
+    // 流动性拒单仍在运行，重启会立即核仓。时钟回拨后不能提前放行同一笔冷却。
+    if (kind === '提前重开') {
+      assert.equal(f.ledger().job!.status, 'running');
+      f.flags.now = order.at + 12_000;
+    }
+    f.restart(s => {
+      const auto = s.job!.autoResume;
+      assert.equal(s.job!.lastOrders[0].text, order.text);
+      if (kind === '旧账缺证') delete auto!.koruReleasedReduction;
+      if (kind === '进度错配') auto!.koruReleasedReduction!.done = '15';
+      if (kind === '原号未终态') s.job!.lastOrders[0].terminal = false;
+    });
+    f.flags.place = () => undefined;
+    await f.service.tick();
+    await f.run(60);
+    assert.equal(f.sent, sent);
+    const job = f.ledger().job!;
+    if (kind === '新单待核') {
+      assert.equal(job.pending!.text, next);
+      assert.equal(job.status, 'review');
+      assert.equal(job.done, '0');
+      assert.deepEqual(f.ledger().owned, flat());
+    } else {
+      assert.equal(job.autoResume, undefined);
+      assert.equal(job.pending, null);
+      if (kind !== '暂停') assert.match(job.message, /只减.*预扣/);
+    }
+  });
+});

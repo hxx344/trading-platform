@@ -672,6 +672,7 @@ export interface RepairDepth {
 }
 
 type KoruReduction = { text: string; batch: string; reason: 'exhausted' | 'dust' };
+type BookedKoruReduction = KoruReduction & { at: number; reduces: number };
 
 export interface Job {
   /** 手动平衡原号与预期成交后双腿归属摘要。仅用于核仓，不能授予自动交易权限。 */
@@ -704,6 +705,10 @@ export interface Job {
     koruReduction?: KoruReduction;
     /** 用户重新确认时已结清的只减原号，不属于新授权。 */
     koruPriorReduction?: string;
+    /** 仅核仓、冷却和续跑检查全部通过后保留。新批首腿意图会替换 koruBasis。 */
+    koruReleasedReduction?: BookedKoruReduction & {
+      job: string; binding: string; until: number; done: string; id: string;
+    };
     /** 只在本笔自动补齐明确未发或按原号核零后计次，人工平衡同前缀不计。 */
     koruHedge?: string;
     residual?: string; residualAt?: number; checkingConflict?: true; generic?: true;
@@ -716,7 +721,7 @@ export interface Job {
       flatGate?: boolean; flatShort?: boolean; gateRevoked?: true;
       id?: string; filled?: string; gateAt?: number; shortAt?: number; reduced?: string;
       /** 在途标记结算后仍须能核验本批只减冷却和补齐核零计次。 */
-      bookedReduction?: KoruReduction & { at: number; reduces: number };
+      bookedReduction?: BookedKoruReduction;
       bookedHedgeZero?: { text: string; tries: number; residual: string };
     };
     // 仅新版平仓确认授予。base 为确认时的等股仓位加已平量，重启不能从现仓推算。

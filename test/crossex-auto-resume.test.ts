@@ -721,6 +721,41 @@ test('等价差补对冲满 60 秒改按滑点上限补齐；用户选择继续�
   assert.equal(texts(m, 'koru-b').length, 0);
 });
 
+test('CX-KORU-STOP-BASIS 暂停或停止只核在途原批，首次建空可核清，已换仓不放行下一批', async t => {
+  for (const action of ['pause', 'stop']) for (const change of [false, true]) {
+    await t.test(action + (change ? ' 换仓' : ' 原仓'), async t => {
+      const f = await fixture(t);
+      f.flags.place = async intent => {
+        if (intent.venue === 'GATE') await f.control(action);
+        return intent.qty;
+      };
+      f.flags.onPlaced = order => {
+        if (order.venue === 'BINANCE' && change) {
+          f.flags.identities[legacyKoruSymbol('GATE')] = ['9521', String(order.at)];
+        }
+      };
+      await f.start();
+      await f.service.tick();
+      const { job, owned } = f.ledger();
+      assert.deepEqual(f.orders.map(o => [o.venue, o.side, o.filled]), [['GATE', 'BUY', '15'], ['BINANCE', 'SELL', '15']], job!.message);
+      assert.equal(job!.pending, null);
+      assert.equal(job!.done, '15');
+      assert.deepEqual(owned, { GATE: '15', BINANCE: '-15', OKX: '0' });
+      assert.equal(job!.status, change ? 'review' : action === 'pause' ? 'paused' : 'stopped', job!.message);
+      if (change) assert.match(job!.message, /GATE 持仓编号/);
+      else {
+        assert.ok(job!.koruPlanBasis?.gate);
+        assert.ok(job!.koruPlanBasis.short);
+      }
+      assert.equal(job!.autoResume, undefined);
+      f.restart();
+      await f.run(20);
+      assert.equal(f.sent, 2);
+      assert.equal(f.ledger().job!.autoResume, undefined);
+    });
+  }
+});
+
 test('RPI 分批任务对冲失败后同样自动补齐并续跑', async t => {
   const f = await fixture(t);
   let refused = 0;

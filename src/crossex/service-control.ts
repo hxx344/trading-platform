@@ -226,6 +226,10 @@ export function prepareJobTransition(
         if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
       }
       transition(draft, status, message, now());
+      // 撤销续跑不撤销本批已落盘的原仓依据。已发首腿仍须按原号核实，并核对保护价内的即时对冲。
+      if (!resume && draft.inBatch && draft.job!.autoResume?.koruBasis) {
+        draft.job!.koruPlanBasis = draft.job!.autoResume.koruBasis;
+      }
       delete draft.job!.autoResume;
       if (resume) {
         delete draft.job!.openRetry;

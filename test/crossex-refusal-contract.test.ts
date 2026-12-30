@@ -21,6 +21,7 @@ const conflictFiles = [
   'src/crossex/execution.ts',
   'src/crossex/evidence.ts',
   'src/crossex/ledger.ts',
+  'src/crossex/koru-hedge-veto.ts',
   'src/crossex/koru-settlement.ts',
   'src/crossex/order-identity.ts',
   'src/crossex/order-contract.ts',
@@ -151,6 +152,12 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     backendMessages.add(msg);
   }
 
+  // 人工核对残腿发现换仓时，verifyReconcile 会把已落盘的停发原因作为拒绝提示返回。
+  for (const venue of ['GATE', 'BINANCE', 'OKX']) {
+    const message = venue + ' 持仓编号或创建时间已变化，已停止自动恢复，请人工核对后继续';
+    backendMessages.add(message);
+    assert.equal(refusalHint(409, 'precondition_failed', message + ' 附加文本'), undefined);
+  }
   const missing: string[] = [];
   for (const msg of backendMessages) {
     if (!refusalHint(409, 'precondition_failed', msg)) missing.push(msg);

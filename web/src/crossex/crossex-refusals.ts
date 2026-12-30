@@ -210,6 +210,8 @@ for (const message of [
   'Gate 撤单终态未确认，请立即到 CrossEx 核对余单', '未查到原委托，禁止重发',
   '市价对冲与原挂单批次或方向不符', 'IOC 与原挂单批次或方向不符', '挂单与计划模式或方向不符', '执行模式与在途委托不符，请人工核对',
   '拒绝与委托证据冲突，请核对原号', '存在本任务以外或身份不明的 KORU 挂单', '未确认成交后的持仓',
+  '开仓对冲拒单原号仍需核对，已停止补发', '临发前已出现该对冲原号的回报，请人工核对',
+  '本批开仓对冲拒单原号已达上限，请人工核对', '开仓对冲拒单记录无法核实，请人工核对原号',
   'CrossEx 返回了其他账户或委托的记录，请重新核对',
   '请先暂停，等待当前批次完成', '请先等待当前批次完成', '请先暂停计划', '请先处理当前任务',
   '账本故障尚未恢复，不能启动或变更任务', '任务已变化，请刷新', '当前状态不能执行此操作',
@@ -268,6 +270,11 @@ for (const message of [
   'L205 配额预留模块键非法', 'L205 配额预留名义金额须为正有限数', 'L205 配额预留策略名义金额须为正有限数',
   ...Object.values(portfolioErrors),
 ]) refusalHints.set(message, message + '。');
+
+for (const venue of ['GATE', 'BINANCE', 'OKX'] as const) {
+  const reason = ' 持仓编号或创建时间已变化，已停止自动恢复，请人工核对后继续';
+  refusalHints.set(venue + reason, VENUE[venue] + reason + '。');
+}
 
 // 有限枚举：杠杆调整被交易所/发送前检查明确拒绝（service.ts:855）及单腿行情错误（pricing.ts:62-70 + market.ts:273-283）。
 const LEVERAGE_REJECT_REASONS = [

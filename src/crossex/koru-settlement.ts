@@ -1,0 +1,106 @@
+import { randomUUID } from 'node:crypto';
+import type Decimal from '../vendor/decimal.mjs';
+import { D, matched, residualInfo } from './guards.ts';
+import type { Ledger } from './ledger.ts';
+import { isFokMode, koruBalanceKind, koruFokBatch, makerBatch } from './order-identity.ts';
+import { legacyKoruSymbol } from './pair.ts';
+import type { Job, LegacyVenue, Order, PendingHedge } from './types.ts';
+
+// 仅供已核实的 KORU 订单在账本草稿内使用。FOK 传本单成交量，
+// Maker 传累计量减已记成交的增量，IOC 只在终态传一次实成量。
+export function applyKoruFill(
+  s: Pick<Ledger, 'owned' | 'ownedBySymbol'>, venue: LegacyVenue, side: Order['side'], delta: Decimal,
+) {
+  s.owned[venue] = new D(s.owned[venue]).plus(side === 'BUY' ? delta : delta.neg()).toFixed();
+  if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(venue)] = s.owned[venue];
+}
+
+function pendingHedge(batchId: string | undefined, gateFilled: string, gateAvgPrice: string, startedAt: number): PendingHedge {
+  return {
+    batchId: batchId ?? randomUUID(), gateFilled, gateAvgPrice, hedgedQty: '0',
+    startedAt, attempts: 0, consecutiveRejects: 0,
+  };
+}
+
+export function inferPendingHedge(state: Ledger, now: number): PendingHedge | null {
+  const job = state.job;
+  if (!job || job.pending || job.ioc || job.stopRequested) return null;
+  const info = residualInfo(state.owned, job.plan.short);
+  if (info.kind !== 'residual') return null;
+  const expectedSide = job.plan.action === 'open' ? 'long' : 'short';
+  if (info.residualSide !== expectedSide || info.shortVenue !== job.plan.short) return null;
+  if (job.pendingHedge && new D(job.pendingHedge.gateAvgPrice).gt(0)) {
+    const existing = job.pendingHedge;
+    const unhedged = new D(existing.gateFilled).minus(existing.hedgedQty);
+    if (unhedged.eq(info.residualQty)) return existing;
+    return {
+      ...existing,
+      gateFilled: info.residualQty,
+      hedgedQty: '0',
+      consecutiveRejects: 0,
+    };
+  }
+  const wantSide = job.plan.action === 'open' ? 'BUY' : 'SELL';
+  const wantReduce = job.plan.action === 'close';
+  const gateOrder = job.lastOrders.find(o =>
+    o.venue === 'GATE' && o.side === wantSide && o.reduceOnly === wantReduce
+    && new D(o.filled).gt(0) && o.average !== null && new D(o.average).gt(0),
+  );
+  if (!gateOrder?.average) return null;
+  const batch = makerBatch(gateOrder.text, gateOrder.tif)?.id ?? koruFokBatch(gateOrder.text);
+  return pendingHedge(batch, info.residualQty, gateOrder.average, now);
+}
+
+// 必须先将本笔实成写入草稿，再依据更新后的两腿数量判断是否配平。
+// 平衡单可能补齐对侧，也可能回退首腿，不能一律推进任务股数。
+export function advanceKoruFok(
+  job: Job, owned: Ledger['owned'], order: Order, filled: Decimal, now: number,
+) {
+  const balance = koruBalanceKind(order.text);
+  if (balance) {
+    if (filled.gt(0)) {
+      const advancesOpen = job.plan.action === 'open' && balance === 'hedge' && order.venue === job.plan.short;
+      const advancesClose = job.plan.action === 'close' && balance === 'reduce' && order.venue === job.plan.short;
+      if (advancesOpen || advancesClose) {
+        const nextDone = filled.plus(job.done);
+        if (nextDone.lte(job.plan.qty)) job.done = nextDone.toFixed();
+        if (job.pendingHedge) {
+          const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
+          job.pendingHedge.hedgedQty = nextHedged.toFixed();
+          if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(owned, job.plan.short)) {
+            if (isFokMode(job.plan.mode)) job.batches++;
+          }
+        }
+      } else if (job.pendingHedge) {
+        const nextGate = D.max(0, new D(job.pendingHedge.gateFilled).minus(filled));
+        job.pendingHedge.gateFilled = nextGate.toFixed();
+      }
+      if (matched(owned, job.plan.short)) job.pendingHedge = null;
+    }
+    return;
+  }
+  if (order.venue === 'GATE') {
+    if (filled.gt(0) && filled.eq(order.qty) && order.average !== null && new D(order.average).gt(0)) {
+      job.pendingHedge = pendingHedge(koruFokBatch(order.text), order.filled, order.average, now);
+    }
+    return;
+  }
+  if (filled.gt(0)) {
+    job.done = filled.plus(job.done).toFixed();
+    if (job.pendingHedge) {
+      const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
+      job.pendingHedge.hedgedQty = nextHedged.toFixed();
+      job.pendingHedge.attempts++;
+      job.pendingHedge.consecutiveRejects = 0;
+      if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(owned, job.plan.short)) {
+        job.pendingHedge = null;
+        if (isFokMode(job.plan.mode)) job.batches++;
+      } else {
+        job.pendingHedge.lastKind = 'partial';
+        job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
+      }
+    } else {
+      job.batches++;
+    }
+  }
+}

@@ -1,7 +1,8 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
   fokZeroKey, makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
-import { capturePush, FULL_FILL_TIME_SKEW_MS, validateReport, watchEvidence } from './evidence.ts';
+import { FULL_FILL_TIME_SKEW_MS, sumObservedTrades } from './evidence-facts.ts';
+import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D, matched } from './guards.ts';
 import { logCheck } from './open-retry.ts';
 import { conflict, digest, venues, type Book, type FillSample, type PendingEvidence } from './ledger.ts';
@@ -630,7 +631,7 @@ function tradeMatches(history: NonNullable<MakerLink['recent']>, order: Order, f
   if (old && ((old.filled && old.filled !== filled) || (old.tradePrice && old.tradePrice !== tradePrice) ||
       (old.at && old.at !== at) || (old.orderId && old.orderId !== order.id))) return false;
   const next = { ...known, [key]: { ...old, tradeId, orderId: order.id, filled, tradePrice, at } };
-  if (Object.values(next).reduce((n, v) => n.plus(v.filled ?? '0'), new D(0)).gt(order.filled)) return false;
+  if (sumObservedTrades(next).gt(order.filled)) return false;
   const sentAt = history.tradeRechecks.get(order.text);
   if (sentAt && !coveredByOrder(order, next, sentAt, history.samples.get(order.text))) return false;
   history.trades.set(order.text, next);

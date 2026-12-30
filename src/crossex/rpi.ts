@@ -12,7 +12,8 @@ import { checkAssetFeed, closePositionId, harmlessAssetOverlap, makerState, MAX_
 import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
-import { intentSymbol, isLegacyVenue, legacyKoruSymbol, splitOpenPlan } from './pair.ts';
+import { applyKoruFill } from './koru-settlement.ts';
+import { intentSymbol, isLegacyVenue, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
   checkHedge, checkMarketHedge, evaluateMaker, freshHedgeQuote, hedgeSize, koruWaitRisk, makerHedgeLimit, makerMarketExpired,
@@ -163,8 +164,7 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   const delta = new D(order.filled).minus(maker ? (job.makerFilled ?? '0') : '0');
   if (delta.lt(0) || (!maker && delta.gt(gap(s)))) throw conflict('成交回退或对冲量超出未配对数量');
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 Maker/RPI 归属');
-  s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
-  if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
+  applyKoruFill(s, order.venue, order.side, delta);
   job.updatedAt = at;
   const source = job.autoResume?.restoreClose?.source;
   if (source && maker && source.text === order.text && order.terminal && matchesMaker(job, order)) {
@@ -222,8 +222,7 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
     }
     const job = s.job!;
     if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 Maker/RPI 归属');
-    s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
-    if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
+    applyKoruFill(s, order.venue, order.side, delta);
     job.updatedAt = at;
     job.makerFilled = order.filled;
     const source = job.autoResume?.restoreClose?.source;

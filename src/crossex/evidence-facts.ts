@@ -1,0 +1,185 @@
+import { D } from './guards.ts';
+import type { Ledger, PendingEvidence } from './ledger.ts';
+import { sameOrderContract } from './order-contract.ts';
+import { isGenericFirstText, isMarketOrder } from './order-identity.ts';
+import type { Intent, Job, Observation, Order } from './types.ts';
+
+export const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
+export const FULL_FILL_TIME_SKEW_MS = 10_000;
+export const Exact = D.clone({ precision: 144 });
+
+export type PartialReport = NonNullable<PendingEvidence['pendingPartialAmounts']>[string];
+export function timedReport(value: PartialReport): value is Exclude<PartialReport, string> {
+  return !!value && typeof value === 'object' && typeof value.amount === 'string' &&
+    Number.isSafeInteger(value.firstAt) && Number.isSafeInteger(value.lastAt) && value.firstAt <= value.lastAt;
+}
+
+type HedgeTerminal = NonNullable<Observation['hedgeTerminal']>;
+export function inconsistentTerminal(a: HedgeTerminal, b: { status: string; filled?: string; average?: string | null }) {
+  return a.status !== b.status || (a.filled != null && b.filled != null && !new D(a.filled).eq(b.filled)) ||
+    (a.average != null && b.average != null && !new D(a.average).eq(b.average));
+}
+
+export function sumObservedTrades(trades: PendingEvidence['pendingTrades']) {
+  return Object.values(trades).reduce((sum, trade) => sum.plus(trade.filled ?? '0'), new D(0));
+}
+
+// 别组的同账户回报只提供反证，不能绑定本单受理号或授予缩量、跨时钟结算资格。
+export function peerVeto({ orderId, routerOutcome, verifiedTrade: _proof, ...fact }: Observation): Observation {
+  return {
+    ...fact, ...(orderId && { vetoId: orderId }),
+    ...(routerOutcome === 'other' && { routerOutcome }),
+  };
+}
+
+export function hasSubmissionEvidence(current: PendingEvidence): boolean {
+  return !!(current.orderEvidence || current.pendingId || current.pendingPositive ||
+    current.pendingIdentityConflict || current.pendingConflict);
+}
+
+// 同批已结单的回声只能否决或补全去重记录，不重新记账。返回 true 代表冲突，
+// false 代表无需动作，新的逐笔事实交给账本在原批次内保存。
+export function lateEvidence(
+  order: Order, fact: Observation, state: unknown, trade: boolean,
+  batch: Job['genericRepair'], hedgeVeto: Ledger['hedgeVeto'],
+) {
+  const first = isGenericFirstText(order.text);
+  const filled = new D(order.filled);
+  if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
+  if (!trade) {
+    if (fact.routerOutcome === 'other' && batch?.routerRejects?.some(r => r.text === order.text)) return true;
+    if (fact.hedgeTerminal && inconsistentTerminal(fact.hedgeTerminal, order)) return true;
+    if (first && !state) return false; // 仅回显受理号或更新时间，不能据此改判终态。
+    return !!(fact.at && fact.at > order.at && state !== order.status);
+  }
+  // 部分撤单只能回放结清前已经核实的同一笔；新编号、缺项或改量改价仍须停发。
+  const prior = hedgeVeto?.trades?.[order.text] ?? {};
+  if (order.status === 'CANCELLED' && fact.at === order.at + 1) {
+    const old = fact.tradeId && prior['trade-' + fact.tradeId];
+    return !old || !fact.verifiedTrade || fact.orderId !== order.id || old.at !== fact.at ||
+      old.filled !== fact.filled || !old.tradePrice || old.tradePrice !== fact.tradePrice;
+  }
+  const skew = order.status === 'FILLED' && filled.eq(order.qty) ? FULL_FILL_TIME_SKEW_MS : 0;
+  if (fact.at && fact.at > order.at + skew) return true;
+  const batchId = batch?.batch ?? hedgeVeto?.batch;
+  if (!batchId || !fact.tradeId || !fact.filled || !new D(fact.filled).gt(0)) return !first;
+  const key = 'trade-' + fact.tradeId;
+  const old = prior[key];
+  if (old) {
+    if (!new D(old.filled).eq(fact.filled) || (old.at && fact.at && old.at !== fact.at) ||
+        (old.tradePrice && fact.tradePrice && !new D(old.tradePrice).eq(fact.tradePrice))) return true;
+    if ((old.at || !fact.at) && (old.tradePrice || !fact.tradePrice)) return false;
+  } else {
+    const trades = Object.values(prior);
+    if (trades.length >= MAX_ALIASES || trades.reduce((sum, t) => sum.plus(t.filled), new D(fact.filled)).gt(filled)) return true;
+  }
+  const next = { filled: fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
+  return { batchId, key, next };
+}
+
+// 只处理订单时钟比末笔成交早 1 毫秒的交叉回报。逐笔全量重算，仅佐证原号，不产生第二份入账量。
+export function partialCancelMatchesTrades(order: Order, current: PendingEvidence, pendingAt: number) {
+  if (!order.terminal || order.status !== 'CANCELLED' || !order.average || order.at < pendingAt - 1000 ||
+      order.at + 1 !== current.pendingUpdate || current.pendingNonTradeUpdate !== order.at ||
+      current.pendingOrderUpdate !== order.at || current.pendingOrderAvg !== order.average ||
+      current.pendingOrderFill !== order.filled || current.pendingFill !== order.filled ||
+      current.pendingConflict || current.pendingIdentityConflict || current.pendingPartialUnsafe ||
+      current.pendingReads) return false;
+  const reports = current.pendingPartialAmounts ?? {};
+  if (!Object.hasOwn(reports, order.filled)) return false;
+  const earliest = pendingAt - 1000;
+  let latest = 0, qty = new Exact(0), amount = new Exact(0);
+  let checked = 0, previousAt = 0;
+  // 一组同毫秒逐笔没有可靠先后，只有整组之前和之后的累计量可验证。不可按到达顺序拆组。
+  function checkPrefix(nextAt: number) {
+    const key = qty.toFixed();
+    if (!Object.hasOwn(reports, key)) return true;
+    const report = reports[key];
+    const earliestReport = key === order.filled ? latest - 1 : latest;
+    if (!timedReport(report) || report.amount !== amount.toFixed() || report.firstAt < earliest ||
+        report.firstAt < earliestReport || report.lastAt > nextAt || report.lastAt > order.at ||
+        report.firstAt <= previousAt) return false;
+    previousAt = report.lastAt;
+    checked++;
+    return true;
+  }
+  const trades = Object.entries(current.pendingTrades).sort(([, a], [, b]) => (a.at ?? 0) - (b.at ?? 0));
+  for (const [id, trade] of trades) {
+    if (trade.verifiedTrade !== true || typeof trade.tradeId !== 'string' || !/^[1-9]\d{0,39}$/.test(trade.tradeId) || id !== 'trade-' + trade.tradeId ||
+        trade.orderId !== order.id || !trade.at || !Number.isSafeInteger(trade.at) || trade.at < earliest ||
+        typeof trade.filled !== 'string' || typeof trade.tradePrice !== 'string' ||
+        !/^\d{1,30}(?:\.\d{1,36})?$/.test(trade.filled) || !/^\d{1,30}(?:\.\d{1,36})?$/.test(trade.tradePrice) ||
+        trade.partialUnsafe || trade.conflict || trade.identityConflict) return false;
+    if (trade.at !== latest && !checkPrefix(trade.at)) return false;
+    const size = new Exact(trade.filled), price = new Exact(trade.tradePrice);
+    if (!size.gt(0) || !price.gt(0) || (order.side === 'BUY' ? price.gt(order.price) : price.lt(order.price))) return false;
+    latest = trade.at;
+    qty = qty.plus(size);
+    amount = amount.plus(size.times(price));
+  }
+  return latest === current.pendingUpdate && checkPrefix(latest) && checked === Object.keys(reports).length &&
+    qty.eq(order.filled) && amount.eq(qty.times(order.average)) &&
+    (order.executedAmount === undefined || amount.eq(order.executedAmount));
+}
+
+export interface ReportOptions {
+  allowConflict?: boolean;
+  cancelLaggingOpen?: boolean;
+  deferOlderOpen?: boolean;
+}
+
+export const REPORT_TIME_ERROR = '回执时间早于已见证据或时间无效';
+
+// 先独立验证原号、字段和已知下限。时间异常的部分撤单还需要调用方核实
+// 可信查单来源、UID 和在途读取，不能单靠逐笔推送放行。
+export function reportVerdict(
+  order: Order, intent: Intent | null | undefined, current: PendingEvidence | undefined,
+  blocked: boolean, opts?: ReportOptions,
+) {
+  const allowConflict = Boolean(opts?.allowConflict);
+  const market = isMarketOrder(intent);
+  const priceOk = !intent ? false : market
+    ? intent.price === '' && (order.price === '' || (/^\d{1,30}(?:\.\d{1,36})?$/.test(order.price) && new D(order.price).gte(0)))
+    : order.price !== '' && intent.price !== '' && new D(order.price).eq(intent.price);
+  const fullFilled = order.status === 'FILLED' && Boolean(intent) && new D(order.filled).eq(intent!.qty);
+  const timeOk = Boolean(current) && Number.isSafeInteger(order.at) && (
+    order.at >= current!.pendingUpdate ||
+    (fullFilled && (allowConflict || current!.pendingUpdate - order.at <= FULL_FILL_TIME_SKEW_MS))
+  );
+  const avgConflict = Boolean(
+    current?.pendingOrderUpdate && order.at === current.pendingOrderUpdate &&
+    new D(order.filled).eq(current.pendingOrderFill ?? '0') &&
+    current.pendingOrderAvg != null && order.average !== null && !new D(order.average).eq(current.pendingOrderAvg),
+  );
+  const orderRegressed = Boolean(current?.pendingOrderRegressed || (current?.pendingOrderUpdate && Number.isSafeInteger(order.at) && (
+    (order.at > current.pendingOrderUpdate && new D(order.filled).lt(current.pendingOrderFill ?? '0')) ||
+    (order.at < current.pendingOrderUpdate && new D(order.filled).gt(current.pendingOrderFill ?? '0')) ||
+    avgConflict
+  )));
+  // 只有正在撤余或轮询追赶的非终态可落后于逐笔下限。该回报不记账且不得与已见委托进度倒挂，终态仍做完整校验。
+  const lagging = Boolean(opts?.cancelLaggingOpen && !order.terminal && current?.pendingPositive &&
+    !orderRegressed && Number.isSafeInteger(order.at) && new D(order.filled).gte(0));
+  const mismatch = (detail: string) => ({ detail });
+  if (!intent || !current || blocked) return mismatch('缺少意图、证据或账本不可用');
+  if (!allowConflict && current.pendingConflict) return mismatch('已记录证据冲突');
+  if (order.terminal && current.pendingHedgeTerminal && inconsistentTerminal(current.pendingHedgeTerminal, order)) {
+    return mismatch('终态不一致');
+  }
+  if (!allowConflict && !order.terminal && orderRegressed) return mismatch('委托进度倒退或均价冲突');
+  if (order.text !== intent.text || current.pendingId !== order.id) return mismatch('原号或委托编号不一致');
+  if (!sameOrderContract(order, intent)) return mismatch('场所或合约不一致');
+  if ((order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT') || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
+    || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly) return mismatch('委托类型、时效、方向或只减标记不一致');
+  if (!new D(order.qty).eq(intent.qty) || !priceOk) return mismatch('委托量或限价不一致');
+  if (new D(order.filled).gt(intent.qty)) return mismatch('成交超过委托量');
+  if (!lagging && (!new D(order.filled).gte(current.pendingFill)
+    || (current.pendingPositive && !new D(order.filled).gt(0)))) return mismatch('低于已知成交下限');
+  if (!lagging && !timeOk) {
+    if (!allowConflict && !orderRegressed && order.terminal && order.status === 'CANCELLED') return 'check-cancel' as const;
+    // 仅允许轮询者丢弃一帧同号、字段一致的较旧零成活单，不能用于结算或授权重挂。
+    if (opts?.deferOlderOpen && !order.terminal && (order.status === 'NEW' || order.status === 'OPEN')
+      && !current.pendingPositive && order.filled === '0' && order.average === null && Number.isSafeInteger(order.at)
+      && current.pendingUpdate > order.at && current.pendingUpdate - order.at <= 1000) return 'reread' as const;
+    return mismatch(REPORT_TIME_ERROR);
+  }
+}

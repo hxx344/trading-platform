@@ -3,7 +3,7 @@ import { ContractError } from '../contracts.ts';
 import { disarmAdl } from './adl-outcome.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { disputedFirstMessage, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
+import { disputedFirstMessage, hasSubmissionEvidence, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
@@ -16,9 +16,12 @@ import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openRead
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
-import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
-import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
-import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, PendingHedge, Venue } from './types.ts';
+import { advanceKoruFok, applyKoruFill, inferPendingHedge } from './koru-settlement.ts';
+import { koruFokBatch } from './order-identity.ts';
+import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
+import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
+
+export { inferPendingHedge };
 
 const samePositions = (a: Record<LegacyVenue, string>, b: Record<LegacyVenue, string>) =>
   venues.every(v => new D(a[v]).eq(b[v]));
@@ -109,111 +112,19 @@ export function postMatchedStatus(job: Job, owned: Record<LegacyVenue, string>):
   return new D(job.done).lt(job.plan.qty) && new D(job.plan.qty).minus(job.done).lte(owned.GATE) ? 'paused' : 'stopped';
 }
 
-export function inferPendingHedge(state: Ledger, now: number): PendingHedge | null {
-  const job = state.job;
-  if (!job || job.pending || job.ioc || job.stopRequested) return null;
-  const info = residualInfo(state.owned, job.plan.short);
-  if (info.kind !== 'residual') return null;
-  const expectedSide = job.plan.action === 'open' ? 'long' : 'short';
-  if (info.residualSide !== expectedSide || info.shortVenue !== job.plan.short) return null;
-  if (job.pendingHedge && new D(job.pendingHedge.gateAvgPrice).gt(0)) {
-    const existing = job.pendingHedge;
-    const unhedged = new D(existing.gateFilled).minus(existing.hedgedQty);
-    if (unhedged.eq(info.residualQty)) return existing;
-    return {
-      ...existing,
-      gateFilled: info.residualQty,
-      hedgedQty: '0',
-      consecutiveRejects: 0,
-    };
-  }
-  const wantSide = job.plan.action === 'open' ? 'BUY' : 'SELL';
-  const wantReduce = job.plan.action === 'close';
-  const gateOrder = job.lastOrders.find(o =>
-    o.venue === 'GATE' && o.side === wantSide && o.reduceOnly === wantReduce
-    && new D(o.filled).gt(0) && o.average !== null && new D(o.average).gt(0),
-  );
-  if (!gateOrder?.average) return null;
-  return {
-    batchId: makerBatch(gateOrder.text, gateOrder.tif)?.id ?? koruFokBatch(gateOrder.text) ?? randomUUID(),
-    gateFilled: info.residualQty,
-    gateAvgPrice: gateOrder.average,
-    hedgedQty: '0',
-    startedAt: now,
-    attempts: 0,
-    consecutiveRejects: 0,
-  };
-}
-
 function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 legacy 归属');
   const job = s.job!;
   const filled = new D(order.filled);
   if (filled.isZero()) rememberCloseZero(s, order, fokZeroKey(order));
-  s.owned[order.venue] = new D(s.owned[order.venue]).plus(order.side === 'BUY' ? filled : filled.neg()).toFixed();
-  if (s.ownedBySymbol) s.ownedBySymbol[legacyKoruSymbol(order.venue)] = s.owned[order.venue];
+  applyKoruFill(s, order.venue, order.side, filled);
   job.pending = null;
   Object.assign(s, emptyEvidence());
   s.pendingAt = null;
   job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
   if (koruFokBatch(order.text)) recordFirstLegResult(job, order);
   job.updatedAt = now;
-  const balance = koruBalanceKind(order.text);
-  if (balance) {
-    if (filled.gt(0)) {
-      const advancesOpen = job.plan.action === 'open' && balance === 'hedge' && order.venue === job.plan.short;
-      const advancesClose = job.plan.action === 'close' && balance === 'reduce' && order.venue === job.plan.short;
-      if (advancesOpen || advancesClose) {
-        const nextDone = filled.plus(job.done);
-        if (nextDone.lte(job.plan.qty)) job.done = nextDone.toFixed();
-        if (job.pendingHedge) {
-          const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
-          job.pendingHedge.hedgedQty = nextHedged.toFixed();
-          if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
-            if (isFokMode(job.plan.mode)) job.batches++;
-          }
-        }
-      } else if (job.pendingHedge) {
-        const nextGate = D.max(0, new D(job.pendingHedge.gateFilled).minus(filled));
-        job.pendingHedge.gateFilled = nextGate.toFixed();
-      }
-      if (matched(s.owned, job.plan.short)) job.pendingHedge = null;
-    }
-    return;
-  }
-  if (order.venue === 'GATE') {
-    if (filled.gt(0) && filled.eq(order.qty) && order.average !== null && new D(order.average).gt(0)) {
-      const batchId = koruFokBatch(order.text) ?? randomUUID();
-      job.pendingHedge = {
-        batchId,
-        gateFilled: order.filled,
-        gateAvgPrice: order.average,
-        hedgedQty: '0',
-        startedAt: now,
-        attempts: 0,
-        consecutiveRejects: 0,
-      };
-    }
-    return;
-  }
-  if (filled.gt(0)) {
-    job.done = filled.plus(job.done).toFixed();
-    if (job.pendingHedge) {
-      const nextHedged = new D(job.pendingHedge.hedgedQty).plus(filled);
-      job.pendingHedge.hedgedQty = nextHedged.toFixed();
-      job.pendingHedge.attempts++;
-      job.pendingHedge.consecutiveRejects = 0;
-      if (nextHedged.gte(job.pendingHedge.gateFilled) && matched(s.owned, job.plan.short)) {
-        job.pendingHedge = null;
-        if (isFokMode(job.plan.mode)) job.batches++;
-      } else {
-        job.pendingHedge.lastKind = 'partial';
-        job.pendingHedge.lastReason = '已补对冲 ' + nextHedged.toFixed() + ' / ' + job.pendingHedge.gateFilled + ' 股，继续等待剩余对冲';
-      }
-    } else {
-      job.batches++;
-    }
-  }
+  advanceKoruFok(job, s.owned, order, filled, now);
 }
 
 // Both the normal flow and a restart use this same one-way settlement. Never resubmit on a missing answer.
@@ -262,6 +173,16 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
   throw conflict('委托结果未确认，请按原编号核对，未重发');
 }
 
+// 两个 FOK 入口都只能登记本次受理号，断线后缺号仍按原客户号查询。
+function recordFokAck(watch: EvidenceWatch, id: string | undefined) {
+  if (id && watch.orderId && watch.orderId !== id) {
+    watch.record([{ conflict: true }]);
+    return false;
+  }
+  if (id) watch.record([{ orderId: id }]);
+  return true;
+}
+
 async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
   const { book, now } = runtime;
   book.update(s => {
@@ -279,8 +200,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
     if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
       await runtime.reads.settle(intent.text, () => {
-        if (book.evidence.orderEvidence || book.evidence.pendingId || book.evidence.pendingPositive ||
-            book.evidence.pendingIdentityConflict || book.evidence.pendingConflict ||
+        if (hasSubmissionEvidence(book.evidence) ||
             (hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) && splitOpenPlan(book.state.job!.plan) && koruFokBatch(intent.text))) {
           if (!book.evidence.pendingConflict) watch.record([{ conflict: true }]);
           throw conflict('委托拒绝与已见证据不符，保留原号');
@@ -304,11 +224,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent) {
   if (book.blocked || book.state.job?.pending?.text !== intent.text) {
     throw conflict('受理号与已见委托不符，保留原号');
   }
-  if (id && watch.orderId && watch.orderId !== id) {
-    watch.record([{ conflict: true }]);
-    throw conflict('受理号与已见委托不符，保留原号');
-  }
-  if (id) watch.record([{ orderId: id }]);
+  if (!recordFokAck(watch, id)) throw conflict('受理号与已见委托不符，保留原号');
   const order = await resolvePending(runtime, client);
   if (!id && order.confirmedFokMiss) return { ...order, confirmedFokMiss: undefined };
   return order;
@@ -1129,12 +1045,10 @@ export async function executeAcceptedBalance(
   if (book.blocked || book.state.job?.pending?.text !== intent.text) {
     return { status: 'pending', message: '一键平衡受理号与已见委托不符，保留原号' };
   }
-  if (id && watch.orderId && watch.orderId !== id) {
-    watch.record([{ conflict: true }]);
+  if (!recordFokAck(watch, id)) {
     book.update(s => transition(s, 'review', '一键平衡受理号与已见委托不符，保留原号，请核对订单与持仓', now()));
     return { status: 'pending', message: '一键平衡受理号与已见委托不符，保留原号' };
   }
-  if (id) watch.record([{ orderId: id }]);
   let order: Order;
   try {
     order = await resolvePending(runtime, runtime.client());

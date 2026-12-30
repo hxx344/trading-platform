@@ -16,7 +16,7 @@ import { computePairPricing, estimatePairBatchUsd, executePairBatch, reconcileGe
 import { D, parsePlan, requireBalanceReady, requireLeverageReady, requirePlan } from '../src/crossex/guards.ts';
 import { openLedger } from '../src/crossex/ledger.ts';
 import { createMarket, type Market, type Quote, type Rule, type Tier } from '../src/crossex/market.ts';
-import { accountLevFor, isLegacyKoruPair, PAIR_PRESETS, parsePairConfig } from '../src/crossex/pair.ts';
+import { accountLevFor, isLegacyKoruPair, PAIR_PRESETS, pairKey, parsePairConfig } from '../src/crossex/pair.ts';
 import {
   computeRebalanceMetrics,
   computeSafeTierCapUsd,
@@ -2089,12 +2089,31 @@ test('P2-21~P2-30: 首批读盘异常不误熔断、对冲拒单不误清 inBatc
 });
 
 test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SIGTERM drain 后走真实定时退避，不发生 0ms 查单风暴', async t => {
+  function trace(now: () => number) {
+    const lookupAt: number[] = [], cancelAt: number[] = [];
+    const originals = new Set<string>();
+    return {
+      lookupAt, cancelAt,
+      lookup(intent: Intent, id?: string | null) {
+        lookupAt.push(now());
+        originals.add(intent.text + '/' + id);
+      },
+      async cancel(intent: Intent, id: string) {
+        cancelAt.push(now());
+        originals.add(intent.text + '/' + id);
+      },
+      checkOriginal(text: string, id: string) {
+        assert.deepEqual([...originals], [text + '/' + id], '查单与保护性撤余只能使用本次挂单原号');
+      },
+    };
+  }
   // 1) 挂单期间并发 pause（stopSignal=true）且 cancel 延迟 3 轮后才落终态 -> 必须经 runtime.pause(250) 退避，lookup 次数严格有界
   {
     const dir = mkdtempSync(join(tmpdir(), 'cx-p11-pause-'));
     let clock = Date.parse('2026-12-20T01:00:00Z');
+    const start = clock, calls = trace(() => clock - start);
+    const placed: Intent[] = [];
     let liveMaker: Order | null = null;
-    let lookupCalls = 0;
     let cancelAtLookup = -1;
     let releaseResting: (() => void) | null = null;
     const pauseIntervals: number[] = [];
@@ -2106,6 +2125,7 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
       pause: async ms => {
         pauseIntervals.push(ms);
         clock += ms;
+        if (pauseIntervals.length === 1) releaseResting?.();
         await new Promise<void>(r => setTimeout(r, 2));
       },
       holdLocks: async () => ({ release() {} }),
@@ -2118,19 +2138,21 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
         async history() { return { orders: [], trades: [] }; },
         async place(intent) {
           guard?.();
+          placed.push(intent);
           liveMaker = { ...intent, id: '99101', at: clock, terminal: false, filled: '0', average: null, status: 'OPEN' };
           return '99101';
         },
-        async lookup(intent) {
-          lookupCalls += 1;
-          if (lookupCalls === 1) releaseResting?.();
+        async lookup(intent, id) {
+          calls.lookup(intent, id);
+          const lookupCalls = calls.lookupAt.length;
           if (cancelAtLookup > 0 && lookupCalls >= cancelAtLookup + 3 && liveMaker) {
             liveMaker = { ...liveMaker, terminal: true, status: 'CANCELLED', at: clock };
           }
           return liveMaker && liveMaker.text === intent.text ? liveMaker : null;
         },
-        async cancel() {
-          if (cancelAtLookup < 0) cancelAtLookup = lookupCalls;
+        async cancel(intent, id) {
+          if (cancelAtLookup < 0) cancelAtLookup = calls.lookupAt.length;
+          await calls.cancel(intent, id);
           // 刻意不同步置 terminal=true，验证撤单后等待终态期间必须走 250ms 真实退避而非 0ms 紧循环
         },
         async proveMissing() {},
@@ -2152,8 +2174,12 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
     await tickTask;
 
     assert.equal(svc.readonlyState().job?.status, 'paused');
-    assert.ok(lookupCalls <= 6, `撤单延迟 3 拍落终态后 lookup 次数应严格有界（实为 ${lookupCalls}）`);
-    assert.ok(pauseIntervals.filter(ms => ms === 250).length >= 3, `stopNow 后每拍必须等待 250ms（实录 ${JSON.stringify(pauseIntervals)}）`);
+    assert.equal(svc.readonlyState().job?.pending, null);
+    assert.equal(placed.length, 1);
+    calls.checkOriginal(placed[0]!.text, '99101');
+    assert.deepEqual(calls.cancelAt, [500]);
+    assert.deepEqual(calls.lookupAt, [0, 500, 750, 1000, 1250]);
+    assert.deepEqual(pauseIntervals, [500, 250, 250, 250]);
   }
 
   // 2) preemptInFlight + lookup 持续网络失败 -> 每次失败后必须走 500ms 定时退避，且在 3s 超时内退出（绝不空转）
@@ -2163,7 +2189,8 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
     t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
     let clock = Date.parse('2026-12-20T01:10:00Z');
     let fence = 0;
-    let lookupCalls = 0;
+    const start = clock, calls = trace(() => clock - start);
+    const placed: Intent[] = [];
     const pauseIntervals: number[] = [];
     book.update(s => {
       s.binding = { uid: '1001', fingerprint: 'fp' };
@@ -2193,10 +2220,10 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
       client: () => ({
         async account() { return accountOf(clock); },
         async history() { return { orders: [], trades: [] }; },
-        async place() { return '99102'; },
-        async lookup() {
-          lookupCalls += 1;
-          if (lookupCalls === 1) fence += 1; // 模拟急停 preemptInFlight
+        async place(intent) { placed.push(intent); return '99102'; },
+        async lookup(intent, id) {
+          calls.lookup(intent, id);
+          if (calls.lookupAt.length === 1) fence += 1; // 模拟急停 preemptInFlight
           throw new Error('429 rate limited');
         },
         async cancel() {},
@@ -2208,21 +2235,29 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
       stopping: () => false,
       killFence: () => fence,
       reads: privateReads(book),
-      cancelMaker: async () => {},
+      cancelMaker: calls.cancel,
     };
     await executePairBatch(rt);
     assert.equal(book.state.job?.status, 'review');
-    assert.equal(lookupCalls, 11, `lookup 持续失败 3 次撤单 + 3s 超时窗口内应精确查单 11 次（实为 ${lookupCalls}）`);
-    assert.equal(pauseIntervals.length, 10, `每次失败间隔 500ms，共 10 次退避（实录 ${JSON.stringify(pauseIntervals)}）`);
-    assert.ok(pauseIntervals.every(ms => ms === 500), `lookupFailed 退避须全为 500ms（实录 ${JSON.stringify(pauseIntervals)}）`);
+    assert.equal(placed.length, 1);
+    calls.checkOriginal(placed[0]!.text, '99102');
+    assert.deepEqual(book.state.job?.pending, placed[0]);
+    assert.equal(book.evidence.pendingId, '99102');
+    assert.equal(book.state.inBatch, true);
+    assert.equal(book.state.job?.done, '0');
+    // 首撤立即保护，后两次重撤不延长三秒窗口。截止点不再发第七次查询。
+    assert.deepEqual(calls.cancelAt, [0, 1000, 2000]);
+    assert.deepEqual(calls.lookupAt, [0, 500, 1000, 1500, 2000, 2500]);
+    assert.deepEqual(pauseIntervals, [500, 500, 500, 500, 500, 500]);
+    assert.equal(clock - start, 3000);
   }
 
   // 3) SIGTERM drain（不向 openCrossEx 注入自定义 pause，context.stopped()===true 且 context.pause 0ms 短路）：
   //    reconcileGenericPending 在 drain 期间必须改用真实 setTimeout 定时等待，不发生 0ms 查单风暴
   {
     const dir = mkdtempSync(join(tmpdir(), 'cx-p11-drain-'));
-    let lookupCalls = 0;
-    const lookupAt: number[] = [];
+    const calls = trace(Date.now);
+    const { lookupAt } = calls;
     let ctxPauseCalls = 0;
     const pendingIntent: Intent = {
       venue: 'GATE', symbol: 'GATE_FUTURE_EWY_USDT', side: 'BUY', qty: '10', price: '50',
@@ -2240,16 +2275,15 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
         async account() { return accountOf(Date.now()); },
         async history() { return { orders: [], trades: [] }; },
         async place() { return '99103'; },
-        async lookup(intent) {
-          lookupCalls += 1;
-          lookupAt.push(Date.now());
-          const terminal = lookupCalls >= 3;
+        async lookup(intent, id) {
+          calls.lookup(intent, id);
+          const terminal = lookupAt.length >= 3;
           return {
             ...intent, id: '99103', at: Date.now(), terminal,
             filled: '0', average: null, status: terminal ? 'CANCELLED' : 'OPEN',
           };
         },
-        async cancel() {},
+        cancel: calls.cancel,
         async proveMissing() {},
         async setLeverage() {},
       }),
@@ -2303,16 +2337,15 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
         async account() { return accountOf(Date.now()); },
         async history() { return { orders: [], trades: [] }; },
         async place() { return '99103'; },
-        async lookup(intent) {
-          lookupCalls += 1;
-          lookupAt.push(Date.now());
-          const terminal = lookupCalls >= 3;
+        async lookup(intent, id) {
+          calls.lookup(intent, id);
+          const terminal = lookupAt.length >= 3;
           return {
             ...intent, id: '99103', at: Date.now(), terminal,
             filled: '0', average: null, status: terminal ? 'CANCELLED' : 'OPEN',
           };
         },
-        async cancel() {},
+        cancel: calls.cancel,
         async proveMissing() {},
         async setLeverage() {},
       }),
@@ -2323,9 +2356,13 @@ test('R3 #88 P1-1: resolvePendingOrder 在 pause/preemptInFlight/lookupFailed/SI
       notReady: () => null,
     });
     assert.equal(ctxPauseCalls, 0, 'SIGTERM drain 不得委托会在 stopping 态 0ms 短路的 context.pause');
-    assert.equal(lookupCalls, 3);
-    const totalElapsed = lookupAt[lookupAt.length - 1]! - lookupAt[0]!;
-    assert.ok(totalElapsed >= 350, `drain 期间两次 250ms 轮询须走真实定时等待（实际耗时 ${totalElapsed}ms）`);
+    calls.checkOriginal(pendingIntent.text, '99103');
+    assert.equal(lookupAt.length, 3);
+    assert.equal(calls.cancelAt.length, 1);
+    assert.ok(calls.cancelAt[0]! >= lookupAt[0]!);
+    // 实时时钟留调度误差，逐次检查退避，避免某一拍空转被另一拍的慢响应掩盖。
+    const waits = [lookupAt[1]! - calls.cancelAt[0]!, lookupAt[2]! - lookupAt[1]!];
+    assert.ok(waits.every(ms => ms >= 200), `drain 两次 250ms 轮询均须真实等待（实录 ${JSON.stringify(waits)}）`);
     assert.equal(svc2.readonlyState().job?.pending, null);
   }
 });
@@ -3001,14 +3038,15 @@ test('#259 调仓证据写入失败时阻断结清，恢复后保留下限，带
 });
 
 test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核并预留，两腿互换同样生效', async t => {
-  for (const reverse of [false, true]) {
+  for (const reverse of [false, true]) for (const inWindow of [false, true]) {
     const L = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_TRUMP_USDC' } as const;
     const B = { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_TRUMP_USDC' } as const;
     const pair: PairConfig = { id: 'test-trump', ratioMode: 'qty', ratio: '1',
       legA: { ...(reverse ? L : B), side: 'SHORT' }, legB: { ...(reverse ? B : L), side: 'LONG' } };
     const a = pair.legA.symbol, b = pair.legB.symbol;
     const dir = mkdtempSync(join(tmpdir(), 'cx-lighter-trim-'));
-    const now = 1_800_000_000_000;
+    // 原时间为纽约 03:00。另在交易日收盘前 10 分钟验证自动调仓的真实限价和预留。
+    const now = inWindow ? Date.parse('2026-12-30T20:50:00Z') : 1_800_000_000_000;
     const book = openLedger(dir, () => {}, undefined, () => now);
     t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
     const ownedBySymbol = { [a]: '-20', [b]: '10' };
@@ -3017,7 +3055,7 @@ test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核
       s.activePair = pair;
       s.binding = { uid: '1001', fingerprint: 'test' };
       s.ownedBySymbol = ownedBySymbol;
-      s.rebalance = { ...emptyRebalanceState(), config };
+      s.rebalance = { ...emptyRebalanceState(), config, authorization: pairKey(pair) };
     });
     const account = accountOf(now, { positionsBySymbol: ownedBySymbol, assetPrices: { USDC: '1' },
       leverageBySymbol: { [a]: '5', [b]: '5' } });
@@ -3031,6 +3069,7 @@ test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核
       lighter: { maxQuote: '2000', minQuote: '10', maxBase: '1000', maxPrice: '100000', reduceOnly: false } };
     const estimate = () => computeRebalanceMetrics({ pair, owned: book.state.owned, ownedBySymbol, account, config, now, market });
     const preview = estimate();
+    assert.equal(preview.inCloseWindow, inWindow);
     assert.deepEqual([preview.ready, preview.orderQty, preview.limitPrice, preview.estimatedNotionalUsd],
       [true, '9.8', '101.1', '990.78'], preview.blockedReason ?? preview.cappedReason ?? '');
     const sent: Intent[] = [], reserved: (number | null)[] = [];
@@ -3046,9 +3085,23 @@ test('Lighter 非共享组合手动与自动调仓按最坏价格封顶、复核
         async proveMissing() {}, async setLeverage() {},
       }),
     };
-    const checkL205 = (usd: number | null) => { reserved.push(usd); };
+    const checkL205 = (usd: number | null, reserve: boolean, target: PairConfig) => {
+      assert.equal(reserve, true);
+      assert.equal(pairKey(target), pairKey(pair));
+      reserved.push(usd);
+    };
     const positionVersion = account.positionVersion;
     await executeRebalance(rt, pair, { auto: true, checkL205 });
+    if (!inWindow) {
+      assert.equal(sent.length, 0);
+      assert.equal(reserved.length, 0);
+      assert.equal(book.state.rebalance?.daily?.attempts ?? 0, 0);
+      await executeRebalance(rt, pair, { preview: { ...preview, limitPrice: '101.05' }, positionVersion, checkL205 });
+      assert.deepEqual(sent.map(i => [i.symbol, i.qty, i.price]), [[b, '9.8', '101.05']]);
+      assert.deepEqual(reserved, [990.29]);
+      continue;
+    }
+    assert.deepEqual(reserved, [990.78]);
     await executeRebalance(rt, pair, { preview: { ...preview, limitPrice: '101.05' }, positionVersion, checkL205 });
     assert.deepEqual(sent.map(i => [i.symbol, i.qty, i.price]), [[b, '9.8', '101.1'], [b, '9.8', '101.05']]);
     assert.deepEqual(reserved, [990.78, 990.29]);

@@ -188,6 +188,13 @@ export interface ReportOptions {
 }
 
 export const REPORT_TIME_ERROR = '回执时间早于已见证据或时间无效';
+const TRADE_AMOUNT_ERROR = '逐笔成交与委托数量、均价或累计金额不符';
+
+function reportAmountConflict(order: Order, current: PendingEvidence) {
+  const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
+  const preciseAverage = current.pendingOrderFill === order.filled ? finerAverage(order.average, current.pendingOrderAvg) : undefined;
+  return tradeAmountConflict({ ...order, executedAmount, preciseAverage }, current.pendingTrades);
+}
 
 // 先独立验证原号、字段和已知下限。时间异常的部分撤单还需要调用方核实
 // 可信查单来源、UID 和在途读取，不能单靠逐笔推送放行。
@@ -222,7 +229,13 @@ export function reportVerdict(
   if (!intent || !current || blocked) return mismatch('缺少意图、证据或账本不可用');
   if (!allowConflict && current.pendingConflict) {
     if (!order.terminal && orderRegressed) return mismatch('已记录证据冲突，委托进度倒退或均价冲突');
-    return mismatch(!timeOk && isGenericBatchOrder(intent.text) ? '已记录证据冲突，' + REPORT_TIME_ERROR : '已记录证据冲突');
+    if (!timeOk && isGenericBatchOrder(intent.text)) return mismatch('已记录证据冲突，' + REPORT_TIME_ERROR);
+    // 复读不能消除旧冲突。只有同一原号的现有逐笔仍能证明矛盾时才显示具体原因。
+    if (checkAverage && order.terminal && !current.pendingIdentityConflict && current.pendingId === order.id &&
+        order.text === intent.text && sameOrderContract(order, intent) && reportAmountConflict(order, current)) {
+      return mismatch('已记录证据冲突，' + TRADE_AMOUNT_ERROR);
+    }
+    return mismatch('已记录证据冲突');
   }
   if (order.terminal && current.pendingHedgeTerminal && inconsistentTerminal(current.pendingHedgeTerminal, order)) {
     return mismatch('终态不一致');
@@ -248,10 +261,6 @@ export function reportVerdict(
   // KORU 快速路径可在终态落盘前先按增量对冲。落后于逐笔、仅供追赶或撤余的活单不记账。
   if ((order.terminal && isGenericBatchOrder(intent.text)) ||
       (intent.text.startsWith('koru-') && order.filled !== '0' && !lagging)) {
-    const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
-    const preciseAverage = current.pendingOrderFill === order.filled ? finerAverage(order.average, current.pendingOrderAvg) : undefined;
-    if (tradeAmountConflict({ ...order, executedAmount, preciseAverage }, current.pendingTrades)) {
-      return { detail: '逐笔成交与委托数量、均价或累计金额不符', amountConflict: true };
-    }
+    if (reportAmountConflict(order, current)) return { detail: TRADE_AMOUNT_ERROR, amountConflict: true };
   }
 }

@@ -2,7 +2,77 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { D } from '../src/crossex/guards.ts';
-import { type Row, uid, symbol, result, exchange, bookTicker, usdcCash, usdcDebt, poolRows, liveOverlap } from './crossex-ws-fixture.ts';
+import { type Row, type Sim, uid, symbol, result, exchange, bookTicker, usdcCash, usdcDebt, poolRows, liveOverlap } from './crossex-ws-fixture.ts';
+
+function pushTrade(f: Sim, o: Row, price = o.executed_avg_price, attribute = 'COMMON') {
+  f.push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
+    transaction_id: '902', qty: o.qty, price, create_time: o.update_time, attribute });
+}
+
+// 仅首批空腿不推送仓位，使服务走批末 REST 核仓。两腿已经入账后才送达逐笔。
+function iocTradeAtSettlement(f: Sim, price?: string) {
+  let delivered = false;
+  const { onIoc, skipPosition } = f.flags;
+  f.flags.onIoc = o => {
+    f.flags.onIoc = onIoc;
+    f.flags.skipPosition = true;
+    f.fill(o, o.qty);
+    f.flags.skipPosition = skipPosition;
+    f.hooks.beforeAccount = async () => {
+      if (delivered || f.ledger().job?.done !== o.qty) return;
+      delivered = true;
+      pushTrade(f, o, price);
+    };
+  };
+  return () => delivered;
+}
+
+test('CX-AMOUNT-KORU 分批市价对冲入账前已见矛盾逐笔时不推进进度，重启保留原号', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t, undefined, { autoResume: false });
+  await f.start({ qty: '300', slice: '200', intervalSec: 5 });
+  f.flags.onIoc = o => {
+    f.fill(o, o.qty);
+    pushTrade(f, o, '8');
+  };
+  await f.service.tick();
+  for (const restart of [false, true]) {
+    if (restart) {
+      f.restart();
+      t.mock.timers.tick(5000);
+      await f.service.tick();
+    }
+    const s = f.ledger();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.deepEqual(f.orders.map(o => o.qty), ['200', '200']);
+    assert.equal(s.job?.done, '0');
+    assert.equal(s.job?.ioc?.text, f.orders[1].text);
+    assert.equal(s.iocEvidence?.pendingConflict, true);
+    assert.equal(s.iocEvidence?.pendingIdentityConflict, false);
+    assert.equal(s.owned.GATE, '200');
+    assert.equal(s.owned.BINANCE, '0');
+  }
+});
+
+test('CX-AMOUNT-KORU 分批核仓时同号逐笔与市价对冲均价一致，按剩余量完成', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = await exchange(t, undefined, { autoResume: false });
+  await f.start({ qty: '300', slice: '200', intervalSec: 5 });
+  const delivered = iocTradeAtSettlement(f);
+  await f.service.tick();
+  const first = f.ledger().job!;
+  assert.ok(delivered(), first.message);
+  assert.equal(first.done, '200');
+  assert.equal(first.status, 'running', first.message);
+  assert.deepEqual(f.orders.map(o => o.qty), ['200', '200']);
+  t.mock.timers.tick(5000);
+  f.publish('GATE'); f.publish('BINANCE');
+  await f.service.tick();
+  const last = f.ledger().job!;
+  assert.equal(last.status, 'completed', last.message);
+  assert.equal(last.done, '300');
+  assert.deepEqual(f.orders.map(o => o.qty), ['200', '200', '100', '100']);
+});
 
 for (const event of ['ordinary', 'low', 'partial-low', 'low-risk', 'mm-full', 'mm-only', 'tier', 'old-time', 'old-next', 'future-time', 'future-next',
   'gate-price', 'short-price', 'gate-adl', 'short-adl']) {
@@ -12,9 +82,7 @@ for (const event of ['ordinary', 'low', 'partial-low', 'low-risk', 'mm-full', 'm
     await f.start({ qty: '300', slice: '200', intervalSec: 5 });
     if (event.endsWith('-time')) f.flags.skipPosition = true;
     function trade(o: Row) {
-      f.push('usertrades', { user_id: uid, order_id: o.order_id, text: o.text, symbol: o.symbol, side: o.side,
-        transaction_id: '902', qty: o.qty, price: event.endsWith('price') ? '8' : o.executed_avg_price,
-        create_time: o.update_time, attribute: event.endsWith('adl') ? 'ADL' : 'COMMON' });
+      pushTrade(f, o, event.endsWith('price') ? '8' : o.executed_avg_price, event.endsWith('adl') ? 'ADL' : 'COMMON');
     }
     f.flags.onMaker = o => {
       f.fill(o, o.qty);
@@ -22,7 +90,7 @@ for (const event of ['ordinary', 'low', 'partial-low', 'low-risk', 'mm-full', 'm
     };
     f.flags.onIoc = o => {
       f.fill(o, o.qty);
-      if (event.startsWith('short-')) trade(o);
+      if (event === 'short-adl') trade(o);
       if (event === 'low-risk') f.push('asset', { ...f.asset(), futures_initial_margin: '99999' });
       if (event === 'mm-full') f.push('asset', { ...f.asset(), futures_maintenance_margin: '99999' });
       if (event === 'mm-only') f.push('asset', { user_id: uid, coin: 'USDT', futures_maintenance_margin: '99999' });
@@ -33,8 +101,14 @@ for (const event of ['ordinary', 'low', 'partial-low', 'low-risk', 'mm-full', 'm
       if (event === 'tier') f.push('position', { ...f.position('BINANCE'), max_leverage: '3' });
       if (event === 'old-time') f.hooks.restPosition = row => ({ ...row, update_time: String(Date.now() - 2000) });
     };
+    const delivered = event === 'short-price' && iocTradeAtSettlement(f, '8');
     await f.service.tick();
     const first = f.ledger().job!;
+    if (delivered) {
+      assert.ok(delivered(), first.message);
+      assert.match(first.message, /BINANCE 已结清委托与后续成交推送冲突/);
+      assert.equal(f.ledger().owned.BINANCE, '-200');
+    }
     const gateOnly = event.startsWith('gate-');
     assert.equal(first.done, gateOnly ? '0' : '200', first.message);
     assert.equal(f.orders.length, gateOnly ? 1 : 2, first.message);

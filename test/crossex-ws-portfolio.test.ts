@@ -631,8 +631,14 @@ test('KORU 分批足量撤销的市价单也核对逐笔金额', async t => {
     o.executed_avg_price = '10.01';
   };
   await f.service.tick();
-  const j = f.ledger().job!;
+  const ledger = f.ledger(), j = ledger.job!;
   assert.equal(j.status, 'review', j.message);
+  assert.equal(j.ioc?.text, f.orders[1].text);
+  assert.equal(j.done, '0');
+  assert.equal(ledger.iocEvidence?.pendingConflict, true);
+  assert.equal(ledger.iocEvidence?.pendingIdentityConflict, false);
+  assert.equal(ledger.iocEvidence?.pendingOrderAvg, '10.01');
+  assert.equal(ledger.iocEvidence?.pendingTrades['trade-' + f.orders[1].order_id].tradePrice, '8');
   assert.match(j.message, /逐笔|均价/);
   f.flags.skipPush = '';
   t.mock.timers.tick(5000);

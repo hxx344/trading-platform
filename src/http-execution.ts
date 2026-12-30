@@ -60,9 +60,10 @@ export function executionHttp(executor: ExecutionHttp): ModuleHttp {
             }
             case 'stop':
             case 'acknowledge': {
-              const body = await request.readJson() as { requestId?: unknown } | null;
+              const body = await request.readJson() as { requestId?: unknown; nativeReview?: unknown } | null;
               const requestId = typeof body?.requestId === 'string' ? body.requestId : '';
-              return ok(action === 'stop' ? executor.requestStop(jobId, requestId, sessionId(request)) : executor.acknowledge(jobId, requestId, sessionId(request)));
+              return ok(action === 'stop' ? executor.requestStop(jobId, requestId, sessionId(request)) : executor.acknowledge(jobId, requestId, sessionId(request),
+                typeof body?.nativeReview === 'string' ? body.nativeReview : undefined));
             }
             default: return { status: 404, body: { code: 'not_found', message: '不存在' } };
           }

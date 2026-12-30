@@ -810,11 +810,28 @@ test('Bitget 同号异主停止查撤且不对冲，重启后仅允许有记录�
   assert.ok(h.ex.acquire());
   await h.ex.tickJobs();
   assert.equal(h.ex.jobView(id).locked, true);
-  const after = h.ex.acknowledge(id, randomUUID(), SESSION);
+  assert.throws(() => h.ex.acknowledge(id, randomUUID(), SESSION), { code: 'native_review_changed' });
+  const after = h.ex.acknowledge(id, randomUUID(), SESSION, h.ex.jobView(id).nativeReview);
   assert.equal(after.locked, false);
   assert.ok(after.events.some(e => e.type === 'native-order-manually-handled'));
   assert.equal(after.legs[0]!.operation!.state, 'open');
   assert.deepEqual([reads, bg.arrived.place, bg.calls.cancel, h.binance.arrived.place], [1, 1, 0, 0]);
+}));
+
+test('Bitget 无编号受理后首查异主在发送事务内冻结，不再自动查撤或对冲', () => bitgetPair(async (h, bg) => {
+  const plan = await h.ex.nativePreview({ ...bgTicket, makerLeadSide: 'long' }, SESSION);
+  const id = h.ex.confirm(command(plan.id), SESSION).job.id;
+  const place = bg.place.bind(bg);
+  bg.place = async (...args) => {
+    await place(...args);
+    throw new OrderOwnerConflict('uncertain', '逐笔异主');
+  };
+  await h.ex.tickJobs();
+  h.advance(90_000);
+  await h.ex.tickJobs();
+  const job = h.ex.jobView(id);
+  assert.deepEqual([job.status, job.nativeManualOnly, job.locked], ['attention', true, true]);
+  assert.deepEqual([bg.arrived.place, bg.calls.query, bg.calls.cancel, h.binance.arrived.place], [1, 0, 0, 0]);
 }));
 
 test('Bitget 挂单的活动时标和逐笔正量抵御旧零撤，重启只按所见下限核原单', () => bitgetPair(async (h, bg) => {

@@ -343,16 +343,20 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         const page = (await readReply(key, UTA.fills, params, signal, { beforeRead })).data;
         // A different owner of the exact ID vetoes cancellation even if detail failed or a sibling row is bad.
         if (isRecord(page) && Array.isArray(page.list) && expectedId) {
-          for (const row of page.list) if (isRecord(row) && row.orderId === expectedId) {
+          const sameId = (value: unknown) => value === expectedId || (Number.isSafeInteger(value) && String(value) === expectedId);
+          for (const row of page.list) if (isRecord(row) && sameId(row.orderId)) {
             checkOrderOwner(expectedId, row.clientOid, expectedId, clientOid, kind, UTA_CLIENT_ID);
           }
           for (const row of page.list) {
-            if (!isRecord(row) || row.orderId !== expectedId || row.symbol !== spec.venueSymbol || row.category !== BITGET_PRODUCT_TYPE
-              || row.side !== request.side || row.clientOid !== clientOid) continue;
-            const execId = identifier(row.execId, '成交编号');
-            if (seenFills.has(execId)) continue;
-            seenFills.add(execId);
-            observed += units(bitgetDecimal(row.execQty, '成交数量'));
+            if (!isRecord(row) || !sameId(row.orderId) || row.symbol !== spec.venueSymbol || row.category !== BITGET_PRODUCT_TYPE
+              || row.side !== request.side || (row.clientOid !== undefined && row.clientOid !== clientOid)) continue;
+            // Evidence collection is independent per row. The strict parser below still rejects a bad page.
+            try {
+              const execId = identifier(row.execId, '成交编号'), quantity = units(bitgetDecimal(row.execQty, '成交数量'));
+              if (seenFills.has(execId)) continue;
+              seenFills.add(execId);
+              observed += quantity;
+            } catch (error) { if (!(error instanceof ShapeError)) throw error; }
           }
         }
         return page;
@@ -647,7 +651,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       return findOrder(binding, credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
     },
 
-    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
+    async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, onCancelEvidence }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
       const clientOid = toClientOid(request.clientOrderId), resolved = bitgetSymbolOf(request.symbol);
       if (!clientOid || !resolved) throw new VenueError('not-sent', 'Bitget 撤单未发送：合约或客户订单号无效');
       const key = credentialsOf(binding, true);
@@ -681,7 +685,10 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);
       }
       if (report === null) throw new VenueError('uncertain', `Bitget 撤单${refused === null ? '已受理' : '被拒'}，但查不到该委托`);
-      if (refused !== null && !report.terminal) throw new VenueError('rejected', `Bitget 拒绝撤单（${refused}）`);
+      if (refused !== null && !report.terminal) {
+        onCancelEvidence?.(report);
+        throw new VenueError('rejected', `Bitget 拒绝撤单（${refused}）`);
+      }
       return report;
     },
 

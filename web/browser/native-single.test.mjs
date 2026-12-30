@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { bindAccounts, settle } from '../../test/harness.ts';
+import { bindAccounts, SESSION, settle } from '../../test/harness.ts';
+import { OrderOwnerConflict } from '../../src/connector.ts';
 import { createExecutor } from '../../src/executor.ts';
 import { createNativeRules } from '../../src/native-spread/rules.ts';
 import { SimulatedVenue } from '../../src/sim-venue.ts';
@@ -89,6 +91,45 @@ test('Bitget 与 Binance 自选挂单方，配对差额在桌面及手机可选�
   assert.equal(bg.position('BG1114', symbol, 'long'), '0.01');
   assert.equal(h.binance.calls.place, 0);
   assert.equal(bg.calls.place, 1);
+});
+
+test('原生旧任务交接后又出现异主，手机核对当前提示并再次确认，不发送新订单', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  let h, id;
+  const site = await serve(t, async harness => {
+    h = harness;
+    bindAccounts(h.ex);
+    h.binance.setPosition(SIM_ACCOUNTS.binance, 'BTCUSDT', 'long', '0.03');
+    h.bybit.setPosition(SIM_ACCOUNTS.bybit, 'BTCUSDT', 'short', '0.01');
+    const row = (await h.ex.refreshNativePortfolio()).portfolio.unmatched[0];
+    const plan = await h.ex.nativePreview({ single: { baselineId: row.single.baselineId, source: 'binance', target: 'bybit',
+      method: 'add', quantity: '0.01', slippageBps: 20 } }, SESSION);
+    id = h.ex.confirm({ requestId: randomUUID(), previewId: plan.id, confirmLive: true }, SESSION).job.id;
+    h.bybit.inject({ operation: 'place', mode: 'lost-response' });
+    await h.ex.tickJobs();
+    h.bybit.inject({ operation: 'query', mode: 'read-fail', times: 2 });
+    h.advance(200_000);
+    await h.ex.tickJobs();
+    h.ex.acknowledge(id, randomUUID(), SESSION);
+    h.bybit.query = async () => { throw new OrderOwnerConflict('read-failed', '异主'); };
+    await h.ex.tickJobs();
+    return { executor: h.ex };
+  }, { nativeSpread: true });
+  const page = await openPage(t, browser, site, mobile);
+  await page.clock.setFixedTime(new Date(h.clock.now));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: ['BTCUSDT'] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  await page.goto(site.origin + '/#/native-spread');
+  const handoff = page.getByRole('button', { name: '已逐笔核实，确认交接' });
+  await handoff.click({ timeout: 10000 });
+  const modal = page.getByRole('dialog');
+  assert.match(await modal.innerText(), /核查原单成交/);
+  assert.equal(h.ex.jobView(id).nativeManualOnly, true);
+  await modal.getByRole('button', { name: '确认', exact: true }).click();
+  await handoff.waitFor({ state: 'hidden', timeout: 10000 });
+  assert.equal(h.ex.jobView(id).nativeManualOnly, undefined);
+  assert.equal(h.bybit.arrived.place, 1);
 });
 
 test('原生未配平单腿只回填，桌面补齐和手机只减均先预览再确认，保留人工标记', async t => {

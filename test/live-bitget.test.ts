@@ -1276,6 +1276,29 @@ test('Bitget UTA 同号逐笔异主优先于详情失败、查无、坏行和续
   assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
 });
 
+test('Bitget 无编号回执查到异主、无客户号的正量与拒撤后的活动量均不得丢弃', async () => {
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const lookup = { ...send(), remoteId: '1001' };
+  venue.queue('/api/v3/trade/place-order', () => venue.ok({ clientOid: CLIENT_OID }));
+  venue.queue(detail, () => venue.ok(utaDetail));
+  venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, orderId: 1001, clientOid: 'other' }] }));
+  await assert.rejects(connector.place(binding(), order(), { ...send(), ackOnly: true }), OrderOwnerConflict);
+  const zero = { ...utaDetail, orderStatus: 'cancelled', cumExecQty: '0', avgPrice: '0' };
+  for (const broken of [[], [{ ...utaFill, execId: '' }], [{ ...utaFill, execQty: 'bad' }]]) {
+    venue.queue(detail, () => venue.ok(zero));
+    venue.queue(fills, () => venue.ok({ list: [...broken, { ...utaFill, orderId: 1001, clientOid: undefined }] }));
+    await assert.rejects(connector.query(binding(), order(), lookup),
+      e => e instanceof OrderFillFloor && e.floor.filledQuantity === '0.5');
+  }
+  venue.queue('/api/v3/trade/cancel-order', () => venue.fail('25204', 'absent'));
+  venue.queue(detail, () => venue.ok({ ...utaDetail, orderStatus: 'partially_filled', cumExecQty: '0.2' }));
+  venue.queue(fills, () => venue.ok({ list: [{ ...utaFill, execQty: '0.2' }] }));
+  const seen: string[] = [];
+  await assert.rejects(connector.cancel(binding(), order(), { ...lookup, onCancelEvidence: r => seen.push(r.filledQuantity) }), kind('rejected'));
+  assert.deepEqual(seen, ['0.2']);
+});
+
 test('Bitget UTA 市价单逐笔空末页仅在原单与累计成交一致时结清，缺证不重发', async () => {
   const { venue, connector } = utaSetup();
   const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';

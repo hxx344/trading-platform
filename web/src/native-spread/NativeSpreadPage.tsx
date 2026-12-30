@@ -1337,6 +1337,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       typeof job.acknowledgedAt === 'number'
       && Number.isFinite(job.acknowledgedAt)
       && job.acknowledgedAt > 0
+      && !job.nativeManualOnly
       && job.locked === false
       && job.strategyPending === false
     ),

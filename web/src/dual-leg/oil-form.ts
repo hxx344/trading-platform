@@ -139,7 +139,7 @@ export const describeIntent = (intent: OilIntent): string =>
   describeDualLegIntent(intent, { primarySymbol: 'BZUSDT', spreadWord: '价差', legLabel: symbol => (symbol ?? '').replace('USDT', ''), crossTitle: intent.symbol ?? '' });
 
 /** The fields of a job the action rules read (GET /api/oil/state jobs[]). */
-export interface JobFlags { status: string; stopRequested: boolean; locked: boolean; strategyPending: boolean; acknowledgedAt?: number | null }
+export interface JobFlags { status: string; stopRequested: boolean; locked: boolean; strategyPending: boolean; acknowledgedAt?: number | null; nativeManualOnly?: true }
 /**
  * Which buttons a job gets, as the earlier page offered them: stop while it runs; for a strategy create whose answer was
  * lost, adopt / confirm-not-created / force release; for any other job left needing attention (still locked or explicitly
@@ -152,7 +152,7 @@ export function jobActions(job: JobFlags): { stop: boolean; strategy: boolean; a
   return {
     stop: (job.status === 'accepted' || job.status === 'running') && !job.stopRequested,
     strategy: pending,
-    acknowledge: job.status === 'attention' && !pending && (job.locked || unacknowledged),
+    acknowledge: job.status === 'attention' && !pending && (job.locked || unacknowledged || job.nativeManualOnly === true),
   };
 }
 

@@ -57,6 +57,7 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
   const hooks = {
     reply: undefined as undefined | Record<string, unknown>, beforeReject: (_payload: Row) => {},
     beforePositions: async () => {}, positionsFailure: undefined as Response | undefined,
+    beforePlace: undefined as ((intent: import('../src/crossex/types.ts').Intent) => Promise<void>) | undefined,
     onDepthRead: () => {}, onCapacity: () => {}, beforeCapacity: async () => {},
     depthFailure: undefined as Response | undefined, capacityFailure: undefined as Response | undefined,
     restPosition: (row: Row): Row => row,
@@ -325,7 +326,15 @@ async function exchange(t: TestContext, commits?: number[], extraOptions?: Parti
     throw new Error('unmocked exchange request');
   };
   const options: ServiceOptions = {
-    dir, market: createMarket(fetchImpl), clientFactory: (keys, _, guard, owner) => createClient(keys, fetchImpl, guard, owner, socket),
+    dir, market: createMarket(fetchImpl), clientFactory: (keys, _, guard, owner) => {
+      const api = createClient(keys, fetchImpl, guard, owner, socket);
+      const place = api.place.bind(api);
+      api.place = async (...args) => {
+        if (hooks.beforePlace) await hooks.beforePlace(args[0]);
+        return place(...args);
+      };
+      return api;
+    },
     // Keep the production tracking cadence, only elide backoff between failed
     // recovery attempts. ACK, WS evidence and benchmark timers are real.
     pause: async ms => { if (ms === 500) await delay(ms); },

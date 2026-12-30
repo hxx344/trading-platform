@@ -95,31 +95,76 @@ test('KORU 只按预扣原号结算，核零退一次，人工平衡与最小量
       koruBasis: { action: 'open', pair: 'koru', job: job.id, binding: 'v1', until: job.validUntil,
         text: gate.text, before: '0', done: '0', filled: '10', id: gate.id, gateAt: at },
     };
-    const auto = job.autoResume;
-    if (kind !== 'manual') auto.koruReduction = {
+    if (kind !== 'manual') job.autoResume.koruReduction = {
       batch: gate.text, text: reduce.text, reason: kind === 'dust' ? 'dust' : 'exhausted',
     };
     s.owned.GATE = '10';
     const filled = kind === 'zero' ? '0' : kind === 'partial' ? '3' : '10';
     const order = { ...reduce, filled, status: filled === '10' ? 'FILLED' : 'CANCELLED' };
     applyKoruFill(s, 'GATE', order.side, new D(filled));
+    job.lastOrders = [order];
     advanceKoruFok(job, s.owned, order, new D(filled), at);
-    assert.equal(auto.koruReduction, undefined);
-    assert.equal(auto.lastReductionAt, kind === 'partial' ? at : undefined);
-    assert.equal(auto.reduces, kind === 'zero' ? 1 : 2);
-    assert.equal(auto.tries, kind === 'zero' ? 4 : 3);
+    assert.equal(job.autoResume?.koruReduction, undefined);
+    assert.equal(job.autoResume?.lastReductionAt, kind === 'partial' ? at : undefined);
+    if (kind !== 'manual') {
+      assert.equal(job.autoResume!.reduces, kind === 'zero' ? 1 : 2);
+      assert.equal(job.autoResume!.tries, kind === 'zero' ? 4 : 3);
+    }
     if (kind === 'zero') {
       advanceKoruFok(job, s.owned, order, new D(0), at + 1);
-      assert.equal(auto.reduces, 1);
-      assert.equal(auto.tries, 4);
     }
     s.inBatch = false;
     clearMatchedKoruRepair(s);
-    assert.equal(auto.nextAt, undefined);
+    if (kind === 'manual' || kind === 'zero') {
+      assert.equal(job.autoResume, undefined);
+      assert.equal(job.status, 'review');
+      assert.equal(job.nextAt, null);
+      assert.match(job.message, /只减.*预扣.*人工核对/);
+      assert.equal(s.owned.GATE, kind === 'zero' ? '10' : '0');
+      continue;
+    }
+    assert.equal(job.status, 'running');
+    assert.equal(job.autoResume!.nextAt, undefined);
+    assert.equal(job.autoResume!.reduces, 2);
+    assert.deepEqual(job.autoResume!.koruBasis!.bookedReduction, {
+      batch: gate.text, text: reduce.text, reason: kind === 'dust' ? 'dust' : 'exhausted', at, reduces: 2,
+    });
     if (kind === 'partial') {
       assert.equal(s.owned.GATE, '7');
-      assert.equal(auto.residual, '10/0');
-      assert.equal(auto.tries, 3);
+      assert.equal(job.autoResume!.residual, '10/0');
+      assert.equal(job.autoResume!.tries, 3);
+    } else {
+      assert.equal(s.owned.GATE, '0');
+      assert.equal(job.autoResume!.residual, undefined);
+      assert.equal(job.autoResume!.tries, 0);
     }
   }
+});
+
+test('KORU 只减入账后须逐项核对原号、批次、次数与冷却，旧时间不能替代本笔结算', () => {
+  const s = state('fok'), job = s.job!;
+  const reduce = { ...gate, id: '82', text: 'koru-br-' + batch, side: 'SELL', reduceOnly: true } as const;
+  job.autoResume = {
+    until: job.validUntil, done: '0', attempts: 4, tries: 3, reduces: 2, residual: '10/0', residualAt: at - 3000,
+    koruBasis: { action: 'open', pair: 'koru', job: job.id, binding: 'v1', until: job.validUntil,
+      text: gate.text, before: '0', done: '0', filled: '10', id: gate.id, gateAt: at },
+    koruReduction: { batch: gate.text, text: reduce.text, reason: 'exhausted' },
+  };
+  job.lastOrders = [reduce];
+  advanceKoruFok(job, s.owned, reduce, new D('10'), at);
+  s.inBatch = false;
+  for (const fault of ['text', 'batch', 'reduces', 'time', 'missing', 'stale']) {
+    const copy = structuredClone(s), auto = copy.job!.autoResume!, booked = auto.koruBasis!.bookedReduction!;
+    if (fault === 'text') booked.text += '-old';
+    if (fault === 'batch') booked.batch += '-old';
+    if (fault === 'reduces') auto.reduces = 1;
+    if (fault === 'time') auto.lastReductionAt = at - 30_000;
+    if (fault === 'missing') delete auto.lastReductionAt;
+    if (fault === 'stale') auto.koruReduction = { text: reduce.text, batch: gate.text, reason: 'dust' };
+    clearMatchedKoruRepair(copy, at + 29_999);
+    assert.equal(copy.job!.autoResume, undefined, fault);
+    assert.equal(copy.job!.status, 'review', fault);
+  }
+  clearMatchedKoruRepair(s, at);
+  assert.equal(job.autoResume!.nextAt, at + 30_000);
 });

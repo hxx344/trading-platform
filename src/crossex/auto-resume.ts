@@ -14,6 +14,7 @@ import { transition, verifyReconcile, type Runtime } from './execution.ts';
 import { reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
 import { D, requireJobWindow, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
+import { koruRepairBudgetIssue } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import { logCheck } from './open-retry.ts';
 import { koruBalanceKind, mentionsOrderText } from './order-identity.ts';
@@ -33,6 +34,11 @@ export function grantAutoResume(job: Job, enabled = true) {
   if (canAutoResume(job.plan)) job.autoResume = { attempts: 0, until: job.validUntil,
     ...(!isLegacyExecution(job.plan) && { generic: true as const }) };
   else delete job.autoResume;
+  const last = job.lastOrders[0];
+  if (job.autoResume && !job.autoResume.generic && job.plan.action === 'open' && !job.pending && !job.ioc &&
+      !job.pendingHedge && last?.terminal && koruBalanceKind(last.text) === 'reduce') {
+    job.autoResume.koruPriorReduction = last.text;
+  }
 }
 
 // 通用平仓原号已经按零成交记入 executions，迟到的反证只撤权，不改写成交或覆盖下一单。
@@ -249,7 +255,12 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           return;
         }
       }
-      if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
+      if (!change) {
+        if (book.state.job!.pendingHedge?.manual) return await resumeSpreadWait();
+        const issue = koruRepairBudgetIssue(book.state, now());
+        if (issue) return giveUp(issue);
+        return await settleResidual();
+      }
       book.update(change);
       if (!authorized()) return;
     } else {

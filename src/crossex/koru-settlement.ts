@@ -16,21 +16,31 @@ export function settleKoruRepair(job: Job, intent: Intent, positive: boolean, no
     // 零头仍消耗本轮复查次数，不能把它算成补齐失败而切换至回退冷却。
     if (intent.venue !== 'GATE' || settleKoruReduction(job, intent, positive, now) !== 'exhausted') return;
   } else {
-    if (intent.venue !== job.plan.short || auto.koruHedge !== intent.text) return;
+    if (intent.venue !== job.plan.short) return;
+    if (auto.koruHedge !== intent.text) {
+      holdUnprovenRepair(job, hedgeIssue(intent), now);
+      return;
+    }
     delete auto.koruHedge;
   }
   if (!positive) {
     const next = nextRepairTry(auto, 'open', () => now);
     if (next !== undefined) auto.tries = next;
+    // 同步拒绝没有入账终态，不能覆盖上一次按原号核零的计次依据。
+    if (!intent.reduceOnly && auto.koruBasis && auto.residual && job.lastOrders[0]?.text === intent.text) {
+      auto.koruBasis.bookedHedgeZero = { text: intent.text, tries: auto.tries ?? 0, residual: auto.residual };
+    }
   }
 }
 
-// 旧版在途只减与人工平衡共用前缀。原号照常结算，不能猜测回退次数或免除冷却。
-function holdUnprovenReduction(job: Job, intent: Intent, now: number) {
+// 人工平衡与自动修复共用前缀。原号照常结算，不能靠前缀补授权或猜测剩余次数。
+const hedgeIssue = (i: Intent) => '补齐原号 ' + i.text + ' 缺少匹配的本批自动补齐计次依据';
+const reductionIssue = (i: Intent) => '只减原号 ' + i.text + ' 缺少匹配的本批预扣或冷却依据';
+
+function holdUnprovenRepair(job: Job, reason: string, now: number) {
   delete job.autoResume;
   if (job.status === 'running') job.status = 'review';
   job.nextAt = null;
-  const reason = '只减原号 ' + intent.text + ' 缺少匹配的本批预扣记录';
   job.message = reason + '，已停止自动恢复，请人工核对';
   logCheck(job, now, reason, '停止自动恢复，转人工核对');
   return job.message;
@@ -44,16 +54,45 @@ function settleKoruReduction(job: Job, intent: Intent, positive: boolean, now: n
       basis.job !== job.id || basis.action !== job.plan.action || basis.until !== job.validUntil ||
       auto.done !== job.done || !Number.isSafeInteger(auto.reduces) || (auto.reduces ?? 0) < 1 ||
       (charge.reason !== 'exhausted' && charge.reason !== 'dust')) {
-    holdUnprovenReduction(job, intent, now);
+    holdUnprovenRepair(job, reductionIssue(intent), now);
     return;
   }
   delete auto.koruReduction;
   if (!positive) {
     auto.reduces = Math.max(0, (auto.reduces ?? 0) - 1);
-  } else if (charge.reason === 'exhausted') {
-    auto.lastReductionAt = now;
+  } else {
+    basis.bookedReduction = { ...charge, at: now, reduces: auto.reduces! };
+    if (charge.reason === 'exhausted') auto.lastReductionAt = now;
   }
   return charge.reason;
+}
+
+// 原号可能已在旧版入账，重启时不再经过结算。配平续开与残腿修复都要能核对这一笔。
+export function koruRepairBudgetIssue(s: Ledger, now: number) {
+  const job = s.job, auto = job?.autoResume, last = job?.lastOrders[0];
+  if (!job || !auto || auto.generic || job.plan.action !== 'open' || job.pending || job.ioc ||
+      !last || last.side !== 'SELL') return;
+  const basis = auto.koruBasis, kind = koruBalanceKind(last.text);
+  const sameBatch = basis?.text && basis.job === job.id && basis.action === job.plan.action &&
+    basis.binding === s.bindingVersion && basis.until === job.validUntil && auto.until === job.validUntil && auto.done === job.done;
+  if (kind === 'hedge' && last.venue === job.plan.short && !last.reduceOnly && new D(last.filled).isZero()) {
+    const zero = basis?.bookedHedgeZero;
+    if (!sameBatch || !zero || zero.text !== last.text || !zero.residual || zero.residual !== auto.residual ||
+        !Number.isSafeInteger(zero.tries) || zero.tries < 1 || !Number.isSafeInteger(auto.tries) ||
+        (auto.tries ?? 0) < zero.tries) return hedgeIssue(last);
+  }
+  if (kind !== 'reduce' || last.venue !== 'GATE' || !last.reduceOnly || !new D(last.filled).gt(0)) return;
+  if (!basis && !auto.koruReduction && !auto.reduces && auto.koruPriorReduction === last.text) return;
+  const booked = basis?.bookedReduction;
+  if (!sameBatch || !basis.reduced || new D(basis.reduced).lt(last.filled) ||
+      auto.koruReduction || !booked || booked.text !== last.text ||
+      booked.batch !== basis.text || !Number.isSafeInteger(booked.reduces) || booked.reduces < 1 ||
+      booked.reduces !== auto.reduces || !Number.isSafeInteger(booked.at) || booked.at <= 0) return reductionIssue(last);
+  if (booked.reason === 'dust') return;
+  if (booked.reason !== 'exhausted') return reductionIssue(last);
+  // 等满冷却转为 running 时会清理 lastReductionAt，下一批尚未发单就重启时仍按结算时间核验。
+  if (auto.lastReductionAt === undefined && now >= booked.at + reopenWait(booked.reduces)) return;
+  if (auto.lastReductionAt !== booked.at) return reductionIssue(last);
 }
 
 // 仅供原号结清且实仓核对通过的事务调用。只清本批补齐窗口，保留同一净进度的回退次数。
@@ -61,14 +100,8 @@ export function clearMatchedKoruRepair(s: Ledger, now?: number) {
   const job = s.job, auto = job?.autoResume;
   if (!job || !auto || auto.generic || job.pending || job.ioc || s.inBatch || s.closeReview || s.pendingConflict ||
       s.pendingIdentityConflict || s.rebalance?.pending || !matched(s.owned, job.plan.short)) return;
-  // 旧版可能只减已入账、核仓前中断。这时没有 pending，不会再次经过原号结算。
-  const last = job.lastOrders[0], basis = auto.koruBasis;
-  if (job.plan.action === 'open' && last?.venue === 'GATE' && last.side === 'SELL' && last.reduceOnly &&
-      koruBalanceKind(last.text) === 'reduce' && new D(last.filled).gt(0) &&
-      (!basis?.reduced || basis.job !== job.id || basis.binding !== s.bindingVersion || basis.until !== job.validUntil ||
-        auto.done !== job.done || (auto.reduces ?? 0) < 1)) {
-    return holdUnprovenReduction(job, last, now ?? job.updatedAt);
-  }
+  const issue = koruRepairBudgetIssue(s, now ?? job.updatedAt);
+  if (issue) return holdUnprovenRepair(job, issue, now ?? job.updatedAt);
   auto.tries = 0;
   delete auto.residual;
   delete auto.residualAt;

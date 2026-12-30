@@ -1603,3 +1603,135 @@ test('KORU 临发按全户核实共享腿总量，其他合约换号不撤销本
   latest = await full('21', f.flags.now - 1);
   assert.throws(() => check(account), /持仓/);
 });
+
+test('CX-RETRY-BOOKED 旧版只减已入账仍有累计量和次数，错批或缺预扣不能在核仓后续开', async t => {
+  for (const wrong of [true, false]) await t.test(wrong ? '错批' : '缺预扣', async t => {
+    const { f, order } = await rollback(t, false, true);
+    const { sent } = f;
+    f.restart(s => {
+      const job = s.job!, auto = job.autoResume!, basis = auto.koruBasis!;
+      assert.ok(s.inBatch && s.koruRefusals?.length);
+      assert.deepEqual([job.pending, job.lastOrders[0].text, auto.tries, auto.reduces, basis.reduced],
+        [null, order.text, 3, 1, '15']);
+      // 旧结算已更新持仓和累计量，但没有核实这张只减的预扣和冷却。
+      delete basis.bookedReduction;
+      delete auto.lastReductionAt;
+      if (wrong) auto.koruReduction = { text: order.text, batch: 'koru-f-' + randomUUID(), reason: 'exhausted' };
+    });
+    await f.service.tick();
+    const checked = f.ledger();
+    await f.run(3);
+    assert.equal(f.sent, sent, '只减后不得再次买开');
+    assert.equal(checked.inBatch, false);
+    assert.equal(checked.job!.status, 'paused');
+    assert.equal(checked.job!.autoResume, undefined);
+    assert.match(checked.job!.pushChecks![0].reason, /只减.*预扣/);
+    assert.equal(checked.job!.lastOrders[0].text, order.text);
+    f.restart();
+    await f.run(60);
+    assert.equal(f.sent, sent);
+    assert.equal(net(f), '0');
+  });
+});
+
+test('CX-RETRY-LEGACY-ZERO 旧版第三笔自动补空未标记原号，重启仅查原号，核零后不再卖开', async t => {
+  for (const mode of ['rpi', 'fok'] as const) for (const phase of ['在途', '已核零', '计次齐全']) {
+    await t.test(mode + ' ' + phase, async t => {
+      const f = await fixture(t);
+      let attempts = 0;
+      f.flags.place = i => {
+        if (i.tif === 'IOC') return '6';
+        if (i.text.startsWith('koru-h-')) return REFUSED;
+        if (i.text.startsWith('koru-bh-')) return ++attempts < 3 ? REFUSED : attempts === 3 ? '0' : undefined;
+      };
+      f.flags.onPlaced = o => {
+        if (phase === '在途' && o.filled === '0') f.flags.hidden = f.flags.lost = true;
+      };
+      await f.start({ mode, qty: '30', slice: '10', intervalSec: 1 });
+      await f.service.tick();
+      for (let n = 0; n < 10 && attempts < 3; n++) {
+        f.flags.now += 2_000;
+        await f.service.tick();
+      }
+      const { sent } = f, zero = texts(f, 'koru-bh-')[0];
+      assert.equal(attempts, 3);
+      f.restart(s => {
+        const job = s.job!, auto = job.autoResume!;
+        assert.ok(zero.at - auto.residualAt! >= 3000);
+        if (phase !== '在途') {
+          assert.equal(job.pending, null);
+          assert.equal(job.lastOrders[0].text, zero.text);
+          assert.equal(auto.tries, 3);
+          if (phase === '计次齐全') {
+            assert.equal(auto.koruBasis!.bookedHedgeZero!.text, zero.text);
+            return;
+          }
+          auto.tries = 2;
+          delete auto.koruBasis!.bookedHedgeZero;
+          return;
+        }
+        assert.equal(job.pending!.text, zero.text);
+        assert.equal(auto.koruHedge, zero.text);
+        assert.equal(auto.tries, 2);
+        assert.equal(s.koruRefusals!.filter(r => r.intent.text.startsWith('koru-bh-')).length, 2);
+        delete auto.koruHedge;
+      });
+      if (phase === '在途') {
+        await f.service.tick();
+        assert.equal(f.ledger().job!.pending!.text, zero.text);
+        assert.equal(f.sent, sent);
+        f.flags.hidden = f.flags.lost = false;
+        f.restart();
+      }
+      await f.service.tick();
+      const checked = f.ledger(), job = checked.job!;
+      if (phase === '计次齐全') {
+        assert.equal(attempts, 3);
+        assert.equal(f.sent, sent + 1);
+        assert.deepEqual(texts(f, 'koru-br-').map(o => o.filled), [mode === 'rpi' ? '4' : '10']);
+        assert.equal(job.autoResume!.nextAt, f.flags.now + 15_000);
+        assert.deepEqual(checked.owned, mode === 'rpi' ? { GATE: '6', BINANCE: '-6', OKX: '0' } : flat());
+        return;
+      }
+      assert.equal(f.sent, sent, '第三笔原号核零后不得再发第四笔补空');
+      assert.equal(job.pending, null);
+      assert.deepEqual([job.lastOrders[0].text, job.lastOrders[0].filled], [zero.text, '0']);
+      assert.equal(job.autoResume, undefined);
+      assert.equal(job.status, 'review');
+      assert.match(job.message, /补齐.*人工核对/);
+      assert.ok(checked.inBatch && checked.koruRefusals?.some(r => r.intent.text === zero.text));
+      assert.deepEqual(checked.owned, { GATE: '10', BINANCE: mode === 'rpi' ? '-6' : '0', OKX: '0' });
+      f.restart();
+      await f.run(60);
+      assert.equal(f.sent, sent);
+      assert.deepEqual(f.a.positions, checked.owned);
+      const { previewId } = await f.service.balancePreview({ strategy: 'reduce', slippageBps: '10' }, 'session');
+      await f.command('balance', { previewId });
+      assert.equal(f.sent, sent + 1);
+      assert.deepEqual(texts(f, 'koru-br-').map(o => [o.reduceOnly, o.filled]), [[true, mode === 'rpi' ? '4' : '10']]);
+      assert.equal(net(f), '0');
+      assert.equal(f.ledger().job!.autoResume, undefined);
+    });
+  }
+});
+
+test('CX-RETRY-BOOKED 核满冷却或人工重新确认后，首腿发出前重启仍可使用有效授权', async t => {
+  for (const fresh of [false, true]) await t.test(fresh ? '重新确认' : '等满冷却', async t => {
+    const { f, order } = await rollback(t, false);
+    if (fresh) {
+      await f.control('pause');
+      await f.control('resume', { mode: 'fok', uid: '42', remaining: '45', revision: (await f.state()).revision });
+    } else {
+      f.flags.now = order.at + 15_000;
+      await f.service.tick();
+    }
+    const job = f.ledger().job!;
+    assert.equal(job.status, 'running');
+    assert.equal(job.lastOrders[0].text, order.text);
+    f.restart();
+    await f.service.tick();
+    assert.equal(f.ledger().job!.status, 'running');
+    assert.equal(f.ledger().job!.autoResume!.reduces, fresh ? 0 : 1);
+    assert.equal(await nextOpening(f) - order.at, fresh ? 1000 : 16_000);
+  });
+});

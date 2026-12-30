@@ -9,6 +9,7 @@ import { Callout } from '../StateViews.tsx';
 import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
+import { nativeBookNow } from './native-book.ts';
 import {
   appendNativeSample, matchesNativeDetails, nativeHistoryWindow, nativePercentiles, nativePricePair,
   nativeSample, readNativeHistory, type NativePoint, type NativeTrail,
@@ -26,10 +27,10 @@ const date = (time: number) => beijing(time).slice(5, 10).replace('-', '/');
 const stamp = (time: number) => date(time) + ' ' + clock(time).slice(0, 5);
 type Selection = {
   details: NativeSpreadDetails | null; symbol: string; longVenue: Venue; shortVenue: Venue; quantity: string;
-  hasPerpetualMonitor?: boolean; onExpired: () => void;
+  hasPerpetualMonitor?: boolean; serverNow?: number; onExpired: () => void;
 };
 
-function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, hasPerpetualMonitor, onExpired }: Selection) {
+function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, hasPerpetualMonitor, serverNow, onExpired }: Selection) {
   const normalized = normalizeNativeSymbol(symbol) ?? '';
   const pair = useMemo(() => nativePricePair(normalized, longVenue, shortVenue), [normalized, longVenue, shortVenue]);
   const current = details && matchesNativeDetails(details, normalized, longVenue, shortVenue) ? details : null;
@@ -38,12 +39,14 @@ function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, has
   const key = JSON.stringify([normalized, longVenue, shortVenue,
     hasVar ? [quantity.trim(), current?.quantity, varLeg?.indicative?.qty] : null]);
   const now = useCoarseNow(1_000, current?.fetchedAt);
+  const receivedAt = useMemo(() => current && Date.now(), [current]);
+  const liveNow = nativeBookNow(serverNow, current?.fetchedAt, receivedAt, now);
   const [stream, setStream] = useState({ key, trail: empty });
   const valid = pair && current && [current.long, current.short].every(leg =>
     !leg.assetClass || (leg.assetClass === 'equity') === pair.base.startsWith('EQUITY:'));
-  const sample = current && (hasVar || valid) ? nativeSample(current, now, quantity) : null;
+  const sample = current && (hasVar || valid) ? nativeSample(current, liveNow, quantity) : null;
   // Same-time paints cannot append a second point. Clear the trail synchronously on a pair change.
-  const trail = appendNativeSample(key === stream.key ? stream.trail : empty, sample, now);
+  const trail = appendNativeSample(key === stream.key ? stream.trail : empty, sample, liveNow);
   if (trail !== stream.trail || stream.key !== key) setStream({ key, trail });
   const live = trail.gap ? null : trail.last ?? null;
   const varLabel = live?.varQty

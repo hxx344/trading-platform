@@ -88,6 +88,24 @@ export function nativeEmptyBatch(job: OilJob): string | null {
   return job.ruleWaiting ? '等待下一次机会' : '本批未成交';
 }
 
+const nativeStatuses: Record<string, string> = {
+  accepted: '已受理', running: '执行中', completed: '已完成', failed: '失败', stopped: '已停止', attention: '需人工处理',
+};
+
+/** One interpretation for the native desk, group history and task summary. */
+export function nativeJobState(job: OilJob) {
+  const unresolved = job.nativeOrderPending || job.strategyPending || job.locked || job.nativeManualOnly;
+  const acknowledged = !unresolved && job.status === 'attention' && Number.isFinite(job.acknowledgedAt)
+    && Number(job.acknowledgedAt) > 0 && job.locked === false && job.strategyPending === false;
+  const settled = !unresolved && (acknowledged || ['completed', 'failed', 'stopped'].includes(job.status));
+  const active = job.status === 'running' || job.status === 'accepted';
+  const attention = !!job.nativeOrderPending || (!settled && !active);
+  const empty = settled && Array.isArray(job.legs) ? nativeEmptyBatch(job) : null;
+  const status = job.nativeOrderPending ? '原单待核' : acknowledged ? '已人工确认'
+    : attention && job.status !== 'attention' ? '待核对' : empty ?? nativeStatuses[job.status] ?? '待核对';
+  return { status, settled, acknowledged, attention, empty };
+}
+
 export interface OilState {
   accounts: Account[];
   positions: { readAt: number | null; readEveryMs: number; timeoutMs: number; accounts: OilPositionAccount[] };

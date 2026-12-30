@@ -6,6 +6,8 @@ import type { Draft } from '../crossex/crossex-form.ts';
 export function createCrossTab() {
   return {
     resumeHref: null as string | null,
+    transferHref: null as string | null,
+    lastHref: null as string | null,
     lastPair: undefined as PairConfig | undefined,
     focus: undefined as PairConfig | undefined,
     scope: '',
@@ -13,7 +15,7 @@ export function createCrossTab() {
     clear() {
       this.lastPair = this.focus = undefined;
       this.scope = '';
-      this.resumeHref = null;
+      this.resumeHref = this.transferHref = this.lastHref = null;
       this.inputs.clear();
     },
   };

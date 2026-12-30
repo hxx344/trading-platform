@@ -1,8 +1,8 @@
 import { VENUE_SETTLE_ASSET, type Venue } from '../../../src/core/venues.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
-import { isVenue, supportsQuote } from '../../../src/crossex/pair.ts';
+import { isVenue, supportsQuote, type ParsedSymbol } from '../../../src/crossex/pair.ts';
 import { BN_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
-import { historyIdentity } from '../../../src/crossex/price-identity.ts';
+import { historyIdentity, quoteOf } from '../../../src/crossex/price-identity.ts';
 import { isKnownEquityTicker, nativeBaseOf, nativeVenueSymbol } from '../../../src/live/native-symbols.ts';
 import { BINANCE_PEPE } from '../../../src/live/pepe-units.ts';
 import type { NativePair } from '../../../src/native-contracts.ts';
@@ -11,6 +11,15 @@ import { nativePair } from '../native-pair-route.ts';
 import type { Selection } from './selection.ts';
 
 export type Mapped = { native: NativePair; contracts: string };
+
+// A route can transfer two verified legs even if comparing their cash flows requires FX.
+export function comparisonIssue([long, short]: [ParsedSymbol, ParsedSymbol]) {
+  const a = quoteOf(long), b = quoteOf(short);
+  const reasons = [];
+  if (a !== b) reasons.push('报价币不同（多 ' + a + ' / 空 ' + b + '）');
+  if (long.quote !== short.quote) reasons.push('结算币不同（多 ' + long.quote + ' / 空 ' + short.quote + '）');
+  if (reasons.length) return reasons.join('、') + '，缺少同步汇率，无法同量试算。';
+}
 
 function contract(venue: Venue, symbol: string, base: string) {
   const code = venue.toUpperCase();

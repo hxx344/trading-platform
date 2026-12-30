@@ -96,7 +96,7 @@ function Check({ mapped, target, onExpired, go }: Omit<Props, 'selection'> & { m
       const saved = tab.draft?.form;
       tab.resumeHref = saved && nativeSpreadHref(saved) === href ? href : null;
     }
-    if (crossTab && target === 'crossex') crossTab.resumeHref = '#/crossex/' + contracts;
+    if (crossTab && target === 'crossex') crossTab.transferHref = '#/crossex/' + contracts;
     go(target === 'crossex' ? '#/crossex/' + contracts : href);
   }, [error, catalog.pair, catalog.catalogData, catalog.catalogStatus, catalog.loading, details, tab, crossTab, target, go, contracts, native]);
   if (error) return <Failure reason={error} target={target} go={go} />;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts';
+import { readAccessDenied } from '../live-resource.ts';
 import { useLiveResource } from '../use-live-resource.ts';
 import { CATALOG_ENTRY_RETRY_DELAYS_MS, catalogEntryPath, entrySymbols, isRetryableCatalogError, resolveEntry } from './crossex-entry.ts';
 
@@ -86,7 +87,7 @@ export function useCrossExEntry(contracts: string | undefined, onExpired: () => 
   const loading = !!symbols && (catalogStatus === 'loading' || (!catalogError && catalogStatus === 'paused')
     || waitingNextRetry || resumingInterruptedRetry);
   return {
-    pair, catalogData, catalogStatus, detail, offline, loading, canRetry: !!symbols, retryNow, maxRetries,
+    pair, catalogData, catalogStatus, denied: readAccessDenied(catalogError), detail, offline, loading, canRetry: !!symbols, retryNow, maxRetries,
     retryStep: waitingNextRetry ? attempts + 1 : attempts,
     retryBusy: catalogStatus === 'loading' || resumingInterruptedRetry,
   };

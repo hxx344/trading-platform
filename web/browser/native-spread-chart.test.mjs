@@ -108,6 +108,55 @@ for (const size of [viewport, mobile]) test('原生开平价差与小时分位 �
   assert.equal(await chart.locator('svg[role="graphics-document"]').count(), 0);
 });
 
+test('P1-D3 浏览器慢 6 秒时原生双簿、足量价差、旧价提示与实时曲线同步更新', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true } }) }));
+  const page = await openPage(t, browser, site, viewport);
+  const serverNow = () => Date.now() + 6000;
+  let delayed = true;
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], jobs: [], error: null, portfolio: summarizeNativePortfolio([], [], venues, serverNow()), transport: 'simulated',
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/details*', route => {
+    const quantity = new URL(route.request().url()).searchParams.get('quantity');
+    const data = snapshot('binance', 'bybit', false);
+    const now = serverNow();
+    // At collection the book was 29s old. Two more seconds elapsed before the response arrived.
+    data.fetchedAt = now - (delayed ? 2000 : 0);
+    data.quantity = quantity;
+    Object.assign(data.pair, { execOpenSpreadPct: '1', execOpenSpreadBps: 100 });
+    for (const leg of [data.long, data.short]) {
+      leg.quoteTime = now - (delayed ? 31_000 : 0);
+      leg.topBids = [{ price: leg.bid, quantity: '4' }];
+      leg.topAsks = [{ price: leg.ask, quantity: '4' }];
+      if (quantity) leg.impacts.push({
+        label: '目标数量', targetQuantity: quantity, buySufficient: true, sellSufficient: true,
+        buyVwap: leg.ask, sellVwap: leg.bid, buyImpactBps: 0, sellImpactBps: 0,
+      });
+    }
+    return json(route, data);
+  });
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  await page.getByLabel('每腿数量（BTC）').fill('3');
+  const market = page.locator('#native-details');
+  const books = market.getByRole('table', { name: /普通盘订单簿/ });
+  await market.getByText(/足量报价待核/).waitFor();
+  await market.getByText('等待两腿同步有效报价').waitFor();
+  assert.equal(await books.count(), 0);
+  assert.equal(await market.getByText('盘口已过期').count(), 2);
+  assert.equal(await market.getByText('报价较旧', { exact: true }).count(), 2);
+  assert.match(await page.locator('#native-depth h3').innerText(), /上次数据/);
+  delayed = false;
+  await market.getByRole('button', { name: '刷新详情' }).click();
+  await market.getByText(/按 3 BTC/).waitFor();
+  await market.getByText('开仓 +1.0000%', { exact: true }).waitFor();
+  assert.equal(await books.count(), 2);
+  assert.doesNotMatch(await market.innerText(), /报价较旧|足量报价待核|盘口已过期/);
+  assert.doesNotMatch(await page.locator('#native-depth h3').innerText(), /上次数据/);
+});
+
 test('Var 股票认证探测量、输入防抖与双向报价只显示当前量，不请求小时线', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());

@@ -1,7 +1,7 @@
 import { currentAsterQuote, hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { CrossTabContext } from '../arbitrage/cross-tab.ts';
-import { useCallback, useContext, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore } from 'react';
 import type { Job, PairConfig, State } from '../../../src/crossex/types.ts';
 import { isLegacyExecution, isLegacyKoruPair, isTradingPair, legacyKoruSymbol, pairKey, samePair,
 } from '../../../src/crossex/pair.ts';
@@ -46,9 +46,24 @@ export function useCrossExRead(
       return { state: snapshot, startedAt, key: activeKey };
     }, signal), [path, activeKey]);
   const [retryPath, setRetryPath] = useState<string | null>(null);
-  const resource = useLiveResource<TimedRead>(path, {
+  const source = useLiveResource<TimedRead>(path, {
     onExpired, intervalMs: retryPath === path ? 500 : 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState,
   });
+  // React can defer the resource's pause render until after a rapid hide/show.
+  // Revoke that exact snapshot synchronously, including while the resume read is in flight.
+  const paused = useRef(new WeakSet<TimedRead>());
+  const onPause = useCallback((notify: () => void) => {
+    const suspend = () => {
+      if (!document.hidden || !retained.current) return;
+      paused.current.add(retained.current);
+      notify();
+    };
+    document.addEventListener('visibilitychange', suspend);
+    return () => document.removeEventListener('visibilitychange', suspend);
+  }, []);
+  const restoring = useSyncExternalStore(onPause, () => !!source.data && paused.current.has(source.data), () => false);
+  const resource = restoring && source.status === 'ready'
+    ? { ...source, status: 'paused' as const, resuming: true } : source;
   const { refresh, status } = resource;
   const accessDenied = readAccessDenied(resource.error);
   const tab = useContext(CrossTabContext);

@@ -2,6 +2,13 @@
 
 ## 跨所套利统一工作台（R3）
 
+FIX1 增量（基线 `aea56dee`）
+
+- `App.tsx` 与 `ArbitrageDesk.tsx` 分开传入原生可见条件和写入条件。`NativeSpreadPage.tsx` 与 `dual-leg/trading-shared.tsx` 在手动标记、ADL 确认、任务停发和人工交接二次验证后复核页面代次与最新目标。离页、失权、交接依据变动或原单仍待核时不得沿用旧确认，保留原号核验。浏览器替身覆盖离页、目标变化和同号重放。
+- `arbitrage/comparison-native.ts` 与 `Comparison.tsx` 核对报价币和结算币，币种不符且无同步汇率时不出合并数字。`NativeSpreadDetails.tsx`、`NativeSpreadChart.tsx`、`NativeOrderBooks.tsx`、`native-book.ts` 和盘口测试按服务时间与经过时长识别过期，同步双簿、目标量、实时曲线和旧价提示。
+- `dual-leg/oil-types.ts` 的原生任务状态供 `NativeWorkbench.tsx`、原生待核计数、汇总和历史复用，优先识别未决，区分空批等待与已交接。速搜保留完整旧名和通道专用词，关闭的通道不被误选。对应测试见 `native-spread-timed.test.mjs` 和 `workspace-nav.test.ts`。
+- 保持非原生模块行为及原执行、权限和恢复协议，回滚仍为 `v0.435.0`。
+
 - 原生跨所与 [CrossEx](crossex.md#跨所套利统一工作台r3) 共用一个站内页签和侧栏入口。原生按 CrossEx 的组合列表、双腿盘口与图表、委托及任务和风险区排列，手机使用同一套导航。保留账户、规则、梯度、分时、挂单、成本、单腿、ADL、资产及历史操作。原生只用本通道行情，询价单列。
 - 改动 `web/src/App.tsx`、`workspace-nav.ts`、`TerminalShell.tsx`、命令面板、`arbitrage/`、`native-spread/`、`crossex/` 及对应样式、单测、浏览器替身。旧链接按原路由进入，普通页签恢复与资金费直达分开。汇总按来源筛选，回原引擎操作。
 - 切换先按多空核对两腿，缺腿、单位或目录不符时说明限制，不代选默认组合。对比只读，失效即撤下相关数字。离开通道撤销本地预览和确认，清除失权草稿，保留原号核验。已运行任务继续由原引擎管理。

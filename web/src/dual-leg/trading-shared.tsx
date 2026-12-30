@@ -10,7 +10,7 @@ import {
   type FormPreset, type OilHedgeType, type OilLeadType, type OilSide, type OilVenue,
 } from './oil-form.ts';
 import {
-  bookTitle, crossPairs, nativeEmptyBatch, operationStatus,
+  bookTitle, crossPairs, nativeJobState, operationStatus,
   type CrossRow, type OilBook, type OilConfirmResult, type OilJob, type OilPositionAccount, type OilPreviewLeg, type OilState,
 } from './oil-types.ts';
 import { groupJobs, groupStatus, isFourLegPreview, type FourLegConfirmResult, type FourLegPreview, type GroupState } from './four-leg.ts';
@@ -249,8 +249,9 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
     : `${job.preset === 'same-exchange' ? `${venueName(job.legs[0]?.venue ?? '')} 同所${hynix ? '溢价' : goldoil ? '金油比' : '价差'}` : '跨所同合约'}${job.action === 'open' ? '开仓' : '平仓'}`;
   const role = (index: number): string => single ? '单腿' : rebalance ? '调平腿' : index === 0 ? '首腿' : '对冲腿';
   const legName = (symbol: string): string => hynix ? HYNIX_CONTRACT[symbol] ?? short(symbol) : short(symbol);
-  const empty = nativeEmptyBatch(job);
-  const statusText = empty ?? label(JOB_STATUS, job.status);
+  const native = job.market === 'native' ? nativeJobState(job) : null;
+  const empty = native?.empty;
+  const statusText = native?.status ?? label(JOB_STATUS, job.status);
   const holdText = job.nativeRulePaused
     ? (!job.stopRequested && (job.status === 'accepted' || job.status === 'running') ? '首腿已停发，继续核单与对冲' : null)
     : job.holdNewSends ? '恢复中，不再发送新委托' : null;
@@ -264,7 +265,7 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
   const strategyLeg = job.legs.find(leg => leg.operation?.kind === 'strategy');
   return <article className={`execution-job ${job.status}`} data-oil-job={job.id} aria-label={`${title} ${statusText}`}>
     <header><div>
-      <h3>{title} <span className={`execution-badge ${empty ? '' : JOB_BADGE[job.status] ?? ''}`}>{statusText}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{holdText ? <span className="execution-badge">{holdText}</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
+      <h3>{title} <span className={`execution-badge ${empty || native?.acknowledged ? '' : native?.attention ? 'attention' : JOB_BADGE[job.status] ?? ''}`}>{statusText}</span>{job.stopRequested ? <span className="execution-badge">已请求停止</span> : null}{holdText ? <span className="execution-badge">{holdText}</span> : null}{job.peerHalt ? <span className="execution-badge" title={job.peerHalt}>四腿联动停止</span> : null}</h3>
       <p>任务 {job.id.slice(0, 8)} · 创建 {stamp(job.createdAt)} · 最迟 {clock(job.deadlineAt)}（北京时间）{job.batches ? ` · 分 ${job.batches.count} 批，${job.batches.current ? `第 ${job.batches.current} 批` : '未开始'}` : ''}</p>
     </div>{actions.stop ? <button className="button secondary execution-stop" type="button" data-oil-stop={job.id} disabled={busy} onClick={() => onAction(job, 'stop')}><Square size={14} aria-hidden="true" />停止并撤销余单</button> : null}</header>
     {job.reason ? <p className={empty ? 'execution-job-info' : 'execution-job-reason'} role={job.status === 'attention' ? 'alert' : undefined}>{empty && job.endCode === 'lead_unfilled'
@@ -319,17 +320,21 @@ function JobCard({ job, busy, strategyId, onStrategyId, onAction }: { job: OilJo
 }
 
 /** Whether a job still asks for something: it runs, or it waits for a person (strategy reconcile, acknowledgement). */
-const needsWatch = (job: OilJob): boolean => { const actions = jobActions(job); return ACTIVE_STATUSES.includes(job.status) || actions.strategy || actions.acknowledge; };
+const needsWatch = (job: OilJob): boolean => {
+  if (job.market === 'native') return !nativeJobState(job).settled;
+  const actions = jobActions(job);
+  return ACTIVE_STATUSES.includes(job.status) || actions.strategy || actions.acknowledge;
+};
 
 /** Active and historical dual/four-leg execution job list with recovery and action guards. */
-export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onUntrack, onChanged }: { jobs: OilJob[]; stale: boolean; tracked: string | null; onUntrack: () => void; onChanged: () => void }) {
+export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onUntrack, onChanged, captureNative }: { captureNative?: () => () => boolean; jobs: OilJob[]; stale: boolean; tracked: string | null; onUntrack: () => void; onChanged: () => void }) {
   const [pastOpen, setPastOpen] = useState(false);
   const dialog = useDialogGuard();
   const trackingRef = useRef<HTMLElement>(null);
   const [strategyIds, setStrategyIds] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
-  const jobsRef = useRef(jobs);
-  jobsRef.current = jobs;
+  const jobsRef = useRef({ jobs, stale, strategyIds });
+  jobsRef.current = { jobs, stale, strategyIds };
   const busyRef = useRef(busy);
   busyRef.current = busy;
   const [message, setMessage] = useState<{ jobId: string; tone: 'ok' | 'err'; text: string } | null>(null);
@@ -345,6 +350,7 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
 
   async function act(job: OilJob, kind: ActionKind): Promise<void> {
     if (busyRef.current !== null) return;
+    const nativeHere = captureNative?.();
     const path = `/api/jobs/${job.id}/` as const;
     const strategyId = (strategyIds[job.id] ?? '').trim();
     if (kind === 'adopt' && !strategyId) { setMessage({ jobId: job.id, tone: 'err', text: `任务 ${job.id.slice(0, 8)}：请先填写交易所显示的策略编号` }); return; }
@@ -354,19 +360,33 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
       ? '确认你已在交易所逐笔核查原单成交，处理两侧仓位并撤清相关余单？交接会解除本次处理限制，系统保留原始核单结果。'
       : CONFIRM_ACKNOWLEDGE, { title: '确认已人工处理', confirmLabel: '确认', tone: 'danger' })) return;
     if (!dialog.isAlive() || busyRef.current !== null) return;
-    const latest = jobsRef.current.find(entry => entry.id === job.id);
+    const latest = jobsRef.current.jobs.find(entry => entry.id === job.id);
     if (!latest) return;
     const latestActions = jobActions(latest);
     if ((kind === 'notcreated' || kind === 'release') && !latestActions.strategy) return;
     if (kind === 'acknowledge' && (!latestActions.acknowledge || latest.nativeOrderPending || latest.nativeReview !== job.nativeReview)) return;
     if (kind === 'stop' && !latestActions.stop) return;
+    // Step-up can finish after the original confirmation, page or handoff evidence has expired.
+    const canReplay = nativeHere && (() => {
+      const current = jobsRef.current;
+      const target = current.jobs.find(entry => entry.id === job.id);
+      if (!nativeHere() || !dialog.isAlive() || !target || current.stale || target.market !== 'native'
+        || target.market !== job.market || target.createdAt !== job.createdAt || target.action !== job.action) return false;
+      const actions = jobActions(target);
+      if (kind === 'stop') return actions.stop;
+      if (kind === 'acknowledge') return actions.acknowledge && !target.nativeOrderPending
+        && target.nativeReview === job.nativeReview && target.nativeManualOnly === job.nativeManualOnly
+        && target.locked === job.locked && target.acknowledgedAt === job.acknowledgedAt;
+      return actions.strategy && (kind !== 'adopt' || (current.strategyIds[job.id] ?? '').trim() === strategyId);
+    });
+    const options = canReplay ? { canReplay } : undefined;
     busyRef.current = job.id; setBusy(job.id);
     try {
-      const send = (requestId: string) => kind === 'stop' ? writeTradeRequest(`${path}stop`, { requestId })
-        : kind === 'acknowledge' ? writeTradeRequest(`${path}acknowledge`, { requestId, ...(job.nativeReview ? { nativeReview: job.nativeReview } : {}) })
-        : kind === 'adopt' ? writeTradeRequest(`${path}adopt-strategy`, { requestId, strategyId })
-        : kind === 'notcreated' ? writeTradeRequest(`${path}confirm-not-created`, { requestId })
-        : writeTradeRequest(`${path}release-strategy`, { requestId, acknowledgeRisk: true });
+      const send = (requestId: string) => kind === 'stop' ? writeTradeRequest(`${path}stop`, { requestId }, options)
+        : kind === 'acknowledge' ? writeTradeRequest(`${path}acknowledge`, { requestId, ...(job.nativeReview ? { nativeReview: job.nativeReview } : {}) }, options)
+        : kind === 'adopt' ? writeTradeRequest(`${path}adopt-strategy`, { requestId, strategyId }, options)
+        : kind === 'notcreated' ? writeTradeRequest(`${path}confirm-not-created`, { requestId }, options)
+        : writeTradeRequest(`${path}release-strategy`, { requestId, acknowledgeRisk: true }, options);
       const operation = kind === 'adopt' ? 'adopt-strategy' : kind === 'notcreated' ? 'confirm-not-created' : kind === 'release' ? 'release-strategy' : kind;
       const answer = await tradeRequests.submit({ slot: `job:${job.id}:${operation}`, label: `合约任务 ${job.id.slice(0, 8)}`, domain: 'execution', operation }, async requestId => {
         const result = await send(requestId) as { id?: string };
@@ -374,6 +394,9 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
         return result;
       }, {
         allowUnstoredStop: kind === 'stop',
+        beforeNewRequest: canReplay ? () => {
+          if (!canReplay()) throw new Error('原生任务或处理依据已变化，请重新核对');
+        } : undefined,
         replacePending: kind === 'stop' ? original => confirmPendingStop(dialog, original, async () => {
           const current = await api<OilJob>('/api/jobs/' + job.id);
           return current.id === job.id && jobActions(current).stop;
@@ -394,16 +417,16 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
   }
 
   const view = (entry: (typeof entries)[number]) => entry.group ? <FourLegGroup key={entry.group} jobs={entry.jobs} card={card} /> : card(entry.jobs[0]);
+  const trackedNative = trackedJob?.market === 'native' ? nativeJobState(trackedJob) : null;
   const trackingText = (): string => {
     if (!trackedEntry || !trackedJob) return '';
-    const empty = nativeEmptyBatch(trackedJob);
-    if (empty) return empty;
+    if (trackedNative && (trackedNative.empty || trackedNative.acknowledged || trackedJob.nativeOrderPending)) return trackedNative.status;
     if (!trackedEntry.group) return (isRebalance(trackedJob) ? REBALANCE_TRACKING : TRACKING_STATUS)[trackedJob.status] ?? label(JOB_STATUS, trackedJob.status);
     const overall = groupStatus(trackedEntry.jobs);
     return overall.status === 'running' ? '执行中：两个交易所各自先发首腿，首腿成交后本所对冲腿按市价跟上。'
       : overall.status === 'completed' ? '已完成，四腿成交见下表。' : '四腿不完整，原因见下方；已成交部分保留，请到交易所核对两所敞口。';
   };
-  const trackingWarning = !!trackedEntry && (trackedEntry.group ? groupStatus(trackedEntry.jobs).status === 'incomplete' : trackedJob?.status === 'attention' || trackedJob?.status === 'failed' && !nativeEmptyBatch(trackedJob));
+  const trackingWarning = !!trackedEntry && (trackedEntry.group ? groupStatus(trackedEntry.jobs).status === 'incomplete' : trackedNative?.attention || trackedJob?.status === 'attention' && !trackedNative?.acknowledged || trackedJob?.status === 'failed' && !trackedNative?.empty);
   const card = (job: OilJob) => <JobCard key={job.id} job={job} busy={busy === job.id} strategyId={strategyIds[job.id] ?? ''} onStrategyId={value => setStrategyIds(currentIds => ({ ...currentIds, [job.id]: value }))} onAction={(target, kind) => void act(target, kind)} />;
   return <>
     {message ? <p className={`execution-message${message.tone === 'err' ? ' warning' : ''}`} id="oilJobMsg" role="status">{message.text}</p> : null}

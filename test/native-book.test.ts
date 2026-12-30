@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { NativeLegDetail, NativeSpreadDetails } from '../src/native-spread/details.ts';
-import { bookIssue, completeOpenDepth } from '../web/src/native-spread/native-book.ts';
+import { bookIssue, completeOpenDepth, nativeBookNow, nativeQuoteStale } from '../web/src/native-spread/native-book.ts';
+import { nativeSample } from '../web/src/native-spread/native-spread-series.ts';
 
 const now = 100_000;
 function pair() {
@@ -47,4 +48,42 @@ test('原生目标量价差不复用过期、错量、部分深度和同名异�
   data.long.assetClass = 'equity';
   data.short.assetClass = 'crypto';
   assert.equal(completeOpenDepth(data, '3', now), false);
+});
+
+test('P1-D3 原生双簿、目标量价差与实时曲线按服务时间同步过期，不受浏览器快慢影响', () => {
+  const data = pair();
+  for (const skew of [-6000, -4000, 9000]) {
+    for (const age of [0, 30_000, 30_001, 31_000]) {
+      // The service collected this response before the quote expired. The body may still arrive late.
+      data.fetchedAt = now + Math.min(age, 29_000);
+      const at = now + age;
+      const current = nativeBookNow(at, data.fetchedAt, at + skew, at + skew);
+      assert.equal(current, at);
+      const old = age > 30_000;
+      for (const leg of [data.long, data.short]) {
+        assert.equal(nativeQuoteStale(leg, current), old);
+        assert.equal(bookIssue(leg, current), old ? '盘口已过期' : '');
+      }
+      assert.equal(completeOpenDepth(data, '3', current), !old);
+      assert.equal(nativeSample(data, current) === null, old);
+    }
+  }
+});
+
+test('原生无持仓时钟时按详情接收后的经过时长推进，公开分档和认证询价分别判龄', () => {
+  const data = pair();
+  const receivedAt = now - 6000;
+  assert.equal(nativeBookNow(undefined, now, receivedAt, receivedAt), now);
+  const at = nativeBookNow(undefined, now, receivedAt, receivedAt + 30_001);
+  assert.equal(bookIssue(data.long, at), '盘口已过期');
+  assert.equal(completeOpenDepth(data, '3', at), false);
+  assert.equal(nativeBookNow(now, now, receivedAt, receivedAt + 30_001), at);
+  assert.equal(nativeBookNow(now, now + 5001, receivedAt, receivedAt), now);
+  assert.ok(Number.isNaN(nativeBookNow(undefined, now, null, receivedAt)));
+  const leg = { ...data.short, depthKind: 'olp_tiers' as const, venue: 'variational' as const };
+  assert.equal(nativeQuoteStale(leg, now + 600_000), false);
+  assert.equal(nativeQuoteStale(leg, now + 600_001), true);
+  leg.indicative = { receivedAt: now - 1000 } as NativeLegDetail['indicative'];
+  assert.equal(nativeQuoteStale(leg, now + 29_000), false);
+  assert.equal(nativeQuoteStale(leg, now + 29_001), true);
 });

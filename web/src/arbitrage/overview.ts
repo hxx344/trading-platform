@@ -7,7 +7,7 @@ import type { NativePair, NativeTicket } from '../../../src/native-contracts.ts'
 import { currentTaskAccount, TASK_STATUS } from '../crossex/crossex-display.ts';
 import { positionRows } from '../crossex/crossex-positions.ts';
 import { portfolioItem, portfolioTitle, settledTask } from '../crossex/portfolio-form.ts';
-import { nativeEmptyBatch, type OilJob } from '../dual-leg/oil-types.ts';
+import { nativeJobState, type OilJob } from '../dual-leg/oil-types.ts';
 import { nativePair } from '../native-pair-route.ts';
 import { nativeLegLive } from '../native-spread/native-spread-form.ts';
 import type { Selection } from './selection.ts';
@@ -25,9 +25,6 @@ export interface OverviewRow {
 }
 
 const phases = { waiting: '等待开仓', holding: '持仓中', working: '执行中', review: '待核对', ended: '已结束' };
-const jobStates: Record<string, string> = {
-  accepted: '已受理', running: '执行中', completed: '已完成', failed: '失败', stopped: '已停止', attention: '待核对',
-};
 export interface NativeSnapshot {
   portfolio?: NativePortfolioView;
   error: string | null;
@@ -93,10 +90,7 @@ export function nativeRows(snapshot: NativeSnapshot, section: Section): Overview
     });
   }
   for (const job of snapshot.jobs) {
-    const acknowledged = job.status === 'attention' && Number.isFinite(job.acknowledgedAt) && Number(job.acknowledgedAt) > 0
-      && job.locked === false && job.strategyPending === false;
-    const pending = job.nativeOrderPending || job.strategyPending || job.locked || job.nativeManualOnly;
-    const settled = !pending && (acknowledged || ['completed', 'failed', 'stopped'].includes(job.status));
+    const { status, settled, attention } = nativeJobState(job);
     if (settled !== history) continue;
     if (!Array.isArray(job.legs) || !job.legs.length) {
       rows.push({ id: job.id, title: '原生任务', status: '待核对', detail: '缺少交易腿信息', attention: true });
@@ -105,13 +99,11 @@ export function nativeRows(snapshot: NativeSnapshot, section: Section): Overview
     const long = job.legs.find(leg => leg.side === 'long'), short = job.legs.find(leg => leg.side === 'short');
     const pair = job.market === 'native' && job.legs.length === 2 && long && short && long.symbol === short.symbol
       ? nativePair(long.symbol, long.venue, short.venue) : null;
-    const active = job.status === 'running' || job.status === 'accepted';
-    const status = nativeEmptyBatch(job) ?? (settled && acknowledged ? '已人工确认' : jobStates[job.status] ?? '待核对');
     rows.push({
       id: job.id, at: job.createdAt,
       title: pair ? nativeTitle(pair) : job.legs.map(leg => `${leg.venue} ${leg.symbol}`).join(' / ') || '原生任务',
       selection: pair ? nativeSelection(pair) : undefined,
-      status: !settled && !active ? '待核对' : status, attention: !settled && !active,
+      status, attention,
       detail: (job.action === 'open' ? '开仓' : '平仓') + ' · 各腿成交 ' + job.legs.map(leg =>
         pair && leg.filledBarrels && leg.plannedBarrels
           ? `${leg.venue} ${leg.filledBarrels}/${leg.plannedBarrels} ${pair.symbol.slice(0, -4)}`

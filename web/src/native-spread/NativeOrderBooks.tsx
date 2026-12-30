@@ -2,7 +2,7 @@ import type { NativeLegDetail, NativeSpreadDetails } from '../../../src/native-s
 import { SpreadVenue } from '../SpreadDesk.tsx';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { NativeSpreadChart } from './NativeSpreadChart.tsx';
-import { bookIssue } from './native-book.ts';
+import { bookIssue, nativeQuoteStale } from './native-book.ts';
 import '../crossex/order-ladder.css';
 
 const levels = [3, 1, 5] as const;
@@ -12,8 +12,8 @@ export function NativeOrderBooks({ data, now, stale }: { data: NativeSpreadDetai
   function book(leg: NativeLegDetail) {
     const long = leg.side === 'long', label = long ? '多' : '空';
     const olp = leg.depthKind === 'olp_tiers';
-    const issue = stale ? '等待盘口刷新' : bookIssue(leg, now);
-    const max = issue ? 1 : Math.max(...[leg.topAsks, leg.topBids].flatMap(rows =>
+    const issue = stale ? '等待盘口刷新' : !olp ? bookIssue(leg, now) : nativeQuoteStale(leg, now) ? '询价已过期' : '';
+    const max = issue || olp ? 1 : Math.max(...[leg.topAsks, leg.topBids].flatMap(rows =>
       rows.slice(0, depth).map(row => Number(row.quantity))));
     function rows(side: 'asks' | 'bids') {
       const ask = side === 'asks';
@@ -37,11 +37,11 @@ export function NativeOrderBooks({ data, now, stale }: { data: NativeSpreadDetai
         </select>}
       </header>
       <div className="cxl-meta"><span>{olp ? 'OLP 询价' : '普通盘'}</span><span>{data.base} · {leg.settleAsset} 结算</span></div>
-      {olp ? <div className="cxw-empty">
+      {issue ? <div className="cxw-empty">{issue}</div> : olp ? <div className="cxw-empty">
         <strong>{leg.indicative ? '认证询价' : '公开分档'}</strong>
         <span>{leg.indicative ? leg.indicative.qty + ' ' + data.base : '非订单簿'}</span>
         <small>详见盘口深度</small>
-      </div> : issue ? <div className="cxw-empty">{issue}</div>
+      </div>
         : <table aria-label={leg.venueName + ' ' + data.base + ' ' + label + '普通盘订单簿'}>
           <thead><tr><th>档位</th><th>价格</th><th>数量</th></tr></thead>
           <tbody>{rows('asks')}

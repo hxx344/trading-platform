@@ -301,6 +301,46 @@ test('双通道缺腿、过期、隐藏与延迟目录拒绝带错，模块独�
   assert.deepEqual(control.writes, []);
 });
 
+test('P1-B2 带参 CrossEx 对比目录 503 只影响对比，工作台与普通输入不卸载且不发单', async t => {
+  const { page, site, control } = await fixture(t);
+  await page.goto(site.origin + '/' + destination);
+  const amount = page.getByLabel('主腿参考金额');
+  await amount.fill('1420');
+  const original = await amount.elementHandle();
+  const requests = [];
+  await page.route('**/api/crossex/catalog?*', route => {
+    requests.push(new URL(route.request().url()).searchParams.get('refresh'));
+    return json(route, { message: '对比合约目录暂时不可用' }, 503);
+  });
+  await channel(page, '双通道对比');
+  await dialog(page).getByText('对比合约目录暂时不可用').waitFor();
+  assert.equal(await dialog(page).getByRole('button', { name: /不带入组合/ }).count(), 0);
+  await button(dialog(page), '关闭窗口').click();
+  assert.ok(await original.evaluate(el => el.isConnected));
+  assert.equal(await amount.inputValue(), '1420');
+  assert.equal(new URL(page.url()).hash, destination);
+  assert.deepEqual(requests, [null]);
+  assert.deepEqual(control.writes, []);
+});
+
+test('P2-B3 带参 CrossEx 页签返回遇目录 403 或 423 清除草稿，临时 503 重试保留普通输入', async t => {
+  const { page, site, control } = await fixture(t);
+  await page.goto(site.origin + '/' + destination);
+  const amount = page.getByLabel('主腿参考金额');
+  for (const status of [503, 403, 423]) {
+    await amount.fill('1420');
+    await hash(page, '#/logs');
+    await amount.waitFor({ state: 'detached' });
+    await page.route('**/api/crossex/catalog?*', route =>
+      json(route, { message: '合约目录暂时不可用' }, status), { times: 1 });
+    await page.locator('.open-pages').getByRole('link', { name: '跨所套利', exact: true }).click();
+    await button(page, status === 503 ? '立即重试' : '重试').click();
+    await page.locator('.cxw-title').getByText(/BTC/).first().waitFor();
+    assert.equal(await amount.inputValue(), status === 503 ? '1420' : '');
+  }
+  assert.deepEqual(control.writes, []);
+});
+
 test('站内返回只恢复同账户普通输入，预览和待核原号不跨通道，关页清理', async t => {
   const { page, site, control } = await fixture(t);
   await page.goto(site.origin + '/' + entry);

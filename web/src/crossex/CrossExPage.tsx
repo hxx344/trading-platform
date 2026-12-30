@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { EXIT_FUNDING_UNAVAILABLE, supportsExit, supportsExitFunding, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
+import { CrossTabContext, RestoreCrossInputs } from '../arbitrage/cross-tab.ts';
 import { ActiveCross, DeskOverlay } from '../arbitrage/active.ts';
 import { useDeskSelection } from '../arbitrage/selection.ts';
 import { pepeHedge } from '../../../src/crossex/pepe.ts';
@@ -343,10 +344,20 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
 
 type PageProps = { onExpired: () => void; retired: boolean };
 
-export const CrossExPage = memo(function CrossExPage({ contracts, selected, ...props }: PageProps & { contracts?: string; selected?: PairConfig }) {
-  const { pair, detail, offline, loading, canRetry, retryNow, retryStep, maxRetries, retryBusy } = useCrossExEntry(contracts, props.onExpired, 'desk');
-  if (!contracts) return <CrossExDesk {...props} initialPair={selected} />;
-  if (pair) return <CrossExDesk {...props} initialPair={pair} />;
+export const CrossExPage = memo(function CrossExPage({ contracts, selected, resume, ...props }: PageProps & { contracts?: string; selected?: PairConfig; resume: boolean }) {
+  const tab = useContext(CrossTabContext);
+  const [revoked, revoke] = useState(false);
+  const { pair, detail, denied, offline, loading, canRetry, retryNow, retryStep, maxRetries, retryBusy } = useCrossExEntry(contracts, props.onExpired, 'desk');
+  useLayoutEffect(() => {
+    if (denied) {
+      // The state hook isn't mounted yet. A retry must not resurrect the old tab's identity.
+      tab?.clear();
+      revoke(true);
+    }
+  }, [tab, denied]);
+  if (!contracts || pair) return <RestoreCrossInputs value={resume && !revoked}>
+    <CrossExDesk {...props} initialPair={(!revoked && selected) || pair || undefined} />
+  </RestoreCrossInputs>;
   if (offline) {
     return <StatePanel
       kind="loading"

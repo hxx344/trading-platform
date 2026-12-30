@@ -53,6 +53,7 @@ export function useCrossExDrafts(inputs: ReturnType<typeof useCrossExInputs>, re
   const pausedDrafts = useMemo(() => new Map<string, { key: string; values: PausedDraft }>(), [sessionScope, state?.bindingVersion]);
   const tab = useContext(CrossTabContext);
   const restore = useContext(RestoreCrossInputs);
+  const source = useRef(location.hash === '#/crossex/detail' ? '#/crossex' : location.hash);
   const previousScope = useRef(sessionScope);
   const previousBinding = useRef(state?.bindingVersion);
   const previousAccount = useRef(accountId);
@@ -89,6 +90,7 @@ export function useCrossExDrafts(inputs: ReturnType<typeof useCrossExInputs>, re
     }
     tab.scope = accountScope;
     tab.lastPair = activePair;
+    tab.lastHref = source.current;
     if (busy) return;
     if (draft.action === 'open' && !draft.addition && !draft.closeBasis) {
       tab.inputs.set(activeKey, draft);

@@ -6,8 +6,7 @@ import type { NativePair } from '../../../src/native-contracts.ts';
 import type { NativePortfolioView, NativeUnmatchedPosition } from '../../../src/dual-leg/native-portfolio.ts';
 import { normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import { focusSpreadSection, SpreadVenue } from '../SpreadDesk.tsx';
-import { JOB_STATUS } from '../dual-leg/trading-shared.tsx';
-import type { OilJob } from '../dual-leg/oil-types.ts';
+import { nativeJobState, type OilJob } from '../dual-leg/oil-types.ts';
 import { formatNativePercent, formatNativePrice, formatNativeQty, nativeLegLive, nativeReadState, nativePair } from './native-spread-form.ts';
 import '../crossex/workbench.css';
 
@@ -127,7 +126,7 @@ export function NativeWorkspace(props: WorkspaceProps) {
               onClick={() => focusSpreadSection('native-rule-' + rule.id)}>规则 {rule.id.slice(0, 8)} · {rule.status} <ChevronRight size={14} /></button>)}
             {tasks.map(job => <div className="cxw-line" key={job.id}>
               <span>{job.action === 'open' ? '开仓' : '平仓'} · {job.id.slice(0, 8)}</span>
-              <b>{JOB_STATUS[job.status] ?? job.status}</b>
+              <b>{nativeJobState(job).status}</b>
             </div>)}
             <button className="cxw-outline" type="button" onClick={() => focusSpreadSection('native-jobs')}>全部任务与历史</button>
             <button className="cxw-link" type="button" onClick={() => focusSpreadSection('native-rules')}>管理自动规则</button>

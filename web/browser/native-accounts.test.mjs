@@ -19,7 +19,7 @@ function emptyVenueView() {
   return { available: true, configured: false, status: 'missing', savedAt: null, credentialVersion: 0, warnings: [], error: '' };
 }
 
-async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = [], jobs = [], manualPosts = null, complete = true } = {}) {
+async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = [], jobs = [], adl, manualPosts = null, complete = true } = {}) {
   let okxState = okxManaged
     ? {
         available: true, configured: true, status: 'ready', managed: true, managedBy: 'oil', oilDisabled: false,
@@ -55,6 +55,7 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = 
     error: null,
     rules,
     jobs,
+    adl,
     portfolio: {
       now: Date.now(), readAt: Date.now(), readEveryMs: 15_000, timeoutMs: 10_000,
       accounts: unmatchedRows.length ? [{
@@ -105,6 +106,150 @@ async function mountMockApi(page, { okxManaged = false, unmatched = [], rules = 
     return json(route, okxState);
   });
 }
+
+function attentionFixture() {
+  const now = Date.now();
+  const makeJob = (id, extra) => ({
+    id,
+    endCode: null,
+    market: 'native',
+    preset: 'cross-exchange',
+    rebalance: null,
+    group: null,
+    peerHalt: null,
+    leadSkipped: null,
+    leadDeviation: null,
+    action: 'open',
+    status: 'attention',
+    reason: '两腿成交不平衡：Binance 39，Bybit 30，未对冲 9 BTW；敞口保留，需人工处理',
+    stopRequested: false,
+    createdAt: now - 120_000,
+    deadlineAt: now - 60_000,
+    holdNewSends: false,
+    locked: false,
+    acknowledgedAt: now - 90_000,
+    strategyPending: false,
+    batches: null,
+    legs: [
+      {
+        venue: 'binance', symbol: 'BTWUSDT', side: 'long', orderSide: 'buy', orderType: 'market',
+        plannedQuantity: '50', accountId: 'bn12…7890', priceBound: '2.2878', limitPrice: null,
+        contractSize: '1', quantityStep: '1', skippedQuantity: '0', plannedBarrels: '50', filledBarrels: '39',
+        averagePrice: '2.2875', previewQuote: { bid: '2.2874', ask: '2.2878' }, attempts: 1, filledQuantity: '39', operation: null,
+      },
+      {
+        venue: 'bybit', symbol: 'BTWUSDT', side: 'short', orderSide: 'sell', orderType: 'market',
+        plannedQuantity: '50', accountId: 'by12…7890', priceBound: '2.2935', limitPrice: null,
+        contractSize: '1', quantityStep: '10', skippedQuantity: '0', plannedBarrels: '50', filledBarrels: '30',
+        averagePrice: '2.2942', previewQuote: { bid: '2.2935', ask: '2.2951' }, attempts: 1, filledQuantity: '30', operation: null,
+      },
+    ],
+    events: [],
+    ...extra,
+  });
+  const manualLeg = {
+    venue: 'binance', accountId: 'bn12…7890', accountMode: 'standard', symbol: 'BTCUSDT', venueSymbol: 'BTCUSDT', base: 'BTC',
+    assetClass: 'crypto', tradableNative: true, side: 'short', quantity: '1', totalQuantity: '1', entryPrice: '44500', markPrice: '44500',
+    notional: '44500', unrealizedPnl: '0', leverage: '5', liquidationPrice: null, updatedAt: now, quoteCurrency: 'USDT',
+    marginMode: 'cross', ruleId: null, manual: true, manualStale: false,
+  };
+  return { makeJob, manualLeg };
+}
+
+// 每种操作都在独立登录上下文触发真实 API 客户端的 403 → 校验 → 原号重放路径。
+async function delayedVerification(t, action, change) {
+  const site = await serve(t);
+  const page = await openPage(t, browser, site, viewport);
+  const { makeJob, manualLeg } = attentionFixture();
+  const job = makeJob('11428f3b-c7f8-4dd8-8ecc-b6ae21239266', {
+    locked: true, acknowledgedAt: null,
+    ...(action === 'stop' ? { status: 'running', deadlineAt: Date.now() + 60_000, reason: null }
+      : { nativeManualOnly: true, nativeReview: 'review-v1' }),
+  });
+  const incident = {
+    id: '33428f3b-c7f8-4dd8-8ecc-b6ae21239266', symbol: 'BTCUSDT', longVenue: 'binance', shortVenue: 'bybit',
+    previousShortQuantity: '3', confirmedShortQuantity: '2', targetReduceQuantity: '1', reducedQuantity: '0',
+    remainingQuantity: '1', sendAttempts: 3, maxSendAttempts: 3, status: 'manual_review', acknowledgedAt: null,
+    attempts: [], updatedAt: Date.now(), reason: '减仓待人工处理',
+  };
+  const position = { ...manualLeg, manual: false };
+  await mountMockApi(page, {
+    jobs: ['stop', 'acknowledge'].includes(action) ? [job] : [],
+    unmatched: action === 'manual' ? [position] : [],
+    adl: action === 'adl' ? { enabled: true, pendingReviewCount: 1, incidents: [incident] } : undefined,
+  });
+  const path = action === 'manual' ? '/api/native-spread/manual-position' : action === 'adl'
+    ? '/api/native-spread/adl/acknowledge' : '/api/trade-requests/v1/write/jobs/' + job.id + '/' + action;
+  const attempts = [];
+  const scope = action === 'stop' ? 'trade' : 'standard';
+  await page.route('**' + path, route => {
+    const request = route.request();
+    attempts.push({ body: request.postDataJSON(), token: request.headers()['x-pa-stepup-token'] });
+    if (attempts.length === 1) return json(route, { code: 'step_up_required', scope, methods: ['password'] }, 403);
+    return json(route, { id: job.id });
+  });
+  const verify = await nextRequest(page, '**/api/security/step-up');
+  await page.goto(site.origin + '/#/native-spread');
+  const label = { acknowledge: '已人工处理，释放合约', stop: '停止并撤销余单', manual: '标记为手动', adl: '确认已人工核对' }[action];
+  await page.getByRole('button', { name: label, exact: true }).click();
+  if (action === 'acknowledge') await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+  const modal = page.locator('[data-stepup-modal]');
+  if (action === 'stop') await modal.locator('[data-trading-mode]').uncheck();
+  await modal.locator('[data-stepup-modal-input]').fill('fixture');
+  await modal.locator('[data-stepup-modal-submit]').click();
+  const reply = await verify.taken;
+  assert.equal(attempts.length, 1);
+  const { body, token } = attempts[0];
+  assert.equal(token, undefined);
+  if (action !== 'manual') assert.match(body.requestId, /^exec-v1-/);
+  if (action === 'acknowledge') assert.equal(body.nativeReview, 'review-v1');
+  if (action === 'adl') assert.equal(body.id, incident.id);
+  if (action === 'manual') assert.deepEqual(body, {
+    venue: 'binance', accountId: 'bn12…7890', venueSymbol: 'BTCUSDT', side: 'short', marginMode: 'cross', manual: true,
+  });
+  if (change === 'leave') {
+    await hash(page, '#/crossex');
+    await page.locator('.ns-desk').waitFor({ state: 'detached' });
+  } else if (change === 'denied') {
+    await page.route('**/api/native-spread/state', route => json(route, { message: '原生状态已拒读' }, 403));
+    await page.locator('.ns-desk').waitFor({ state: 'detached' });
+  } else if (change === 'stopping') {
+    job.stopRequested = true;
+    await page.locator('#native-jobs').getByText('已请求停止').waitFor();
+  } else if (change === 'reduced') {
+    position.quantity = position.totalQuantity = '0.573';
+    await page.locator('#native-single-0').getByText(/0\.573/).first().waitFor();
+  } else if (change === 'incident') {
+    incident.remainingQuantity = '0.75';
+    await page.locator('#native-adl').getByText(/剩余 0\.75/).waitFor();
+  } else if (change === 'review' || change === 'pending') {
+    if (change === 'review') job.nativeReview = 'review-v2';
+    else job.nativeOrderPending = true;
+    job.reason = '交接依据已更新';
+    await page.locator('#native-jobs').getByText(job.reason).waitFor();
+  }
+  await json(reply, { token: 'fixture-approved', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 });
+  await modal.waitFor({ state: 'hidden' });
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(attempts, change === 'unchanged'
+    ? [{ body, token: undefined }, { body, token: 'fixture-approved' }]
+    : [{ body, token: undefined }]);
+}
+
+test('P0-1 原生任务交接在二次验证期间离页，验证成功不重发', t => delayedVerification(t, 'acknowledge', 'leave'));
+test('P0-1 原生任务停发在二次验证期间离页，验证成功不重发', t => delayedVerification(t, 'stop', 'leave'));
+test('P0-1 原生手动持仓标记在二次验证期间离页，验证成功不重发', t => delayedVerification(t, 'manual', 'leave'));
+test('P0-1 原生 ADL 确认在二次验证期间离页，验证成功不重发', t => delayedVerification(t, 'adl', 'leave'));
+test('P0-1 原生任务交接在二次验证期间 nativeReview 改变，验证成功不重发', t => delayedVerification(t, 'acknowledge', 'review'));
+test('P0-1 原生任务交接在二次验证期间 nativeOrderPending 转为待核，验证成功不重发', t => delayedVerification(t, 'acknowledge', 'pending'));
+test('P0-1 原生任务交接在二次验证期间失去状态读取权限，验证成功不重发', t => delayedVerification(t, 'acknowledge', 'denied'));
+test('P0-1 原生任务在二次验证期间已停发，验证成功不重复停止', t => delayedVerification(t, 'stop', 'stopping'));
+test('P0-1 原生手动标记在二次验证期间仓位数量变化，验证成功不重发', t => delayedVerification(t, 'manual', 'reduced'));
+test('P0-1 原生 ADL 在二次验证期间剩余量变化，验证成功不重发', t => delayedVerification(t, 'adl', 'incident'));
+test('P0-1 原生任务交接在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'acknowledge', 'unchanged'));
+test('P0-1 原生任务停发在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'stop', 'unchanged'));
+test('P0-1 原生手动持仓标记在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'manual', 'unchanged'));
+test('P0-1 原生 ADL 确认在原页验证成功，仅重放相同请求一次', t => delayedVerification(t, 'adl', 'unchanged'));
 
 describe('standalone native accounts module & streamlined native spread page', { concurrency: 2 }, () => {
   for (const venue of ['okx', 'variational']) {
@@ -384,51 +529,7 @@ describe('standalone native accounts module & streamlined native spread page', {
     test(`${label}：已确认历史 attention 任务不显示待人工提醒；存在待核规则/任务时顶部展示定位入口`, async t => {
       const site = await serve(t);
       const page = await openPage(t, browser, site, size);
-      const now = Date.now();
-      const makeJob = (id, extra) => ({
-        id,
-        endCode: null,
-        market: 'native',
-        preset: 'cross-exchange',
-        rebalance: null,
-        group: null,
-        peerHalt: null,
-        leadSkipped: null,
-        leadDeviation: null,
-        action: 'open',
-        status: 'attention',
-        reason: '两腿成交不平衡：Binance 39，Bybit 30，未对冲 9 BTW；敞口保留，需人工处理',
-        stopRequested: false,
-        createdAt: now - 120_000,
-        deadlineAt: now - 60_000,
-        holdNewSends: false,
-        locked: false,
-        acknowledgedAt: now - 90_000,
-        strategyPending: false,
-        batches: null,
-        legs: [
-          {
-            venue: 'binance', symbol: 'BTWUSDT', side: 'long', orderSide: 'buy', orderType: 'market',
-            plannedQuantity: '50', accountId: 'bn12…7890', priceBound: '2.2878', limitPrice: null,
-            contractSize: '1', quantityStep: '1', skippedQuantity: '0', plannedBarrels: '50', filledBarrels: '39',
-            averagePrice: '2.2875', previewQuote: { bid: '2.2874', ask: '2.2878' }, attempts: 1, filledQuantity: '39', operation: null,
-          },
-          {
-            venue: 'bybit', symbol: 'BTWUSDT', side: 'short', orderSide: 'sell', orderType: 'market',
-            plannedQuantity: '50', accountId: 'by12…7890', priceBound: '2.2935', limitPrice: null,
-            contractSize: '1', quantityStep: '10', skippedQuantity: '0', plannedBarrels: '50', filledBarrels: '30',
-            averagePrice: '2.2942', previewQuote: { bid: '2.2935', ask: '2.2951' }, attempts: 1, filledQuantity: '30', operation: null,
-          },
-        ],
-        events: [],
-        ...extra,
-      });
-      const manualLeg = {
-        venue: 'binance', accountId: 'bn12…7890', accountMode: 'standard', symbol: 'BTCUSDT', venueSymbol: 'BTCUSDT', base: 'BTC',
-        assetClass: 'crypto', tradableNative: true, side: 'short', quantity: '1', totalQuantity: '1', entryPrice: '44500', markPrice: '44500',
-        notional: '44500', unrealizedPnl: '0', leverage: '5', liquidationPrice: null, updatedAt: now, quoteCurrency: 'USDT',
-        marginMode: 'cross', ruleId: null, manual: true, manualStale: false,
-      };
+      const { makeJob, manualLeg } = attentionFixture();
       const errors = [];
       page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
 

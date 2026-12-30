@@ -51,14 +51,8 @@ async function layout(page, label, target = page.locator('.ns-ticket')) {
   }
 }
 
-test('原生分时开仓应答丢失按原号核对，停止后带入分时平仓，首批未达标可启动且进度按方向显示', async t => {
-  const browser = await launchBrowser();
-  t.after(() => browser.close());
-  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
-  const page = await openPage(t, browser, site, viewport);
-  const writes = [], previews = [], rules = [], lookups = [];
-  let plan, quantity = '0';
-  const empty = {
+function emptyNativeBatch() {
+  return {
     id: randomUUID(), market: 'native', preset: 'cross-exchange', action: 'open', status: 'failed', endCode: 'lead_unfilled',
     nativeLead: { tif: 'fok', automatic: true }, ruleWaiting: true, reason: '首腿未成交（canceled），未发送对冲腿',
     createdAt: Date.now(), deadlineAt: Date.now() + 60_000, locked: false, events: [{ type: 'operation-prepared', leg: 0, at: Date.now() + 10,
@@ -67,6 +61,50 @@ test('原生分时开仓应答丢失按原号核对，停止后带入分时平�
       plannedQuantity: '0.03', filledQuantity: '0', plannedBarrels: '0.03', filledBarrels: '0', accountId: '***1234',
       priceBound: '60060', operation: i ? null : { kind: 'order', state: 'canceled', limitPrice: '60045', filledQuantity: '0' } })),
   };
+}
+
+test('P1-UI3 原生本组任务与历史区分零成交等待、本批未成交、已人工确认和原单待核', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  const waiting = emptyNativeBatch();
+  const missed = { ...emptyNativeBatch(), ruleWaiting: false };
+  const handled = {
+    ...emptyNativeBatch(), status: 'attention', ruleWaiting: false, endCode: null, reason: '已核实交易所委托',
+    acknowledgedAt: Date.now(), strategyPending: false,
+  };
+  const pending = {
+    ...handled, id: randomUUID(), locked: true, acknowledgedAt: null, nativeOrderPending: true, reason: '原单结果不明',
+  };
+  const jobs = [waiting, missed, handled, pending];
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0', []), jobs, transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/bybit');
+  await page.getByRole('navigation', { name: '所选组合' }).getByRole('button', { name: '任务' }).click();
+  await page.locator('#oilHistory summary').click();
+  const card = job => page.locator((job === pending ? '#oilActiveJobs' : '#oilHistory') + ' [data-oil-job="' + job.id + '"]');
+  assert.equal(await card(handled).locator('[data-oil-ack]').count(), 0);
+  assert.equal(await card(pending).locator('[data-oil-ack]').isDisabled(), true);
+  const statuses = await Promise.all(jobs.map(async job => {
+    const row = page.locator('#native-task .cxw-line').filter({ hasText: job.id.slice(0, 8) });
+    return [await row.locator('b').innerText(), await card(job).locator('h3 .execution-badge').first().innerText()];
+  }));
+  assert.deepEqual(statuses, ['等待下一次机会', '本批未成交', '已人工确认', '原单待核'].map(label => [label, label]));
+});
+
+test('原生分时开仓应答丢失按原号核对，停止后带入分时平仓，首批未达标可启动且进度按方向显示', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  const writes = [], previews = [], rules = [], lookups = [];
+  let plan, quantity = '0';
+  const empty = emptyNativeBatch();
   await page.route('**/api/native-spread/state', route => json(route, {
     venues, rules, portfolio: portfolio(quantity, rules), jobs: [empty], transport: 'simulated', error: null,
   }));

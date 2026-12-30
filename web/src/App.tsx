@@ -411,7 +411,8 @@ export function App() {
         return <ArbitrageDesk key={JSON.stringify([route, !!state?.retired,
           route.page === 'crossex' ? [state?.generation, state?.transport, cross] : native])} route={route} native={native} cross={cross}
           hasPerpetualMonitor={hasPerpetualMonitor} hasVarScreener={Boolean(state?.modules.varScreener)}
-          onExpired={onExpired} retired={Boolean(state?.retired)} />;
+          onExpired={onExpired} retired={Boolean(state?.retired)}
+          nativeWritable={!!state?.modules.nativeSpread && !state.retired && !expired && !readAccessDenied(error)} />;
       }
       case 'exdiv-arb': return state?.modules.exdivArb === false
         ? <DisabledModulePanel label="除息套利" />

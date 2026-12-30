@@ -8,7 +8,7 @@ import { StatePanel } from '../StateViews.tsx';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { DeskSelection, type Channel, type Selection } from './selection.ts';
 import { DeskOverlay } from './active.ts';
-import { CrossTabContext, RestoreCrossInputs } from './cross-tab.ts';
+import { CrossTabContext } from './cross-tab.ts';
 import './arbitrage.css';
 
 const Native = lazy(() => import('../native-spread/NativeSpreadPage.tsx'));
@@ -20,6 +20,7 @@ const Transfer = lazy(() => import('./panels.ts').then(m => ({ default: m.Transf
 type Props = {
   route: Extract<Route, { page: Channel }>;
   native: boolean;
+  nativeWritable: boolean;
   cross: boolean;
   hasPerpetualMonitor: boolean;
   hasVarScreener: boolean;
@@ -45,20 +46,23 @@ function Overlay({ title, onClose, children }: { title: string; onClose: () => v
   </dialog>;
 }
 
-export default function ArbitrageDesk({ route, native, cross, onExpired, retired, hasPerpetualMonitor, hasVarScreener }: Props) {
+export default function ArbitrageDesk({ route, native, nativeWritable, cross, onExpired, retired, hasPerpetualMonitor, hasVarScreener }: Props) {
   const [selection, publish] = useState<Selection | null>(null);
   const [panel, show] = useState<keyof typeof titles | null>(null);
   const [revision, reset] = useState(0);
   const nativeTab = useContext(NativeTabContext);
   const crossTab = useContext(CrossTabContext);
-  const [resume] = useState(() => route.page === 'crossex' && crossTab?.resumeHref === tabHref(route));
+  const href = tabHref(route);
+  const [resume] = useState(() => route.page === 'crossex' && (crossTab?.resumeHref === href || crossTab?.transferHref === href));
   const [selected, select] = useState(() => {
     if (route.page !== 'crossex' || !crossTab) return;
     if (crossTab.focus && !route.contracts) return crossTab.focus;
-    if (resume && !route.contracts) return crossTab.lastPair;
+    // A tab click restores its last actual selection. A verified channel transfer
+    // may restore plain inputs for the imported pair, never redirect the URL to another pair.
+    if (crossTab.resumeHref === href && crossTab.lastHref === href) return crossTab.lastPair;
   });
   useLayoutEffect(() => {
-    if (crossTab) { crossTab.focus = undefined; crossTab.resumeHref = null; }
+    if (crossTab) { crossTab.focus = undefined; crossTab.resumeHref = crossTab.transferHref = null; }
   }, [crossTab]);
   const channel = route.page;
   const enabled = channel === 'crossex' ? cross : native;
@@ -83,18 +87,23 @@ export default function ArbitrageDesk({ route, native, cross, onExpired, retired
     if (item.channel === 'crossex' && cross && crossTab) {
       // A portfolio row can have a short A leg or a custom ratio. Keep that exact
       // engine-owned pair in memory, never encode an approximation in a spread URL.
-      if (location.hash === '#/crossex') select(item.pair);
-      else crossTab.focus = item.pair;
-      crossTab.resumeHref = null;
+      crossTab.resumeHref = crossTab.transferHref = null;
+      if (route.page === 'crossex' && !route.contracts) {
+        crossTab.focus = undefined;
+        select(item.pair);
+        reset(n => n + 1);
+        return close();
+      }
+      crossTab.focus = item.pair;
       go('#/crossex');
     }
   }
   const dialog = !retired && panel && <Overlay title={titles[panel]} onClose={close}>
     {panel === 'overview' ? <Overview native={native} cross={cross} onExpired={onExpired} onOpen={open} />
       : !both ? <p role="status">两通道均启用后可核对组合。</p>
-      : panel === 'compare' && selection
-        ? <Comparison selection={selection} onExpired={onExpired} onSelect={choose} />
-        : <Transfer selection={selection} target={target} onExpired={onExpired} go={go} />}
+      : panel === 'transfer' ? <Transfer selection={selection} target={target} onExpired={onExpired} go={go} />
+      : selection ? <Comparison selection={selection} onExpired={onExpired} onSelect={choose} />
+      : <p role="status">当前组合尚未核实，无法对比。</p>}
   </Overlay>;
   const inQuotes = enabled && channel === 'crossex' && !!selection;
   return <div className="arb-desk" data-channel={channel}>
@@ -118,10 +127,8 @@ export default function ArbitrageDesk({ route, native, cross, onExpired, retired
           {!enabled ? <StatePanel kind="empty" title={names[channel] + '已关闭'} detail="请选择已启用的通道，或在设置中重新开启。">
             <a className="button primary" href="#/settings">前往模块开关</a>
           </StatePanel> : route.page === 'native-spread'
-            ? <Native pair={route.pair} hasPerpetualMonitor={hasPerpetualMonitor} hasVarScreener={hasVarScreener} onExpired={onExpired} />
-            : <RestoreCrossInputs value={resume}>
-                <Cross contracts={route.contracts} selected={selected} retired={retired} onExpired={onExpired} />
-              </RestoreCrossInputs>}
+            ? <Native writable={nativeWritable} pair={route.pair} hasPerpetualMonitor={hasPerpetualMonitor} hasVarScreener={hasVarScreener} onExpired={onExpired} />
+            : <Cross contracts={route.contracts} selected={selected} resume={resume} retired={retired} onExpired={onExpired} />}
         </Suspense>
       </LazyBoundary>
     </DeskOverlay></DeskSelection>

@@ -2,22 +2,22 @@ import type Decimal from '../../../src/vendor/decimal.mjs';
 import type { Quote } from '../../../src/crossex/market.ts';
 import type { Account, CatalogResponse, PairConfig, State } from '../../../src/crossex/types.ts';
 import { accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor, fxRateForCoin, hasLimitOnlyLeg,
-  isLegacyKoruPair, isTradingPair, pairKey, type ParsedSymbol } from '../../../src/crossex/pair.ts';
+  isLegacyKoruPair, isTradingPair, limitOnlyVenue, pairKey, type ParsedSymbol } from '../../../src/crossex/pair.ts';
 import { D, requiredMarginForGenericMarketLeg } from '../../../src/crossex/pair-pricing.ts';
 import { quoteErrors, riskHeld } from '../../../src/crossex/pricing.ts';
 import { historyIdentity } from '../../../src/crossex/price-identity.ts';
 import { needsBookSpec } from '../../../src/crossex/book-spec.ts';
-import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
+import { HL_MAX_NOTIONAL, limitOrderIssue, mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
 import { currentAsterQuote } from '../../../src/crossex/aster-rules.ts';
 import { entryIdentity } from '../../../src/crossex/entry-identity.ts';
 import { entrySymbols, resolveEntry } from '../crossex/crossex-entry.ts';
-import { DEFAULT_DRAFT, entryDraft, estimateOpeningMargin } from '../crossex/crossex-form.ts';
+import { DEFAULT_DRAFT, entryDraft, estimateOpeningMargin, quoteView } from '../crossex/crossex-form.ts';
 import { currentTaskAccount } from '../crossex/crossex-display.ts';
 import { costMarket, feeRates } from '../crossex/entry-costs.ts';
 import type { MakerBooks } from '../crossex/maker-advice.ts';
 import { validSessionScope } from '../domain-trade-requests.ts';
 import { amount, available, evaluate, sweep, type Leg } from './comparison-depth.ts';
-import { mapSelection, type Mapped } from './comparison-mapping.ts';
+import { comparisonIssue, mapSelection, type Mapped } from './comparison-mapping.ts';
 
 export function catalogPair(mapped: Mapped, catalog: CatalogResponse, now: number) {
   const pair = resolveEntry(entrySymbols(mapped.contracts)!, catalog);
@@ -45,13 +45,35 @@ function leg(q: Quote, symbol: ParsedSymbol, size: number, buy: boolean, catalog
   }
   if ((venue === 'HYPERLIQUID' && !mainHyperliquidQuote(q)) ||
       (venue === 'ASTER' && !currentAsterQuote(q, symbol.symbol, now))) throw new Error('CrossEx 主盘或交易规格待核');
-  return {
+  const result: Leg = {
     at: q.at,
     levels: (buy ? q.asks : q.bids).map(([px, qty]) =>
       [new D(px).div(size).toFixed(), new D(qty).times(size).toFixed()]),
     step: amount(rule.step).times(size), min: amount(rule.min).times(size),
     max: amount(rule.maxLimit).times(size), minValue: rule.minNotional == null ? new D(0) : amount(rule.minNotional, true),
   };
+  if (!limitOnlyVenue(venue)) return result;
+  // The transfer price for an immediate fill is the terminal ordinary-book level.
+  // Apply the same venue vetoes as pricing, including at each feasible range boundary.
+  result.orderIssue = (qty, price) => limitOrderIssue(q, qty, price, false, buy ? 'BUY' : 'SELL');
+  if (venue === 'LIGHTER') {
+    const limits = spec?.lighter;
+    if (!limits || typeof limits.reduceOnly !== 'boolean' || spec.value !== '1' || spec.step !== rule.step ||
+      spec.tick !== rule.tick || q.quoteCoin !== 'USDC') throw new Error('Lighter 单笔限额或交易规格待核');
+    if (limits.reduceOnly) throw new Error('Lighter 当前仅允许减仓');
+    amount(limits.maxPrice);
+    result.maxValue = amount(limits.maxQuote);
+    result.minValue = D.max(result.minValue, amount(limits.minQuote, true));
+    result.max = D.min(result.max, amount(limits.maxBase));
+  } else if (venue === 'HYPERLIQUID') {
+    result.maxValue = new D(HL_MAX_NOTIONAL);
+    result.minValue = D.max(result.minValue, 10);
+  } else if (venue === 'ASTER') {
+    if (!spec?.aster || !q.mark || quoteView(q, now).expired) throw new Error('Aster 标记价或交易规格待核');
+    result.max = D.min(result.max, amount(spec.aster.maxQty));
+    result.minValue = D.max(result.minValue, amount(spec.aster.minQuote));
+  }
+  return result;
 }
 
 function crossLimit(state: State, pair: PairConfig, quotes: Quote[], sizes: number[], account: Account,
@@ -122,7 +144,8 @@ export function crossEstimate(mapped: Mapped, catalog: CatalogResponse, pair: Pa
     const match = mapSelection({ channel: 'crossex', pair });
     const id = historyIdentity(pair);
     if (!id || 'error' in match || match.contracts !== mapped.contracts) return { error: '当前 CrossEx 组合与所选合约或方向不符' };
-    if (id.a.quote !== id.b.quote || id.fxSide) return { error: '两腿结算币或报价单位不同，未换算汇率' };
+    const error = comparisonIssue(id.reverse ? [id.b, id.a] : [id.a, id.b]);
+    if (error) return { error };
     const market = costMarket(books, pair, state);
     if (!books || !market) return { error: 'CrossEx 普通盘缺失、撤盘、过期或两腿相差超过 2 秒' };
     const now = books.time, { reverse, sizes } = id;
@@ -131,7 +154,8 @@ export function crossEstimate(mapped: Mapped, catalog: CatalogResponse, pair: Pa
     const a = leg(market.gate, id.a, sizeA, !reverse, catalog, now);
     const b = leg(market.short, id.b, sizeB, reverse, catalog, now);
     const legacy = isLegacyKoruPair(pair);
-    const { row, fill, min, max, step } = sweep(reverse ? b : a, reverse ? a : b, quantity, legacy ? 'USDT' : 'USD');
+    const { row, fill, min, max } = sweep(reverse ? b : a, reverse ? a : b, quantity, legacy ? 'USDT' : 'USD');
+    if (!min || !max) return row;
     const account = state.configured ? currentTaskAccount(state, now) : null;
     const fx = legacy ? '1' : fxRateForCoin(id.a.quote, account?.assetPrices);
     const rates = feeRates(state, pair, { mode: 'fok', feeBps: DEFAULT_DRAFT.feeBps }, now);
@@ -175,7 +199,7 @@ export function crossEstimate(mapped: Mapped, catalog: CatalogResponse, pair: Pa
     else try {
       const limit = crossLimit(state, pair, [market.gate, market.short], [sizeA, sizeB], account, rates, new D(fx), now, max);
       if (typeof limit === 'string') row.capacitySource = limit;
-      else available(row, '共享余额、档位与限额估算', limit, min, step);
+      else available(row, '共享余额、档位与限额估算', limit);
     } catch { row.capacitySource = '账户可用余额或额度待核'; }
     if (hasLimitOnlyLeg(pair)) row.capacitySource += ' · 仅限价';
     return row;

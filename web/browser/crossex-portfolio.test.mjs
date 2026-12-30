@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { createClient } from '../../src/crossex/client.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { priceStepMs } from '../../src/crossex/price-window.ts';
-import { freeze, hidden, lateReply, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
+import { freeze, hash, hidden, lateReply, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
 
 const [binance, okx, ewy] = PAIR_PRESETS;
@@ -150,7 +150,7 @@ async function desk(t, leverage) {
   const panel = page.getByRole('region', { name: '组合对比' });
   const button = name => page.getByRole('button', { name, exact: true });
   const confirm = name => page.locator('dialog.tp-dialog[open]').getByRole('button', { name, exact: true }).click();
-  return { service, orders, changes, flags, books, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex'),
+  return { site, service, orders, changes, flags, books, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex'),
     openWorkbench: () => page.goto(site.origin + '/#/crossex') };
 }
 
@@ -1430,6 +1430,98 @@ test('CrossEx 旧书签、模块首页和双腿直达共用工作台，已有 OK
     assert.equal(await page.getByRole('button', { name: '详细面板' }).count(), 0);
     await layout(page, 'legacy-bookmark-' + size.width);
   }
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
+async function tabDesk(t, held) {
+  const { site, page, button, orders } = await desk(t);
+  const writes = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() !== 'GET' && path.startsWith('/api/')) writes.push(path);
+  });
+  const items = [binance.legA, binance.legB].map(({ venue, symbol }) => ({ venue, symbol, base: 'KORU', quote: 'USDT' }));
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items } }));
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const pair = JSON.parse(new URL(route.request().url()).searchParams.get('pair'));
+    s.activePair = pair;
+    s.portfolio.pairs = [binance, okx].map(p => ({
+      key: pairKey(p), pair: p, saved: true, revision: 1,
+      ownedA: held && p === okx ? '2' : '0', ownedB: held && p === okx ? '-2' : '0',
+      reservedUsd: '0', exposureUsd: null, pnlUsd: null, job: null, adl: false, rebalance: false,
+      pending: false, residual: false, spreadBps: null, at: null, notice: null,
+    }));
+    if (held && pairKey(pair) === pairKey(okx)) {
+      s.ownedPair = pair;
+      s.owned = { GATE: '2', BINANCE: '0', OKX: '-2' };
+      if (s.account) s.account.positions = s.owned;
+    }
+    await route.fulfill({ json: s });
+  });
+  const board = page.locator('.cx-workbench');
+  const tab = page.locator('.open-pages').getByRole('link', { name: '跨所套利', exact: true });
+  const current = async name => {
+    const legs = board.locator('.cxw-title .cxw-venues > span');
+    await legs.nth(0).filter({ hasText: 'Gate' }).getByText('多', { exact: true }).waitFor();
+    await legs.nth(1).filter({ hasText: name }).getByText('空', { exact: true }).waitFor();
+    await board.locator('.cxw-connection[data-ready=true]').waitFor();
+    await board.locator('.cxw-items article[data-selected=true]').getByText(name, { exact: true }).waitFor();
+    await cxView(page, '委托');
+    await board.locator('.cx-ticket').getByRole('button', { name, exact: true, pressed: true }).waitFor();
+    assert.equal(await tab.count(), 1);
+  };
+  const leave = async () => {
+    await hash(page, '#/logs');
+    await board.waitFor({ state: 'detached' });
+    await page.locator('.open-pages').getByRole('link', { name: '日志', exact: true, current: 'page' }).waitFor();
+  };
+  const choose = name => board.locator('.cxw-items').getByRole('button', { name: new RegExp('^查看 .*' + name) }).click();
+  return { page, site, button, current, choose, leave, tab, writes, orders };
+}
+
+test('P1-UI1 CrossEx 旧书签从持仓与任务选组即时换腿，返回页签不复用上次跳转目标', async t => {
+  const { page, site, button, current, choose, leave, tab, writes, orders } = await tabDesk(t, true);
+  await page.goto(site.origin + '/#/crossex/detail');
+  await current('Binance');
+  await button('持仓与任务').click();
+  const dialog = page.getByRole('dialog', { name: '持仓、任务与记录' });
+  await dialog.getByRole('button', { name: /查看CrossEx组合 .*OKX/ }).click();
+  await dialog.waitFor({ state: 'detached' });
+  await current('OKX');
+  await leave();
+  await tab.click();
+  await current('OKX');
+  await choose('Binance');
+  await current('Binance');
+  await leave();
+  await tab.click();
+  await current('Binance');
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
+test('P2-B1 CrossEx 带参后选组按页签恢复所选腿和开仓金额，显式带入按链接重新选腿', async t => {
+  const { page, site, current, choose, leave, tab, writes, orders } = await tabDesk(t, false);
+  const direct = '#/crossex/' + binance.legA.symbol + '/' + binance.legB.symbol;
+  await page.goto(site.origin + '/' + direct);
+  await current('Binance');
+  const amount = page.getByLabel('每腿参考金额');
+  await amount.fill('1230');
+  await choose('OKX');
+  await current('OKX');
+  assert.equal(await amount.inputValue(), '');
+  await amount.fill('2470');
+  await leave();
+  await tab.click();
+  await current('OKX');
+  assert.equal(await amount.inputValue(), '2470');
+  assert.equal(await page.locator('.cx-preview').count(), 0);
+  await leave();
+  await hash(page, direct);
+  await current('Binance');
+  assert.equal(await amount.inputValue(), '');
   assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);
 });

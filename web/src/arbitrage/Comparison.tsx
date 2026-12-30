@@ -1,13 +1,13 @@
-import { useState, type ReactNode } from 'react';
+import { useCallback, useState, type ReactNode } from 'react';
 import { VENUE_NAMES } from '../../../src/contracts.ts';
 import type { NativePortfolioView } from '../../../src/dual-leg/native-portfolio.ts';
 import type { NativeSpreadDetails } from '../../../src/native-spread/details.ts';
 import { nativeBaseOf } from '../../../src/live/native-symbols.ts';
-import { commonStep, D } from '../../../src/crossex/pair-pricing.ts';
 import type { CatalogResponse, PairConfig } from '../../../src/crossex/types.ts';
 import { baseCoinOf, limitOnlyVenue } from '../../../src/crossex/pair.ts';
 import { quoteOf } from '../../../src/crossex/price-identity.ts';
 import { QuoteSource, useWorkbenchBooks } from '../crossex/CrossExMarket.tsx';
+import { api } from '../api.ts';
 import { catalogEntryPath, entrySymbols, resolveEntry } from '../crossex/crossex-entry.ts';
 import { entryDraft, formatDecimal } from '../crossex/crossex-form.ts';
 import { useCrossExRead } from '../crossex/use-crossex-read.ts';
@@ -17,9 +17,9 @@ import { readAccessDenied, type ResourceSnapshot } from '../live-resource.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import { useActiveCross } from './active.ts';
 import { crossEstimate } from './comparison-cross.ts';
-import { type Estimate, type Row, validQuantity } from './comparison-depth.ts';
+import { commonMinimum, comparisonSkew, type Estimate, type Row, validQuantity } from './comparison-depth.ts';
 import { nativeEstimate } from './comparison-native.ts';
-import { mapSelection, type Mapped } from './comparison-mapping.ts';
+import { comparisonIssue, mapSelection, type Mapped } from './comparison-mapping.ts';
 import type { Channel, Selection } from './selection.ts';
 import './comparison.css';
 
@@ -40,25 +40,27 @@ function Grid({ native, cross, mapped, onSelect, selection, setQuantity }: Table
   const base = nativeBaseOf(mapped.native.symbol);
   const { longVenue, shortVenue } = mapped.native;
   const symbols = entrySymbols(mapped.contracts)!;
+  const currencyIssue = comparisonIssue(symbols);
   const a = 'error' in native ? null : native, b = 'error' in cross ? null : cross;
-  const fields: [string, (r: Row) => ReactNode][] = [
+  const fields: [string, (r: Row) => ReactNode][] = currencyIssue ? [['试算限制', () => null]] : [
     ['可执行价差', r => r.spread ? <strong>{formatDecimal(r.spread, 2, { signed: true })} bp</strong> : <span>{r.issue}</span>],
     ['多/空均价', r => r.prices && <>{number(r.prices[0], 12)} / {number(r.prices[1], 12)}</>],
     ['开仓手续费', r => <>{r.fees ? number(r.fees) + ' ' + r.cashUnit : '—'}<small>{r.feeSource}</small></>],
     ['预估初始保证金', r => <>{r.margin ? number(r.margin) + ' ' + r.cashUnit : '—'}<small>{r.marginSource}</small></>],
     ['资金利用率', r => r.utilization && number(r.utilization, 3) + '×'],
-    ['可开量估算', r => <>{r.capacity ? number(r.capacity) + ' ' + base : '—'}<small>{r.capacitySource}</small></>],
-    ['盘口上限', r => number(r.depth) + ' ' + base],
-    ['最小量/步长', r => number(r.minimum) + ' / ' + number(r.step)],
-    ['盘口时间', r => time(r.at)],
+    ['可开量估算', r => <>{r.capacity ? number(r.capacity, 18) + ' ' + base : '—'}<small>{r.capacitySource}</small></>],
+    ['盘口上限', r => number(r.depth, 18) + ' ' + base],
+    ['最小量/步长', r => (r.minimum ? number(r.minimum, 18) : '—') + ' / ' + number(r.step, 18)],
+    ['多/空时间', r => time(r.longAt) + ' / ' + time(r.shortAt)],
   ];
-  const step = a && b && commonStep(a.step, b.step);
-  const minimum = step && a && b ? D.max(a.minimum, b.minimum).div(step).ceil().times(step).toFixed() : null;
-  const note = !a || !b || a.issue || b.issue ? '两边尚未同时满足足量试算条件。'
-    : Math.abs(a.at - b.at) > 2000 ? '两通道盘口相差超过 2 秒，读数仅供单独查看。' : '';
+  const skew = a && b && comparisonSkew(a, b);
+  const minimum = a && b && !skew && commonMinimum(a, b);
+  const note = currencyIssue ? '' : skew ? '四个盘口相差超过 2 秒，读数仅供单独查看。'
+    : a && b && !minimum ? '当前盘口和单笔规则下没有共同可试算量。'
+    : !a || !b || a.issue || b.issue ? '两边尚未同时满足足量试算条件。' : '';
   return <>
     {note && <p role="status">{note} {minimum && <button type="button" className="button secondary"
-      onClick={() => setQuantity(minimum)}>共同最小量 {number(minimum)} {base}</button>}</p>}
+      onClick={() => setQuantity(minimum)}>共同最小量 {number(minimum, 18)} {base}</button>}</p>}
     <table aria-label="双通道开仓试算">
       <thead><tr><th scope="col">同量开仓</th><th scope="col">原生跨所</th><th scope="col">CrossEx</th></tr></thead>
       <tbody>{fields.map(([label, cell], i) => <tr key={label}><th scope="row">{label}</th>
@@ -69,12 +71,13 @@ function Grid({ native, cross, mapped, onSelect, selection, setQuantity }: Table
       <tfoot><tr><th scope="row">选择通道</th>
         {(['native-spread', 'crossex'] as const).map((channel, i) => <td key={channel}>
           <button className="button secondary" type="button" onClick={() => onSelect(channel)}
-            disabled={selection.channel !== channel && !(i ? b : a)}>
+            disabled={!currencyIssue && selection.channel !== channel && !(i ? b : a)}>
             {selection.channel === channel ? '返回' : '选择'}{i ? 'CrossEx' : '原生跨所'}</button>
         </td>)}
       </tr></tfoot>
     </table>
-    <p>均价按 {quoteOf(symbols[0])}/{base} 计算，价差为（空均价 ÷ 多均价 − 1）× 10,000 bp。资金利用率为多腿成交名义额 ÷ 两腿新增初始保证金。盘口时间为北京时间。</p>
+    {currencyIssue ? <p>可以只带合约和方向切换通道，目标通道会重新核对两腿。</p>
+      : <p>均价按 {quoteOf(symbols[0])}/{base} 计算，价差为（空均价 ÷ 多均价 − 1）× 10,000 bp。资金利用率为多腿成交名义额 ÷ 两腿新增初始保证金。盘口时间为北京时间。</p>}
     <details><summary>估算口径与限制</summary>
       <p>多腿扫普通卖盘，空腿扫普通买盘。手续费按多、空顺序列出。CrossEx 未找到有效费率时沿用工作台默认假设，初始保证金含预留。
         {base === 'PEPE' && [longVenue, shortVenue].includes('binance') && 'Binance 每份 1,000 PEPE，已统一折算。'}
@@ -130,8 +133,11 @@ function Results({ mapped, ...props }: Omit<TableProps, 'native'>) {
   useDiscardNativeDraftOnDenial(state.error);
   useDiscardNativeDraftOnDenial(details.error);
   const symbols = entrySymbols(mapped.contracts)!;
-  const catalog = useLiveResource<CatalogResponse>(catalogEntryPath(symbols),
-    { intervalMs: 60_000, timeoutMs: 20_000, clearOnError: clearCatalog, onExpired });
+  // Do not retune or clear the page's one-shot entry read when this poll fails.
+  const path = catalogEntryPath(symbols);
+  const read = useCallback((signal: AbortSignal) => api<CatalogResponse>(path, { signal, timeoutMs: 20_000 }), [path]);
+  const catalog = useLiveResource<CatalogResponse>(path + '#comparison',
+    { intervalMs: 60_000, read, clearOnError: clearCatalog, onExpired });
   const local = useCoarseNow(500, state.receivedAt);
   const portfolio = state.data?.portfolio && ready(state)
     ? advanceNativePortfolio(state.data.portfolio, state.receivedAt, local) : null;
@@ -154,14 +160,16 @@ function Results({ mapped, ...props }: Omit<TableProps, 'native'>) {
 function Matched(props: Props & { mapped: Mapped }) {
   const { longVenue, shortVenue, symbol } = props.mapped.native;
   const base = nativeBaseOf(symbol);
+  const error = comparisonIssue(entrySymbols(props.mapped.contracts)!);
   const [quantity, setQuantity] = useState(() => validQuantity(props.selection.quantity) ? props.selection.quantity! : '1');
   return <div className="arb-compare">
     <div className="arb-compare-size">
       <h3>{base} · {VENUE_NAMES[longVenue]} 多 / {VENUE_NAMES[shortVenue]} 空</h3>
-      <label>试算数量<input aria-label="试算数量" inputMode="decimal" maxLength={43} value={quantity}
-        onChange={e => setQuantity(e.target.value)} />{base}</label>
+      {!error && <label>试算数量<input aria-label="试算数量" inputMode="decimal" maxLength={43} value={quantity}
+        onChange={e => setQuantity(e.target.value)} />{base}</label>}
     </div>
-    <Results {...props} quantity={quantity} setQuantity={setQuantity} />
+    {error ? <Grid {...props} quantity={quantity} setQuantity={setQuantity} native={{ error }} cross={{ error }} />
+      : <Results {...props} quantity={quantity} setQuantity={setQuantity} />}
   </div>;
 }
 

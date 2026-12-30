@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { NativePortfolioView } from '../../../src/dual-leg/native-portfolio.ts';
 import { NativeOrderBooks } from './NativeOrderBooks.tsx';
 import { matchesNativeDetails } from './native-spread-series.ts';
-import { completeOpenDepth } from './native-book.ts';
+import { completeOpenDepth, nativeBookNow, nativeQuoteStale } from './native-book.ts';
 import { recent } from './native-amount.ts';
 import { useListFilters } from '../shared/use-list-filters.ts';
 import { ArrowDownRight, ArrowUpRight, ChevronsDown, RefreshCw } from 'lucide-react';
@@ -154,7 +154,7 @@ function DepthTable({ leg, base, side }: { leg: NativeLegDetail; base: string; s
   </div>;
 }
 
-function TopQuote({ leg }: { leg: NativeLegDetail }) {
+function TopQuote({ leg, old }: { leg: NativeLegDetail; old: boolean }) {
   const olp = leg.depthKind === 'olp_tiers';
   return <div className="ns-book-top" data-olp={olp} data-leg={leg.side} aria-label={leg.venueName + ' · ' + leg.settleAsset}>
     <strong>{leg.venueName} · {leg.settleAsset} <small>{timeLabel(leg.quoteTime)}</small></strong>
@@ -164,11 +164,11 @@ function TopQuote({ leg }: { leg: NativeLegDetail }) {
       {leg.quoteSource ?? '暂无询价来源'}{!leg.indicative && leg.quoteSource && ' · 仅供参考'}
     </span>}
     {!leg.bound && <small className="ns-warn-text">仅公开/未绑定</small>}
-    {leg.quoteStale && <small className="ns-warn-text">报价较旧</small>}
+    {old && <small className="ns-warn-text">报价较旧</small>}
   </div>;
 }
 
-function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
+function LegDetailCard({ leg, base, old }: { leg: NativeLegDetail; base: string; old: boolean }) {
   const long = leg.side === 'long';
   const Direction = long ? ArrowUpRight : ArrowDownRight;
   return <article className="ns-leg-card" data-leg={leg.side} data-venue={leg.venue}>
@@ -180,7 +180,7 @@ function LegDetailCard({ leg, base }: { leg: NativeLegDetail; base: string }) {
     </header>
     <div className="ns-badges">
       <span className={`ns-tag ${leg.bound ? 'ok' : 'muted'}`}>{leg.bound ? '账户已绑定' : '仅公开/未绑定'}</span>
-      {leg.quoteStale ? <span className="ns-tag warn">报价较旧</span> : null}
+      {old ? <span className="ns-tag warn">报价较旧</span> : null}
     </div>
     <dl className="ns-kv-grid">
       <div><dt>买卖价差</dt><dd className="mono" title={leg.bidAskDiff ?? undefined}>{formatPriceText(leg.bidAskDiff)} · {formatBpsAbs(leg.bidAskBps)} {leg.bidAskPct !== null ? `(${leg.bidAskPct.toFixed(4)}%)` : ''}</dd></div>
@@ -220,6 +220,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   quantity,
   hasVarScreener,
   portfolio,
+  serverNow,
   stalePortfolio,
   showTicket,
   refreshTrigger,
@@ -232,6 +233,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   quantity: string;
   hasVarScreener: boolean;
   portfolio: NativePortfolioView;
+  serverNow?: number;
   stalePortfolio: boolean;
   showTicket(): void;
   refreshTrigger: number;
@@ -279,12 +281,15 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
   const switching = normalizedSym !== activeSym;
   const mismatch = !switching && activeSym && res.data && !matchesNativeDetails(res.data, activeSym, longVenue, shortVenue);
   const data = switching || mismatch ? null : res.data;
-  const now = useCoarseNow(1_000, res.receivedAt);
+  const localNow = useCoarseNow(1_000, res.receivedAt);
+  const now = nativeBookNow(serverNow, data?.fetchedAt, res.receivedAt, localNow);
   // 与平仓比例共用同一份合约规格，切腿或断流后立即撤下旧规格。
   const current = res.status === 'ready' && !res.error && !res.resuming ? data : null;
   useLayoutEffect(() => { onDetails(current); }, [current, onDetails]);
-  const oldQuotes = data && (!recent(data.fetchedAt, now) || [data.long, data.short].some(leg =>
-    leg.quoteStale || !recent(leg.quoteTime, now, leg.depthKind === 'olp_tiers' && !leg.indicative ? 600_000 : 30_000)));
+  const expired = !recent(data?.fetchedAt, now);
+  const oldLong = !!data && (expired || nativeQuoteStale(data.long, now));
+  const oldShort = !!data && (expired || nativeQuoteStale(data.short, now));
+  const oldQuotes = oldLong || oldShort;
   if (!validQuery) {
     return <section className="trading-panel execution-panel ns-details-panel" id="native-details" tabIndex={-1}>
       <header className="trading-panel-heading"><h2>标的跨所详情</h2>
@@ -335,10 +340,10 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
           </div>
         </div>
         <div className="ns-books-top" data-stale={stale}>
-          <TopQuote leg={data.long} /><TopQuote leg={data.short} />
+          <TopQuote leg={data.long} old={oldLong} /><TopQuote leg={data.short} old={oldShort} />
         </div>
         {data.pair.crossSettlement && <p className="ns-warning-note"><strong>跨币结算</strong> · {data.pair.settlementNote}</p>}
-        <NativeOrderBooks data={data} now={now} stale={!current || !recent(data.fetchedAt, now)} />
+        <NativeOrderBooks data={data} now={now} stale={!current || expired} />
       </>}
       {position ? <div className="cxw-balance" aria-label="本组开仓与当前价差">
         <div><small>{!live && '上次 · '}多腿开仓均价</small><b>{formatNativePrice(position.long.entryPrice)} {position.long.quoteCurrency}</b></div>
@@ -348,7 +353,7 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
       </div> : pairs.length > 1 && <button type="button" className="cxw-link" onClick={() => focusSpreadSection('native-positions')}>
         多组同向持仓 · 分别查看开仓均价</button>}
       <div className="ns-head-actions">
-        {data && <span className={stale ? 'ns-warn-text' : 'muted'}>{res.resuming ? '上次数据' : refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span>}
+        {data && <span className={stale ? 'ns-warn-text' : 'muted'}>{res.resuming || (oldQuotes && res.status === 'ready') ? '上次数据' : refreshLabels[res.status]} · {timeLabel(data.fetchedAt)} 北京时间</span>}
         <button type="button" className="spread-shortcut ns-refresh" aria-label="刷新详情" title="刷新详情"
           disabled={switching || res.status === 'loading'} onClick={() => void refresh()}>
           <RefreshCw size={16} aria-hidden="true" />
@@ -375,8 +380,8 @@ export const NativeSpreadDetails = memo(function NativeSpreadDetails({
         </span>
       </header>
       <div className="ns-legs-grid">
-        <LegDetailCard leg={data.long} base={data.base} />
-        <LegDetailCard leg={data.short} base={data.base} />
+        <LegDetailCard leg={data.long} base={data.base} old={oldLong} />
+        <LegDetailCard leg={data.short} base={data.base} old={oldShort} />
       </div>
 
       <div className="ns-depth-grid" id="native-depth" tabIndex={-1} aria-label="双腿盘口深度" role="group">

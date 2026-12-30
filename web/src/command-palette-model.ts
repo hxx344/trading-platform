@@ -12,6 +12,7 @@ export interface CommandPaletteItem {
   action?: 'kill-switch';
   keywords: readonly string[];
   badge?: string;
+  alternate?: CommandPaletteItem;
 }
 
 const ENTRY_KEYWORDS: Record<NavEntry, readonly string[]> = {
@@ -28,7 +29,7 @@ const ENTRY_KEYWORDS: Record<NavEntry, readonly string[]> = {
   oil: ['oil', 'bz', 'cl', 'brent', 'wti', '原油', '布伦特', '双腿'],
   hynix: ['hynix', 'skhy', 'skhynix', 'adr', '海力士', '正股', '溢价'],
   goldoil: ['goldoil', 'gold', 'xau', '金油', '黄金', '金油比'],
-  'native-spread': ['native', 'spread', 'arb', '原生跨所', '跨所套利', '价差'],
+  'native-spread': ['native', 'spread', 'arb', '原生跨所套利', '跨所套利', '价差'],
   crossex: ['crossex', 'cx', 'margin', 'koru', 'ewy', 'soxl', 'rebalance', '跨所', '统一保证金', '调仓', '自动调仓'],
   'native-accounts': ['accounts', 'cex', 'key', '交易账户', '账户', '凭据'],
   varlighter: ['varlighter', 'dex', 'lighter', 'variational', '价差', '回归'],
@@ -65,7 +66,7 @@ export function buildCommandItems(
       return wa - wb;
     });
 
-  const items: CommandPaletteItem[] = entries.map(entry => {
+  function pageItem(entry: NavEntry): CommandPaletteItem {
     const meta = navEntries[entry];
     const wsLabel = workspaceLabels[meta.workspace];
     return {
@@ -76,10 +77,14 @@ export function buildCommandItems(
       workspaceLabel: wsLabel,
       page: entry,
       href: meta.href,
-      keywords: [entry, meta.text, meta.href, wsLabel, ...ENTRY_KEYWORDS[entry],
-        ...(entry === 'native-spread' && available.has('crossex') ? ENTRY_KEYWORDS.crossex : [])],
+      keywords: [entry, meta.text, meta.href, wsLabel, ...ENTRY_KEYWORDS[entry]],
       badge: options?.currentPage && tabPage(options.currentPage) === tabPage(entry) ? '当前' : undefined,
     };
+  }
+  const items = entries.map(entry => {
+    const item = pageItem(entry);
+    if (entry === 'native-spread' && available.has('crossex')) item.alternate = pageItem('crossex');
+    return item;
   });
 
   if (options?.hasKillSwitch) {
@@ -123,13 +128,16 @@ export function filterCommandItems(items: readonly CommandPaletteItem[], query: 
   if (tokens.length === 0) return [...items];
   const scored: { item: CommandPaletteItem; score: number; index: number }[] = [];
   items.forEach((item, index) => {
-    const score = scoreItem(item, tokens);
-    if (score <= 0) return;
-    // An explicit engine search retains its deep link, while the unfiltered menu has one result.
-    if (item.page === 'native-spread' && item.keywords.includes('crossex')
-      && tokens.some(token => ENTRY_KEYWORDS.crossex.includes(token) && token !== '跨所')) {
-      item = { ...item, href: navEntries.crossex.href, subtitle: item.workspaceLabel + ' · #/crossex' };
+    // Match each channel independently. A shared title keeps the default route on a tie.
+    let score = scoreItem(item, tokens);
+    if (item.alternate) {
+      const alternateScore = scoreItem(item.alternate, tokens);
+      if (alternateScore > score) {
+        item = item.alternate;
+        score = alternateScore;
+      }
     }
+    if (score <= 0) return;
     scored.push({ item, score, index });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);

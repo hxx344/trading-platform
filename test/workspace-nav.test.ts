@@ -75,6 +75,27 @@ test('跨所套利只有一个导航项和命令，保留两套开关、带参�
   }
 });
 
+test('P2-UI2 跨所套利速搜按旧全名、路由与前缀直达启用的通道，不混用两侧关键词', () => {
+  const searches = {
+    'native-spread': ['原生跨所套利', '#/native-spread', 'nativ', '原生 跨所套利'],
+    crossex: ['#/crossex', '#/cross', 'cross', 'CrossE', 'cx', '跨所套利 koru', '统一保证'],
+  };
+  for (const keys of [[], ['native-spread'], ['crossex'], ['native-spread', 'crossex']] as const) {
+    const enabled = new Set<NavEntry>(keys);
+    const items = buildCommandItems(enabled, { currentPage: keys[0] });
+    for (const channel of ['native-spread', 'crossex'] as const) {
+      const href = navEntries[channel].href;
+      for (const query of searches[channel]) {
+        const matches = filterCommandItems(items, query);
+        assert.deepEqual(matches.map(item => [item.page, item.href, item.subtitle, item.badge]),
+          enabled.has(channel) ? [[channel, href, '交易中心 · ' + href, '当前']] : [], query);
+      }
+    }
+    assert.deepEqual(filterCommandItems(items, '原生 cross'), []);
+    assert.deepEqual(filterCommandItems(items, '跨所套利').map(item => item.page), keys.slice(0, 1));
+  }
+});
+
 test('已打开页面保留已解析的子路由，不复制查询参数或未知路径', () => {
   for (const hash of [
     '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo', '#/onchain-discount/curated:1:wtao',

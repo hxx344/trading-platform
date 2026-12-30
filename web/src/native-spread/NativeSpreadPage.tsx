@@ -14,7 +14,7 @@ import { Choice, JobsSection } from '../dual-leg/trading-shared.tsx';
 import '../dual-leg/trading.css';
 import './native-spread.css';
 import './native-desk.css';
-import type { OilJob } from '../dual-leg/oil-types.ts';
+import { nativeJobState, type OilJob } from '../dual-leg/oil-types.ts';
 import { errorText, type OrderConfirmMessage } from '../dual-leg/order-confirm.ts';
 import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
 import { readTradeRequest, tradeAcceptanceText, tradeRejectionText, TradeRequestRejected, tradeRequests } from '../shared/trade-request-client.ts';
@@ -400,21 +400,35 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
   </section>;
 });
 
-const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh }: {
+const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh, captureNative }: {
+  captureNative: () => () => boolean;
   portfolio: NativePortfolioView; rates: PairRates; stale: boolean; now: number; formLocked: boolean; live: boolean;
   onPrefill: (pair: NativeSpreadPositionPair, action: 'increase' | 'close') => void; onExpired: () => void; onRefresh: () => Promise<unknown> | void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [single, setSingle] = useState<SingleDraft | null>(null);
   const guard = useDialogGuard();
+  const latest = useRef({ portfolio, single });
+  latest.current = { portfolio, single };
   const manualLock = useRef(false);
   const [manualPending, setManualPending] = useState<string | null>(null), [manualError, setManualError] = useState('');
   const setManual = async (item: NativeUnmatchedPosition, key: string, manual: boolean) => {
-    if (manualLock.current) return;
+    const here = captureNative();
+    const canReplay = () => {
+      if (!guard.isAlive() || !here() || latest.current.single) return false;
+      const current = latest.current.portfolio;
+      const matches = current.unmatched.filter(row => singleRowKey(row) === singleRowKey(item));
+      const row = matches[0];
+      return matches.length === 1 && row.symbol === item.symbol && row.accountMode === item.accountMode
+        && row.manual === item.manual && row.manualStale === item.manualStale && row.ruleId === item.ruleId
+        && row.quantity === item.quantity && row.totalQuantity === item.totalQuantity
+        && (manual ? !row.ruleId && !row.manual && current.summary.complete : row.manual || row.manualStale);
+    };
+    if (manualLock.current || !canReplay()) return;
     manualLock.current = true;
     setManualPending(key); setManualError('');
     try {
-      await api<unknown>('/api/native-spread/manual-position', { body: {
+      await api<unknown>('/api/native-spread/manual-position', { canReplay, body: {
         venue: item.venue, accountId: item.accountId, venueSymbol: item.venueSymbol, side: item.side, marginMode: item.marginMode, manual,
       } });
       if (guard.isAlive()) await onRefresh();
@@ -1276,7 +1290,29 @@ const emptyPortfolio: NativePortfolioView = {
   },
 };
 
-export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpetualMonitor = false, onExpired }: { pair: NativePair | null; hasPerpetualMonitor?: boolean; hasVarScreener?: boolean; onExpired: () => void }) {
+// A successful step-up authenticates the caller, but does not preserve the page's authority.
+function useNativeWriteScope(ready: boolean, state: Desk | null) {
+  const tab = useContext(NativeTabContext);
+  const generation = useRef(0);
+  const accountScope = JSON.stringify([state?.transport,
+    state?.portfolio?.accounts.map(a => [a.venue, a.accountId, a.accountMode]).sort()]);
+  useLayoutEffect(() => {
+    const leave = () => { generation.current++; };
+    window.addEventListener('pagehide', leave);
+    window.addEventListener('hashchange', leave);
+    return () => {
+      leave();
+      window.removeEventListener('pagehide', leave);
+      window.removeEventListener('hashchange', leave);
+    };
+  }, [tab, accountScope, ready]);
+  return useCallback(() => {
+    const epoch = generation.current, origin = location.hash;
+    return () => ready && !!tab && generation.current === epoch && location.hash === origin && !document.hidden;
+  }, [tab, ready]);
+}
+
+export default function NativeSpreadPage({ pair, writable, hasVarScreener = true, hasPerpetualMonitor = false, onExpired }: { writable: boolean; pair: NativePair | null; hasPerpetualMonitor?: boolean; hasVarScreener?: boolean; onExpired: () => void }) {
   const [tracked, track] = useState<string | null>(null), [error, setError] = useState('');
   const [refreshing, setRefreshing] = useState(false), [refreshError, setRefreshError] = useState('');
   const [prefillNonce, setPrefillNonce] = useState(0);
@@ -1330,6 +1366,9 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
   const portfolio = useMemo(() => advanceNativePortfolio(desk.data?.portfolio ?? emptyPortfolio, desk.receivedAt, localNow),
     [desk.data?.portfolio, desk.receivedAt, localNow]);
   const staleStatus = !desk.data || desk.status !== 'ready' || !!desk.resuming || !!desk.error || !Number.isFinite(desk.receivedAt);
+  const captureNative = useNativeWriteScope(writable && !staleStatus && !desk.data?.error, desk.data);
+  const currentAdl = useRef(desk.data?.adl);
+  currentAdl.current = desk.data?.adl;
   const accepted = useCallback((id: string | null) => {
     if (id === null) setForm(prev => exitNativeIncrease(setNativeTimed(resetNativeRepeat(prev.openStrategy === 'sustained-30s' ? { ...prev, openStrategy: 'immediate' } : prev), false)));
     else setForm(exitNativeIncrease);
@@ -1362,26 +1401,24 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
   const availableSymbols = symbolsRes.data?.symbols ?? NATIVE_SYMBOLS;
   const pendingUnmatchedCount = portfolio.summary.unmatchedCount;
   const reviewRuleCount = state.rules.filter(rule => rule.phase === 'review').length;
-  const pendingAttentionJobCount = state.jobs.filter(
-    job => job.status === 'attention' && !(
-      typeof job.acknowledgedAt === 'number'
-      && Number.isFinite(job.acknowledgedAt)
-      && job.acknowledgedAt > 0
-      && !job.nativeManualOnly
-      && job.locked === false
-      && job.strategyPending === false
-    ),
-  ).length;
+  const pendingAttentionJobCount = state.jobs.filter(job => nativeJobState(job).attention).length;
   const pendingAdlCount = state.adl?.pendingReviewCount ?? 0;
   const attentionTotal = pendingUnmatchedCount + reviewRuleCount + pendingAttentionJobCount + pendingAdlCount;
 
-  async function acknowledgeAdl(incidentId: string) {
-    if (adlAckId) return;
+  async function acknowledgeAdl(incident: AdlIncidentView) {
+    const incidentId = incident.id, original = JSON.stringify(incident);
+    const here = captureNative();
+    const canReplay = () => {
+      const current = currentAdl.current?.incidents.find(item => item.id === incidentId);
+      return here() && dialog.isAlive() && current?.status === 'manual_review' && !current.acknowledgedAt
+        && JSON.stringify(current) === original;
+    };
+    if (adlAckId || !canReplay()) return;
     setAdlAckId(incidentId); setAdlError('');
     try {
       const ids = (adlAckIds.current ??= new RequestIds(() => tradeRequestIdForDomain('execution', newRequestId())));
       await ids.run('adl-ack:' + incidentId, incidentId, requestId =>
-        api<Desk>('/api/native-spread/adl/acknowledge', { body: { id: incidentId, requestId } }));
+        api<Desk>('/api/native-spread/adl/acknowledge', { canReplay, body: { id: incidentId, requestId } }));
       if (dialog.isAlive()) await refresh();
     } catch (cause) {
       if (!dialog.isAlive()) return;
@@ -1488,7 +1525,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       </div>
     </section> : null}
 
-    <NativeHistoryProvider quantity={legQuantity} hasPerpetualMonitor={hasPerpetualMonitor} details={details}
+    <NativeHistoryProvider serverNow={desk.data.portfolio ? portfolio.now : undefined} quantity={legQuantity} hasPerpetualMonitor={hasPerpetualMonitor} details={details}
       symbol={form.symbol} longVenue={form.longVenue} shortVenue={form.shortVenue} onExpired={sessionExpired}>
       <NativeWorkspace portfolio={portfolio} selected={form} stale={stale} jobs={jobs}
         screen={screen} navigate={navigate} locked={formLocked}
@@ -1508,6 +1545,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
           shortVenue={form.shortVenue}
           quantity={legQuantity}
           portfolio={portfolio}
+          serverNow={desk.data.portfolio ? portfolio.now : undefined}
           stalePortfolio={stale}
           showTicket={() => navigate('trade')}
           refreshTrigger={0}
@@ -1557,7 +1595,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
               </p>
             </div>
             {inc.status === 'manual_review' && !inc.acknowledgedAt ? <div className="execution-actions">
-              <button type="button" className="button secondary" disabled={stale || adlAckId === inc.id} onClick={() => void acknowledgeAdl(inc.id)}>
+              <button type="button" className="button secondary" disabled={stale || adlAckId === inc.id} onClick={() => void acknowledgeAdl(inc)}>
                 {adlAckId === inc.id ? '确认中…' : '确认已人工核对'}
               </button>
             </div> : null}
@@ -1569,7 +1607,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       })}
     </section> : null}
 
-    <PositionsPanel portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
+    <PositionsPanel captureNative={captureNative} portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel" id="native-rules" tabIndex={-1}><header className="trading-panel-heading"><h2>自动规则</h2>
@@ -1614,7 +1652,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       {tracked && !listed && !pastJob ? <p role="status" className="execution-message">{historical.error ? `读取任务失败：${historical.error.message} ` : '正在读取任务…'}
         {historical.error && <button type="button" className="button secondary" onClick={() => void historical.refresh()}>重试</button>}</p>
         : !jobs.length && <p className="execution-message">暂无执行任务</p>}
-      <JobsSection jobs={jobs} tracked={tracked} stale={stale || !!pastJob && !!historical.error} onUntrack={() => track(null)} onChanged={() => { void desk.refresh(); if (pastJob) void historical.refresh(); }}/>
+      <JobsSection captureNative={captureNative} jobs={jobs} tracked={tracked} stale={stale || !!pastJob && !!historical.error} onUntrack={() => track(null)} onChanged={() => { void desk.refresh(); if (pastJob) void historical.refresh(); }}/>
     </section>
   </div>;
 }

@@ -1316,3 +1316,30 @@ test('CrossEx 抽屉内杠杆请求被拒后露出拒绝原因，手机风险页
   assert.ok(await page.locator('.cxw-risk').isVisible());
   assert.ok(await page.locator('.cxw-task').isHidden());
 });
+test('CrossEx 手机组合抽屉内暂停全部开仓时版本变化，露出拒绝反馈且不写入', { timeout: 30000 }, async t => {
+  const { page, openWorkbench, button, confirm, orders } = await desk(t);
+  const writes = [];
+  let changed = false;
+  page.on('request', r => { if (r.url().includes('/write/crossex/')) writes.push(r.url()); });
+  await page.route('**/api/crossex/state?*', async route => {
+    const state = await (await route.fetch()).json();
+    if (changed) {
+      state.portfolio.version++;
+      state.account.available = '43210.12';
+    }
+    await route.fulfill({ json: state });
+  });
+  await page.setViewportSize(mobile);
+  await openWorkbench();
+  await button('切换组合').click();
+  await button('暂停全部开仓').click();
+  await page.getByRole('dialog').getByText(/平仓计划和自动调仓设置不变/).waitFor();
+  changed = true;
+  // 等待确认框背后的同一份快照已渲染，再检查版本保护与抽屉反馈。
+  await page.locator('.cxw-risk .cxw-line b').filter({ hasText: /43,?210\.12/ }).first().waitFor({ state: 'attached' });
+  await confirm('确认暂停全部开仓');
+  await page.getByText(/停发目标已变化/).waitFor();
+  await page.locator('dialog.cxw-drawer[open]').waitFor({ state: 'detached' });
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});

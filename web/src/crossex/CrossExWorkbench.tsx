@@ -137,7 +137,7 @@ export function CrossExWorkbench(props: Props) {
   useLayoutEffect(() => {
     const prev = feedback.current;
     feedback.current = { banner: vm.banner, notice: state.notice, error: state.accountError };
-    if (!sheet || sheet === 'list' || sheet === 'create') return;
+    if (!sheet || sheet === 'create') return;
     if ((vm.banner && vm.banner !== prev.banner) || (state.accountError && state.accountError !== prev.error)
       || (state.notice && state.notice !== prev.notice)) {
       setSheet(null);

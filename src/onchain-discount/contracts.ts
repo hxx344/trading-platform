@@ -48,6 +48,7 @@ export interface ChainConfig {
   readonly short: string;
   readonly isEvm: boolean;
   readonly dexScreenerChain: 'ethereum' | 'arbitrum' | 'base' | 'bsc' | 'avalanche' | 'solana';
+  readonly geckoTerminalNetwork: 'eth' | 'arbitrum' | 'base' | 'bsc' | 'avax' | 'solana';
   readonly coingeckoPlatform: 'ethereum' | 'arbitrum-one' | 'base' | 'binance-smart-chain' | 'avalanche' | 'solana';
   readonly blockTimeSec: number;
   /** 单次 Mint 日志分片默认跨度（块数）。 */
@@ -63,6 +64,7 @@ export const CHAIN_CONFIGS: Readonly<Record<OnchainDiscountChainId, ChainConfig>
     short: 'ETH',
     isEvm: true,
     dexScreenerChain: 'ethereum',
+    geckoTerminalNetwork: 'eth',
     coingeckoPlatform: 'ethereum',
     blockTimeSec: 12,
     logChunkBlocks: 80,
@@ -74,6 +76,7 @@ export const CHAIN_CONFIGS: Readonly<Record<OnchainDiscountChainId, ChainConfig>
     short: 'ARB',
     isEvm: true,
     dexScreenerChain: 'arbitrum',
+    geckoTerminalNetwork: 'arbitrum',
     coingeckoPlatform: 'arbitrum-one',
     blockTimeSec: 0.25,
     logChunkBlocks: 3_000,
@@ -85,6 +88,7 @@ export const CHAIN_CONFIGS: Readonly<Record<OnchainDiscountChainId, ChainConfig>
     short: 'Base',
     isEvm: true,
     dexScreenerChain: 'base',
+    geckoTerminalNetwork: 'base',
     coingeckoPlatform: 'base',
     blockTimeSec: 2,
     logChunkBlocks: 400,
@@ -96,6 +100,7 @@ export const CHAIN_CONFIGS: Readonly<Record<OnchainDiscountChainId, ChainConfig>
     short: 'BSC',
     isEvm: true,
     dexScreenerChain: 'bsc',
+    geckoTerminalNetwork: 'bsc',
     coingeckoPlatform: 'binance-smart-chain',
     blockTimeSec: 3,
     logChunkBlocks: 300,
@@ -107,6 +112,7 @@ export const CHAIN_CONFIGS: Readonly<Record<OnchainDiscountChainId, ChainConfig>
     short: 'AVAX',
     isEvm: true,
     dexScreenerChain: 'avalanche',
+    geckoTerminalNetwork: 'avax',
     coingeckoPlatform: 'avalanche',
     blockTimeSec: 2,
     logChunkBlocks: 400,
@@ -118,6 +124,7 @@ export const CHAIN_CONFIGS: Readonly<Record<OnchainDiscountChainId, ChainConfig>
     short: 'SOL',
     isEvm: false,
     dexScreenerChain: 'solana',
+    geckoTerminalNetwork: 'solana',
     coingeckoPlatform: 'solana',
     blockTimeSec: 0.4,
     logChunkBlocks: 0,

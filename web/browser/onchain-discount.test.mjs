@@ -219,13 +219,28 @@ describe('onchain-discount page browser acceptance', () => {
     await alertPanel.getByRole('button', { name: '保存告警设置' }).click();
     await alertPanel.getByText('告警配置已保存').waitFor();
 
-    // 6. 检查零内联 style=、页面主体无横向溢出
-    const layout = await page.evaluate(() => ({
-      inlineStyles: document.querySelectorAll('.od-page [style]').length,
-      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    }));
+    // 6. 检查零内联 style=、页面主体无横向溢出、筛选栏标签不因全局 .aster-module float:right 错位且正常标的显示清晰状态
+    const layout = await page.evaluate(() => {
+      const label = document.querySelector('.od-filter-bar .od-filter-field');
+      const span = document.querySelector('.od-filter-bar .od-filter-field > span');
+      const tableText = document.querySelector('.od-table')?.textContent ?? '';
+      return {
+        inlineStyles: document.querySelectorAll('.od-page [style]').length,
+        overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        labelDisplay: label ? getComputedStyle(label).display : null,
+        labelDir: label ? getComputedStyle(label).flexDirection : null,
+        spanFloat: span ? getComputedStyle(span).float : null,
+        hasTotalSupplyMeta: tableText.includes('总供给'),
+        hasUntriggeredLabel: tableText.includes('未触发'),
+      };
+    });
     assert.equal(layout.inlineStyles, 0, '严禁内联 style 属性');
     assert.ok(layout.overflowX <= 1, `桌面端横向溢出: ${layout.overflowX}`);
+    assert.equal(layout.labelDisplay, 'flex', '筛选栏字段应为 flex 纵排');
+    assert.equal(layout.labelDir, 'column', '筛选栏字段应垂直堆叠');
+    assert.equal(layout.spanFloat, 'none', '筛选栏标签 span 严禁被全局 float:right 污染');
+    assert.equal(layout.hasTotalSupplyMeta, true, '主表供给列应展示当前链上总供给');
+    assert.equal(layout.hasUntriggeredLabel, true, '未触发按需 Mint 扫描的正常标的应显示「未触发」而非裸破折号');
   });
 
   test('390×844 移动端验收：零横向溢出、表格框内独立滚动与零内联样式', async t => {

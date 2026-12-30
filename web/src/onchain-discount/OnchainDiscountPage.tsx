@@ -29,6 +29,7 @@ import {
   formatDiscountPct,
   formatPriceUsd,
   formatSignedPct,
+  formatSupplyCompact,
   formatUsdCompact,
   verdictToneClass,
 } from './onchain-discount-form.ts';
@@ -440,12 +441,29 @@ export function OnchainDiscountPage({
                         <td className="od-num">{formatPriceUsd(l?.onchainPriceUsd)}</td>
                         <td className={`od-num ${discountClass}`}>{formatDiscountPct(discount)}</td>
                         <td className={`od-num ${supplyUp ? 'od-supply-up' : ''}`}>
-                          {formatSignedPct(l?.supplyDelta1hPct)} / {formatSignedPct(l?.supplyDelta24hPct)}
+                          {l?.supplyDelta1hPct === null && l?.supplyDelta24hPct === null && l?.totalSupplyFormatted != null ? (
+                            <div className="muted" title="连续采样满 1h / 24h 后自动计算供给增幅">采集基线中</div>
+                          ) : (
+                            <div>{formatSignedPct(l?.supplyDelta1hPct)} / {formatSignedPct(l?.supplyDelta24hPct)}</div>
+                          )}
+                          {l?.totalSupplyFormatted !== null && l?.totalSupplyFormatted !== undefined ? (
+                            <div className="od-token-meta">总供给 {formatSupplyCompact(l.totalSupplyFormatted)}</div>
+                          ) : null}
                         </td>
                         <td className="od-num">
-                          {l?.mintUsd1h !== null && l?.mintUsd1h !== undefined
-                            ? `${formatUsdCompact(l.mintUsd1h)}${l.mintToLiquidityRatio !== null ? ` (${(l.mintToLiquidityRatio * 100).toFixed(0)}%)` : ''}`
-                            : '—'}
+                          {l?.mintUsd1h !== null && l?.mintUsd1h !== undefined ? (
+                            `${formatUsdCompact(l.mintUsd1h)}${l.mintToLiquidityRatio !== null ? ` (${(l.mintToLiquidityRatio * 100).toFixed(0)}%)` : ''}`
+                          ) : l?.evidence.mintStatus === 'not_needed' ? (
+                            <span className="muted" title="仅在折价 ≥1.5% 或供给跳变时按需扫描 EVM Mint 日志">未触发</span>
+                          ) : l?.evidence.mintStatus === 'unsupported' ? (
+                            <span className="muted" title="Solana 按 SPL Mint 实时总供给变化判定超发">Solana 仅供给</span>
+                          ) : l?.evidence.mintStatus === 'truncated' ? (
+                            <span className="od-warn">扫描截断</span>
+                          ) : l?.evidence.mintStatus === 'error' ? (
+                            <span className="od-warn">日志失败</span>
+                          ) : (
+                            '—'
+                          )}
                         </td>
                         <td className="od-num">
                           <div>{formatUsdCompact(l?.totalLiquidityUsd)}</div>

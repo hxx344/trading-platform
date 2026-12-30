@@ -461,8 +461,9 @@ export function openOnchainDiscountStore(dir: string) {
         const existing = queryOne(stmtGetTarget, decodeTarget, seed.id)
           ?? queryOne(stmtGetTargetByAddr, decodeTarget, String(seed.chainId), seed.tokenAddress);
         if (existing) {
-          // 保留用户启停与备注，仅刷新代码里修正过的精选元数据（如 rateSpec / protocol / decimals）
+          // 保留用户启停与备注，仅刷新代码里修正过的精选元数据（如 tokenAddress / rateSpec / protocol / decimals）
           if (existing.origin === 'curated') {
+            const addrChanged = existing.chainId !== seed.chainId || existing.tokenAddress !== seed.tokenAddress;
             stmtUpsertTarget.run(
               existing.id,
               seed.anchorSymbol,
@@ -486,6 +487,10 @@ export function openOnchainDiscountStore(dir: string) {
               existing.createdAt,
               seed.updatedAt,
             );
+            if (addrChanged) {
+              db.prepare('DELETE FROM snapshots WHERE target_id = ?').run(existing.id);
+              db.prepare('DELETE FROM mint_events WHERE target_id = ?').run(existing.id);
+            }
           }
           continue;
         }

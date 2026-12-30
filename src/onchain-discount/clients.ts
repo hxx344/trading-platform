@@ -35,6 +35,7 @@ import {
   rpcEndpointLabel,
   sanitizeOnchainDiscountError,
 } from './contracts.ts';
+import { BUILTIN_TOP100_PLATFORMS } from './registry.ts';
 import type {
   DexMarketSnapshot,
   DexPoolQuote,
@@ -71,12 +72,19 @@ export interface OnchainDiscountClientsOptions {
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
 const COINGECKO_COOLDOWN_MS = 5 * 60_000;
+const COINGECKO_DIRECTORY_RETRY_MS = 3 * 60_000;
 const DEXSCREENER_COOLDOWN_MS = 2 * 60_000;
-const DEXSCREENER_BATCH_SIZE = 30;
-const SOLANA_BATCH_SIZE = 20;
+const GECKOTERMINAL_COOLDOWN_MS = 2 * 60_000;
+const DEXSCREENER_BATCH_SIZE = 15;
+const GECKOTERMINAL_BATCH_SIZE = 30;
+const SOLANA_MULTI_ACCOUNTS_BATCH = 40;
 const MAX_LOG_CHUNKS_PER_SCAN = 5;
 const MIN_LOG_CHUNK_BLOCKS = 10;
 const SPOT_OUTLIER_RATIO = 0.05;
+const SPL_TOKEN_PROGRAM_OWNERS = new Set([
+  'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb',
+]);
 
 class HttpStatusError extends Error {
   readonly status: number;
@@ -123,6 +131,32 @@ function median(values: readonly number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/**
+ * 解析 Solana 标准 SPL Token / Token-2022 Mint 账户二进制布局（82 字节标准头）：
+ * - byte 36..44: supply (u64 LE)
+ * - byte 44: decimals (u8)
+ * - byte 45: is_initialized (u8 === 1)
+ */
+export function decodeSplMintAccount(
+  base64Data: string,
+  owner?: string | null,
+): { supplyRaw: bigint; decimals: number } | null {
+  if (typeof base64Data !== 'string' || !base64Data) return null;
+  if (owner && !SPL_TOKEN_PROGRAM_OWNERS.has(owner)) return null;
+  let buf: Buffer;
+  try {
+    buf = Buffer.from(base64Data, 'base64');
+  } catch {
+    return null;
+  }
+  if (buf.length < 82) return null;
+  if (buf[45] !== 1) return null;
+  const decimals = buf[44]!;
+  if (decimals > 36) return null;
+  const supplyRaw = buf.readBigUInt64LE(36);
+  return { supplyRaw, decimals };
 }
 
 /**
@@ -248,8 +282,9 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     ['solana_rpc', { key: 'solana_rpc', label: 'Solana RPC 供给/LST', ok: true, at: null, cooldownUntil: null, error: null }],
   ]);
 
-  let topCoinsCache: { at: number; items: TopMarketCoin[] } | null = null;
+  let topCoinsCache: { at: number; items: TopMarketCoin[]; hasDirectory: boolean } | null = null;
   let platformDirectoryCache: { at: number; byId: Map<string, Partial<Record<OnchainDiscountChainId, string>>> } | null = null;
+  let lastDirectoryAttemptAt = 0;
 
   function setHealth(key: SourceHealthItem['key'], ok: boolean, error: string | null = null): void {
     const prev = health.get(key)!;
@@ -331,34 +366,41 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     throw lastErr instanceof Error ? lastErr : new Error('EVM RPC 全部节点不可用');
   }
 
-  async function solanaRpcBatch(
-    requests: readonly { id: number; method: string; params: unknown[] }[],
+  async function solanaGetMultipleAccounts(
+    pubkeys: readonly string[],
     signal?: AbortSignal,
-  ): Promise<{ responses: Map<number, { result?: unknown; error?: { message?: string } }>; rpcLabel: string }> {
+  ): Promise<{ slot: number | null; values: Array<{ data?: [string, string]; owner?: string } | null>; rpcLabel: string }> {
     const urls = rpcUrls.solana;
     let lastErr: unknown = null;
     for (const url of urls) {
       try {
-        const body = requests.map(r => ({ jsonrpc: '2.0', id: r.id, method: r.method, params: r.params }));
-        const raw = await requestJson<unknown>(
+        const payload = await requestJson<{
+          result?: { context?: { slot?: number }; value?: Array<{ data?: [string, string]; owner?: string } | null> };
+          error?: { code?: number; message?: string };
+        }>(
           url,
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-            body: JSON.stringify(body),
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'getMultipleAccounts',
+              params: [pubkeys, { encoding: 'base64' }],
+            }),
           },
           signal,
           12_000,
         );
-        if (!Array.isArray(raw)) throw new Error('Solana RPC 批量响应格式无效');
-        const map = new Map<number, { result?: unknown; error?: { message?: string } }>();
-        for (const entry of raw) {
-          if (entry && typeof entry === 'object' && typeof (entry as { id?: unknown }).id === 'number') {
-            const rec = entry as { id: number; result?: unknown; error?: { message?: string } };
-            map.set(rec.id, { result: rec.result, error: rec.error });
-          }
+        if (payload?.error) {
+          throw new Error(payload.error.message || `Solana RPC error ${String(payload.error.code ?? '')}`);
         }
-        return { responses: map, rpcLabel: rpcEndpointLabel(url) };
+        const values = payload?.result?.value;
+        if (!Array.isArray(values) || values.length !== pubkeys.length) {
+          throw new Error('Solana getMultipleAccounts 响应长度不匹配');
+        }
+        const slot = typeof payload?.result?.context?.slot === 'number' ? payload.result.context.slot : null;
+        return { slot, values, rpcLabel: rpcEndpointLabel(url) };
       } catch (error) {
         if (signal?.aborted) throw error;
         lastErr = error;
@@ -367,10 +409,11 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     throw lastErr instanceof Error ? lastErr : new Error('Solana RPC 全部节点不可用');
   }
 
-  /** 拉取 CoinGecko Top 150 市值榜与各链合约目录（30m / 24h 缓存，失败返回旧缓存）。 */
+  /** 拉取 CoinGecko Top 150 市值榜与各链合约目录（30m / 24h 缓存，内置高市值合约容错目录避免目录限流锁死）。 */
   async function fetchTopMarkets(signal?: AbortSignal): Promise<{ coins: TopMarketCoin[]; updatedAt: number | null; fresh: boolean }> {
     const now = clock();
-    if (topCoinsCache && now - topCoinsCache.at < ONCHAIN_DISCOUNT_TOP100_TTL_MS) {
+    const needDirectoryRetry = !platformDirectoryCache && (now - lastDirectoryAttemptAt >= COINGECKO_DIRECTORY_RETRY_MS);
+    if (topCoinsCache && now - topCoinsCache.at < ONCHAIN_DISCOUNT_TOP100_TTL_MS && !needDirectoryRetry) {
       return { coins: topCoinsCache.items, updatedAt: topCoinsCache.at, fresh: true };
     }
     if (isCooling('coingecko')) {
@@ -380,14 +423,31 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     if (options.coingeckoApiKey) headers['x-cg-demo-api-key'] = options.coingeckoApiKey;
 
     try {
-      // 1. 确保平台合约目录（24h 缓存）
-      if (!platformDirectoryCache || now - platformDirectoryCache.at >= ONCHAIN_DISCOUNT_DIRECTORY_TTL_MS) {
+      // 1. 先拉取轻量的 Top 150 市值榜（~60KB），避免被 3.8MB 平台目录挤占或触发连发 429
+      let rawMarkets: Array<Record<string, unknown>> | null = null;
+      if (!topCoinsCache || now - topCoinsCache.at >= ONCHAIN_DISCOUNT_TOP100_TTL_MS) {
+        const markets = await requestJson<Array<Record<string, unknown>>>(
+          'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=150&page=1&sparkline=false',
+          { headers },
+          signal,
+          20_000,
+        );
+        if (!Array.isArray(markets)) throw new Error('CoinGecko 市值数据格式无效');
+        rawMarkets = markets;
+      }
+
+      // 2. 确保完整平台合约目录（24h 缓存；首次失败 3 分钟后自动重试，期间由 BUILTIN_TOP100_PLATFORMS 兜底）
+      if (
+        (!platformDirectoryCache || now - platformDirectoryCache.at >= ONCHAIN_DISCOUNT_DIRECTORY_TTL_MS)
+        && now - lastDirectoryAttemptAt >= COINGECKO_DIRECTORY_RETRY_MS
+      ) {
+        lastDirectoryAttemptAt = clock();
         try {
           const list = await requestJson<Array<{ id?: string; platforms?: Record<string, string> }>>(
             'https://api.coingecko.com/api/v3/coins/list?include_platform=true',
             { headers },
             signal,
-            20_000,
+            35_000,
           );
           if (Array.isArray(list) && list.length > 0) {
             const byId = new Map<string, Partial<Record<OnchainDiscountChainId, string>>>();
@@ -405,37 +465,45 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
             platformDirectoryCache = { at: clock(), byId };
           }
         } catch {
-          // 平台目录非致命：保留旧目录或仅用精选注册表
+          // 平台目录非致命：使用 BUILTIN_TOP100_PLATFORMS 兜底，3 分钟后自动重试
         }
       }
 
-      // 2. 拉取 Top 150 市值榜
-      const markets = await requestJson<Array<Record<string, unknown>>>(
-        'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=150&page=1&sparkline=false',
-        { headers },
-        signal,
-        20_000,
-      );
-      if (!Array.isArray(markets)) throw new Error('CoinGecko 市值数据格式无效');
-      const items: TopMarketCoin[] = [];
-      for (const row of markets) {
-        if (!row || typeof row.id !== 'string' || typeof row.symbol !== 'string') continue;
-        const symbol = normalizeSymbol(row.symbol);
-        if (!symbol) continue;
-        const rank = finiteNumber(row.market_cap_rank);
-        items.push({
-          coinId: row.id,
-          symbol,
-          name: typeof row.name === 'string' && row.name.trim() ? row.name.trim() : symbol,
-          marketCapRank: rank !== null && rank > 0 ? Math.trunc(rank) : null,
-          marketCapUsd: finiteNumber(row.market_cap),
-          circulatingSupply: finiteNumber(row.circulating_supply),
-          currentPriceUsd: positiveFinite(row.current_price),
-          platforms: platformDirectoryCache?.byId.get(row.id) ?? {},
-        });
-      }
+      const resolvePlatforms = (coinId: string): Partial<Record<OnchainDiscountChainId, string>> => {
+        const builtin = BUILTIN_TOP100_PLATFORMS[coinId];
+        const live = platformDirectoryCache?.byId.get(coinId);
+        if (!builtin && !live) return {};
+        return { ...(builtin ?? {}), ...(live ?? {}) };
+      };
+
+      const items: TopMarketCoin[] = rawMarkets
+        ? (() => {
+          const built: TopMarketCoin[] = [];
+          for (const row of rawMarkets) {
+            if (!row || typeof row.id !== 'string' || typeof row.symbol !== 'string') continue;
+            const symbol = normalizeSymbol(row.symbol);
+            if (!symbol) continue;
+            const rank = finiteNumber(row.market_cap_rank);
+            built.push({
+              coinId: row.id,
+              symbol,
+              name: typeof row.name === 'string' && row.name.trim() ? row.name.trim() : symbol,
+              marketCapRank: rank !== null && rank > 0 ? Math.trunc(rank) : null,
+              marketCapUsd: finiteNumber(row.market_cap),
+              circulatingSupply: finiteNumber(row.circulating_supply),
+              currentPriceUsd: positiveFinite(row.current_price),
+              platforms: resolvePlatforms(row.id),
+            });
+          }
+          return built;
+        })()
+        : (topCoinsCache?.items ?? []).map(item => ({
+          ...item,
+          platforms: resolvePlatforms(item.coinId),
+        }));
+
       const at = clock();
-      topCoinsCache = { at, items };
+      topCoinsCache = { at, items, hasDirectory: platformDirectoryCache !== null };
       setHealth('coingecko', true);
       return { coins: items, updatedAt: at, fresh: true };
     } catch (error) {
@@ -565,7 +633,8 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
   }
 
   /**
-   * 批量读取 DexScreener 链上价格、深度与买卖抛压（最多 30 地址/批，遵守 L235 批次失败隔离与有界折半）。
+   * 按链批量读取 DexScreener `tokens/v1/{chain}` 链上价格、深度与买卖抛压（避免旧全局接口 30 对上限跨链截断，遵守 L235 折半隔离），
+   * 对未命中或流动性不足 `$10k` 的标的（如稳定币作为 quoteToken 或长尾池）自动补跑 GeckoTerminal `tokens/multi?include=top_pools` 回退。
    */
   async function fetchDexSnapshots(
     targets: readonly OnchainDiscountTarget[],
@@ -578,18 +647,35 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       return out;
     }
 
-    // 按唯一代币地址分批（不同链可能同地址，需用 (dexScreenerChain, address) 精确匹配回填）
-    const uniqueAddresses = [...new Set(targets.map(t => t.tokenAddress))];
+    // 按 DexScreener 链分组分批（避免不同链同地址如 cbBTC(ETH/Base) 互挤及 30 对全局上限截断）
+    const addrsByChain = new Map<string, string[]>();
+    const seenByChain = new Map<string, Set<string>>();
+    for (const t of targets) {
+      const dsChain = CHAIN_CONFIGS[t.chainId].dexScreenerChain;
+      let seen = seenByChain.get(dsChain);
+      if (!seen) {
+        seen = new Set();
+        seenByChain.set(dsChain, seen);
+        addrsByChain.set(dsChain, []);
+      }
+      if (!seen.has(t.tokenAddress)) {
+        seen.add(t.tokenAddress);
+        addrsByChain.get(dsChain)!.push(t.tokenAddress);
+      }
+    }
+
     const byChainAndAddr = new Map<string, DexPoolQuote[]>();
     let batchSuccess = 0;
     let failedBatches = 0;
     let rateLimited = false;
     let lastError: string | null = null;
 
-    function ingestDexPairs(pairs: readonly Record<string, unknown>[]): void {
+    function ingestDexPairs(pairs: readonly Record<string, unknown>[], fallbackChainKey: string): void {
       for (const p of pairs) {
-        if (!p || typeof p.chainId !== 'string') continue;
-        const chainKey = p.chainId.trim().toLowerCase();
+        if (!p || typeof p !== 'object') continue;
+        const chainKey = typeof p.chainId === 'string' && p.chainId.trim()
+          ? p.chainId.trim().toLowerCase()
+          : fallbackChainKey;
         const baseToken = p.baseToken as { address?: unknown } | undefined;
         const quoteToken = p.quoteToken as { symbol?: unknown } | undefined;
         if (!baseToken || typeof baseToken.address !== 'string') continue;
@@ -633,17 +719,18 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
     }
 
-    async function fetchDexBatch(addrs: readonly string[], depth: number): Promise<void> {
+    async function fetchDexBatch(dsChain: string, addrs: readonly string[], depth: number): Promise<void> {
       if (addrs.length === 0 || signal?.aborted || rateLimited) return;
       try {
-        const res = await requestJson<{ pairs?: Array<Record<string, unknown>> }>(
-          `https://api.dexscreener.com/latest/dex/tokens/${addrs.join(',')}`,
+        const res = await requestJson<Array<Record<string, unknown>> | { pairs?: Array<Record<string, unknown>> }>(
+          `https://api.dexscreener.com/tokens/v1/${dsChain}/${addrs.join(',')}`,
           { headers: { Accept: 'application/json' } },
           signal,
           12_000,
         );
         batchSuccess++;
-        if (Array.isArray(res?.pairs)) ingestDexPairs(res.pairs);
+        const pairs = Array.isArray(res) ? res : (Array.isArray(res?.pairs) ? res.pairs : []);
+        ingestDexPairs(pairs, dsChain);
       } catch (error) {
         if (signal?.aborted) return;
         if (error instanceof HttpStatusError && error.status === 429) {
@@ -653,11 +740,11 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
           lastError = 'DexScreener 触发 429 限流';
           return;
         }
-        // L235：单批 4xx/5xx 在有界深度内折半隔离坏地址，避免单条脏地址拖垮整批 30 个标的
+        // L235：单批 4xx/5xx 在有界深度内折半隔离坏地址，避免单条脏地址拖垮整批标的
         if (error instanceof HttpStatusError && error.status >= 400 && addrs.length > 1 && depth < 3) {
           const mid = Math.ceil(addrs.length / 2);
-          await fetchDexBatch(addrs.slice(0, mid), depth + 1);
-          await fetchDexBatch(addrs.slice(mid), depth + 1);
+          await fetchDexBatch(dsChain, addrs.slice(0, mid), depth + 1);
+          await fetchDexBatch(dsChain, addrs.slice(mid), depth + 1);
           return;
         }
         failedBatches++;
@@ -665,13 +752,14 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
     }
 
-    for (let i = 0; i < uniqueAddresses.length; i += DEXSCREENER_BATCH_SIZE) {
+    for (const [dsChain, addrs] of addrsByChain) {
+      for (let i = 0; i < addrs.length; i += DEXSCREENER_BATCH_SIZE) {
+        if (signal?.aborted || rateLimited) break;
+        await fetchDexBatch(dsChain, addrs.slice(i, i + DEXSCREENER_BATCH_SIZE), 0);
+      }
       if (signal?.aborted || rateLimited) break;
-      await fetchDexBatch(uniqueAddresses.slice(i, i + DEXSCREENER_BATCH_SIZE), 0);
     }
 
-    const dexOk = !rateLimited && failedBatches === 0 && batchSuccess > 0;
-    setHealth('dexscreener', dexOk, dexOk ? null : (lastError ?? 'DexScreener 部分批次失败'));
     const now = clock();
 
     for (const target of targets) {
@@ -730,6 +818,139 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
         fetchedAt: now,
       });
     }
+
+    // GeckoTerminal 补漏回退：针对 DexScreener 未命中或池深低于 $10k 的标的（如稳定币作为 quoteToken 或特殊 LST 池）
+    const missingForGt = targets.filter(t => !out.has(t.id));
+    if (missingForGt.length > 0 && !signal?.aborted && !isCooling('geckoterminal')) {
+      const missingByChain = new Map<OnchainDiscountChainId, OnchainDiscountTarget[]>();
+      for (const t of missingForGt) {
+        let list = missingByChain.get(t.chainId);
+        if (!list) {
+          list = [];
+          missingByChain.set(t.chainId, list);
+        }
+        list.push(t);
+      }
+      for (const [chainId, group] of missingByChain) {
+        if (signal?.aborted || isCooling('geckoterminal')) break;
+        const gtNet = CHAIN_CONFIGS[chainId].geckoTerminalNetwork;
+        for (let i = 0; i < group.length; i += GECKOTERMINAL_BATCH_SIZE) {
+          if (signal?.aborted || isCooling('geckoterminal')) break;
+          const chunk = group.slice(i, i + GECKOTERMINAL_BATCH_SIZE);
+          const uniqueAddrs = [...new Set(chunk.map(t => t.tokenAddress))];
+          try {
+            const gtRes = await requestJson<{
+              data?: Array<{
+                attributes?: {
+                  address?: string;
+                  price_usd?: string | number | null;
+                  total_reserve_in_usd?: string | number | null;
+                  volume_usd?: { h24?: string | number | null };
+                };
+                relationships?: { top_pools?: { data?: Array<{ id?: string }> } };
+              }>;
+              included?: Array<{
+                id?: string;
+                attributes?: {
+                  address?: string;
+                  name?: string;
+                  reserve_in_usd?: string | number | null;
+                  volume_usd?: { m5?: string | number | null; h1?: string | number | null; h24?: string | number | null };
+                  price_change_percentage?: { m5?: string | number | null; h1?: string | number | null };
+                  transactions?: {
+                    m5?: { buys?: number; sells?: number };
+                    h1?: { buys?: number; sells?: number };
+                  };
+                };
+              }>;
+            }>(
+              `https://api.geckoterminal.com/api/v2/networks/${gtNet}/tokens/multi/${uniqueAddrs.join(',')}?include=top_pools`,
+              { headers: { Accept: 'application/json' } },
+              signal,
+              12_000,
+            );
+            const poolById = new Map<string, NonNullable<typeof gtRes.included>[number]>();
+            for (const inc of Array.isArray(gtRes?.included) ? gtRes.included : []) {
+              if (inc?.id) poolById.set(inc.id, inc);
+            }
+            const dataByAddr = new Map<string, NonNullable<typeof gtRes.data>[number]>();
+            for (const item of Array.isArray(gtRes?.data) ? gtRes.data : []) {
+              const rawAddr = item?.attributes?.address;
+              if (typeof rawAddr !== 'string') continue;
+              const norm = chainId === 'solana' ? rawAddr.trim() : rawAddr.trim().toLowerCase();
+              dataByAddr.set(norm, item);
+            }
+            for (const t of chunk) {
+              const entry = dataByAddr.get(t.tokenAddress);
+              if (!entry?.attributes) continue;
+              const priceUsd = positiveFinite(entry.attributes.price_usd);
+              const totalLiq = finiteNumber(entry.attributes.total_reserve_in_usd) ?? 0;
+              if (priceUsd === null || totalLiq < ONCHAIN_DISCOUNT_MIN_POOL_LIQUIDITY_USD) continue;
+              const topPoolIds = entry.relationships?.top_pools?.data?.map(d => d.id).filter((x): x is string => Boolean(x)) ?? [];
+              const topPoolObj = topPoolIds.length > 0 ? poolById.get(topPoolIds[0]!) : undefined;
+              const pAttr = topPoolObj?.attributes;
+              const volM5 = finiteNumber(pAttr?.volume_usd?.m5) ?? 0;
+              const volH1 = finiteNumber(pAttr?.volume_usd?.h1) ?? 0;
+              const volH24 = finiteNumber(entry.attributes.volume_usd?.h24) ?? finiteNumber(pAttr?.volume_usd?.h24) ?? 0;
+              const buysM5 = nonNegInt(pAttr?.transactions?.m5?.buys);
+              const sellsM5 = nonNegInt(pAttr?.transactions?.m5?.sells);
+              const buysH1 = nonNegInt(pAttr?.transactions?.h1?.buys);
+              const sellsH1 = nonNegInt(pAttr?.transactions?.h1?.sells);
+              const totalTxM5 = buysM5 + sellsM5;
+              const totalTxH1 = buysH1 + sellsH1;
+              const sellPressureM5 = totalTxM5 >= 3 ? Math.round((sellsM5 / totalTxM5) * 10_000) / 10_000 : null;
+              const sellPressureH1 = totalTxH1 >= 5 ? Math.round((sellsH1 / totalTxH1) * 10_000) / 10_000 : null;
+              const volumeSpikeRatio = volH24 > 0 && volH1 > 0 ? Math.round(((volH1 * 24) / volH24) * 100) / 100 : null;
+              const volumeToLiquidity1h = totalLiq > 0 && volH1 > 0 ? Math.round((volH1 / totalLiq) * 1000) / 1000 : null;
+              const primaryPool: DexPoolQuote = {
+                dexId: 'geckoterminal',
+                pairAddress: typeof pAttr?.address === 'string' ? pAttr.address : '',
+                quoteSymbol: typeof pAttr?.name === 'string' ? pAttr.name : 'USD',
+                priceUsd,
+                liquidityUsd: Math.round((finiteNumber(pAttr?.reserve_in_usd) ?? totalLiq) * 100) / 100,
+                volumeM5Usd: Math.round(volM5 * 100) / 100,
+                volumeH1Usd: Math.round(volH1 * 100) / 100,
+                volumeH24Usd: Math.round(volH24 * 100) / 100,
+                buysM5,
+                sellsM5,
+                buysH1,
+                sellsH1,
+                priceChangeM5Pct: finiteNumber(pAttr?.price_change_percentage?.m5),
+                priceChangeH1Pct: finiteNumber(pAttr?.price_change_percentage?.h1),
+              };
+              out.set(t.id, {
+                onchainPriceUsd: priceUsd,
+                totalLiquidityUsd: Math.round(totalLiq * 100) / 100,
+                poolCount: Math.max(1, topPoolIds.length),
+                primaryPool,
+                volumeM5Usd: Math.round(volM5 * 100) / 100,
+                volumeH1Usd: Math.round(volH1 * 100) / 100,
+                volumeH24Usd: Math.round(volH24 * 100) / 100,
+                buysM5,
+                sellsM5,
+                buysH1,
+                sellsH1,
+                sellPressureM5,
+                sellPressureH1,
+                volumeSpikeRatio,
+                volumeToLiquidity1h,
+                priceChangeM5Pct: primaryPool.priceChangeM5Pct,
+                priceChangeH1Pct: primaryPool.priceChangeH1Pct,
+                fetchedAt: now,
+              });
+            }
+          } catch (error) {
+            if (error instanceof HttpStatusError && error.status === 429) {
+              setCooldown('geckoterminal', error.retryAfterMs ?? GECKOTERMINAL_COOLDOWN_MS);
+            }
+            // GeckoTerminal 为补漏回退，不影响主 DexScreener 数据与健康态
+          }
+        }
+      }
+    }
+
+    const dexOk = !rateLimited && failedBatches === 0 && batchSuccess > 0;
+    setHealth('dexscreener', dexOk, dexOk ? null : (lastError ?? 'DexScreener 部分批次失败'));
     return out;
   }
 
@@ -1003,95 +1224,99 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
       }
     }
 
-    // 2. 分批请求 Solana RPC（getTokenSupply + SPL Stake Pool getAccountInfo）
+    // 2. 通过单次非批量的 getMultipleAccounts 批量解码 SPL Mint（供给 + 精度）与 SPL Stake Pool（避免免费 RPC 拒绝批量 getTokenSupply）
     const now = clock();
     let anySuccess = false;
     let failedBatches = 0;
     let lastError: string | null = null;
 
-    for (let offset = 0; offset < targets.length; offset += SOLANA_BATCH_SIZE) {
-      const batch = targets.slice(offset, offset + SOLANA_BATCH_SIZE);
-      const reqs: { id: number; method: string; params: unknown[] }[] = [];
-      const slotMap = new Map<string, { supplyReqId: number; poolReqId: number | null }>();
-      let nextId = 1;
+    const allPubkeys: string[] = [];
+    const pubkeyIndex = new Map<string, number>();
+    const addPubkey = (addr: string): number => {
+      const existing = pubkeyIndex.get(addr);
+      if (existing !== undefined) return existing;
+      const idx = allPubkeys.length;
+      allPubkeys.push(addr);
+      pubkeyIndex.set(addr, idx);
+      return idx;
+    };
+    const targetIndices = targets.map(t => ({
+      target: t,
+      mintIdx: addPubkey(t.tokenAddress),
+      poolIdx: t.rateSpec?.kind === 'solana_spl_stake_pool' && t.rateSpec.stakePoolAddress
+        ? addPubkey(t.rateSpec.stakePoolAddress)
+        : null,
+    }));
 
-      for (const t of batch) {
-        const supplyReqId = nextId++;
-        reqs.push({ id: supplyReqId, method: 'getTokenSupply', params: [t.tokenAddress] });
-        let poolReqId: number | null = null;
-        if (t.rateSpec?.kind === 'solana_spl_stake_pool' && t.rateSpec.stakePoolAddress) {
-          poolReqId = nextId++;
-          reqs.push({
-            id: poolReqId,
-            method: 'getAccountInfo',
-            params: [t.rateSpec.stakePoolAddress, { encoding: 'base64' }],
-          });
-        }
-        slotMap.set(t.id, { supplyReqId, poolReqId });
-      }
+    const fetchedAccounts: Array<{ data?: [string, string]; owner?: string } | null> = new Array(allPubkeys.length).fill(null);
+    const batchOkFlags: boolean[] = new Array(allPubkeys.length).fill(false);
+    let lastSlot: number | null = null;
+    let lastRpcLabel: string | null = null;
 
+    for (let offset = 0; offset < allPubkeys.length; offset += SOLANA_MULTI_ACCOUNTS_BATCH) {
+      const chunkKeys = allPubkeys.slice(offset, offset + SOLANA_MULTI_ACCOUNTS_BATCH);
       try {
-        const { responses, rpcLabel } = await solanaRpcBatch(reqs, signal);
+        const { slot, values, rpcLabel } = await solanaGetMultipleAccounts(chunkKeys, signal);
         anySuccess = true;
-        for (const t of batch) {
-          const ids = slotMap.get(t.id)!;
-          const supRes = responses.get(ids.supplyReqId)?.result as {
-            context?: { slot?: number };
-            value?: { amount?: string; decimals?: number };
-          } | undefined;
-          const rawAmount = supRes?.value?.amount;
-          const rawBig = typeof rawAmount === 'string' && /^\d+$/.test(rawAmount) ? BigInt(rawAmount) : null;
-          const chainDec = typeof supRes?.value?.decimals === 'number' && Number.isInteger(supRes.value.decimals) && supRes.value.decimals >= 0 && supRes.value.decimals <= 36
-            ? supRes.value.decimals
-            : null;
-          const effectiveDec = chainDec !== null ? chainDec : (t.origin === 'auto_top100' ? null : t.decimals);
-          const slot = typeof supRes?.context?.slot === 'number' ? supRes.context.slot : null;
-
-          let onchainExchangeRate: number | null = null;
-          if (t.rateSpec?.kind === 'solana_spl_stake_pool' && ids.poolReqId !== null) {
-            const accRes = responses.get(ids.poolReqId)?.result as {
-              value?: { data?: [string, string] };
-            } | undefined;
-            const b64 = Array.isArray(accRes?.value?.data) ? accRes.value!.data![0] : undefined;
-            if (typeof b64 === 'string') {
-              onchainExchangeRate = decodeSplStakePoolRate(b64);
-            }
-          } else if (t.rateSpec?.kind === 'solana_sanctum') {
-            onchainExchangeRate = sanctumRates.get(t.tokenAddress) ?? null;
-          }
-
-          const validSupply = rawBig !== null && effectiveDec !== null;
-          out.set(t.id, {
-            totalSupplyRaw: validSupply ? rawBig.toString() : null,
-            totalSupplyFormatted: validSupply ? scaleBigInt(rawBig, effectiveDec) : null,
-            resolvedDecimals: effectiveDec,
-            blockNumber: slot,
-            blockTimestampMs: validSupply ? now : null,
-            fresh: validSupply,
-            onchainExchangeRate,
-            paused: null,
-            rpcLabel,
-            error: validSupply ? null : (effectiveDec === null ? 'SPL decimals 不可读' : 'getTokenSupply 返回无效'),
-          });
+        if (slot !== null) lastSlot = slot;
+        lastRpcLabel = rpcLabel;
+        for (let i = 0; i < values.length; i++) {
+          fetchedAccounts[offset + i] = values[i] ?? null;
+          batchOkFlags[offset + i] = true;
         }
       } catch (error) {
         failedBatches++;
         lastError = sanitizeOnchainDiscountError(error, 'Solana RPC 失败');
-        for (const t of batch) {
-          out.set(t.id, {
-            totalSupplyRaw: null,
-            totalSupplyFormatted: null,
-            resolvedDecimals: null,
-            blockNumber: null,
-            blockTimestampMs: null,
-            fresh: false,
-            onchainExchangeRate: null,
-            paused: null,
-            rpcLabel: null,
-            error: lastError,
-          });
-        }
       }
+    }
+
+    for (const { target: t, mintIdx, poolIdx } of targetIndices) {
+      if (!batchOkFlags[mintIdx]) {
+        out.set(t.id, {
+          totalSupplyRaw: null,
+          totalSupplyFormatted: null,
+          resolvedDecimals: null,
+          blockNumber: null,
+          blockTimestampMs: null,
+          fresh: false,
+          onchainExchangeRate: null,
+          paused: null,
+          rpcLabel: null,
+          error: lastError ?? 'Solana RPC 失败',
+        });
+        continue;
+      }
+      const mintAcc = fetchedAccounts[mintIdx];
+      const mintB64 = Array.isArray(mintAcc?.data) ? mintAcc!.data![0] : undefined;
+      const decodedMint = typeof mintB64 === 'string' ? decodeSplMintAccount(mintB64, mintAcc?.owner ?? null) : null;
+      const rawBig = decodedMint?.supplyRaw ?? null;
+      const chainDec = decodedMint?.decimals ?? null;
+      const effectiveDec = chainDec !== null ? chainDec : (t.origin === 'auto_top100' ? null : t.decimals);
+
+      let onchainExchangeRate: number | null = null;
+      if (t.rateSpec?.kind === 'solana_spl_stake_pool' && poolIdx !== null) {
+        const poolAcc = fetchedAccounts[poolIdx];
+        const b64 = Array.isArray(poolAcc?.data) ? poolAcc!.data![0] : undefined;
+        if (typeof b64 === 'string') {
+          onchainExchangeRate = decodeSplStakePoolRate(b64);
+        }
+      } else if (t.rateSpec?.kind === 'solana_sanctum') {
+        onchainExchangeRate = sanctumRates.get(t.tokenAddress) ?? null;
+      }
+
+      const validSupply = rawBig !== null && effectiveDec !== null;
+      out.set(t.id, {
+        totalSupplyRaw: validSupply ? rawBig.toString() : null,
+        totalSupplyFormatted: validSupply ? scaleBigInt(rawBig, effectiveDec) : null,
+        resolvedDecimals: effectiveDec,
+        blockNumber: lastSlot,
+        blockTimestampMs: validSupply ? now : null,
+        fresh: validSupply,
+        onchainExchangeRate,
+        paused: null,
+        rpcLabel: lastRpcLabel,
+        error: validSupply ? null : (effectiveDec === null ? 'SPL decimals 不可读' : 'SPL Mint 账户解码无效'),
+      });
     }
 
     const solOk = failedBatches === 0 && anySuccess;

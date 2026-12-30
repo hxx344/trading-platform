@@ -48,9 +48,9 @@ function fixture(t: TestContext, route: Route) {
     open: [] as Record<string, unknown>[],
     lost: false,
     beforeGuard() {},
-    afterSend() {},
+    afterSend(): void | Promise<void> {},
     readingPositions() {},
-    beforeLookup() {},
+    beforeLookup(): void | Promise<void> {},
   };
   const fake: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('/crossex/')[1];
@@ -78,7 +78,7 @@ function fixture(t: TestContext, route: Route) {
       if (body.side === 'SELL') {
         hooks.latest = { ...body, user_id: uid, order_id: '22', state: 'FILLED', executed_qty: '10',
           executed_avg_price: '10.01', update_time: String(at) };
-        hooks.afterSend();
+        await hooks.afterSend();
         if (hooks.lost) throw new Error('断线');
         if (hooks.zero) {
           orders.set(id, { ...body, user_id: uid, order_id: id, state: 'REJECT', reason: 'TRADE_ORDER_FOK_FAILED',
@@ -91,7 +91,7 @@ function fixture(t: TestContext, route: Route) {
         executed_avg_price: body.price, update_time: String(at) });
       return Response.json({ text: body.text, order_id: id });
     }
-    if (path.startsWith('orders/') && sends.length > 1) hooks.beforeLookup();
+    if (path.startsWith('orders/') && sends.length > 1) await hooks.beforeLookup();
     const order = orders.get(path.slice('orders/'.length));
     return order ? Response.json(order) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
   };
@@ -337,6 +337,80 @@ test('CX-VETO-DECIMAL-INVALID 小数零与无效执行字段并存时历史解�
     assert.equal(f.book.state.job?.done, '0');
     assert.equal(f.book.state.owned.BINANCE, '0');
     assert.deepEqual(f.book.currentExecutions(10).map(o => [o.id, o.filled]).sort(), [['1', '10'], ['2', '0']]);
+  });
+});
+
+test('CX-VETO-DECIMAL-INVALID 回号前及核零前后同原号的非法执行字段均阻止换号补发', async t => {
+  for (const stage of ['查单前', '回号前', '核零后']) for (const valid of [false, true]) {
+    await t.test(stage + (valid ? '合法零' : '无效末笔'), async t => {
+      const f = fixture(t, stage === '回号前' ? 'koru-bh-' : 'koru-h-');
+      f.hooks.zero = true;
+      let outcome = '';
+      const report = async () => {
+        const row = f.orders.get('2') ?? { ...f.hooks.latest, order_id: '2', state: 'REJECT',
+          executed_avg_price: '', reason: 'TRADE_ORDER_FOK_FAILED' };
+        f.hooks.history = [{ ...row, executed_qty: '0.0000', last_executed_qty: valid ? '0.00' : '1e0' }];
+        outcome = await f.history().then(h => h.orders[0].filled, (e: Error) => e.message);
+      };
+      if (stage === '回号前') f.hooks.afterSend = report;
+      if (stage === '查单前') f.hooks.beforeLookup = report;
+      await f.first();
+      if (stage === '核零后') await report();
+      f.hooks.beforeLookup = f.hooks.afterSend = () => {};
+      f.hooks.zero = f.hooks.reject = false;
+      if (valid) assert.equal(outcome, '0');
+      else assert.match(outcome, /金额、价格或数量无效/);
+      await f.retry();
+      if (valid) {
+        assert.equal(f.sends.length, 3, f.book.state.job?.message);
+        assert.equal(f.book.state.job?.done, '10');
+        return;
+      }
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.book.state.pendingConflict, true);
+      f.restart();
+      await f.retry(4000);
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.book.state.job?.status, 'review');
+      assert.equal(f.book.state.job?.pending?.text, f.sends[1]);
+      assert.equal(f.book.state.pendingId, '2');
+      assert.equal(f.book.state.job?.done, '0');
+      assert.equal(f.book.state.owned.BINANCE, '0');
+      assert.equal(f.book.currentExecutions(10).length, stage === '核零后' ? 2 : 1);
+    });
+  }
+});
+
+test('KORU 核零前同号早到或缺时间的异常委托只作反证，异号和正常有成交委托隔离', async t => {
+  for (const kind of ['同号早到', '无时间', '缺累计量', '坏累计量', '异号', '合法成交', '仅回号']) await t.test(kind, async t => {
+    const f = fixture(t, 'koru-h-');
+    const filled = kind === '合法成交' || kind === '仅回号';
+    f.hooks.zero = !filled;
+    f.hooks.reject = false;
+    f.hooks.afterSend = () => {
+      const row = kind === '仅回号' ? { text: f.sends[1], order_id: '2' }
+        : filled ? { ...f.hooks.latest, order_id: '2', fee: '1e0' }
+        : { ...f.hooks.latest, text: '', order_id: kind === '异号' ? '8' : '2', state: 'REJECT',
+          executed_avg_price: '', executed_qty: kind === '缺累计量' ? undefined : kind === '坏累计量' ? '0e0' : '0.000',
+          last_executed_qty: kind.endsWith('累计量') ? '0' : '1e0',
+          update_time: kind === '无时间' ? undefined : String(f.now() - 500) };
+      capturePush(f.book, row, false);
+    };
+    await f.first();
+    f.hooks.afterSend = () => {};
+    f.hooks.zero = false;
+    await f.retry();
+    if (filled || kind === '异号') {
+      assert.equal(f.sends.length, filled ? 2 : 3);
+      assert.equal(f.book.state.job?.done, '10', f.book.state.job?.message);
+      assert.equal(f.book.state.owned.BINANCE, '-10');
+      return;
+    }
+    assert.equal(f.sends.length, 2);
+    f.restart();
+    await f.retry(4000);
+    f.held();
+    assert.equal(f.book.state.pendingFill, '0');
   });
 });
 

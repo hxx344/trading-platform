@@ -482,12 +482,25 @@ function checkZeroExecutionFields(row: Row) {
   }
 }
 
-// 核零回声须有显式累计量，且每个已提供的执行字段都必须能严格解析为零。
-export function confirmedZeroExecution(row: Row) {
+export function isKoruRepairIntent(intent?: Intent | null) {
+  return intent?.tif === 'FOK' && (intent.text.startsWith('koru-h-') || !!koruBalanceKind(intent.text));
+}
+
+// 原号查单、早到候选和已核零的回声共用判据。仅回号和正成交沿用各自的核对，
+// 不从缺少累计量的回执推断零成交，也不对有成交的可选展示字段套用核零规则。
+export function koruZeroExecution(row: Row): 'zero' | 'conflict' | 'unknown' {
+  const missing = absent(row.executed_qty);
+  if (missing && row.state !== 'OPEN' && row.state !== 'NEW') {
+    return row.state === 'REJECT' || row.state === 'FAIL' || row.state === 'CANCELLED' ? 'conflict' : 'unknown';
+  }
+  const filled = missing ? '0' : usable(() => amount(row.executed_qty, 'nonnegative'));
+  if (filled === undefined) return 'conflict';
+  if (filled !== '0') return row.state === 'REJECT' || row.state === 'FAIL' ? 'conflict' : 'unknown';
+  if (row.state === 'FILLED' || row.state === 'PARTIALLY_FILLED') return 'conflict';
   return usable(() => {
     checkZeroExecutionFields(row);
-    return amount(row.executed_qty, 'nonnegative');
-  }) === '0';
+    return missing ? 'unknown' as const : 'zero' as const;
+  }) ?? 'conflict';
 }
 
 function parseOrder(row: Row, venue: Venue, sym?: string): Order {
@@ -1638,6 +1651,9 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     const fact = observation(row, trade);
+    if (!trade && isKoruRepairIntent(intent) && koruZeroExecution(row) === 'conflict') {
+      fact.conflict = conflict = true;
+    }
     // 末笔量也能抬高成交下限，但不能把这一行的均价挂到恰好相等的旧累计量上。
     const cumulative = !trade && !absent(row.executed_qty) ? usable(() => amount(row.executed_qty, 'nonnegative')) : undefined;
     // 缺失或无效的时间不能授予结算，但同一行的明确累计量与均价仍可否决。

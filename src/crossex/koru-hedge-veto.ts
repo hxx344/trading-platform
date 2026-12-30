@@ -1,5 +1,5 @@
 import {
-  beforeRebalanceWindow, candidateAliases, classify, confirmedZeroExecution, conflictObservation, paramConflict,
+  beforeRebalanceWindow, candidateAliases, classify, conflictObservation, isKoruRepairIntent, koruZeroExecution, paramConflict,
 } from './client.ts';
 import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
@@ -15,7 +15,7 @@ import type { EvidenceWatch, Order } from './types.ts';
 export const MAX_KORU_REFUSALS = 64;
 
 export function isKoruRepair(s: Ledger, intent = s.job?.pending) {
-  return intent?.tif === 'FOK' && (intent.text.startsWith('koru-h-') || !!koruBalanceKind(intent.text));
+  return isKoruRepairIntent(intent);
 }
 
 // 旧库的手动平衡没有自动重试次数。仅查本批首腿之后的记录，不能拿上批已核清的零成交阻断新批。
@@ -86,7 +86,7 @@ export function checkKoruVeto(
     const target = { uid: binding.uid, intent, orderId: id ?? null, record() {} };
     const facts = factsFor(target);
     if (id && !trade && row.order_id === id && row.state === status &&
-        facts.every(o => !o.conflict && !o.positive) && confirmedZeroExecution(row)) continue;
+        facts.every(o => !o.conflict && !o.positive) && koruZeroExecution(row) === 'zero') continue;
     const next = mergeObservations(disputed ?? emptyEvidence(), intent, identifyObservations(null, facts), {
       slot: 'pending', readDelta: 0, aliases: [], siblingAliases: [], provisional: false,
       checkingConflict: false, genericRepair: false,

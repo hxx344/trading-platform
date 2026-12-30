@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { createClient } from '../../src/crossex/client.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { priceStepMs } from '../../src/crossex/price-window.ts';
-import { lateReply, launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { freeze, hidden, lateReply, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
 
 const [binance, okx, ewy] = PAIR_PRESETS;
@@ -1942,6 +1942,79 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
     await refresh();
     await blue.waitFor();
   }
+  assert.deepEqual(orders, []);
+});
+
+test('CX-FRESHNESS 账户剩余时效到点即禁用预览，切历史、唤醒和迟到旧账户不能续期', { timeout: 30000 }, async t => {
+  const { page, open, button, orders } = await desk(t);
+  const path = '**/api/crossex/state?*';
+  const changing = '任务或账户正在变化，等待最新现场';
+  const board = page.locator('.cx-workbench');
+  const connection = board.locator('.cxw-connection');
+  const preview = button('预览实盘开仓');
+  const writes = [];
+  page.on('request', r => { if (r.url().includes('/write/crossex/')) writes.push(r.url()); });
+  await freeze(page, '2040-01-01T00:00:00Z');
+  await open();
+  await connection.getByText('已连接').waitFor();
+  await cxView(page, '委托');
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
+  // 服务端年龄 1300 ms，首次 HTTP 等待 3200 ms，应只剩 1500 ms。让下一次读取悬挂。
+  const aged = async () => {
+    const first = await nextRequest(page, path);
+    await button('刷新').click();
+    const route = await first.taken;
+    const body = await (await route.fetch()).json();
+    body.account.at = body.now - 1300;
+    await page.clock.fastForward(3200);
+    const following = await nextRequest(page, path);
+    await route.fulfill({ json: body });
+    await connection.getByText('已连接').waitFor();
+    await page.clock.runFor(1);
+    const pending = await following.taken;
+    return { pending, body };
+  };
+  const first = await aged();
+  await page.clock.fastForward(1498);
+  assert.ok(await preview.isEnabled());
+  await page.clock.runFor(1);
+  await connection.getByText('待刷新').waitFor();
+  assert.ok(await preview.isDisabled());
+  assert.ok(await board.locator('.cxw-halt').isEnabled());
+  const second = await aged();
+  const race = { ...second.body, account: null, accountError: changing, historyError: changing, historyLoaded: false };
+  await second.pending.fulfill({ json: race });
+  await connection.getByText('更新中').waitFor();
+  assert.ok(await preview.isDisabled());
+  await page.route(path, route => route.fulfill({ json: race }));
+  await page.clock.fastForward(700);
+  await cxRecord(page, '历史委托');
+  await board.getByText('正在更新账户与记录…').waitFor();
+  await hidden(page, true);
+  await page.clock.fastForward(800);
+  await hidden(page, false);
+  await board.getByText('账户与记录待刷新').waitFor();
+  await page.locator('.cx-desk > .callout.error').getByText(changing).waitFor();
+  await page.unroute(path);
+  await page.route(path, async route => {
+    const current = await (await route.fetch()).json();
+    current.bindingVersion = 'new-account';
+    current.account.uid = '92345';
+    await route.fulfill({ json: current });
+  });
+  await button('刷新').click();
+  await connection.getByText('已连接').waitFor();
+  const amount = page.getByLabel('每腿参考金额');
+  assert.equal(await amount.inputValue(), '');
+  await amount.fill('500000');
+  await lateReply(first.pending, first.body);
+  await page.clock.runFor(20);
+  assert.equal(await amount.inputValue(), '500000');
+  assert.ok(await preview.isEnabled());
+  await page.clock.resume();
+  await button('设置').click();
+  await board.locator('.cx-setup h2').getByText(/UID 92345/).waitFor();
+  assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);
 });
 

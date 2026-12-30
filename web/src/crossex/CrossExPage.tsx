@@ -491,7 +491,10 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       : vm.marketOnly && <MarketOnlyNotice key={bindingKey + vm.activeKey} />}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
-    {vm.unavailable && !vm.reviewing && !vm.accountUpdating && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
+    {vm.unavailable && !vm.reviewing && !vm.accountUpdating && (status !== 'ready' || !state.accountError) &&
+      (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>
+        {error?.message ?? (vm.stale && state.account ? '账户现场已过期，请刷新' : '连接中断或数据过期')}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。
+      </Callout>}
     <DeskNotices state={state} vm={vm} />
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
     <QuoteSource key={bindingKey} short={vm.draft.short} now={now} enabled={!retired && !vm.switchingPair}

@@ -82,6 +82,20 @@ export function taskPercent(done: string, target: string) {
 
 const ACCOUNT_TTL = 6000;
 const ACCOUNT_CHANGING = '任务或账户正在变化，等待最新现场';
+const MANUAL_RESUME = '已恢复，将重新检查两腿';
+
+// 本地单调时间用于计时。若系统休眠时它暂停，取本地墙钟多走的时间，回拨也不能延长已观察到的时效。
+export function createReadClock(monotonic = () => performance.now(), wall = () => Date.now()) {
+  let lastWall = wall(), origin = lastWall - monotonic(), ahead = 0;
+  return () => {
+    const tick = monotonic(), local = wall();
+    // 回拨后重定墙钟起点，否则紧接着休眠时会漏掉经过时间。
+    if (local < lastWall) origin = local - tick - ahead;
+    lastWall = local;
+    ahead = Math.max(ahead, local - origin - tick);
+    return Math.floor(tick + ahead);
+  };
+}
 
 export function currentTaskAccount(state: State, now: number) {
   const { account } = state;
@@ -91,14 +105,14 @@ export function currentTaskAccount(state: State, now: number) {
 type AccountWindow = { scope: string; until: number; changing: boolean };
 
 // 只记录本地展示截止时间，不保留账户。连续竞争与切换历史页签都不能续期。
-export function accountWindow(previous: AccountWindow | null, state: State, key: string, receivedAt: number): AccountWindow {
+export function accountWindow(previous: AccountWindow | null, state: State, key: string, startedAt: number): AccountWindow {
   const scope = JSON.stringify([state.sessionScope, state.bindingVersion, key]);
   const changing = !state.account && state.accountError === ACCOUNT_CHANGING &&
     (!state.historyError || state.historyError === ACCOUNT_CHANGING);
   const account = currentTaskAccount(state, state.now);
   const until = changing
-    ? (previous?.scope === scope ? previous.until : receivedAt + ACCOUNT_TTL)
-    : (account ? receivedAt + ACCOUNT_TTL - (state.now - account.at) : receivedAt);
+    ? (previous?.scope === scope ? previous.until : startedAt + ACCOUNT_TTL)
+    : (account ? startedAt + ACCOUNT_TTL - (state.now - account.at) : startedAt);
   return { scope, until, changing };
 }
 
@@ -180,6 +194,17 @@ function matchesMakerRow(state: State, job: Job, pair: PairConfig, pending: Inte
       !new Decimal(row.ownedA).eq(owned[pair.legA.symbol] ?? '0') ||
       !new Decimal(row.ownedB).eq(owned[pair.legB.symbol] ?? '0')) return false;
   if (!isLegacyExecution(job.plan) && job.message && (taskMessage(job, true) || taskMessage(peer, true))) return false;
+  if (job.message === MANUAL_RESUME) {
+    // 通用首腿提交不改恢复文案。必须有本批活动委托，不能把未见成交或仅有意图当作正常挂单。
+    const batch = makerBatch(pending.text, pending.tif);
+    const [open] = state.account.openOrders ?? [];
+    if (!state.configured || !state.bindingVersion || (state.conflictUid && state.conflictUid !== state.account.uid) ||
+        !state.historyLoaded || !Array.isArray(state.orders) || !Array.isArray(state.trades) || batch?.prefix !== 'cx' ||
+        !open || state.account.openOrders.length !== 1 || open.terminal !== false || open.average !== null ||
+        open.executedAmount !== undefined || !Number.isSafeInteger(open.at) || open.at < job.updatedAt - 1000 || open.at > state.now + 1000 ||
+        [job, peer].some(({ genericRepair: r }) => r && (r.batch !== batch.id || r.binding !== state.bindingVersion ||
+          r.pair !== key || r.until !== job.validUntil || r.pendingReduction || r.hedged !== '0' || r.reduced !== '0'))) return false;
+  }
   return [row.notice, state.notice].every(notice =>
     !notice || verifiedLeverageNotice({ notice, activePair: pair, pendingLeverage: state.pendingLeverage }));
 }
@@ -205,6 +230,7 @@ export function routineMaker(job: Job, state: State, unavailable: boolean, now: 
   const expectedSide = plan.action === 'open' ? openOrderSide(makerSpec.side) : closeOrderSide(makerSpec.side);
   if (pending.venue !== makerSpec.venue || intentSymbol(pending) !== makerSpec.symbol || pending.side !== expectedSide) return false;
   if (!pending.text || state.pendingPositive || state.pendingFill !== '0' || (job.makerFilled ?? '0') !== '0') return false;
+  if (job.message === MANUAL_RESUME && !state.portfolio) return false;
   if (state.portfolio && !matchesMakerRow(state, job, pair, pending)) return false;
   if (conflictingOrder(state, pending)) return false;
   if (LEGACY_VENUES.some(venue => account.positions[venue] == null ||
@@ -223,7 +249,7 @@ export function routineMaker(job: Job, state: State, unavailable: boolean, now: 
 
 // 通用挂单回号后，上一轮的等待文案可能还没刷新。只把确定过时的原文留在任务记录。
 export function taskMessage(job: Job, routine: boolean) {
-  if (routine && (isLegacyExecution(job.plan) || job.message === '等待首批检查' ||
+  if (routine && (isLegacyExecution(job.plan) || job.message === MANUAL_RESUME || job.message === '等待首批检查' ||
       job.message === '盘口变化，已核清撤单，等待重挂' || priorBatchProgress(job))) return null;
   return job.message;
 }

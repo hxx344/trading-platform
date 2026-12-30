@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pairKey } from '../../src/crossex/pair.ts';
-import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
+import { hidden, lateReply, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
 import { pumpFeed, gate, hl } from '../../test/crossex-hyperliquid-fixture.ts';
 import { cxDepth, cxPick, cxTask, cxView, layout, quote, tradingSite } from './crossex-fixture.mjs';
 
@@ -40,7 +40,7 @@ async function pepeSite(t) {
   return { site, page, items, orders, nextFunding };
 }
 
-test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及账实差异，1280 / 390', async t => {
+async function pepeMakerPage(t, reply) {
   const { site, page, items, orders } = await pepeSite(t);
   const [a, b] = items.map(x => x.symbol);
   const pair = { id: 'custom', ratioMode: 'qty', ratio: '1000',
@@ -50,7 +50,6 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
     feeBps: '7.5', dividend: '0' };
   const createdAt = Date.now() - 10000, validUntil = createdAt + 86400000;
   const message = '盘口变化，已核清撤单，等待重挂';
-  let mode = 'normal';
   await page.route('**/api/crossex/state?*', async route => {
     const body = await (await route.fetch()).json();
     body.job = { id: 'pepe-task', plan, status: 'running', createdAt, validUntil, updatedAt: body.now - 500,
@@ -66,17 +65,27 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
     body.account.openOrders = [{ ...body.job.pending, id: body.pendingId, at: body.job.updatedAt,
       filled: '0', average: null, terminal: false, status: 'OPEN' }];
     // 直达合约尚未创建任务，替身须像 portfolio-risk.view 一样同步投影当前账本。
-    body.portfolio.pairs = mode === 'missing-row' ? [] : [{
+    body.historyLoaded = true;
+    body.portfolio.pairs = [{
       key: pairKey(pair), pair, revision: body.revision, saved: false, job: body.job, pending: true,
       ownedA: body.ownedBySymbol[a], ownedB: body.ownedBySymbol[b], residual: false, pendingLeverage: false,
       adl: false, rebalance: false, reservedUsd: '0', exposureUsd: '804', pnlUsd: null,
       spreadBps: '100', at: body.market.gate.at, notice: body.notice,
     }];
-    if (mode === 'mismatch') body.account.positionsBySymbol[b] = '-41000000';
+    await reply(route, body);
+  });
+  return { page, orders, message, open: () => page.goto(site.origin + '/#/crossex/' + a + '/' + b) };
+}
+
+test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及账实差异，1280 / 390', async t => {
+  let mode = 'normal';
+  const { page, orders, message, open } = await pepeMakerPage(t, async (route, body) => {
+    if (mode === 'missing-row') body.portfolio.pairs = [];
+    if (mode === 'mismatch') body.account.positionsBySymbol[body.job.pending.symbol] = '-41000000';
     if (mode === 'stale') body.account.at -= 7000;
     await route.fulfill({ json: body });
   });
-  await page.goto(site.origin + '/#/crossex/' + a + '/' + b);
+  await open();
   await cxTask(page);
   const task = page.locator('.cx-progress');
   const toggle = name => task.getByRole('button', { name, exact: true }).click();
@@ -124,6 +133,101 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
   await refresh();
   await task.getByText('上次实仓').first().waitFor();
   assert.equal(await task.getByText('本模块 = 实仓').count(), 0);
+  assert.deepEqual(orders, []);
+});
+
+test('CX-FRESHNESS 账户读数延迟 6650 毫秒返回时仍需关注，下次读取在途不续期，1280 / 390', { timeout: 30000 }, async t => {
+  let phase = 'ready';
+  const next = Promise.withResolvers();
+  const { page, orders, open } = await pepeMakerPage(t, async (route, body) => {
+    body.account.at = body.now;
+    if (phase === 'hold') return next.resolve({ route, body });
+    if (phase === 'slow') {
+      phase = 'hold';
+      body.job.batches = 5;
+      await new Promise(resolve => setTimeout(resolve, 6650));
+    }
+    await route.fulfill({ json: body });
+  });
+  await open();
+  await cxTask(page);
+  const task = page.locator('.cx-progress');
+  const board = page.locator('.cx-workbench');
+  const refresh = () => board.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  await task.getByText('挂单在途').waitFor();
+  phase = 'slow';
+  await refresh();
+  await task.getByText('对冲成交 5 笔').waitFor({ timeout: 12000 });
+  const held = await next.promise;
+  assert.equal(await task.getByText('挂单在途').count(), 0);
+  assert.match(await board.locator('.cxw-tabs').innerText(), /需关注\s*1/);
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await cxTask(page);
+    await board.locator('.cxw-connection').getByText('待刷新').waitFor();
+    await task.locator('.callout.warning').getByText(/原号 pepe-making，订单号 pepe-1/).waitFor();
+    assert.ok(await task.getByRole('button', { name: '暂停', exact: true }).isEnabled());
+    assert.ok(await task.getByRole('button', { name: '停止任务' }).isEnabled());
+    assert.ok(await board.locator('.cxw-halt').isEnabled());
+    await layout(page, size.width + '-pepe-slow');
+  }
+  phase = 'ready';
+  await hidden(page, true);
+  await hidden(page, false);
+  await task.getByText('挂单在途').waitFor();
+  held.body.bindingVersion = 'old-binding';
+  held.body.pendingConflict = true;
+  await lateReply(held.route, held.body);
+  assert.ok(await task.getByText('挂单在途').isVisible());
+  assert.deepEqual(orders, []);
+});
+
+test('CX-RESUME-VIEW 手动恢复后普通 Maker 与 RPI 的本单活单显示在途，缺失活单仍警示，1280 / 390', async t => {
+  let rpi = false, missing = false;
+  const message = '已恢复，将重新检查两腿';
+  const { page, orders, open } = await pepeMakerPage(t, async (route, body) => {
+    const { job, account } = body;
+    job.message = message;
+    job.plan.mode = rpi ? 'rpi' : 'maker';
+    if (rpi) {
+      body.market.short.rule.supportRpi = true;
+      delete job.autoResume.continuousRepriceUntil;
+    }
+    body.pendingId = '2249543521423616';
+    const batch = '11111111-1111-4111-8111-111111111111';
+    const text = (rpi ? 'cx-r-' : 'cx-m-') + batch;
+    job.genericRepair = { batch, binding: body.bindingVersion, until: job.validUntil, pair: pairKey(job.plan.pair),
+      beforeA: '40000', beforeB: '-40000000', beforeDone: job.done, maxA: job.plan.slice, maxB: job.pending.qty,
+      hedged: '0', reduced: '0', reductions: 0, priorReductions: 0 };
+    Object.assign(job.pending, { text, tif: rpi ? 'RPI' : 'POC' });
+    if (missing) account.openOrders = [];
+    else Object.assign(account.openOrders[0], job.pending, { id: body.pendingId });
+    await route.fulfill({ json: body });
+  });
+  await open();
+  const task = page.locator('.cx-progress');
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    rpi = size === mobile;
+    missing = false;
+    if (rpi) await refresh();
+    await cxTask(page);
+    await task.getByText('挂单在途').waitFor();
+    assert.equal(await page.locator('.cxw-attention').count(), 0);
+    assert.doesNotMatch(await task.innerText(), /已恢复，将重新检查两腿/);
+    await task.getByRole('button', { name: '委托详情' }).click();
+    await task.locator('.cx-job-detail').getByText(rpi ? /原号 cx-r-.*2249543521423616/ : /原号 cx-m-.*2249543521423616/).waitFor();
+    await task.getByRole('button', { name: '委托详情' }).click();
+    await task.getByRole('button', { name: '任务记录' }).click();
+    await task.locator('.cx-job-detail').getByText(message).waitFor();
+    await task.getByRole('button', { name: '任务记录' }).click();
+    await layout(page, size.width + '-pepe-resume');
+    missing = true;
+    await refresh();
+    await task.locator('.callout.warning').getByText(rpi ? /原号 cx-r-/ : /原号 cx-m-/).waitFor();
+    assert.equal(await task.getByText('挂单在途').count(), 0);
+  }
   assert.deepEqual(orders, []);
 });
 

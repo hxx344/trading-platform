@@ -1,6 +1,6 @@
 import { currentAsterQuote, hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import type { Job, PairConfig, State } from '../../../src/crossex/types.ts';
 import { isLegacyExecution, isLegacyKoruPair, isTradingPair, legacyKoruSymbol, pairKey, samePair,
 } from '../../../src/crossex/pair.ts';
@@ -11,14 +11,16 @@ import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import { activePairOfDraft, type Draft, STATE_PATH } from './crossex-form.ts';
 import { createWriteReadFence } from './crossex-write.ts';
 import { matchesPortfolio, portfolioOccupied } from './portfolio-form.ts';
-import { accountWindow } from './crossex-display.ts';
+import { accountWindow, createReadClock } from './crossex-display.ts';
 
+type TimedRead = { state: State; startedAt: number; key: string };
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
 export function useCrossExRead(
   draft: Draft, hasPreview: boolean, onExpired: () => void, retired: boolean, showHistory: boolean, initialPair?: PairConfig,
 ) {
-  const retained = useRef<{ data: State; receivedAt: number | null } | null>(null);
+  const retained = useRef<TimedRead | null>(null);
+  const [clock] = useState(() => createReadClock());
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
   const activePair = activePairOfDraft(draft);
@@ -33,12 +35,14 @@ export function useCrossExRead(
   const readFence = useRef(createWriteReadFence());
   const readState = useCallback((signal: AbortSignal) =>
     readFence.current.read(async s => {
+      // 写入代次变化会重新请求。只有获采纳的响应及其请求起点会一起进入页面。
+      const startedAt = clock();
       const snapshot = await api<State>(path, { signal: s, timeoutMs: 15000 });
       if (!matchesPortfolio(snapshot, activeKey)) throw new Error('返回的组合或任务与所选双腿不符，请重新读取');
-      return snapshot;
-    }, signal), [path, activeKey]);
+      return { state: snapshot, startedAt, key: activeKey };
+    }, signal), [path, activeKey, clock]);
   const [retryPath, setRetryPath] = useState<string | null>(null);
-  const resource = useLiveResource<State>(path, {
+  const resource = useLiveResource<TimedRead>(path, {
     onExpired, intervalMs: retryPath === path ? 500 : 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState,
   });
   const { refresh, status } = resource;
@@ -47,46 +51,52 @@ export function useCrossExRead(
   const awaitingRead = status === 'loading' || (status === 'paused' && !resource.error);
   const clearCache = retired || accessDenied || status === 'offline' || (!resource.data && !awaitingRead);
   if (clearCache) retained.current = null;
-  else if (resource.data) retained.current = { data: resource.data, receivedAt: resource.receivedAt };
+  else if (resource.data) retained.current = resource.data;
   const fallback = !clearCache && !resource.data && awaitingRead ? retained.current : null;
-  const state = accessDenied ? null : (resource.data ?? fallback?.data ?? null);
-  const receivedAt = accessDenied ? null : (resource.data ? resource.receivedAt : (fallback?.receivedAt ?? null));
-  const receivedAtRef = useRef<number | null>(receivedAt);
-  receivedAtRef.current = receivedAt;
+  const snapshot = accessDenied ? null : resource.data ?? fallback;
+  const state = snapshot?.state ?? null;
   const needSecondClock = Boolean(hasPreview || active(state?.job));
-  const [rawClock, setRawClock] = useState(() => Date.now());
+  const [, tick] = useReducer(n => n + 1, 0);
   const previous = useRef<ReturnType<typeof accountWindow> | null>(null);
-  const timing = state && receivedAt ? accountWindow(previous.current, state, activeKey, receivedAt) : null;
-  const deadline = timing?.changing ? timing.until : null;
+  const timing = snapshot && snapshot.key === activeKey
+    ? accountWindow(previous.current, snapshot.state, snapshot.key, snapshot.startedAt) : null;
+  const deadline = timing?.until;
   useLayoutEffect(() => {
-    if (!resource.data || !receivedAt || retired || resource.error) {
-      if (clearCache) previous.current = null;
+    if (!resource.data || retired || resource.error) {
+      // 切历史时读错也保留原截止时间，不保留账户。失权时连计时依据一起清除。
+      if (retired || accessDenied) previous.current = null;
       setRetryPath(null);
       return;
     }
     // 立即采用缺账户的快照。仅首轮竞争提前一次同订阅轮询，继续沿用隐藏暂停、取消和写入代次。
     const last = previous.current;
-    const next = accountWindow(last, resource.data, activeKey, receivedAt);
+    const { state, key, startedAt } = resource.data;
+    const next = accountWindow(last, state, key, startedAt);
     previous.current = next;
-    setRetryPath(next.changing && next.until > Date.now() && (!last?.changing || next.scope !== last.scope) ? path : null);
-  }, [resource.data, receivedAt, resource.error, path, activeKey, retired, clearCache]);
+    setRetryPath(next.changing && next.until > clock() && (!last?.changing || next.scope !== last.scope) ? path : null);
+  }, [resource.data, resource.error, path, clock, retired, accessDenied]);
+  const localNow = clock();
+  const expired = deadline !== undefined && localNow >= deadline;
   useEffect(() => {
-    if (deadline === null || retired) return;
-    // 即使下一次请求悬挂，也要按原快照剩余时效恢复警示。
-    const timer = setTimeout(() => setRawClock(Date.now()), Math.max(0, deadline - Date.now()));
+    if (deadline === undefined || expired || retired) return;
+    // 轮询悬挂时普通快照也须准时失效。浏览器提前触发定时器时再等剩余时间。
+    let timer: ReturnType<typeof setTimeout>;
+    const check = () => {
+      const left = deadline - clock();
+      if (left > 0) timer = setTimeout(check, left);
+      else tick();
+    };
+    check();
     return () => clearTimeout(timer);
-  }, [deadline, retired]);
-  const accountUpdating = deadline !== null && Date.now() < deadline && !retired && !resource.error &&
+  }, [deadline, expired, clock, retired]);
+  const accountUpdating = !!timing?.changing && !expired && !retired && !resource.error &&
     status !== 'offline' && validSessionScope(state?.sessionScope);
-  useEffect(() => startCoarseClock(needSecondClock ? 1000 : 2000, tickNow => {
-    if (needSecondClock || tickNow - (receivedAtRef.current ?? 0) >= 2200) {
-      setRawClock(tickNow);
-    }
-  }), [needSecondClock]);
-  const clock = Math.max(rawClock, receivedAt ?? 0);
-  const serverNow = (at = Date.now()) => state && receivedAt ? state.now + Math.max(0, at - receivedAt) : at;
-  const now = serverNow(clock);
-  const stale = !receivedAt || clock - receivedAt > 12000;
+  useEffect(() => startCoarseClock(needSecondClock ? 1000 : 2000, () => {
+    if (needSecondClock || clock() - (retained.current?.startedAt ?? 0) >= 2200) tick();
+  }), [needSecondClock, clock]);
+  const serverNow = (at = clock()) => snapshot ? snapshot.state.now + Math.max(0, at - snapshot.startedAt) : Date.now();
+  const now = serverNow(localNow);
+  const stale = !snapshot || localNow - snapshot.startedAt > 12000 || (!!state?.account && expired);
   const switchingPair = !!state && !matchesPortfolio(state, activeKey);
   const portfolioFull = !switchingPair && !!state?.portfolio?.full &&
     !state.portfolio.pairs.some(row => row.key === activeKey && row.revision > 0);
@@ -122,7 +132,8 @@ export function useCrossExRead(
   const loadingHistory = Boolean(!resource.data && fallback && !switchingShort);
   const switching = switchingShort || loadingHistory;
   const sessionScope = state?.sessionScope;
-  const unavailable = retired || switchingPair || status !== 'ready' || stale || !validSessionScope(sessionScope);
+  const unavailable = retired || switchingPair || status !== 'ready' || stale || !!timing?.changing ||
+    state?.accountError === '账户现场已过期，请刷新' || !validSessionScope(sessionScope);
   return {
     activePair, activeKey, isLegacyPair, isLegacyExec, resource, path, refresh, readFence, now, serverNow, stale, state,
     switchingPair, portfolioFull, hyperliquidUnavailable, asterUnavailable, mainSymbol, mainBlocked, mainLeg, asterSelected,

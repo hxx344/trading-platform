@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { currentSpread, workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
-import { routineMaker, taskMessage } from '../src/crossex/crossex-display.ts';
+import { accountWindow, createReadClock, currentTaskAccount, routineMaker, taskMessage } from '../src/crossex/crossex-display.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { pairLeverageDraft } from '../src/crossex/crossex-form.ts';
@@ -575,6 +575,85 @@ test('组合挂单仅将本组同号、账实相符的正常 Maker 显示为在�
     { message: '委托回报冲突，请核对' }, { autoResume: { checkingConflict: true } }]) {
     const changed = { ...job, ...patch };
     assert.equal(routineMaker(changed, { ...state, job: changed, portfolio: { pairs: [{ ...row, job: changed }] } }, false, now), false);
+  }
+});
+
+test('CX-FRESHNESS 请求耗时和服务端年龄各计一次，回拨、休眠与连续竞争不重置截止时间', () => {
+  const { now, state, row } = pepeMaker();
+  const fresh = { ...state, now, sessionScope: 'session', bindingVersion: 'binding',
+    account: { ...state.account, at: now - 1300 } };
+  const changing = '任务或账户正在变化，等待最新现场';
+  const race = { ...fresh, account: null, accountError: changing, historyError: changing };
+  let mono = 0, wall = 1_800_000_000_000;
+  const clock = createReadClock(() => mono, () => wall);
+  const started = clock();
+  mono += 3200;
+  wall += 3200;
+  const first = accountWindow(null, fresh, row.key, started);
+  const account = () => currentTaskAccount(fresh, now + (clock() - started));
+  assert.equal(first.until - clock(), 1500);
+  assert.equal(account(), fresh.account);
+  const updating = accountWindow(first, race, row.key, clock());
+  mono += 1499;
+  wall -= 60000;
+  assert.equal(updating.until - clock(), 1);
+  assert.equal(account(), fresh.account);
+  mono++;
+  assert.equal(account(), null);
+  assert.equal(accountWindow(updating, race, row.key, clock()).until, clock());
+  const renewed = accountWindow(updating, { ...fresh, account: state.account }, row.key, clock());
+  assert.equal(renewed.until - clock(), 6000);
+  const other = accountWindow(updating, { ...race, bindingVersion: 'other' }, row.key, clock());
+  assert.equal(other.until - clock(), 6000);
+  const waiting = accountWindow(null, race, row.key, clock());
+  wall += 6650; // 部分系统休眠期间 performance.now 不推进。
+  assert.ok(accountWindow(waiting, race, row.key, clock()).until < clock());
+  wall -= 6650;
+  assert.ok(waiting.until < clock());
+});
+
+test('CX-RESUME-VIEW 仅同户同批且活单与零成交均核实的恢复提示可收起', () => {
+  const message = '已恢复，将重新检查两腿';
+  for (const mode of ['maker', 'rpi']) {
+    const { job, state, row, account, order, now, pending } = pepeMaker();
+    const batch = pending.text.slice(5);
+    job.plan.mode = mode;
+    if (mode === 'rpi') Object.assign(pending, { text: 'cx-r-' + batch, tif: 'RPI' });
+    Object.assign(order, pending);
+    job.message = message;
+    job.genericRepair = { batch, binding: 'binding', pair: row.key, until: job.validUntil, hedged: '0', reduced: '0' };
+    Object.assign(state, { now, bindingVersion: 'binding', sessionScope: 'a'.repeat(64), configured: true,
+      historyLoaded: true, orders: [], trades: [] });
+    const check = (expected, patch = {}, change = {}, at = now) => {
+      const cur = { ...job, ...change };
+      const view = { ...state, job: cur, portfolio: { pairs: [{ ...row, job: cur }] }, ...patch };
+      const routine = routineMaker(cur, view, false, at);
+      assert.equal(routine, expected, mode + ' ' + JSON.stringify({ patch, change, at }));
+      assert.equal(taskMessage(cur, routine), expected ? null : cur.message);
+      assert.equal(portfolioLists(view.portfolio.pairs, routine ? view.portfolio.pairs[0] : undefined).current[0].attention, !expected);
+    };
+    check(true);
+    assert.equal(routineMaker(job, state, true, now), false);
+    assert.equal(routineMaker(job, { ...state, portfolio: undefined }, false, now), false);
+    check(false, {}, { message: message + '，另有委托待核' });
+    check(false, {}, { message: '手动恢复完成，将重新检查两腿' });
+    check(false, {}, {}, now + 6000);
+    check(false, {}, { updatedAt: now - 45000 });
+    for (const patch of [{ bindingVersion: 'changed' }, { configured: false }, { account: { ...account, uid: '' } },
+      { pendingId: null }, { pendingFill: '1' }, { pendingPositive: true }, { pendingConflict: true },
+      { account: { ...account, openOrders: [] } }, { historyLoaded: false }, { trades: [{ text: pending.text }] },
+      { orders: undefined }, { trades: undefined }, { conflictUid: 'other' }, { bindingVersion: '' },
+      { portfolio: { pairs: [{ ...row, job: { ...job, id: 'other' } }] } }]) check(false, patch);
+    for (const change of [{ text: 'cx-m-other' }, { id: 'other' }, { filled: '1' }, { terminal: true },
+      { status: 'UNKNOWN' }, { average: '1' }, { side: 'BUY' }, { rejection: '等待核对' },
+      { executedAmount: '1' }, { at: now - 50000 }, { at: now + 6000 }, { at: undefined }]) {
+      check(false, { account: { ...account, openOrders: [{ ...order, ...change }] } });
+    }
+    for (const change of [{ batch: 'other' }, { pair: 'other' }, { binding: 'other' }, { reduced: '1' }]) {
+      check(false, {}, { genericRepair: { ...job.genericRepair, ...change } });
+    }
+    // 单批可以没有自动恢复记录，仍要凭当前活单和原号核实。
+    check(true, {}, { genericRepair: undefined });
   }
 });
 

@@ -1,4 +1,4 @@
-import { makerBase } from './client.ts';
+import { makerBase, type PositionVeto } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
@@ -240,6 +240,7 @@ export function captureMakerGate(book: Book, link: MakerLink) {
 
 function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
   const source = basisOf(s.job);
+  if (source && account.uid === s.binding?.uid && vetoed(source, venue, account)) return 'changed';
   const expected = venue === 'GATE' ? source?.gate : source?.short;
   const actual = originalId(account, venue);
   if (!source || !expected || !actual || !account.positionVersion || account.uid !== s.binding?.uid ||
@@ -425,4 +426,56 @@ function requireKoruPosition(s: Ledger, account: Account, venue: LegacyVenue) {
   const status = koruPositionStatus(s, account, venue);
   if (status === 'lag') throw conflict(venue + ' 持仓更新时间早于已确认成交');
   if (status !== 'same') throw conflict(venue + ' 持仓编号或创建时间缺失或变化，请人工核对');
+}
+
+const fieldId = (uid: string, symbol: string, index: number, value: string) =>
+  value && digest(JSON.stringify([uid, symbol, index, value]));
+
+function vetoed(source: Basis, venue: LegacyVenue, account: Account) {
+  const hint = source.positionVeto?.[venue];
+  if (!hint) return hint === null;
+  const symbol = legacyKoruSymbol(venue);
+  return positionIdentityFor(account, symbol)?.some((v, i) =>
+    v && hint[i] && fieldId(account.uid, symbol, i, v) !== hint[i]);
+}
+
+// 读账开始时固定原批和首次建空的子单。列表不完整只保留实际出现的反证，不推断空仓、不动在途原号。
+export function watchKoruVeto(book: Book, now: () => number) {
+  const { job, binding, bindingVersion } = book.state, start = job?.autoResume?.koruBasis;
+  if (!job || !binding || !start || job.pendingHedge?.manual || job.autoResume?.generic) return;
+  const first = openingShort(job, start);
+  return (fact: PositionVeto) => {
+    const s = book.state, current = s.job, source = current?.autoResume?.koruBasis, at = now();
+    if (!source || !current || current.id !== job.id || current.pendingHedge?.manual ||
+        source.text !== start.text || source.job !== job.id || source.binding !== bindingVersion ||
+        s.bindingVersion !== bindingVersion || fact.uid !== binding.uid || fact.uid !== s.binding?.uid ||
+        source.pair !== start.pair || !s.activePair || source.pair !== pairKey(s.activePair) ||
+        source.pair !== pairKey(resolvePair(current.plan)) || source.until !== start.until ||
+        !Number.isSafeInteger(fact.at) || fact.at > at || at - fact.at >= 6000) return;
+    const v = legs(current).find(leg => legacyKoruSymbol(leg) === fact.symbol);
+    if (!v || (v !== 'GATE' && !start.short && (!first || (source.short &&
+        !current.lastOrders.some(o => o.text === first && o.terminal && o.filled !== '0'))))) return;
+    const [id, created] = fact.identity;
+    const hash = id && created ? digest(JSON.stringify([fact.uid, v, fact.identity])) : null;
+    const expected = v === 'GATE' ? source.gate : source.short;
+    if (!expected) {
+      if (v === 'GATE' || !source.flatShort || !first || first !== openingShort(current, source)) return;
+      const previous = source.firstShort?.text === first ? source.firstShort.identity : undefined;
+      if (previous === null || previous === hash) return;
+      book.update(draft => {
+        draft.job!.autoResume!.koruBasis!.firstShort = { text: first, identity: previous === undefined ? hash : null };
+      });
+      return;
+    }
+    const saved = source.positionVeto?.[v];
+    if (saved === null || hash === expected || (!id && !created)) return;
+    // 旧依据只保留两字段合并摘要。若反证仅含单字段，待完整回报逐项对比，不拼接成认仓依据。
+    const fields: [string, string] = [fieldId(fact.uid, fact.symbol, 0, id), fieldId(fact.uid, fact.symbol, 1, created)];
+    const changed = !!hash || fields.some((value, i) => value && saved?.[i] && value !== saved[i]);
+    if (!changed && fields.every((value, i) => !value || value === saved?.[i])) return;
+    book.update(draft => {
+      const basis = draft.job!.autoResume!.koruBasis!;
+      (basis.positionVeto ??= {})[v] = changed ? null : [fields[0] || saved?.[0] || '', fields[1] || saved?.[1] || ''];
+    });
+  };
 }

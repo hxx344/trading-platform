@@ -7,7 +7,7 @@ import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
 import { active, D, isFlat, parsePlan } from './guards.ts';
-import { observeKoruShort } from './koru-basis.ts';
+import { observeKoruShort, watchKoruVeto } from './koru-basis.ts';
 import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
 import { conflictSummary, leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
 import { createMarket, type Market } from './market.ts';
@@ -170,7 +170,12 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
             const watches: ((account: Account | PositionVeto) => void)[] = [];
             for (const [key, target] of engines) {
               const watch = watchManualBalance(target.book, now, a => projectBalanceAccount(store, key, a));
-              if (watch) watches.push(account => { if (engines.get(key) === target) watch(account); });
+              const koru = watchKoruVeto(target.book, now);
+              if (watch || koru) watches.push(account => {
+                if (engines.get(key) !== target) return;
+                watch?.(account);
+                if ('identity' in account) koru?.(account);
+              });
             }
             if (watches.length) return account => {
               if (binding !== root().bindingVersion || account.uid !== root().binding?.uid) return;

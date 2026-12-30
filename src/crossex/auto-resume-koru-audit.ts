@@ -128,7 +128,7 @@ export async function readKoruAccount(
   try {
     const a = await accountWithKoruVeto(book, api, auditOpen ? audit!.expected : trackClose ? {
       plan, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol, closeAudit: 'reduce',
-    } : undefined);
+    } : undefined, { requireComplete: true });
     if (audit && a.uid === book.state.binding?.uid) audit.remember({ available: a.available, assetIssue: makerBase(a)?.assetIssue });
     observed = a;
     return a;

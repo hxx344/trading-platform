@@ -12,7 +12,7 @@ import { digest, flat } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Order, Plan, Trade, Venue } from '../src/crossex/types.ts';
-import { koruPositionHistory } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
 
 const plan: Plan = {
   mode: 'rpi', action: 'open', short: 'BINANCE', qty: '10', slice: '10', intervalSec: 3,
@@ -42,7 +42,7 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     onOpenOrders: null as ((active: Order[]) => Order[]) | null,
     onPause: null as ((ms: number) => void | Promise<void>) | null,
   };
-  t.mock.method(Date, 'now', () => flags.now);
+  mockCrossExClock(t, () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? flags.gateBid : flags.bid, ask = venue === 'GATE' ? '10' : '10.02';
     return {

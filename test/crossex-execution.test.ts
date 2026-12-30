@@ -23,7 +23,7 @@ import { crossExModule } from '../src/crossex/module.ts';
 import { openCrossEx, type Operation, type ServiceOptions } from '../src/crossex/service.ts';
 import type { Account, Control, CrossExClient, EvidenceWatch, Intent, Order, Plan, ReadWatch, Trade, Venue } from '../src/crossex/types.ts';
 import type { ModuleRequest } from '../src/module-routes.ts';
-import { koruPositionHistory } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
 
 const plan: Plan = {
   action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 15,
@@ -61,7 +61,7 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     zero: undefined as ((intent: Intent) => Pick<Order, 'status' | 'rejection'> | undefined) | undefined,
     adl: {} as Partial<Pick<CrossExClient, 'adlOrders' | 'adlDetail' | 'adlAccount' | 'adlRank'>>,
   };
-  t.mock.method(Date, 'now', () => flags.now);
+  mockCrossExClock(t, () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {
@@ -207,6 +207,24 @@ async function fixture(t: TestContext, extraOpts: Partial<ServiceOptions> = {}) 
     },
   };
 }
+
+test('CX-FIXTURE-CLOCK 同一用例多次建夹具只切换活动时钟，下一用例恢复原时钟', async t => {
+  const original = Date.now;
+  await t.test('重复建夹具', async st => {
+    const first = await fixture(st);
+    const installed = Date.now;
+    first.flags.now += 1000;
+    assert.equal(Date.now(), first.flags.now);
+    const second = await fixture(st);
+    second.flags.now += 2000;
+    first.flags.now += 5000;
+    assert.equal(Date.now(), second.flags.now);
+    assert.equal(Date.now, installed);
+  });
+  await t.test('后续用例', () => {
+    assert.equal(Date.now, original);
+  });
+});
 
 test('暂停编辑双 FOK 校验持仓、剩余保证金与读取期间急停，保存不会续单或延长授权', async t => {
   const f = await fixture(t);

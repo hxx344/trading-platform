@@ -13,7 +13,7 @@ import { openCrossEx, type CrossExL205CheckInput, type Operation } from '../src/
 import type { Account, Intent, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 import type { OpenGate } from '../src/service/loss-breaker.ts';
-import { koruPositionHistory } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
 
 const OPEN = { code: 'loss_breaker_open', message: '当日亏损熔断已触发，已暂停新开仓' } as const;
@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
     place: (_: Intent): string | Error | undefined => undefined,
     onPlaced: (_: Order) => {},
   };
-  t.mock.method(Date, 'now', () => flags.now);
+  mockCrossExClock(t, () => flags.now);
   const quote = (venue: Venue): Quote => {
     const bid = venue === 'GATE' ? '9.99' : flags.shortBid, ask = venue === 'GATE' ? '10' : '10.02';
     return {

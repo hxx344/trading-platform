@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import { filterCatalogRows } from '../src/crossex/catalog.ts';
 import { adlPositions, createClient, OrderRejected, POST_ONLY_REJECTION } from '../src/crossex/client.ts';
 import { createMarket, loadBookMultiplier, type Quote, type Rule, type Tier } from '../src/crossex/market.ts';
 import { PAIR_PRESETS, pairKey, parseLegSpec, parsePairConfig, parseSymbolInfo, supportsQuote } from '../src/crossex/pair.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import type { Account, Intent, Order, PairConfig, Plan, Venue } from '../src/crossex/types.ts';
-import { withPositionEvidence } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
 
 const defaultTiers: Tier[] = [
   { min: '0', max: '100000', maintenance: '0.01', deduction: '0', leverage: '25' },
@@ -750,16 +750,12 @@ test('P0-8: 通用双腿 place 在途真命中窗口内无号未决候选后抛 
   assert.equal(svc.readonlyState().inBatch, false);
 });
 
-test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立即同步停止计划，单批/平仓 FOK 与 executeHedgeTick 严守 killFence 零发单', async t => {
-  // 1. 慢 adlAccount() 占用 commanding 期间触发 preemptInFlight() -> 计划立即迁 stopped 且后续 tick() 零发单
-  {
-    const dir = mkdtempSync(join(tmpdir(), 'cx-p13-cmd-'));
-    let clock = Date.now();
-    const adlEntered = signal();
-    const releaseAdl = signal();
+test('CX-KILL-FENCE P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立即同步停止计划，单批/平仓 FOK 与 executeHedgeTick 严守 killFence 零发单', async t => {
+  function fokAccount(st: TestContext, now: () => number) {
+    mockCrossExClock(st, now);
+    const positions = koruPositionHistory();
     const pos = { GATE: '0', BINANCE: '0', OKX: '0' };
-    let placeCalls = 0;
-    const readAccount = () => withPositionEvidence(accountOf(clock, {
+    const readAccount = () => positions.read(accountOf(now(), {
       positions: { ...pos },
       positionsBySymbol: {
         GATE_FUTURE_KORU_USDT: pos.GATE,
@@ -767,6 +763,22 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         OKX_FUTURE_KORU_USDT: pos.OKX,
       },
     }));
+    function fill(intent: Intent) {
+      const v = intent.venue as keyof typeof pos;
+      const before = pos[v];
+      pos[v] = String(Number(before) + (intent.side === 'BUY' ? 1 : -1) * Number(intent.qty));
+      positions.fill(v, before, pos[v], now());
+    }
+    return { pos, readAccount, fill, rows: positions.rows };
+  }
+
+  await t.test('慢 adlAccount 占用 commanding 时同步停止计划', async sub => {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-p13-cmd-'));
+    let clock = Date.now();
+    const adlEntered = signal();
+    const releaseAdl = signal();
+    const { pos, readAccount, fill } = fokAccount(sub, () => clock);
+    let placeCalls = 0;
 
     const svc = openCrossEx({
       dir,
@@ -794,8 +806,7 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         async place(intent) {
           guard?.();
           placeCalls++;
-          const v = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          pos[v] = String(Number(pos[v]) + (intent.side === 'BUY' ? 1 : -1) * Number(intent.qty));
+          fill(intent);
           return `ord-${placeCalls}`;
         },
         async lookup(intent) {
@@ -813,7 +824,7 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         },
       }),
     });
-    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+    sub.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
 
     await svc.command('setup', {
       confirm: true,
@@ -863,16 +874,17 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
     await svc.tick();
     assert.equal(placeCalls, 2, '急停后后续 tick() 必须零发单');
     assert.equal(svc.readonlyState().job?.status, 'stopped');
-  }
+  });
 
-  // 2. 单批开仓 FOK、平仓 FOK 与 executeHedgeTick 在批内异步读期间遇急停均检查 killFence 拦截发单
-  for (const scenario of ['single-open-fok', 'close-fok', 'hedge-tick'] as const) {
+  const scenarios = ['single-open-fok', 'close-fok', 'hedge-tick', 'missing-identity'] as const;
+  for (const scenario of scenarios) await t.test(scenario, async st => {
     const dir = mkdtempSync(join(tmpdir(), `cx-p13-${scenario}-`));
     let clock = Date.parse('2026-12-26T17:00:00Z');
-    const pos = { GATE: '0', BINANCE: '0', OKX: '0' };
+    const { readAccount, fill, rows } = fokAccount(st, () => clock);
     let shortBid = '101.00';
     const placed: Intent[] = [];
     let preemptOnAccount = false;
+    let preemption: ReturnType<typeof svc.preemptInFlight> | undefined;
 
     const svc = openCrossEx({
       dir,
@@ -899,23 +911,16 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         async account() {
           if (preemptOnAccount) {
             preemptOnAccount = false;
-            svc.preemptInFlight();
+            preemption = svc.preemptInFlight();
           }
-          return accountOf(clock, {
-            positions: { ...pos },
-            positionsBySymbol: {
-              GATE_FUTURE_KORU_USDT: pos.GATE,
-              BINANCE_FUTURE_KORU_USDT: pos.BINANCE,
-              OKX_FUTURE_KORU_USDT: pos.OKX,
-            },
-          });
+          return readAccount();
         },
         async history() { return { orders: [], trades: [] }; },
         async place(intent) {
           guard?.();
           placed.push(intent);
-          const v = intent.venue as 'GATE' | 'BINANCE' | 'OKX';
-          pos[v] = String(Number(pos[v]) + (intent.side === 'BUY' ? 1 : -1) * Number(intent.qty));
+          fill(intent);
+          if (scenario === 'missing-identity') delete rows.GATE;
           if (scenario === 'hedge-tick' && placed.length === 1) shortBid = '90.00';
           return `ord-${placed.length}`;
         },
@@ -926,7 +931,7 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
         async setLeverage() {},
       }),
     });
-    t.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
+    st.after(() => { svc.close(); rmSync(dir, { recursive: true, force: true }); });
 
     await svc.command('setup', {
       confirm: true,
@@ -935,13 +940,18 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
       credentials: { key: 'k-0123456789', secret: 's-0123456789' },
     }, 'tester');
 
-    if (scenario === 'close-fok') {
-      // 先建 1 股配平持仓，再测平仓 FOK 批内急停
-      pos.GATE = '0';
-      pos.BINANCE = '0';
+    if (scenario === 'close-fok' || scenario === 'missing-identity') {
+      // 同一开仓计划只在持仓证据完整时配平，缺证时无须急停也必须拦住第二腿。
       const openPrev = await svc.preview(makePlan(LEGACY_KORU_PAIR, { mode: 'fok', qty: '1', slice: '1' }), 'tester');
       await svc.command('start', { confirm: true, requestId: 'p13-preopen', previewId: openPrev.previewId, mode: 'fok' }, 'tester');
       await svc.tick();
+      if (scenario === 'missing-identity') {
+        assert.equal(preemption, undefined);
+        assert.deepEqual(placed.map(intent => intent.venue), ['GATE']);
+        assert.equal(svc.readonlyState().job?.status, 'review');
+        assert.match(svc.readonlyState().job?.message ?? '', /GATE 持仓编号或创建时间缺失或变化，请人工核对/);
+        return;
+      }
       assert.equal(placed.length, 2, svc.readonlyState().job?.message);
       assert.equal(svc.readonlyState().job?.status, 'completed', svc.readonlyState().job?.message);
       const closePrev = await svc.preview(makePlan(LEGACY_KORU_PAIR, { mode: 'fok', action: 'close', qty: '1', slice: '1' }), 'tester');
@@ -978,7 +988,9 @@ test('P1-3: 慢 adlAccount() 占用 commanding 时急停 preemptInFlight() 立�
       await svc.tick();
       assert.equal(placed.length, 1);
     }
-  }
+    assert.equal(preemption?.working, true, '触发急停时批内读仓必须仍在进行');
+    assert.equal(preemption?.preempted, true, '必须实际触发急停');
+  });
 });
 
 test('P2-6: market.ts 在 GATE/BINANCE/OKX/BYBIT REST 盘口返回空侧时抛错前写入 q.withdrawnAt = at，超窗或畸形不误写', async t => {

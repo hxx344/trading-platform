@@ -1,7 +1,21 @@
+import type { TestContext } from 'node:test';
 import { createClient, projectAccountEvidence } from '../src/crossex/client.ts';
 import { digest } from '../src/crossex/ledger.ts';
 import { legacyKoruSymbol, ownedSymbolMap } from '../src/crossex/pair.ts';
 import { LEGACY_VENUES, type Account, type LegacyVenue } from '../src/crossex/types.ts';
+
+// 同一用例重复 mock Date.now 会在清理时恢复到前一个替身。每个上下文只安装一次。
+const clocks = new WeakMap<TestContext, { now: () => number }>();
+export function mockCrossExClock(t: TestContext, now: () => number) {
+  const active = clocks.get(t);
+  if (active) {
+    active.now = now;
+    return;
+  }
+  const clock = { now };
+  t.mock.method(Date, 'now', () => clock.now());
+  clocks.set(t, clock);
+}
 
 // 仅模拟替身实际成交过的仓位。读账户不创建身份，不推进更新时间，平完再开须换号。
 export function koruPositionHistory() {

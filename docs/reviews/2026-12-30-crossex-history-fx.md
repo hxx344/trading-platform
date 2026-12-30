@@ -14,6 +14,13 @@
 - 生产构建配合隔离 HTTP 替身。Playwright 在 Chrome 1280 和 390 宽度通过 `crossex-books.test.mjs` 全部 5 项和 `crossex-portfolio.test.mjs` 工作台图表联动、详细面板切换 2 项。两腿收盘均为 92，现货汇率 1.002，折算空腿 92.184，价差 +20.00 bp。四小时窗口缺一分钟时显示有效 239/240，放大后键盘移至缺口显示缺汇率。现货断源后两腿分图，重试恢复。截图无横向溢出，未捕获 CSP 违规或页面异常，新增场景无委托。
 - 未运行真实交易所、实盘、服务器入口及 WSL。Linux 全量检查交给候选与正式发布 CI。
 
+## 候选回归与增量复审
+
+- 另用替身账户从多组合工作台打开 AAVE 双腿。在 1280 和 390 宽度分别核对正向 +20.00 bp、反向 −19.96 bp。实时一档未混入历史值，未发出交易写请求或委托。
+- [首个候选](https://github.com/hxx344/trading-platform/actions/runs/52721950303) 两轮分别在暂停任务、残腿核对时等待「切换中」超时。P2 测试时序问题。Windows 复现切换空腿先请求 OKX 的含历史状态，再取消并改读 `history=0`。浏览器只扣留首个请求，第二份响应可在断言前结束切换。
+- `a14f0021..f38e7180` 仅改 `web/browser/crossex-orders.test.mjs`。同一用例的账户设置、暂停和残腿三处改在替身服务等待，放行后核查 OKX 报价。保留原保护断言，退出时恢复读取方法并放行在途响应。独立增量复审确认 P2 已闭环，无新增 P0、P1 或 P2。
+- `git diff --check`、`pnpm lint:ts` 和 `node --test --test-timeout=90000 web/browser/crossex-orders.test.mjs` 两项通过。超时用例再用两个独立进程并发复跑，两次均通过。生产源码和单测相对 `0a718fa6` 无差异，复用上文构建、类型与单测结果。
+
 ~~~quality
-{"reviewed":"0a718fa631067ff51b7cfaa96d834e949894d6ec","findings":[]}
+{"reviewed":"f38e7180d3176544a5d06e3c3612d8086732d6b5","findings":[]}
 ~~~

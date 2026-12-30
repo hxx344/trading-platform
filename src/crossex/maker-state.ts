@@ -1655,6 +1655,13 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   }
   return {
     report, supersededByCancel, matchesCancelPush, account, dispatch, restrict, invalidate, checkRest, positionLag, laggingQuantities,
+    verifiedGateIdentity() {
+      const p = positions.get('GATE');
+      if (!p || !gateAt || p.at < gateAt || Number(p.created) > gateAt || !fresh(p.at) ||
+          changedPosition || invalidIdentity || protocolVeto || fault || terminalDispute || streamDisabled ||
+          !new D(p.qty).gt(0) || !new D(p.qty).eq(book.state.owned.GATE)) return;
+      return digest(JSON.stringify([base.uid, 'GATE', [p.id, p.created]]));
+    },
     // 全户快照只能否决私有推送的授权，不能用来补造快路身份或成交。以原始合约总量核对共享仓位。
     privatePositionConflict(raw: Account) {
       if (!legacyPair) return;

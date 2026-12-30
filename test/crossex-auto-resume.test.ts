@@ -918,6 +918,7 @@ test('CX-RETRY-PROGRESS 开仓 IOC 同步和重启后核清的零头均计入同
       f.flags.place = i => i.venue !== 'BINANCE' ? undefined
         : i.tif === 'IOC' && !f.orders.some(o => o.tif === 'IOC') ? '9.6' : REFUSED;
       f.flags.onPlaced = o => {
+        if (o.tif === 'IOC') f.flags.identities[legacyKoruSymbol('BINANCE')] ??= [o.id, String(o.at)];
         if (late && o.tif === 'IOC') f.flags.lost = f.flags.hidden = true;
       };
       await f.start({ mode, qty: '30', slice: '10', intervalSec: 1 });
@@ -956,6 +957,7 @@ test('CX-RETRY-PROGRESS 迟到核清后按新缺口补齐，同一缺口只减�
   f.flags.place = i => i.tif === 'IOC' ? '6' : i.venue === 'BINANCE' ? REFUSED
     : i.reduceOnly && !texts(f, 'koru-br-').length ? '0' : undefined;
   f.flags.onPlaced = o => {
+    if (o.tif === 'IOC') f.flags.identities[legacyKoruSymbol('BINANCE')] ??= [o.id, String(o.at)];
     if (o.tif === 'IOC' || o.filled === '0') f.flags.hidden = f.flags.lost = true;
   };
   await f.start({ mode: 'rpi', qty: '30', slice: '10', intervalSec: 1 });

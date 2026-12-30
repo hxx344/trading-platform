@@ -719,6 +719,8 @@ export interface Job {
       job: string; binding: string; pair: string; action: Plan['action']; until: number;
       text: string; before: string; done: string; gate?: string; short?: string;
       flatGate?: boolean; flatShort?: boolean; gateRevoked?: true;
+      /** 仅首次建空的在途 IOC。Gate 挂单的 pendingAt 不能作该子单的发送时间。 */
+      firstIoc?: { text: string; sentAt: number };
       id?: string; filled?: string; gateAt?: number; shortAt?: number; reduced?: string;
       /** 在途标记结算后仍须能核验本批只减冷却和补齐核零计次。 */
       bookedReduction?: BookedKoruReduction;

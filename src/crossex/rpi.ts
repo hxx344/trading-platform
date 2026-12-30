@@ -73,13 +73,17 @@ function clearIntent(s: Ledger, slot: Slot) {
   if (slot === 'pending') {
     Object.assign(s, emptyEvidence());
     s.pendingAt = null;
-  } else delete s.iocEvidence;
+  } else {
+    delete s.iocEvidence;
+    const source = s.job!.autoResume?.koruBasis;
+    if (source) delete source.firstIoc;
+  }
 }
 
 // The intent and its independent evidence are durable before crossing the network boundary.
 // Even an unknown POST is followed only by a lookup using the original ID.
 async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false,
-  unexplainedPosition?: () => boolean, basis?: Account) {
+  unexplainedPosition?: () => boolean, basis?: Account, privateGate?: () => string | undefined) {
   const { book, reads, now } = rt;
   const checkPosition = koruDispatchGuard(rt, reason => stopKoruPlan(book, reason, now()));
   const check = () => checkPosition(basis && makerPositionSource(basis));
@@ -101,6 +105,12 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
     } else {
       if (!s.inBatch || job.ioc || gap(s).lt(intent.qty)) throw conflict('对冲数量或原号已变化');
       s.iocEvidence = emptyEvidence();
+      const source = job.autoResume?.koruBasis;
+      if (source?.action === 'open' && source.flatShort && !source.short && !source.shortAt &&
+          new D(s.owned[job.plan.short]).isZero()) {
+        source.firstIoc = { text: intent.text, sentAt: job.updatedAt };
+        if (!basis && source.flatGate && source.gateAt) source.gate ??= privateGate?.();
+      }
       job.message = '核对 ' + intent.venue + (isMarketOrder(intent) ? ' 市价对冲' : ' IOC 对冲');
     }
     if (basis) recordKoruBasis(s, intent, makerPositionSource(basis));
@@ -1939,7 +1949,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
             };
           const hedgeSentAt = now();
-          const ack = await send(rt, 'ioc', hedgeIntent, guardHedge, false, undefined, latest.basis);
+          const ack = await send(rt, 'ioc', hedgeIntent, guardHedge, false, undefined, latest.basis, fast?.verifiedGateIdentity);
           if (!ack) recoveryVeto ||= '对冲写入回执不明';
           const confirmedIoc = ack && fast ? await fast.waitReport('ioc', 65) : undefined;
           const result = await finishOrder(rt, 'ioc', false, undefined, confirmedIoc, recordSettled,

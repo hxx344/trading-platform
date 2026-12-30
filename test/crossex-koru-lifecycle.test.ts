@@ -459,6 +459,114 @@ test('CX-KORU-WAIT 待核首腿重启只在原号成交与首仓时间相符时�
   });
 });
 
+test('CX-KORU-SHORT-RECOVER 首次空腿原号跨重启核清，只有原仓证据完整才续批或补齐余量', async t => {
+  for (const scene of ['满额', '分段', '缺空仓依据', '创建偏晚', '创建偏早', '异号', '首腿换号', '分段缺空仓依据', '分段创建偏晚']) {
+    await t.test(scene, async t => {
+      const f = await fok(t);
+      await f.start({ mode: 'fok', qty: '30', slice: '15' });
+      const read = f.market.readQuote!.bind(f.market), fill = f.flags.onMaker;
+      const partial = scene.startsWith('分段');
+      if (partial) f.market.readQuote = async (...args) => {
+        const q = await read(...args);
+        return args[0] === 'BINANCE' ? { ...q, bids: [[q.bid!, '6']] } : q;
+      };
+      f.flags.onMaker = o => {
+        fill(o);
+        if (o.exchange_type === 'BINANCE') f.flags.missing = 'FOK';
+      };
+      await f.service.tick();
+      f.flags.onMaker = fill;
+      f.market.readQuote = read;
+      const pending = f.ledger().job!.pending!;
+      assert.match(pending.text, /^koru-h-/);
+      assert.equal(pending.qty, partial ? '6' : '15');
+      assert.equal(f.orders.length, 2);
+      assert.equal(f.ledger().owned.BINANCE, '0');
+      if (scene.endsWith('缺空仓依据')) f.mutateLedger(s => { delete s.job!.autoResume!.koruBasis!.flatShort; });
+      const at = Number(f.orders[1].update_time);
+      f.hooks.restPosition = row => {
+        if (row.symbol.startsWith('BINANCE')) {
+          row.create_time = String(at + (scene.endsWith('创建偏晚') ? 1 : scene === '创建偏早' ? -1 : 0));
+        }
+        return row;
+      };
+      f.restart();
+      await f.service.tick();
+      assert.equal(f.ledger().job!.pending?.text, pending.text);
+      assert.equal(f.orders.length, 2);
+      if (scene === '异号') {
+        await f.state();
+        f.ids.BINANCE = '731';
+      }
+      if (scene === '首腿换号') f.ids.GATE = '731';
+      f.flags.missing = '';
+      const valid = scene === '满额' || scene === '分段';
+      for (let i = 0; i < 12; i++) {
+        t.mock.timers.tick(4000);
+        await f.service.tick();
+        if (f.ledger().job!.status === 'completed') break;
+      }
+      const { job, owned } = f.ledger();
+      assert.equal(job!.pending, null, job!.message);
+      assert.equal(f.orders.filter(o => o.text === pending.text).length, 1);
+      assert.equal(f.orders.some(o => o.text.startsWith('koru-br-')), false);
+      assert.deepEqual(f.orders.slice(2).map(o => o.side + o.qty),
+        valid ? [...(scene === '分段' ? ['SELL9'] : []), 'BUY15', 'SELL15'] : [], job!.message);
+      assert.equal(job!.done, valid ? '30' : pending.qty);
+      assert.deepEqual(owned, valid ? { GATE: '30', BINANCE: '-30', OKX: '0' } : { GATE: '15', BINANCE: '-' + pending.qty, OKX: '0' });
+    });
+  }
+});
+
+test('CX-KORU-SHORT-RECOVER Maker 和 RPI 首次空腿 IOC 迟到只按同批发送时间核实，新仓与缺证均转人工', async t => {
+  for (const mode of ['maker', 'rpi'] as const) for (const scene of ['原仓', '旧账本', '时间不符']) {
+    await t.test(mode + ' ' + scene, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      await f.start({ mode, qty: '20', slice: '10' });
+      f.flags.restIoc = true;
+      f.flags.onIoc = o => {
+        f.flags.skipPosition = true;
+        f.fill(o, '6');
+        f.flags.skipPosition = false;
+        f.cancel(o);
+        f.flags.missing = 'IOC';
+      };
+      await f.service.tick();
+      const pending = f.ledger().job!.ioc!;
+      assert.equal(pending.text, f.orders[1].text);
+      const at = Number(f.orders[1].update_time);
+      f.hooks.restPosition = row => {
+        if (row.symbol.startsWith('BINANCE')) row.create_time = String(at + (scene === '时间不符' ? 1 : 0));
+        return row;
+      };
+      if (scene === '旧账本') f.mutateLedger(s => { delete s.job!.autoResume!.koruBasis!.firstIoc; });
+      f.restart();
+      await f.service.tick();
+      assert.equal(f.ledger().job!.ioc?.text, pending.text);
+      assert.equal(f.orders.length, 2);
+      f.flags.missing = '';
+      for (let i = 0; i < 6 && f.orders.length === 2; i++) {
+        t.mock.timers.tick(4000);
+        await f.service.tick();
+      }
+      const { job, owned } = f.ledger();
+      assert.equal(job!.ioc, null);
+      assert.equal(f.orders.filter(o => o.text === pending.text).length, 1);
+      assert.equal(f.orders.length, scene === '原仓' ? 3 : 2, job!.message);
+      assert.equal(owned.BINANCE, scene === '原仓' ? '-10' : '-6');
+      if (scene === '原仓') {
+        assert.equal(f.orders[2].side, 'SELL');
+        assert.equal(f.orders[2].qty, '4');
+        assert.ok(job!.autoResume?.koruBasis?.short);
+      } else {
+        assert.equal(job!.autoResume, undefined);
+        assert.equal(job!.status, 'review');
+      }
+    });
+  }
+});
+
 test('首腿重启仍查无时保留原号，核清后沿用已证实的非空仓号', async t => {
   for (const changed of [false, true]) await t.test(changed ? '更换多腿' : '沿用多腿', async t => {
     const f = await fok(t);

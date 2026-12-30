@@ -22,7 +22,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
-import { captureKoruFill, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, requireKoruHedge, stopKoruPlan } from './koru-basis.ts';
+import { captureKoruFill, checkKoruResidualIdentity, firstKoruShortAt, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, requireKoruHedge, stopKoruPlan } from './koru-basis.ts';
 import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -358,7 +358,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
       s.notice = msg;
     };
   }
-  const entry = job.pending, sentAt = book.state.pendingAt;
+  const prior = book.state, entry = job.pending, sentAt = prior.pendingAt;
   const checkPosition = koruDispatchGuard(runtime, giveUp ?? (reason => stopKoruPlan(book, reason, now())));
   let settled: SettledOrder[] = [];
   if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
@@ -390,6 +390,28 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
       book.state.job!.lastOrders.some(o => o.text === entry.text && o.id === source.id && o.terminal && o.filled === source.filled)) {
     checkPosition(account);
     captureKoruFill(book, account, 'GATE', sentAt);
+  }
+  const short = job.ioc ?? entry;
+  const automaticShort = short && short.venue === job.plan.short && job.autoResume && !job.autoResume.generic &&
+    !job.pendingHedge?.manual && (job.ioc || (isFokMode(job.plan.mode) &&
+      (short.text.startsWith('koru-h-') || job.autoResume.koruHedge === short.text)));
+  const resolved = automaticShort
+    ? book.state.job?.lastOrders.find(o => o.text === short.text) : undefined;
+  if (resolved?.terminal && resolved.venue === job.plan.short && job.plan.action === 'open' && !source?.short &&
+      new D(prior.owned[job.plan.short]).isZero() && new D(resolved.filled).gt(0)) {
+    requireGateAmountClear(book);
+    requireKoruVetoClear(book);
+    checkPosition(account);
+    const shortSentAt = firstKoruShortAt(prior, book.state, resolved);
+    if (shortSentAt && Number.isSafeInteger(shortSentAt) && shortSentAt > 0) {
+      captureKoruFill(book, account, job.plan.short, shortSentAt);
+    }
+    // 原号已结清，首次空仓归属不能靠后续读数补认，也不应把缺证当作补单失败转入回退。
+    if (giveUp && !book.state.job?.autoResume?.koruBasis?.short) {
+      const reason = '首次空腿持仓与本批原号或建仓时间无法核实';
+      giveUp(reason);
+      throw conflict(reason);
+    }
   }
   if (!matched(book.state.owned, book.state.job!.plan.short)) {
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');

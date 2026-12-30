@@ -3,10 +3,10 @@ import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { closePositionId, type MakerLink } from './maker-state.ts';
-import { isFokMode, koruFokBatch, makerBatch, MAKER_MODES } from './order-identity.ts';
+import { iocBatch, isFokMode, koruFokBatch, makerBatch, MAKER_MODES } from './order-identity.ts';
 import { accountPosFor, isLegacyExecution, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
 import { positionIdentityFor } from './portfolio-account.ts';
-import type { Account, Intent, Job, LegacyVenue } from './types.ts';
+import type { Account, Intent, Job, LegacyVenue, Order } from './types.ts';
 
 const basisOf = (job?: Job | null) => job?.autoResume?.koruBasis ?? job?.koruPlanBasis;
 const total = (a: Account, v: LegacyVenue) =>
@@ -50,6 +50,33 @@ export function recordKoruBasis(s: Ledger, intent: Intent, account: Account) {
 }
 
 type Basis = NonNullable<Job['koruPlanBasis']>;
+// 用查单前的意图和核清后的实成共同证明首次建空。核清后 pendingHedge 或 IOC 意图已清除。
+export function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
+  const job = prior.job!, basis = job.autoResume?.koruBasis, source = s.job?.autoResume?.koruBasis;
+  const intent = job.ioc ?? job.pending;
+  const gate = s.job?.lastOrders.find(o => o.text === basis?.text);
+  if (!intent || intent.text !== order.text || intent.side !== 'SELL' || intent.reduceOnly ||
+      !basis?.flatShort || basis.short || basis.shortAt || !basis.gate || basis.before !== '0' ||
+      basis.done !== job.done || basis.job !== job.id || basis.binding !== s.bindingVersion ||
+      basis.until !== job.validUntil || basis.action !== 'open' || job.pendingHedge?.manual ||
+      !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan)) ||
+      !source?.id || !source.filled || source.gateRevoked || source.text !== basis.text ||
+      source.shortAt !== order.at || !source.gateAt || !new D(s.owned.GATE).eq(source.filled) ||
+      !new D(s.owned[job.plan.short]).neg().eq(order.filled) ||
+      !gate?.terminal || gate.id !== source.id || gate.venue !== 'GATE' || gate.filled !== source.filled ||
+      gate.at < source.gateAt) return;
+  if (job.ioc) {
+    const batch = makerBatch(source.text, gate.tif)?.id;
+    if (batch && iocBatch(intent.text) === batch && basis.firstIoc?.text === intent.text) return basis.firstIoc.sentAt;
+    return;
+  }
+  const batch = koruFokBatch(source.text);
+  if (!batch || job.pendingHedge?.batchId !== batch || intent.tif !== 'FOK' || order.filled !== intent.qty) return;
+  const prefix = 'koru-h-' + batch + '-';
+  if ((intent.text.startsWith(prefix) && /^[0-9a-f]{16}$/.test(intent.text.slice(prefix.length))) ||
+      (intent.text.startsWith('koru-bh-') && job.autoResume?.koruHedge === intent.text)) return prior.pendingAt;
+}
+
 function captureInitial(s: Ledger, source: Basis, a: Account, v: LegacyVenue, sentAt?: number) {
   const key = v === 'GATE' ? 'gate' : 'short';
   const at = v === 'GATE' ? source.gateAt : source.shortAt;
@@ -57,8 +84,11 @@ function captureInitial(s: Ledger, source: Basis, a: Account, v: LegacyVenue, se
       source.job !== s.job?.id || source.binding !== s.bindingVersion || a.uid !== s.binding?.uid ||
       new D(s.owned[v]).isZero() || !new D(a.positions[v]).eq(s.owned[v])) return;
   const meta = makerBase(a), created = Number(meta?.positions[v]?.[1]);
-  if ((meta?.positionUpdates[v] ?? 0) < at || !created || created > at ||
-      (sentAt !== undefined && (created < sentAt || !source.flatGate || !total(a, v).eq(s.owned[v])))) return;
+  if ((meta?.positionUpdates[v] ?? 0) < at || !created || created > at) return;
+  if (sentAt !== undefined) {
+    if (created < sentAt || !total(a, v).eq(s.owned[v])) return;
+    if (v === 'GATE' ? !source.flatGate : !source.flatShort || koruPositionStatus(s, a, 'GATE') !== 'same') return;
+  }
   const id = closePositionId(a, v);
   if (id) source[key] = id;
 }

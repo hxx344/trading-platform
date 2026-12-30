@@ -93,7 +93,7 @@ function DepthTable({ leg, base, side }: { leg: NativeLegDetail; base: string; s
       </div>
       {leg.indicative ? <div className="ns-indicative-box">
         <div>
-          <span className="muted">当前数量认证实时询价（{leg.indicative.qty} {base}）</span>
+          <span className="muted">{leg.quoteSource ?? `认证询价（${leg.indicative.qty} ${base}）`}</span>
           <strong className="mono" title={`${leg.indicative.bid ?? '—'} / ${leg.indicative.ask ?? '—'}`}>{formatPriceText(leg.indicative.bid)} / {formatPriceText(leg.indicative.ask)}</strong>
         </div>
         <small className="muted">中间价 {formatPriceText(leg.indicative.mid)} · 买卖点差 {formatBpsAbs(leg.indicative.spreadBps)} · 标记价 {formatPriceText(leg.indicative.markPrice)}</small>
@@ -151,10 +151,14 @@ function DepthTable({ leg, base, side }: { leg: NativeLegDetail; base: string; s
 }
 
 function TopQuote({ leg }: { leg: NativeLegDetail }) {
+  const olp = leg.depthKind === 'olp_tiers';
   return <div className="ns-book-top">
     <strong>{leg.venueName} · {leg.settleAsset} <small>{timeLabel(leg.quoteTime)}</small></strong>
-    <span>买一 <b title={leg.bid ?? undefined}>{formatPriceText(leg.bid)}</b></span>
-    <span>卖一 <b title={leg.ask ?? undefined}>{formatPriceText(leg.ask)}</b></span>
+    <span>{olp ? '买价' : '买一'} <b title={leg.bid ?? undefined}>{formatPriceText(leg.bid)}</b></span>
+    <span>{olp ? '卖价' : '卖一'} <b title={leg.ask ?? undefined}>{formatPriceText(leg.ask)}</b></span>
+    {olp && <span className={leg.indicative ? undefined : 'ns-warn-text'}>
+      {leg.quoteSource ?? '暂无询价来源'}{!leg.indicative && leg.quoteSource && ' · 仅供参考'}
+    </span>}
     {!leg.bound && <small className="ns-warn-text">仅公开/未绑定</small>}
     {leg.quoteStale && <small className="ns-warn-text">报价较旧</small>}
   </div>;

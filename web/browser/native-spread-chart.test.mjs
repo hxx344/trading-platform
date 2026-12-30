@@ -117,6 +117,7 @@ test('Var 股票认证探测量、输入防抖与双向报价只显示当前量�
   const page = await openPage(t, browser, site, mobile);
   const venues = ['variational', 'okx'];
   let historical = 0;
+  let publicOnly = false;
   await page.route('**/api/monitor/perpetual/price-history', route => {
     historical++;
     return json(route, {}, 400);
@@ -132,20 +133,35 @@ test('Var 股票认证探测量、输入防抖与双向报价只显示当前量�
     const [leg, peer] = data.longVenue === 'variational' ? [data.long, data.short] : [data.short, data.long];
     Object.assign(leg, { venueName: 'Variational', venueSymbol: 'AAPL', settleAsset: 'USDC', assetClass: 'equity',
       depthKind: 'olp_tiers', authRequired: false, bid: '99', ask: '100',
-      indicative: { qty: data.quantity ?? '1', bid: '99', ask: '100', mid: '99.5', markPrice: '99.5', spreadBps: 100, receivedAt: data.fetchedAt } });
+      quoteSource: publicOnly ? 'Variational 公开 OLP ($1k 档位)'
+        : data.quantity ? `Variational 认证询价 (${data.quantity} AAPL)` : 'Variational 认证探测询价 (1 AAPL)',
+      warnings: publicOnly ? ['Variational 实时询价失败'] : [],
+      indicative: publicOnly ? null : { qty: data.quantity ?? '1', bid: '99', ask: '100', mid: '99.5', markPrice: '99.5', spreadBps: 100, receivedAt: data.fetchedAt } });
     Object.assign(peer, { venueName: 'OKX', venueSymbol: 'AAPL-USDT-SWAP', assetClass: 'equity' });
     return json(route, data);
   });
   await page.goto(site.origin + '/#/native-spread/AAPLUSDT/variational/okx');
   const chart = page.locator('.ns-spread-chart');
+  const quote = page.locator('.ns-book-top').filter({ hasText: 'Variational' });
   await chart.getByText(/Var 认证探测量 1 AAPL/).waitFor();
+  assert.match(await quote.innerText(), /认证探测询价 \(1 AAPL\)/);
   await chart.getByText('开仓 +1.0000%').waitFor();
   const input = page.getByLabel('每腿数量（AAPL）');
   await input.fill('2');
   assert.doesNotMatch(await chart.innerText(), /认证探测量|开仓 \+1\.0000%/);
   await chart.getByText(/Var 认证询价量 2 AAPL/).waitFor();
+  assert.match(await quote.innerText(), /认证询价 \(2 AAPL\)/);
   await page.getByRole('button', { name: '互换多空交易所方向' }).click();
   await chart.getByText('开仓 -2.9412%').waitFor();
+  // 会话已绑定，但本次认证询价失败，仍有新鲜公开档位。
+  publicOnly = true;
+  await page.getByRole('button', { name: '刷新详情' }).click();
+  await chart.getByText('等待两腿同步有效报价').waitFor();
+  assert.match(await quote.innerText(), /公开 OLP \(\$1k 档位\).*仅供参考/);
+  assert.match(await quote.innerText(), /买价[\s\S]*卖价/);
+  assert.doesNotMatch(await quote.innerText(), /买一|卖一|认证询价|未绑定/);
+  assert.match(await page.locator('.ns-book-top').filter({ hasText: 'OKX' }).innerText(), /买一[\s\S]*卖一/);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   await chart.getByRole('button', { name: '7 天' }).click();
   await chart.getByText('该组合暂无小时行情').waitFor();
   assert.equal(historical, 0);

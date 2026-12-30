@@ -26,8 +26,8 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
   const created = { GATE: '1700000000000', BINANCE: '1700000000000' };
   const flags = {
     snapshot: undefined as typeof positions | undefined, delay: async () => {}, afterOrder: () => {},
-    live: false, leverage: '20', available: '9000', truncated: '', loseRead: false, hideOrder: false,
-    reads: 0, lookups: [] as string[], reserved: 0,
+    live: false, leverage: '20', available: '9000', truncated: '', loseRead: false, hideOrder: false, max: '50000',
+    reads: 0, lookups: [] as string[], reserved: 0, update: undefined as number | undefined,
   };
   const http: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
@@ -59,7 +59,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
       const snapshot = flags.snapshot ?? positions;
       const reply = rows((['GATE', 'BINANCE'] as const).filter(v => snapshot[v] !== '0').map(v => ({
         symbol: legacyKoruSymbol(v), position_qty: snapshot[v], user_id: uid, position_side: 'NONE', margin_mode: 'CROSS',
-        position_id: ids[v], create_time: created[v], update_time: String(Date.now()),
+        position_id: ids[v], create_time: created[v], update_time: String(flags.update ?? Date.now()),
       })));
       await flags.delay();
       return reply;
@@ -70,7 +70,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     venue, at: Date.now(), bid: '10', ask: '10.01', bids: [['10', '100']], asks: [['10.01', '100']],
     mark: '10', markAt: Date.now(), capacity: null, capacityAt: Date.now(), capacityError: null, error: null,
     funding: '0', nextFunding: Date.now() + 90000, ruleAt: Date.now(),
-    rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+    rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: flags.max, maxMarket: '1000', tick: '0.001',
       defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
   });
   const opts: ServiceOptions = {
@@ -124,9 +124,20 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     assert.ok(reply.account, reply.accountError ?? '其他会话读账失败');
     return reply.account;
   };
-  const restart = async () => {
+  const restart = async (legacy = false) => {
     service.close();
+    if (legacy) {
+      const previous = openLedger(dir, () => {});
+      try { previous.update(s => { delete s.job!.manualBalance; }); }
+      finally { previous.close(); }
+    }
     service = openCrossEx(opts);
+    await service.tick();
+  };
+  const reopen = async () => {
+    await service.command('control', { confirm: true, requestId: 'stop', action: 'stop', jobId: 'residual' }, subject);
+    const view = await service.preview({ ...state().job!.plan }, subject);
+    await service.command('start', { confirm: true, requestId: 'next-plan', previewId: view.previewId }, subject);
     await service.tick();
   };
   const notSent = () => {
@@ -143,7 +154,7 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     assert.equal(state().job!.lastOrders[0].text, orders[0].text);
     assert.deepEqual(state().owned, positions);
   };
-  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, before, positions, notSent, pending };
+  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending };
 }
 
 test('CX-BALANCE-FLAT 空腿曾建仓或原仓曾归零，迟到旧读数不能恢复补齐和只减授权', async t => {
@@ -261,8 +272,76 @@ test('CX-BALANCE-AFTER 手动平衡成交后原仓换号或丢失身份，首次
         f.pending();
         await assert.rejects(f.reconcile('again'), /持仓身份/);
         f.pending();
+        if (phase === '首次') {
+          f.ids[changed] = changed === 'GATE' ? '1' : '2';
+          f.created[changed] = '1700000000000';
+          await f.restart();
+          f.pending();
+          await assert.rejects(f.reconcile('old-read'), /持仓身份/);
+        }
         assert.ok(f.flags.lookups.every(text => text === f.orders[0].text));
       });
     }
   }
+});
+
+test('旧账缺失手动平衡依据保留待核，B 腿原号迟到且证据完整则正常结清', async t => {
+  for (const legacy of [true, false]) {
+    await t.test(legacy ? '旧账无依据' : '原号迟到', async t => {
+      const f = await fixture(t, false, true);
+      const view = await f.preview('hedge');
+      f.flags.afterOrder = () => { f.flags.hideOrder = true; };
+      await f.send(view.previewId);
+      assert.equal(f.state().job!.pending?.text, f.orders[0].text);
+      f.flags.hideOrder = false;
+      await f.restart(legacy);
+      if (legacy) {
+        f.pending();
+        await assert.rejects(f.reconcile('no-evidence'), /持仓身份/);
+      } else {
+        assert.equal(f.state().inBatch, false);
+        assert.equal(f.state().job!.status, 'completed');
+        assert.equal(f.state().job!.manualBalance, undefined);
+      }
+      assert.equal(f.orders.length, 1);
+      assert.deepEqual(f.state().owned, f.positions);
+      assert.equal(f.state().job!.done, '5');
+    });
+  }
+});
+
+test('只减按上限分次核仓，全户核平后允许新计划正常开仓', async t => {
+  const f = await fixture(t, true);
+  f.flags.max = '3';
+  for (const qty of ['3', '2']) {
+    const view = await f.preview('reduce');
+    assert.equal(view.qty, qty);
+    await f.send(view.previewId, 'reduce-' + qty);
+  }
+  assert.deepEqual(f.state().owned, flat());
+  assert.equal(f.state().inBatch, false);
+  assert.equal(f.state().job!.manualBalance, undefined);
+  f.flags.max = '50000';
+  await f.reopen();
+  assert.deepEqual(f.orders.map(o => [o.venue, o.side, o.qty]), [
+    ['GATE', 'SELL', '3'], ['GATE', 'SELL', '2'], ['GATE', 'BUY', '5'], ['BINANCE', 'SELL', '5'],
+  ]);
+  assert.equal(f.state().job!.status, 'completed');
+  assert.deepEqual(f.state().owned, { ...flat(), GATE: '5', BINANCE: '-5' });
+});
+
+test('空腿补齐后旧仓号重用仍须有本笔成交时间附近的建仓或更新证据', async t => {
+  const f = await fixture(t, true);
+  const view = await f.preview('hedge');
+  f.flags.afterOrder = () => {
+    f.created.BINANCE = '1700000000000';
+    f.flags.update = Date.now() - 60000;
+  };
+  await f.send(view.previewId);
+  f.pending();
+  await assert.rejects(f.reconcile('stale-position'), /持仓身份/);
+  f.flags.update = Date.now();
+  await f.reconcile('current-position');
+  assert.equal(f.state().inBatch, false);
+  assert.equal(f.orders.length, 1);
 });

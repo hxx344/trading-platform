@@ -672,6 +672,8 @@ export interface RepairDepth {
 }
 
 export interface Job {
+  /** 手动平衡原号与预期成交后双腿归属摘要。仅用于核仓，不能授予自动交易权限。 */
+  manualBalance?: { text: string; expected: string; transition?: 'open' | 'flat'; conflict?: true };
   /** 人工全平交接留痕。原号无终态，不能作为已确认成交、拒绝或零成交。 */
   unknownIocHandoff?: { intent: Intent; sentAt: number; first: number; second: number };
   /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */

@@ -11,7 +11,7 @@ import type { Account, BalancePreview, Intent, PairConfig, Receipt } from './typ
 import type { GuardL205 } from './service-access.ts';
 import type { CommandJournal } from './service-command.ts';
 import type { Quote } from './market.ts';
-import { legacyBalancePosition } from './service-balance-position.ts';
+import { legacyBalancePosition, manualBalanceBasis, verifyManualBalance } from './service-balance-position.ts';
 
 export type BalanceItem = {
   subject: string; revision: number; view: BalancePreview; position?: string; project(account: Account): Account;
@@ -163,7 +163,8 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
     if (view.expiresAt <= now()) throw conflict('一键平衡预览失效，请重新预览');
     const latest = runtime.latestAccount?.();
     if (!latest || !item.position ||
-        legacyBalancePosition(book.state, account, view.shortVenue, latest, runtime.positionEpoch) !== item.position) {
+        legacyBalancePosition(book.state, account, view.shortVenue, latest, runtime.positionEpoch,
+          runtime.positionStateEpoch) !== item.position) {
       throw conflict('持仓身份已变化，请重新预览一键平衡');
     }
     requireBalanceDirection(book.state, view.reduceOnly);
@@ -180,8 +181,9 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
   const price = (targetQuote: Quote, account: Account) => {
     assertNotPreempted();
     if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
-    checkPosition(account);
+    const raw = checkPosition(account);
     const info = requireBalanceReady(book.state, account, now(), view.strategy, view.shortVenue);
+    verifyManualBalance(runtime, account);
     const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
     if (spec.venue !== view.venue || spec.side !== view.side || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
       throw conflict('残腿持仓已变化，请重新预览一键平衡');
@@ -242,6 +244,7 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
     };
     return pendingBalance(options, {
       jobId, at, intent, item, releaseL205Quota, checkMarket: guardDispatch, generic: false,
+      basis: () => manualBalanceBasis(runtime, intent, account, raw),
       send: (guard, reject) => executeAcceptedBalance(runtime, view, intent, beforeBalance, guard, reject),
     });
   };
@@ -255,6 +258,7 @@ interface BalanceDispatch {
   item: BalanceItem;
   releaseL205Quota?: () => void;
   checkMarket(): void;
+  basis?(): ReturnType<typeof manualBalanceBasis>;
   send(guard: () => void, reject: (msg: string) => void): Promise<BalanceOutcome>;
   generic: boolean;
 }
@@ -262,14 +266,16 @@ interface BalanceDispatch {
 // 两种委托都先落原号再发单。只有通用双腿在明确未发时同步撤销 inBatch。
 function pendingBalance(
   { runtime: { book, now }, cmd, journal, assertNotPreempted }: BalanceOptions,
-  { jobId, at, intent, item, releaseL205Quota, checkMarket, send, generic }: BalanceDispatch,
+  { jobId, at, intent, item, releaseL205Quota, checkMarket, send, generic, basis }: BalanceDispatch,
 ) {
   const pendingReceipt: Receipt = { message: '一键平衡委托已受理，结果待核对', jobId };
+  const prior = book.state.job?.manualBalance;
   let acceptedBalance = false;
   function dispatch() {
     journal.accept(pendingReceipt, draft => {
       draft.inBatch = true;
       draft.job!.pending = intent;
+      if (basis) draft.job!.manualBalance = basis();
       draft.pendingAt = at;
       Object.assign(draft, emptyEvidence());
       draft.job!.message = '核对一键平衡 ' + intent.venue + ' 委托';
@@ -287,6 +293,10 @@ function pendingBalance(
     return send(guardDispatch, msg => {
       book.rejectAccepted(cmd.requestId, msg, draft => {
         if (generic) draft.inBatch = false;
+        if (draft.job!.manualBalance?.text === intent.text) {
+          if (prior) draft.job!.manualBalance = prior;
+          else delete draft.job!.manualBalance;
+        }
         draft.job!.pending = null;
         draft.pendingAt = null;
         Object.assign(draft, emptyEvidence());

@@ -24,12 +24,12 @@ import { assertRebalancePreviewReady, computeRebalanceMetrics, emptyRebalanceSta
 import type { BalancePreview, Job, PairConfig, Preview, RebalancePreview } from './types.ts';
 import type { GuardL205, ServiceClient } from './service-access.ts';
 import type { BalanceItem } from './service-balance.ts';
-import { legacyBalancePosition } from './service-balance-position.ts';
+import { balanceEpochs, legacyBalancePosition, verifyManualBalance } from './service-balance-position.ts';
 import { projectBalanceAccount } from './portfolio-risk.ts';
 
 interface PreviewOptions {
   ready: Promise<void>;
-  runtime: Pick<Runtime, 'book' | 'now' | 'market' | 'positionEpoch' | 'latestAccount'>;
+  runtime: Pick<Runtime, 'book' | 'now' | 'market' | 'positionEpoch' | 'positionStateEpoch' | 'latestAccount'>;
   hooks: Pick<EngineHooks, 'id' | 'store'>;
   client: ServiceClient;
   guardL205Open: GuardL205;
@@ -52,7 +52,8 @@ export function createServicePreviews(options: PreviewOptions) {
   const rebalanceReads = new Map<string, symbol>();
 
   const balancePosition = (account: BalancePreview['account'], short: BalancePreview['shortVenue']) =>
-    legacyBalancePosition(book.state, account, short, options.runtime.latestAccount?.(), options.runtime.positionEpoch);
+    legacyBalancePosition(book.state, account, short, options.runtime.latestAccount?.(),
+      options.runtime.positionEpoch, options.runtime.positionStateEpoch);
 
   function saveBalance(view: BalancePreview, subject: string, revision: number, fence: number, generation: symbol, position?: string) {
     if (generation !== balanceReads.get(subject)) throw conflict('一键平衡预览失效，请重新预览');
@@ -292,14 +293,20 @@ export function createServicePreviews(options: PreviewOptions) {
       const snap = await market.read(localInfo.shortVenue, true);
       return orderSpec.venue === 'GATE' ? snap.gate : snap.short;
     };
-    // 行情可能晚到，账户一返回就固定这次读数的持仓身份与代次。
+    // 取价和读账都可能晚到。先固定双腿，再于返回及保存时各核对一次。
+    const start = balanceEpochs(options.runtime, localInfo.shortVenue);
     const readAccount = async () => {
       const account = await accountWithKoruVeto(book, client(), undefined, { requireComplete: true });
+      const current = balanceEpochs(options.runtime, localInfo.shortVenue);
+      if (current.some((leg, i) => leg.identity !== start[i].identity || leg.state !== start[i].state)) {
+        throw conflict('持仓身份已变化，请重新预览一键平衡');
+      }
       return { account, position: balancePosition(account, localInfo.shortVenue) };
     };
     const [targetQuote, { account, position }] = await Promise.all([readTarget(), readAccount()]);
     if (book.revision !== revision || options.busy) throw conflict('账户或任务有变更，请重新预览');
     const info = requireBalanceReady(book.state, account, now(), strategy, fallbackShort);
+    verifyManualBalance(options.runtime, account);
     requireExitBalance(book.state, jobPair, account);
     const spec = strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
     if (spec.venue !== orderSpec.venue) throw conflict('残腿方向已变化，请重新预览');

@@ -476,9 +476,15 @@ export function cleanMakerFields(row: Row) {
   return absent(row.error) && absent(row.label) && absent(row.reason);
 }
 
-function checkZeroExecutionFields(row: Row) {
+function checkExecutionFields(row: Row, filled: string | undefined) {
+  const positive = filled !== undefined && filled !== '0';
   for (const key of EXECUTION_FIELDS) {
-    if (!absent(row[key])) check(amount(row[key]) === '0');
+    if (absent(row[key])) continue;
+    // 正成交的手续费沿用 parseOrder 的可选展示语义；其他回报的手续费也可能否决核零。
+    if (positive && key === 'fee') continue;
+    const value = amount(row[key], key === 'fee' ? 'any' : 'nonnegative');
+    if (filled === '0') check(value === '0');
+    if (positive && key === 'last_executed_qty') check(cmp(value, filled) <= 0);
   }
 }
 
@@ -489,17 +495,14 @@ export function isKoruRepairIntent(intent?: Intent | null) {
 // 原号查单、早到候选和已核零的回声共用判据。仅回号和正成交沿用各自的核对，
 // 不从缺少累计量的回执推断零成交，也不对有成交的可选展示字段套用核零规则。
 export function koruZeroExecution(row: Row): 'zero' | 'conflict' | 'unknown' {
-  const missing = absent(row.executed_qty);
-  if (missing && row.state !== 'OPEN' && row.state !== 'NEW') {
-    return row.state === 'REJECT' || row.state === 'FAIL' || row.state === 'CANCELLED' ? 'conflict' : 'unknown';
-  }
-  const filled = missing ? '0' : usable(() => amount(row.executed_qty, 'nonnegative'));
-  if (filled === undefined) return 'conflict';
-  if (filled !== '0') return row.state === 'REJECT' || row.state === 'FAIL' ? 'conflict' : 'unknown';
-  if (row.state === 'FILLED' || row.state === 'PARTIALLY_FILLED') return 'conflict';
-  return usable(() => {
-    checkZeroExecutionFields(row);
-    return missing ? 'unknown' as const : 'zero' as const;
+  return usable<'zero' | 'unknown'>(() => {
+    const filled = absent(row.executed_qty) ? undefined : amount(row.executed_qty, 'nonnegative');
+    // 先核验所有显式执行字段，再判断本行是否足以确认零成交。缺状态或累计量的回报也可能含反证。
+    checkExecutionFields(row, filled ?? (row.state === 'OPEN' || row.state === 'NEW' ? '0' : undefined));
+    if (row.state === 'REJECT' || row.state === 'FAIL') check(filled === '0');
+    if (row.state === 'CANCELLED') check(filled !== undefined);
+    if (row.state === 'FILLED' || row.state === 'PARTIALLY_FILLED') check(filled !== '0');
+    return filled === '0' ? 'zero' : 'unknown';
   }) ?? 'conflict';
 }
 
@@ -524,7 +527,7 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   let feeCoin: string | undefined;
   // A zero fill cannot override conflicting or unreadable execution evidence in the same report.
   if (filled === '0') {
-    checkZeroExecutionFields(row);
+    checkExecutionFields(row, filled);
   } else {
     if (!absent(row.executed_amount)) executedAmount = amount(row.executed_amount, 'positive');
     if (!absent(row.last_executed_qty)) check(cmp(amount(row.last_executed_qty, 'nonnegative'), filled) <= 0);

@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
-import { createClient } from '../src/crossex/client.ts';
+import { candidateAliases, classify, createClient } from '../src/crossex/client.ts';
 import { capturePush, checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { executeBatch, executeHedgeTick, markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { MAX_KORU_REFUSALS } from '../src/crossex/koru-hedge-veto.ts';
@@ -214,6 +214,69 @@ test('CX-VETO-BEFOREID 回号前同户同合约错客户号成交须在受理号
 
 const executionFields = ['last_executed_qty', 'executed_amount', 'executed_avg_price',
   'last_executed_amount', 'last_executed_price', 'fee'];
+
+test('CX-VETO-FIELDS 缺状态和累计量的非法执行字段在回号前后均阻止核零补发', async t => {
+  for (const kind of ['回号后', '回号前', '未知状态', '无时间', '异户', '异号', '裸回号', '部分成交']) await t.test(kind, async t => {
+    const f = fixture(t, 'koru-h-');
+    const partial = kind === '部分成交';
+    f.hooks.zero = !partial;
+    f.hooks.reject = false;
+    const inject = () => {
+      const row: Record<string, unknown> = { text: f.sends[1], order_id: '2', user_id: uid, symbol: short,
+        side: 'SELL', last_executed_qty: '1e0', update_time: String(f.now()) };
+      if (kind === '回号前') row.text = '';
+      if (kind === '未知状态') row.state = 'OTHER';
+      if (kind === '无时间') delete row.update_time;
+      if (kind === '异户') row.user_id = '99';
+      if (kind === '异号') { row.text = ''; row.order_id = '9'; }
+      if (kind === '裸回号') delete row.last_executed_qty;
+      if (partial) Object.assign(row, { state: 'PARTIALLY_FILLED', executed_qty: '2', last_executed_qty: '2',
+        executed_avg_price: f.hooks.latest.price, update_time: String(f.now() - 1) });
+      capturePush(f.book, row, false);
+    };
+    if (kind === '回号前') f.hooks.afterSend = inject;
+    else f.hooks.beforeLookup = inject;
+    await f.first();
+    f.hooks.beforeLookup = f.hooks.afterSend = () => {};
+    f.hooks.zero = false;
+    await f.retry();
+    if (['异户', '异号', '裸回号', '部分成交'].includes(kind)) {
+      assert.equal(f.sends.length, partial ? 2 : 3, f.book.state.job?.message);
+      assert.equal(f.book.state.job?.done, '10');
+      assert.equal(f.book.state.owned.BINANCE, '-10');
+      return;
+    }
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.book.state.pendingConflict, true);
+    f.restart();
+    await f.retry(4000);
+    f.held();
+    assert.equal(f.book.state.pendingId, '2');
+    assert.equal(f.book.state.pendingFill, '0');
+  });
+});
+
+test('KORU 六项执行字段按同一标准核验缺省、零值、非法数字和单独正成交线索', () => {
+  const now = Date.now();
+  const intent = { venue: 'BINANCE', side: 'SELL', tif: 'FOK', qty: '10', price: '1', reduceOnly: false,
+    text: 'koru-bh-test' } as const;
+  for (const state of [undefined, 'OTHER', 'OPEN', 'REJECT']) for (const qty of [undefined, '0.0000']) {
+    for (const field of executionFields) for (const value of [undefined, '0.00', '1e0', '2']) {
+      for (const orderId of [null, '2']) for (const time of [undefined, String(now)]) {
+        const watch = { uid, intent, orderId, rebalanceSentAt: now, record() {} };
+        const row = { user_id: uid, symbol: short, side: 'SELL', order_id: '2', state, executed_qty: qty,
+          [field]: value, update_time: time };
+        const lines = [{ row, trade: false }];
+        const facts = orderId ? classify(watch, lines).seen : candidateAliases(watch, lines);
+        const label = JSON.stringify({ state, qty, field, value, orderId, time });
+        const conflict = value === '1e0' || (state === 'REJECT' && !qty) ||
+          (value === '2' && (qty !== undefined || state === 'OPEN'));
+        assert.equal(facts.some(o => o.conflict), conflict, label);
+        assert.equal(facts.some(o => o.positive), value === '2', label);
+      }
+    }
+  }
+});
 
 test('CX-VETO-RAW 回号前错客户号委托的原始成交线索按受理号否决核零', async t => {
   for (const field of executionFields) await t.test(field, async t => {

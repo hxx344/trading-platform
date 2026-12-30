@@ -29,9 +29,17 @@ interface Snapshot { at: number; margin: Amount; gross: Amount; available: Amoun
 type PositionHistory = { binding: string; uid: string; legs: Map<string, { identity: string; epoch: number }> };
 const positionHistory = new WeakMap<LedgerStore, PositionHistory>();
 
-export function positionEpoch(store: LedgerStore, symbol: string): number {
+function observedPosition(store: LedgerStore, symbol: string) {
   const s = store.rows.get('primary')?.state, seen = positionHistory.get(store);
-  return seen && seen.binding === s?.bindingVersion && seen.uid === s.binding?.uid ? seen.legs.get(symbol)?.epoch ?? 0 : 0;
+  if (seen && seen.binding === s?.bindingVersion && seen.uid === s.binding?.uid) return seen.legs.get(symbol);
+}
+
+export function positionEpoch(store: LedgerStore, symbol: string): number {
+  return observedPosition(store, symbol)?.epoch ?? 0;
+}
+
+export function positionSeen(store: LedgerStore, symbol: string): boolean {
+  return observedPosition(store, symbol) !== undefined;
 }
 
 // 同户各组共用原始仓号。数量和价格变化不换代，空仓也不抹去上一仓号。

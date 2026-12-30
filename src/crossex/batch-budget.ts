@@ -2,7 +2,7 @@
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { isPairCleanlyMatched, type GenericRepair } from './batch-rules.ts';
-import { preciseReportAverage } from './evidence-facts.ts';
+import { averageEvidence, reportAverages } from './evidence-facts.ts';
 import { D } from './guards.ts';
 import type { Ledger } from './ledger.ts';
 import { canAutoResume, isLegacyExecution } from './pair.ts';
@@ -81,13 +81,19 @@ export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
   const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
     tradeId && (filled || tradePrice) ? [[id, { filled, tradePrice, at }]] : []);
   const amount = order.executedAmount === undefined ? s.pendingHedgeTerminal?.executedAmount : undefined;
-  const preciseAverage = preciseReportAverage(order, s);
-  const progress = Object.entries(s.pendingAverages ?? {}).filter(([qty]) => qty !== order.filled);
-  if (trades.length || amount !== undefined || preciseAverage || progress.length) {
+  const prices = averageEvidence(s);
+  const { preciseAverage, averageChecks } = reportAverages(order, prices);
+  const progress = Object.entries(prices.pendingAverages ?? {}).filter(([qty]) => qty !== order.filled);
+  if (trades.length || amount !== undefined || preciseAverage || progress.length || averageChecks) {
     const veto = s.hedgeVeto ??= { batch };
     if (amount !== undefined) (veto.amounts ??= {})[order.text] = amount;
     if (preciseAverage) (veto.preciseAverages ??= {})[order.text] = preciseAverage;
     if (progress.length) (veto.progressAverages ??= {})[order.text] = Object.fromEntries(progress);
+    if (prices.pendingAverageChecks || averageChecks) {
+      const checks = { ...prices.pendingAverageChecks };
+      if (averageChecks) checks[order.filled] = averageChecks;
+      (veto.averageChecks ??= {})[order.text] = checks;
+    }
     if (trades.length) (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
   }
 }

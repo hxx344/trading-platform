@@ -134,6 +134,8 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
     if (verdict.preciseAverage) (veto.preciseAverages ??= {})[order.text] = verdict.preciseAverage;
     if (verdict.progress) ((veto.progressAverages ??= {})[order.text] ??= {})[verdict.progress.filled] = verdict.progress.average;
+    const checks = verdict.progress?.checks ?? verdict.averageChecks;
+    if (checks) ((veto.averageChecks ??= {})[order.text] ??= {})[verdict.progress?.filled ?? order.filled] = checks;
   });
   return false;
 }

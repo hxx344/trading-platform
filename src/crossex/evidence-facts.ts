@@ -16,7 +16,8 @@ export function timedReport(value: PartialReport): value is Exclude<PartialRepor
 }
 
 type HedgeTerminal = NonNullable<Observation['hedgeTerminal']>;
-type FillReport = { filled?: string; average?: string | null; executedAmount?: string | null; preciseAverage?: string };
+type FillReport = { filled?: string; average?: string | null; executedAmount?: string | null;
+  preciseAverage?: string; averageChecks?: readonly string[] };
 export function inconsistentTerminal(a: HedgeTerminal, b: FillReport & { status: string }) {
   return a.status !== b.status || (a.filled != null && b.filled != null && !new D(a.filled).eq(b.filled)) ||
     (a.average != null && b.average != null && conflictingAverages(a.average, b.average)) ||
@@ -47,21 +48,64 @@ export function finerAverage(base: string | null | undefined, other: string | nu
   return base && other && other !== base && new Exact(other).dp() > new Exact(base).dp() ? other : undefined;
 }
 
-// 只按明确的累计量比较。回报的先后、时间和精度均不能使旧进度的反证失效。
-export function averageUpdate(averages: PendingEvidence['pendingAverages'], filled?: string, average?: string, size?: number) {
+// 同量的每个不同精度都须直接相容。协议最多 36 位小数，同一精度的不同数值必定冲突。
+export function averageUpdate(averages: PendingEvidence['pendingAverages'], filled?: string, average?: string,
+  checks?: string[], size?: number) {
   if (!filled || filled === '0' || !average) return;
   const prior = averages?.[filled];
   if (prior) {
-    if (conflictingAverages(prior, average)) return 'conflict' as const;
-    if (!finerAverage(prior, average)) return;
+    if (prior === average || checks?.includes(average)) return;
+    if (conflictingAverages(prior, average) || checks?.some(value => conflictingAverages(value, average)) ||
+        (checks?.length ?? 0) >= 36) return 'conflict' as const;
+    const finer = finerAverage(prior, average);
+    return { filled, average: finer ?? prior, checks: [...(checks ?? []), finer ? prior : average] };
   } else if (averages && (size ?? Object.keys(averages).length) >= MAX_ALIASES) return 'conflict' as const;
   return { filled, average };
 }
 
-export function preciseReportAverage(order: Order, current: PendingEvidence) {
-  const prior = current.pendingAverages?.[order.filled] ??
-    (current.pendingOrderFill === order.filled ? current.pendingOrderAvg : undefined);
-  return finerAverage(order.average, prior);
+type AverageEvidence = Pick<PendingEvidence, 'pendingAverages' | 'pendingAverageChecks' |
+  'pendingOrderFill' | 'pendingOrderAvg'> & { invalid?: boolean };
+
+// 旧版带时标的分段金额严格等于本行累计量乘均价。纯字符串也可能来自独立金额，
+// 不能倒推出均价。只恢复能在协议精度内精确还原的值，不补委托时标或跨时钟证明。
+export function averageEvidence(current: PendingEvidence): AverageEvidence {
+  if (current.pendingAverages || (!current.pendingPartialAmounts && !current.pendingOrderAvg)) return current;
+  const averages: Record<string, string> = {};
+  let count = 0;
+  for (const [qty, report] of Object.entries(current.pendingPartialAmounts ?? {})) {
+    if (!timedReport(report) || report.firstAt <= 0 || report.lastAt > current.pendingUpdate ||
+        !/^\d{1,30}(?:\.\d{1,36})?$/.test(qty) || !/^\d{1,60}(?:\.\d{1,72})?$/.test(report.amount)) continue;
+    const filled = new Exact(qty);
+    if (!filled.gt(0) || filled.toFixed() !== qty || filled.gt(current.pendingFill)) continue;
+    const price = new Exact(report.amount).div(filled);
+    if (!price.gt(0) || price.e >= 30 || price.dp() > 36 || !price.times(filled).eq(report.amount)) continue;
+    if (count++ >= MAX_ALIASES) return { invalid: true };
+    averages[qty] = price.toFixed();
+  }
+  const latest = averageUpdate(averages, current.pendingOrderFill, current.pendingOrderAvg ?? undefined, undefined, count);
+  if (latest === 'conflict') return { invalid: true };
+  if (latest) averages[latest.filled] = latest.average;
+  return { pendingAverages: count || latest ? averages : undefined,
+    pendingAverageChecks: latest?.checks && { [latest.filled]: latest.checks } };
+}
+
+export function reportAverages(order: FillReport, evidence: AverageEvidence) {
+  if (!order.filled) return {};
+  const prior = evidence.pendingAverages?.[order.filled] ??
+    (evidence.pendingOrderFill === order.filled ? evidence.pendingOrderAvg : undefined);
+  const preciseAverage = finerAverage(order.average, prior);
+  const checks = evidence.pendingAverageChecks?.[order.filled];
+  // 直接结算时原号查单不一定已回放到观察表，也须保留比本次查单更粗的约束。
+  const averageChecks = prior && !preciseAverage && prior !== order.average ? [...(checks ?? []), prior] : checks;
+  return { preciseAverage, averageChecks };
+}
+
+function contradictsAverage({ filled, average }: Order, prices: AverageEvidence) {
+  if (prices.invalid) return true;
+  if (!average) return false;
+  const prior = prices.pendingAverages?.[filled];
+  return (prior && conflictingAverages(average, prior)) ||
+    prices.pendingAverageChecks?.[filled]?.some(value => conflictingAverages(average, value));
 }
 
 // 输入已经按原单、成交号隔离去重。数量和价格都用本合约的交易单位，
@@ -83,12 +127,13 @@ export function tradeAmountConflict(report: FillReport, trades: PendingEvidence[
   return (!incomplete && (report.average === null || report.executedAmount === null)) ||
     (report.average != null && !matchesReported(average, report.average, incomplete)) ||
     (report.preciseAverage !== undefined && !matchesReported(average, report.preciseAverage, incomplete)) ||
+    !!report.averageChecks?.some(value => !matchesReported(average, value, incomplete)) ||
     (report.executedAmount != null && !matchesReported(amount, report.executedAmount, incomplete));
 }
 
 export function settledReport(order: Order, veto: Ledger['hedgeVeto']) {
   return { ...order, executedAmount: order.executedAmount ?? veto?.amounts?.[order.text],
-    preciseAverage: veto?.preciseAverages?.[order.text] };
+    preciseAverage: veto?.preciseAverages?.[order.text], averageChecks: veto?.averageChecks?.[order.text]?.[order.filled] };
 }
 
 // 别组的同账户回报只提供反证，不能绑定本单受理号或授予缩量、跨时钟结算资格。
@@ -123,15 +168,24 @@ export function lateEvidence(
     const avg = fact.hedgeTerminal?.average ?? (fact.filled && filled.gt(0) && filled.eq(fact.filled) ? fact.orderAvg : undefined);
     if (avg && order.average && (conflictingAverages(avg, order.average) ||
         (report.preciseAverage && conflictingAverages(avg, report.preciseAverage)))) return true;
-    if ((avg || fact.hedgeTerminal) &&
-        tradeAmountConflict({ ...report, ...fact.hedgeTerminal, average: avg ?? order.average }, prior)) return true;
+    const terminal = avg && order.average && avg !== order.average
+      ? averageUpdate({ [order.filled]: report.preciseAverage ?? order.average }, order.filled, avg, report.averageChecks)
+      : undefined;
+    if (terminal === 'conflict') return true;
+    if (avg || fact.hedgeTerminal) {
+      const averageChecks = avg && avg !== order.average ? [...(report.averageChecks ?? []), avg] : report.averageChecks;
+      if (tradeAmountConflict({ ...report, ...fact.hedgeTerminal, average: order.average, averageChecks }, prior)) return true;
+    }
     if ((!first || state) && fact.at && fact.at > order.at && state !== order.status) return true;
     const progress = fact.filled && filled.gt(fact.filled)
-      ? averageUpdate(hedgeVeto?.progressAverages?.[order.text], fact.filled, fact.orderAvg) : undefined;
+      ? averageUpdate(hedgeVeto?.progressAverages?.[order.text], fact.filled, fact.orderAvg,
+        hedgeVeto?.averageChecks?.[order.text]?.[fact.filled]) : undefined;
     if (progress === 'conflict') return true;
     const executedAmount = report.executedAmount === undefined ? fact.hedgeTerminal?.executedAmount : undefined;
     const preciseAverage = finerAverage(report.preciseAverage ?? order.average, avg);
-    if (batchId && (executedAmount !== undefined || preciseAverage || progress)) return { batchId, executedAmount, preciseAverage, progress };
+    if (batchId && (executedAmount !== undefined || terminal || progress)) {
+      return { batchId, executedAmount, preciseAverage, progress, averageChecks: terminal?.checks };
+    }
     return false;
   }
   // 部分撤单只能回放结清前已经核实的同一笔；新编号、缺项或改量改价仍须停发。
@@ -210,10 +264,9 @@ export interface ReportOptions {
 export const REPORT_TIME_ERROR = '回执时间早于已见证据或时间无效';
 const TRADE_AMOUNT_ERROR = '逐笔成交与委托数量、均价或累计金额不符';
 
-function reportAmountConflict(order: Order, current: PendingEvidence) {
+function reportAmountConflict(order: Order, current: PendingEvidence, prices = averageEvidence(current)) {
   const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
-  const preciseAverage = preciseReportAverage(order, current);
-  return tradeAmountConflict({ ...order, executedAmount, preciseAverage }, current.pendingTrades);
+  return tradeAmountConflict({ ...order, executedAmount, ...reportAverages(order, prices) }, current.pendingTrades);
 }
 
 // 先独立验证原号、字段和已知下限。时间异常的部分撤单还需要调用方核实
@@ -267,8 +320,8 @@ export function reportVerdict(
     || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly) return mismatch('委托类型、时效、方向或只减标记不一致');
   if (!new D(order.qty).eq(intent.qty) || !priceOk) return mismatch('委托量或限价不一致');
   if (new D(order.filled).gt(intent.qty)) return mismatch('成交超过委托量');
-  const prior = current.pendingAverages?.[order.filled];
-  if (checkAverage && (avgConflict || (prior && order.average && conflictingAverages(order.average, prior)))) {
+  const prices = averageEvidence(current);
+  if (checkAverage && (avgConflict || contradictsAverage(order, prices))) {
     return { detail: '同一累计成交量的均价冲突', amountConflict: true };
   }
   if (!lagging && (!new D(order.filled).gte(current.pendingFill)
@@ -284,6 +337,6 @@ export function reportVerdict(
   // KORU 快速路径可在终态落盘前先按增量对冲。落后于逐笔、仅供追赶或撤余的活单不记账。
   if ((order.terminal && isGenericBatchOrder(intent.text)) ||
       (intent.text.startsWith('koru-') && order.filled !== '0' && !lagging)) {
-    if (reportAmountConflict(order, current)) return { detail: TRADE_AMOUNT_ERROR, amountConflict: true };
+    if (reportAmountConflict(order, current, prices)) return { detail: TRADE_AMOUNT_ERROR, amountConflict: true };
   }
 }

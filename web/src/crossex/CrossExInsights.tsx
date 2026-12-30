@@ -15,6 +15,7 @@ import { currentTaskAccount } from './crossex-display.ts';
 import { formatDecimal, marginLegLabels } from './crossex-form.ts';
 import { entryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from './desk-insights.ts';
 import { feeRates, previewFees, rateLabel, type CostRates } from './entry-costs.ts';
+import { fundingGeneration, watchFundingWindow } from './funding-window.ts';
 import { CostLeader, MakerBookContext, useEntryComparison } from './CrossExMakerAdvice.tsx';
 import { CrossExExitEstimate } from './CrossExExitEstimate.tsx';
 import type { CrossExVM } from './use-crossex.ts';
@@ -25,9 +26,6 @@ const annualText = (rate?: Decimal | null) => rate ? money(rate.times(100), true
 const amounts = (values: Record<string, string>) => Object.entries(values)
   .map(([coin, value]) => formatDecimal(value, 8, { signed: true }) + ' ' + coin).join(' · ') || '—';
 const discard = () => true;
-// 两个入口订阅同一份响应。待核解除后，只有新取得的账单才能再次确认归属。
-const pendingLedgers = new WeakSet<FundingHistory>();
-const fundingReads = new Map<string, { pending: boolean }>();
 
 // 历史账单独立于实时盈亏。仍要求当前会话的账户快照和所选组合一致。
 export function canReadFundingLedger(row: PortfolioRow, state: State, vm: CrossExVM) {
@@ -45,34 +43,20 @@ export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; st
   const path = '/api/crossex/funding-history?' + new URLSearchParams({ pairKey: row.key, bindingVersion, days: String(days),
     ...(before && { before: String(before) }) });
   const scope = path + '#' + state.sessionScope + '/' + (row.job?.id ?? '');
+  const checking = row.pending || row.pendingLeverage || row.job?.status === 'review';
+  // 先登记再订阅，首次打开就待核时也不能赋予本次响应归属。
+  useLayoutEffect(() => watchFundingWindow(scope, checking), [scope, checking]);
   const read = useCallback(async (signal: AbortSignal) => {
-    const request = { pending: false };
-    fundingReads.set(scope, request);
-    try {
-      const data = await api<FundingHistory>(path, { signal, timeoutMs: 25000 });
-      if (data.key !== row.key || data.bindingVersion !== bindingVersion) throw new Error('账户或配对已变化');
-      if (request.pending) pendingLedgers.add(data);
-      return data;
-    } finally {
-      if (fundingReads.get(scope) === request) fundingReads.delete(scope);
-    }
+    const generation = fundingGeneration(scope);
+    const data = await api<FundingHistory>(path, { signal, timeoutMs: 25000 });
+    if (data.key !== row.key || data.bindingVersion !== bindingVersion) throw new Error('账户或配对已变化');
+    return { ...data, generation };
   }, [scope, path, bindingVersion, row.key]);
   const { data, error, refresh, status } = useLiveResource(scope, {
     intervalMs: null, read, onExpired, clearOnError: discard,
   });
-  const checking = row.pending || row.pendingLeverage || row.job?.status === 'review';
-  useLayoutEffect(() => {
-    if (!checking) return;
-    if (data) pendingLedgers.add(data);
-    // 进入和离开待核时都检查共享请求，覆盖待核前发出和待核期间发出的两种迟到响应。
-    const markPending = () => {
-      const request = fundingReads.get(scope);
-      if (request) request.pending = true;
-    };
-    markPending();
-    return markPending;
-  }, [checking, data, scope, status]);
-  const pending = checking || data?.ownershipPending || (data && pendingLedgers.has(data));
+  const pending = checking || data?.ownershipPending ||
+    (data && (!data.generation || data.generation !== fundingGeneration(scope)));
   const [a, b] = marginLegLabels(row.pair);
   const offset = page * 12;
   return <div className="cx-funding-history">

@@ -18,7 +18,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   const button = name => page.getByRole('button', { name, exact: true });
   const calls = [], writes = [];
   const pair = legacyKoruPair('BINANCE'), key = pairKey(pair);
-  let rotated = false, pending = false, hold = false;
+  let rotated = false, pending = false, hold = false, ledgerCleared = false;
   const captured = Promise.withResolvers(), release = Promise.withResolvers();
   t.after(() => release.resolve());
   page.on('request', r => { if (r.method() === 'POST' && r.url().includes('crossex')) writes.push(r.url()); });
@@ -50,11 +50,12 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     const q = Object.fromEntries(new URL(route.request().url()).searchParams);
     calls.push(q);
     const to = Number(q.before || Date.now()), from = to - Number(q.days) * 86400000 + 1;
+    const billPending = pending && !ledgerCleared;
     const json = { key: q.pairKey, bindingVersion: q.bindingVersion, from, to,
-      total: pending ? {} : { USDT: '0.76' }, complete: calls.length > 1, positionsIncomplete: calls.length === 1,
-      conflicts: calls.length === 1 ? 2 : undefined, ownershipPending: pending,
-      unassigned: pending ? 3 : 1, unmapped: 0, periods: [
-        { at: to - 60000, recordedAt: to - 50000, settlement: true, verified: !pending,
+      total: billPending ? {} : { USDT: '0.76' }, complete: calls.length > 1, positionsIncomplete: calls.length === 1,
+      conflicts: calls.length === 1 ? 2 : undefined, ownershipPending: billPending,
+      unassigned: billPending ? 3 : 1, unmapped: 0, periods: [
+        { at: to - 60000, recordedAt: to - 50000, settlement: true, verified: !billPending,
           a: { USDT: '-0.24' }, b: { USDT: '1' }, net: { USDT: '0.76' } },
         { at: to - 3600000, recordedAt: to - 3500000, settlement: true, verified: false,
           a: {}, b: { USDT: '-0.07' }, net: { USDT: '-0.07' } },
@@ -203,7 +204,22 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await records.getByText('+0.76 USDT').waitFor();
   assert.equal(await records.locator('.cx-funding-total b').innerText(), '—');
   await cxRecord(page, '双腿持仓');
+  // 首次打开新窗口时，账单已核清但页面的配对快照仍在待核。
+  ledgerCleared = true;
+  await card.getByRole('button', { name: '90 天' }).click();
+  await table.getByText('+0.76 USDT').waitFor();
+  assert.equal(calls.at(-1).days, '90');
+  await cxRecord(page, '资金费账单');
+  await records.getByRole('table').getByText('+0.76 USDT').waitFor();
   pending = false;
+  await card.getByText('+5.42', { exact: true }).waitFor();
+  for (const panel of [card, records]) {
+    assert.equal(await panel.locator('.cx-funding-total b').innerText(), '—', '首次待核期间发出的请求不补认归属');
+    assert.equal(await panel.getByRole('table').getByText('未归属').count(), 2);
+  }
+  await records.getByRole('button', { name: '刷新账单' }).click();
+  for (const panel of [card, records]) await panel.locator('.cx-funding-total b').getByText('+0.76 USDT').waitFor();
+  await cxRecord(page, '双腿持仓');
   rotated = true;
   await table.waitFor({ state: 'hidden' });
   await cxCompare(page);

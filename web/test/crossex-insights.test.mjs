@@ -5,6 +5,7 @@ import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../src/crossex/pepe.ts';
 import { entryBasisView, flatFundingRate, holdingResult, holdingView, orderImpact, tradeResult } from '../src/crossex/desk-insights.ts';
 import { ACCOUNT_FEE_TTL } from '../../src/crossex/types.ts';
 import { feeRates, previewFees, rateLabel } from '../src/crossex/entry-costs.ts';
+import { fundingGeneration, watchFundingWindow } from '../src/crossex/funding-window.ts';
 
 const pair = legacyKoruPair('BINANCE'), now = 123000;
 const row = { pair, key: pairKey(pair), ownedA: '2', ownedB: '-2', pnlUsd: '1',
@@ -17,6 +18,31 @@ const account = { at: now, assetPrices: { USDC: '0.9' }, available: '142.34',
 const quote = { venue: 'GATE', markAt: now, mark: '100', funding: '0.001', nextFunding: now + 300000 };
 const market = { gate: quote, short: { ...quote, venue: 'BINANCE', funding: '0.002' } };
 const state = { account, activePair: pair, market, owned: account.positions };
+
+test('历史账单首次待核时发出的共享查询不能因回包与核清同时发生而获得归属', () => {
+  const first = watchFundingWindow('7d', true), second = watchFundingWindow('7d', true);
+  const other = watchFundingWindow('30d', false), independent = fundingGeneration('30d');
+  const issued = fundingGeneration('7d');
+  assert.equal(issued, undefined);
+  first();
+  const ready = watchFundingWindow('7d', false);
+  assert.equal(fundingGeneration('7d'), undefined, '另一入口仍待核');
+  second();
+  const refreshed = fundingGeneration('7d');
+  assert.notEqual(refreshed, issued, '核清后仅新请求取得代次');
+  const review = watchFundingWindow('7d', true);
+  assert.equal(fundingGeneration('7d'), undefined);
+  review();
+  assert.notEqual(fundingGeneration('7d'), refreshed, '待核前的缓存和在途应答一并失效');
+  assert.equal(fundingGeneration('30d'), independent);
+  ready();
+  other();
+  assert.equal(fundingGeneration('7d'), undefined);
+  assert.equal(fundingGeneration('30d'), undefined);
+  const reopen = watchFundingWindow('30d', false);
+  assert.notEqual(fundingGeneration('30d'), independent);
+  reopen();
+});
 
 test('列表与详情按同一轮毛利、手续费与资金费合计，不混入累计账本或下期预估', () => {
   const holding = { at: now, fundingUsd: '-0.1', cycle: { from: 50000, grossUsd: '3', feesUsd: '-0.05' } };

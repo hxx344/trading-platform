@@ -1,6 +1,6 @@
 // CrossEx 通用双腿组合模型、常用预设、符号解析、FX 折算与账本归属兼容层。
 // 零破坏兼容既有 GATE/BINANCE/OKX KORU 账本（owned 仅镜像 3 个旧 KORU 合约，ownedBySymbol 覆盖全量 9 所合约）。
-import { pepeHedge, pepeUnits } from './pepe.ts';
+import { pepeHedge, pepeOpeningIssue, pepeUnits } from './pepe.ts';
 import Decimal from '../vendor/decimal.mjs';
 import {
   ALL_VENUES,
@@ -96,7 +96,8 @@ export function genericMarketHedgeIssue(
       : '旧版 Gate/OKX KORU 维持限价 IOC 对冲';
   }
   if (koreaPair(pair) || pair.ratioMode !== 'qty') return '名义配比或 KORU/EWY 组合暂不支持市价对冲，请使用限价 IOC';
-  if (pepeHedge(pair)) return 'PEPE 跨单位组合须按首腿成交价校验价差，暂不支持市价对冲';
+  const unitIssue = pepeOpeningIssue(pair);
+  if (unitIssue) return unitIssue;
   const { hedgeSpec } = resolveRoleSpecs(pair, makerLeg === 'B' ? 'B' : 'A');
   if (!isMarketOrderVenue(hedgeSpec.venue)) {
     return `${VENUE_NAME[hedgeSpec.venue]} 不支持市价对冲，请使用限价 IOC`;

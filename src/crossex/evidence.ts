@@ -600,7 +600,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   return { begin, settle, settleJob, routerVeto };
 }
 
-export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc' = 'pending', opts?: { allowConflict?: boolean; cancelLaggingOpen?: boolean }) {
+export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc' = 'pending', opts?: { allowConflict?: boolean; cancelLaggingOpen?: boolean; deferOlderOpen?: boolean }) {
   const current = evidence(book, slot), intent = book.state.job?.[slot];
   const allowConflict = Boolean(opts?.allowConflict);
   const market = isMarketOrder(intent);
@@ -625,19 +625,29 @@ export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc'
   // 只有正在撤余或轮询追赶的非终态可落后于逐笔下限。该回报不记账且不得与已见委托进度倒挂，终态仍做完整校验。
   const lagging = Boolean(opts?.cancelLaggingOpen && !order.terminal && current?.pendingPositive &&
     !orderRegressed && Number.isSafeInteger(order.at) && new D(order.filled).gte(0));
-  if (!intent || !current || book.blocked || (!allowConflict && current.pendingConflict)
-    || (order.terminal && current.pendingHedgeTerminal && inconsistentTerminal(current.pendingHedgeTerminal, order))
-    || (!allowConflict && !order.terminal && orderRegressed)
-    || order.text !== intent.text || order.venue !== intent.venue
-    || intentSymbol(order) !== intentSymbol(intent)
-    || (order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT')
-    || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
-    || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly
-    || !new D(order.qty).eq(intent.qty) || !priceOk
-    || new D(order.filled).gt(intent.qty) || current.pendingId !== order.id
-    || (!lagging && (!new D(order.filled).gte(current.pendingFill)
-      || (current.pendingPositive && !new D(order.filled).gt(0)) || !timeOk))) {
-    throw conflict('委托身份、数量或回执与本地记录不符，请人工核对');
+  const mismatch = (detail: string): never => {
+    throw conflict('委托身份、数量或回执与本地记录不符，请人工核对（' + detail + '）');
+  };
+  if (!intent || !current || book.blocked) return mismatch('缺少意图、证据或账本不可用');
+  if (!allowConflict && current.pendingConflict) return mismatch('已记录证据冲突');
+  if (order.terminal && current.pendingHedgeTerminal && inconsistentTerminal(current.pendingHedgeTerminal, order)) {
+    return mismatch('终态不一致');
+  }
+  if (!allowConflict && !order.terminal && orderRegressed) return mismatch('委托进度倒退或均价冲突');
+  if (order.text !== intent.text || current.pendingId !== order.id) return mismatch('原号或委托编号不一致');
+  if (order.venue !== intent.venue || intentSymbol(order) !== intentSymbol(intent)) return mismatch('场所或合约不一致');
+  if ((order.orderType ?? 'LIMIT') !== (intent.orderType ?? 'LIMIT') || (order.tif ?? 'FOK') !== (intent.tif ?? 'FOK')
+    || order.side !== intent.side || order.reduceOnly !== intent.reduceOnly) return mismatch('委托类型、时效、方向或只减标记不一致');
+  if (!new D(order.qty).eq(intent.qty) || !priceOk) return mismatch('委托量或限价不一致');
+  if (new D(order.filled).gt(intent.qty)) return mismatch('成交超过委托量');
+  if (!lagging && (!new D(order.filled).gte(current.pendingFill)
+    || (current.pendingPositive && !new D(order.filled).gt(0)))) return mismatch('低于已知成交下限');
+  if (!lagging && !timeOk) {
+    // 仅允许轮询者丢弃一帧同号、字段一致的较旧零成活单，不能用于结算或授权重挂。
+    if (opts?.deferOlderOpen && !order.terminal && (order.status === 'NEW' || order.status === 'OPEN')
+      && !current.pendingPositive && order.filled === '0' && order.average === null && Number.isSafeInteger(order.at)
+      && current.pendingUpdate > order.at && current.pendingUpdate - order.at <= 1000) return 'reread' as const;
+    return mismatch('回执时间早于已见证据或时间无效');
   }
   if (!allowConflict && order.terminal && order.filled === '0' && order.rejectionReason === MISSING_REASON) {
     const hint = rejectHints.get(book)?.[slot];

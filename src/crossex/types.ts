@@ -671,6 +671,11 @@ export interface BalancePreview {
   residualQty: string;
   account: Account;
 }
+export interface RepairDepth {
+  symbol: string; side: 'BUY' | 'SELL'; bookAt: number;
+  best: string; limit: string; requested: string; fillable: string; minimum: string;
+}
+
 export interface Job {
   /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */
   conditionalExit?: {
@@ -683,7 +688,7 @@ export interface Job {
     'slippageBps' | 'feeBps' | 'dividend' | 'korea'>;
   genericRepair?: import('./generic-exec.ts').GenericRepair;
   /** Display only. Never used to authorize execution or reconcile an order. */
-  pushChecks?: { at: number; reason: string; result: string; count?: number }[];
+  pushChecks?: { at: number; reason: string; result: string; count?: number; depth?: RepairDepth }[];
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */

@@ -1,5 +1,13 @@
 # 只读 MCP 接入
 
+## CrossEx 自动复查诊断（2026-12-30，R3）
+
+- 在现有 portfolio 范围的 module_state，module=crossex、view=state 里提供选中组合的近期委托与推送复查、补差拦截原因、次数和对冲方式。沿用本地账本，不请求交易所。
+- 修改 src/read-projections.ts、相关只读脱敏和工具说明、CrossEx 记录点与单测。按白名单投影，原因与结果都按诊断信息脱敏，不输出交易原号、原始身份和凭据，旧记录缺少的字段不推断。
+- 失败不扩大权限、不透出原文、不代替任务状态；回滚到 v0.427.1 后忽略新增诊断字段。无新增令牌、写接口、历史回填或外网访问。
+
+查询示例：`module_state({"module":"crossex","view":"state","pair":"BINANCE_FUTURE_1000PEPE_USDT:LONG|OKX_FUTURE_PEPE_USDT:SHORT|qty:1000"})`。`job.pushChecks` 按最近一次复查时间倒序，最多 20 项。同一原因合并，`at` 为最近一次毫秒时间，`count` 为累计次数，`reason` 和 `resultMessage` 为脱敏说明。补差保护价内深度不足时可附最近一次 `depth`，包含合约、买卖方向、盘口时间、对手一档、保护价、委托量、可成交量与最低可成交量，数量都使用该合约原单位。它是历史决策快照，不代表当前行情。`genericRepair.pendingChecks` 为本单复查轮数，`residualChecks` 为当前残差复查轮数，区别于任务的累计恢复与只减次数。
+
 ## 执行器诊断变更范围（2026-12-25，R3）
 
 - 通过本机 `runtime_metrics` 按页读取执行器最近的分钟样本，便于区分启动、堆内与堆外增长。只允许 `system` 权限或页面会话读取独立的数值投影。完整指标历史、账户、任务、日志、库名和进程标识不在这个接口中。

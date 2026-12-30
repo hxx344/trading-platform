@@ -1279,7 +1279,7 @@ export const TOOLS: readonly Tool[] = [
     name: 'module_state', scope: ['public', 'system', 'portfolio'],
     annotations: READONLY_ANNOTATIONS,
     outputHint: '请缩小 limit/page/range 或查单项 detail/roundId',
-    description: `独立模块。${SHORT_NOTE}`,
+    description: `独立模块。crossex 按 pair 查 state 的 job.pushChecks 复查及深度、history 本地委托。${SHORT_NOTE}`,
     inputSchema: schema({
       module: { type: 'string', enum: [...MODULE_STATE_MODULES] },
       ...fundingProperties,

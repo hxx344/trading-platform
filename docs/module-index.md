@@ -9,6 +9,7 @@
 | 改动涉及 | 先读 |
 | --- | --- |
 | 开发质量、共享能力、架构决策、测试选择、审查和候选发布 | [质量治理](quality.md) · [CI 与验收](ci.md) · [审查](code-review.md) · [发布](release.md) |
+| CrossEx 新挂单复核、PEPE 市价、快速成交价差与 MCP 诊断 | [CrossEx](crossex.md#新挂单复核pepe-市价与快速成交参考2026-12-30r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) |
 | CrossEx 组合工作台、手机委托、成交历史图和实时一档 | [工作台与行情](crossex.md#统一交易工作台和按需成交行情2026-12-30r3) · [USDT 与 USDC 双腿历史价差](crossex.md#usdt-与-usdc-双腿历史价差2026-12-30r2) |
 | 合约价差带入 CrossEx、在售目录缺腿和手动重查 | [合约价差](monitor.md#crossex-交易入口) · [CrossEx](crossex.md#从合约价差核对在售合约2026-12-30r2) · [审查和验证](reviews/2026-12-30-crossex-entry-check.md) |
 | CrossEx 账户手续费、退出估算、缩量对冲与执行质量、历史净费差 | [CrossEx](crossex.md#账户费用对冲执行与历史资金费2026-12-30r3) · [账户费用](crossex-cost.md) · [路由拒单](crossex-repair.md) · [历史资金费](crossex-carry.md) · [集成验收](reviews/2026-12-30-crossex-integration.md) |

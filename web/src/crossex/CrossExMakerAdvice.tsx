@@ -3,7 +3,7 @@ import { baseCoinOf } from '../../../src/crossex/pair.ts';
 import type { Pricing } from '../../../src/crossex/pricing.ts';
 import type { PairConfig, State } from '../../../src/crossex/types.ts';
 import { formatDecimal, marginLegLabels, type Draft } from './crossex-form.ts';
-import { entryCosts, type CostRates } from './entry-costs.ts';
+import { entryCosts, quickSpread, type CostRates } from './entry-costs.ts';
 import { hedgeBatch, makerAdvice, type MakerBooks } from './maker-advice.ts';
 import './entry-costs.css';
 
@@ -79,5 +79,25 @@ export function MakerAdvice({ pair, draft, pricing, state, now }: {
         </tr>;
       })}</tbody>
     </table>
+  </div>;
+}
+
+export function QuickSpread({ pair, draft, state, apply }: {
+  pair: PairConfig; draft: Draft; state: State; apply: (bps: string) => void;
+}) {
+  const books = useContext(MakerBookContext);
+  const offer = useMemo(() => quickSpread(books, pair, draft, state), [books, pair, draft, state]);
+  const renderedAt = Date.now();
+  if (!offer || !books) return <small className="muted">快速成交参考需有效首批数量、同步盘口和足够深度。</small>;
+  const { bps, expiresAt, maker } = offer;
+  return <div className="cx-quick-spread" role="group" aria-label="快速成交参考">
+    <div className="cx-line">
+      <span>建议最低价差 <strong className={Number(bps) < 0 ? 'cx-warn' : 'cx-up'}>{bps} bp</strong></span>
+      <button type="button" className="button secondary" disabled={draft.spreadBps === bps}
+        aria-label="填入建议最低价差" onClick={() => {
+          if (!document.hidden && books.time + Math.max(0, Date.now() - renderedAt) < expiresAt) apply(bps);
+        }}>{draft.spreadBps === bps ? '已填入' : '填入'}</button>
+    </div>
+    <small className="muted">{maker ? '按挂单一档与首批对冲末档估算' : '按首批双腿末档估算'}，未扣费，不保证成交。{Number(bps) < 0 && '当前价差为负。'}</small>
   </div>;
 }

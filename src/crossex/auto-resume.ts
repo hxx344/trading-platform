@@ -4,7 +4,7 @@ import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck } from './entry-rejects.ts';
 import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, MAX_ROUTER_FAILURES, reconcileGenericAccount, repairGenericResidual } from './generic-exec.ts';
+import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, MAX_ROUTER_FAILURES, reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
@@ -77,7 +77,11 @@ const used = (s: Ledger) => {
 const delayMs = (s: Ledger, attempts: number) => {
   const delays = hasResidual(s) ? URGENT_DELAYS
     : (s.job?.pending || s.job?.ioc || s.job?.autoResume?.generic) ? PENDING_DELAYS : DELAYS;
-  return delays[Math.min(attempts, delays.length - 1)]! * 1000;
+  // 换原号立即查，未知结果按该原号退避。任务累计次数仍按 attempts 熔断。
+  const repair = s.job?.autoResume?.generic ? s.job.genericRepair : undefined;
+  const checks = repair && s.job?.pending ? repair.pendingChecks ?? 0
+    : repair && hasResidual(s) ? repair.residualChecks ?? 0 : attempts;
+  return delays[Math.min(checks, delays.length - 1)]! * 1000;
 };
 
 export function autoResumeAt(s: Ledger) {
@@ -622,11 +626,18 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     else if (a.at !== undefined && at - a.at > STABLE_MS + plan.intervalSec * 1000) a.attempts = 0;
     // 原单未核清时保留标记，核清后仍是同一处单腿就继续累计，避免反复清零绕过次数上限。
     if (key !== undefined) {
-      if (a.residual !== key) a.residualAt = at;
+      if (a.residual !== key) {
+        a.residualAt = at;
+        if (j.genericRepair) j.genericRepair.residualChecks = 0;
+      }
+      if (j.genericRepair) j.genericRepair.residualChecks = (j.genericRepair.residualChecks ?? 0) + 1;
       a.residual = key;
     } else if (!j.pending && !j.ioc) {
       delete a.residual;
       delete a.residualAt;
+    }
+    if (j.pending && a.generic && j.genericRepair) {
+      j.genericRepair.pendingChecks = (j.genericRepair.pendingChecks ?? 0) + 1;
     }
     a.attempts++;
     a.at = at;
@@ -682,6 +693,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       if (!change) return await (book.state.job!.pendingHedge?.manual ? resumeSpreadWait() : settleResidual());
       book.update(change);
     } else {
+      const resolvingFirst = Boolean(book.state.job?.pending && isMakerMode(plan.mode) &&
+        book.state.job.genericRepair && !book.state.job.genericRepair.first);
       const checked = await reconcileGenericAccount(runtime);
       if (!alive()) return;
       checkLock();
@@ -691,6 +704,17 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
           checkLock();
           if (!alive()) throw conflict('自动修复期间任务、账户或授权已变化');
         };
+        // 本轮查原单才发现首腿成交时，进入本批补差前就建立时间窗。
+        // 包括升级前留下的原单，不能沿用上一批 tries，也不能反复重置同一笔未决。
+        if (resolvingFirst && book.state.job?.genericRepair?.first) {
+          book.update(s => {
+            const a = s.job!.autoResume!;
+            a.tries = 0;
+            a.residual = residualKey(s);
+            a.residualAt = now();
+            s.job!.genericRepair!.residualChecks = 1;
+          });
+        }
         const repairState = book.state.job!.genericRepair;
         const inRollback = Boolean(repairState?.first && new D(repairState.reduced).gt(0));
         const auto = book.state.job!.autoResume!;
@@ -781,7 +805,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       j.autoResume!.nextAt = now() + wait;
       j.updatedAt = now();
       j.message = reason + '。' + wait / 1000 + ' 秒后自动恢复（' + attempts + '/' + MAX_ATTEMPTS + '）';
-      logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查');
+      logCheck(j, now(), '自动恢复时，' + reason, '继续自动复查',
+        error instanceof RepairDepthError ? error.depth : undefined);
     });
     if (attempts >= (hurried ? URGENT_NOTICE_AT : NOTICE_AT)) {
       try {

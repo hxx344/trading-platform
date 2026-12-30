@@ -1,5 +1,6 @@
 import type { Book, Quote } from '../../../src/crossex/market.ts';
 import { canUseGenericMarketHedge, closeOrderSide, fxRateForCoin, hasLimitOnlyLeg, limitOnlyVenue, isLegacyExecution, isLegacyKoruPair, openOrderSide, ownedSymbolMap, quoteCoinOf, samePair } from '../../../src/crossex/pair.ts';
+import { pepeHedge, pepeOpeningIssue } from '../../../src/crossex/pepe.ts';
 import { computePairPricing, D, walkBook } from '../../../src/crossex/pair-pricing.ts';
 import { onlyMarketIssues, pricePlan, type Pricing } from '../../../src/crossex/pricing.ts';
 import { ACCOUNT_FEE_TTL, FEE_SAMPLE_TTL, type Account, type MakerLeg, type PairConfig, type Plan, type State } from '../../../src/crossex/types.ts';
@@ -177,4 +178,54 @@ export function entryCosts(books: MakerBooks | null, pair: PairConfig, draft: Dr
   const reason = !sizes ? '当前首批暂不可估' : !comparable.length ? '等待价差或有效深度'
     : comparable.length === 1 ? '仅一种方式可按同量试算' : null;
   return { rows, saving, best, reason, sizes };
+}
+
+// 只在试算副本中去掉当前价差对挂单价的夹紧，避免把用户填的门槛反推成建议。
+export function quickSpread(books: MakerBooks | null, pair: PairConfig, draft: Draft, state: State) {
+  if (!books || !samePair(activePairOfDraft(draft), pair) || draft.exit || pair.ratioMode !== 'qty' ||
+      pair.legA.side === pair.legB.side || pepeOpeningIssue(pair)) return null;
+  const market = costMarket(books, pair, state);
+  const { account, owned, ownedBySymbol } = state;
+  const now = books.time;
+  if (!market || (state.configured && !currentTaskAccount(state, now))) return null;
+  try {
+    const plan = toPlan({ ...draft, spreadBps: '-10000' }, market, account, !!state.portfolio);
+    if (ownershipError(state, plan) || plan.dividendMandate) return null;
+    const legacy = isLegacyExecution(plan);
+    const price = (spreadBps: string) => {
+      const trial = { ...plan, spreadBps };
+      return legacy ? pricePlan(market, trial, now, account, '0',
+        account && plan.action === 'open' ? matchedBase(owned, plan.short) ?? '0' : '0')
+        : computePairPricing(market, trial, account, ownedSymbolMap(owned, ownedBySymbol), now);
+    };
+    const first = price(plan.spreadBps);
+    if (first.errors.length || !(first.expiresAt > now)) return null;
+    const units = pepeHedge(pair);
+    const maker = plan.mode === 'maker' || plan.mode === 'rpi';
+    const side = plan.action === 'open' ? openOrderSide : closeOrderSide;
+    const px = (isA: boolean) => {
+      const leg = isA ? pair.legA : pair.legB, q = isA ? market.gate : market.short;
+      const fx = fxRateForCoin(quoteCoinOf(leg.symbol), account?.assetPrices);
+      const qty = new D(isA || legacy ? first.next : first.nextB ?? 0);
+      if (!fx || !qty.gt(0) || !q.rule) return null;
+      const buy = side(leg.side) === 'BUY';
+      const passive = maker && (plan.makerLeg ?? 'A') === (isA ? 'A' : 'B');
+      const atBest = buy ? q.bid : q.ask;
+      const last = passive ? null : walkBook(buy ? q.asks : q.bids, qty)?.last;
+      const raw = passive ? (isA ? first.gateLimit : first.shortLimit)
+        : last && (buy ? last.div(q.rule.tick).ceil() : last.div(q.rule.tick).floor()).times(q.rule.tick);
+      if (!raw || !new D(raw).gt(0) || (passive && (!atBest ||
+          (buy ? new D(raw).lt(atBest) : new D(raw).gt(atBest))))) return null;
+      return new D(raw).times(fx).div((isA ? units?.a : units?.b) ?? 1);
+    };
+    const a = px(true), b = px(false);
+    if (!a || !b) return null;
+    const [buy, sell] = side(pair.legA.side) === 'BUY' ? [a, b] : [b, a];
+    const bps = D.min(10000, sell.minus(buy).times(10000).div(buy)).toDecimalPlaces(2, D.ROUND_FLOOR).toFixed();
+    // 按建议值复算，确认数量、滑点、限额及一档排位仍然成立。
+    const check = price(bps);
+    if (check.errors.length || check.waitForSpread || check.next !== first.next || check.nextB !== first.nextB ||
+        (maker && ((plan.makerLeg ?? 'A') === 'A' ? check.gateLimit !== first.gateLimit : check.shortLimit !== first.shortLimit))) return null;
+    return { bps, expiresAt: Math.min(check.expiresAt, market.gate.at + 6000, market.short.at + 6000), maker };
+  } catch { return null; } // 草稿尚未填完
 }

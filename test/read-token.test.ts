@@ -2639,7 +2639,13 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     job: {
       id: 'job-1', status: 'review', message: `补差 ${cxIoc} 与回退 ${cxBr} 与 ADL ${cxAdl}，文件 crossex-koru-credentials.json`,
       done: '10', batches: 0, nextAt: null, createdAt: 1, validUntil: 99999, updatedAt: 1000,
-      plan: { action: 'open', short: 'BINANCE', mode: 'maker', qty: '10', slice: '10', intervalSec: 10, spreadBps: '0', slippageBps: '200', capital: '100', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
+      pushChecks: [
+        { at: 990, reason: '自动修复保护价内深度不足', count: 7, result: '继续自动复查',
+          depth: { symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SELL', bookAt: 989, limit: '1.5', best: '1.4', requested: '10', fillable: '0', minimum: '1' } },
+        { at: 980, reason: '已核清委托 2249486671820135，原号 ' + cxMaker, result: '订单号 2249486671820135，核对 ' + cxIoc + ' https://secret.test/path?secret=not-public' },
+        ...Array.from({length: 20}, (_, i) => ({ at: 970 - i, reason: '旧记录', result: '继续复核' })),
+      ],
+      plan: { action: 'open', short: 'BINANCE', mode: 'maker', hedgeOrderType: 'market', qty: '10', slice: '10', intervalSec: 10, spreadBps: '0', slippageBps: '200', capital: '100', gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
       pending: null,
       genericRepair: {
         batch: '12345678-1234-4123-8123-123456789abc', binding: 'bv-1', until: 99999, pair: pairKey,
@@ -2672,6 +2678,15 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
   for (const raw of [cxMaker, cxIoc, cxBr, cxRebAdl, cxAdl, 'ext-ord-77', 'first-raw-id', '99887766', '12345678-1234-4123-8123-123456789abc']) {
     assert.equal(dump.includes(raw), false, `不得泄露原文: ${raw}`);
   }
+  assert.equal(sOut.job.plan.hedgeOrderType, 'market');
+  const checks = sOut.job.pushChecks;
+  assert.equal(checks.length, 20);
+  assert.equal(checks[0].count, 7);
+  assert.equal(checks[0].depth.limit, '1.5');
+  assert.equal(checks[0].depth.fillable, '0');
+  assert.equal(checks[1].count, 1);
+  assert.ok(checks[1].resultMessage.includes(sOut.job.lastOrders[0].clientOrderId));
+  assert.doesNotMatch(dump, /2249486671820135|not-public/);
   assert.ok(sOut.job.message.includes('crossex-koru-credentials.json'));
   assert.equal(sOut.selectedPairKey, pairKey);
   assert.equal(sOut.job.genericRepair.hasFirst, true);

@@ -35,9 +35,9 @@ export function executionReason(error: unknown, fallback: string) {
 export const PUSH_CHECK_LIMIT = 20;
 
 // 同一原因只留最近一条并累计次数，避免重复记录挤掉其他原因。
-export function logCheck(job: Job, at: number, reason: string, result: string) {
+export function logCheck(job: Job, at: number, reason: string, result: string, depth?: import('./types.ts').RepairDepth) {
   const history = job.pushChecks ?? [], prior = history.find(c => c.reason === reason);
-  const entry = { at, reason, result, ...(prior ? { count: (prior.count ?? 1) + 1 } : {}) };
+  const entry = { at, reason, result, ...(depth && { depth }), ...(prior ? { count: (prior.count ?? 1) + 1 } : {}) };
   job.pushChecks = [entry, ...history.filter(c => c !== prior)].slice(0, PUSH_CHECK_LIMIT);
 }
 

@@ -756,6 +756,72 @@ test('CX-KORU-STOP-BASIS 暂停或停止只核在途原批，首次建空可核�
   }
 });
 
+test('CX-KORU-MANUAL-RESUME 旧账本手动补空保留确认时两腿身份，配平后核实原仓才续批', async t => {
+  for (const scene of ['同仓', '换空腿后重启', '成交后换首腿', '缺号']) await t.test(scene, async t => {
+    const f = await fixture(t);
+    await f.start({ qty: '100', slice: '1', spreadBps: '-10', slippageBps: '10' });
+    f.a.positions = { GATE: '175.8', BINANCE: '-174.8', OKX: '0' };
+    f.restart(s => {
+      s.inBatch = true;
+      s.owned = { ...f.a.positions };
+      delete s.ownedBySymbol;
+      const job = s.job!;
+      job.status = 'review';
+      job.startOwned = '151.8';
+      job.done = '23';
+      job.batches = 23;
+      delete job.pendingHedge;
+      job.lastOrders = [
+        { id: '102', text: 'koru-old-2', venue: 'BINANCE', side: 'SELL', qty: '1', price: '10.005',
+          reduceOnly: false, status: 'REJECT', terminal: true, filled: '0', average: null, at: f.flags.now },
+        { id: '101', text: 'koru-old-1', venue: 'GATE', side: 'BUY', qty: '1', price: '10.000',
+          reduceOnly: false, status: 'FILLED', terminal: true, filled: '1', average: '10.000', at: f.flags.now },
+      ];
+    });
+    const s = await f.state();
+    assert.equal(s.job!.pendingHedge, undefined);
+    const resume = () => f.control('resume-hedge', { uid: '42', residualQty: '1', revision: s.revision });
+    if (scene === '缺号') {
+      f.flags.identities[legacyKoruSymbol('BINANCE')] = ['', ''];
+      await assert.rejects(resume(), /BINANCE 持仓编号/);
+      assert.equal(f.sent, 0);
+      return;
+    }
+    await resume();
+    const intent = f.ledger().job!.pendingHedge!;
+    assert.equal(intent.manual, true);
+    if (scene === '换空腿后重启') {
+      f.flags.identities[legacyKoruSymbol('BINANCE')] = ['9521', String(f.flags.now)];
+      f.restart();
+      await f.run(8);
+      assert.equal(f.sent, 0);
+      assert.equal(f.ledger().job!.done, '23');
+      assert.equal(f.ledger().job!.autoResume, undefined);
+      return;
+    }
+    if (scene === '成交后换首腿') f.flags.onPlaced = order => {
+      f.flags.identities[legacyKoruSymbol('GATE')] = ['9521', String(order.at)];
+    };
+    await f.service.tick();
+    const { job, owned } = f.ledger();
+    assert.deepEqual(f.orders.map(o => [o.side, o.qty, o.reduceOnly]), [['SELL', '1', false]], job!.message);
+    assert.ok(f.orders[0].text.startsWith('koru-h-' + intent.batchId + '-'));
+    assert.deepEqual(owned, { GATE: '175.8', BINANCE: '-175.8', OKX: '0' });
+    assert.equal(job!.done, '24');
+    assert.equal(job!.batches, 24);
+    assert.equal(job!.pendingHedge, null);
+    assert.equal(job!.status, scene === '同仓' ? 'running' : 'review', job!.message);
+    assert.equal(job!.autoResume?.koruBasis, undefined);
+    assert.equal(job!.autoResume?.restoreClose, undefined);
+    if (scene !== '同仓') {
+      assert.equal(job!.autoResume, undefined);
+      f.restart();
+      await f.run(10);
+      assert.equal(f.sent, 1);
+    }
+  });
+});
+
 test('RPI 分批任务对冲失败后同样自动补齐并续跑', async t => {
   const f = await fixture(t);
   let refused = 0;

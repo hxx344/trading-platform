@@ -416,7 +416,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   if (!matched(book.state.owned, book.state.job!.plan.short)) {
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');
   }
-  if (source && giveUp) {
+  if ((source || book.state.job?.koruPlanBasis?.manualBatch) && giveUp) {
     checkPosition(account);
     requireKoruHedge(book.state, account);
   }

@@ -51,6 +51,39 @@ export function recordKoruBasis(s: Ledger, intent: Intent, account: Account) {
 
 type Basis = NonNullable<Job['koruPlanBasis']>;
 
+// 人工确认只建立本批核仓依据。成交入账会清除 pendingHedge，故不能以该临时标记代替成交后的核仓。
+export function confirmKoruHedge(s: Ledger, account: Account) {
+  const job = s.job!, hedge = job.pendingHedge!, prior = basisOf(job);
+  const pair = pairKey(resolvePair(job.plan));
+  if (!hedge.manual || !s.activePair || pairKey(s.activePair) !== pair || account.uid !== s.binding?.uid ||
+      (prior && (prior.pair !== pair || prior.gateRevoked || prior.action !== job.plan.action))) {
+    throw conflict('本批持仓归属已变化');
+  }
+  for (const v of legs(job)) {
+    if (total(account, v).isZero()) continue;
+    if (!originalId(account, v)) throw missing(v);
+    if (prior) requireKoruPosition(s, account, v);
+  }
+  if (prior) {
+    job.koruPlanBasis = { ...prior, until: job.validUntil, manualBatch: hedge.batchId };
+    return;
+  }
+  // 旧版没有批次依据，仅使用本次明确确认的实仓和已结算的同向首腿，不生成自动修复凭据。
+  const closing = job.plan.action === 'close';
+  const gate = job.lastOrders.find(o => o.venue === 'GATE' && o.side === (closing ? 'SELL' : 'BUY') &&
+    o.reduceOnly === closing && new D(o.filled).gt(0) && o.average && new D(o.average).gt(0));
+  if (!gate?.terminal || !gate.id || !gate.text || !new D(gate.average!).eq(hedge.gateAvgPrice)) {
+    throw conflict('首腿原单与本批补对冲记录不符，请人工核对');
+  }
+  job.koruPlanBasis = {
+    job: job.id, binding: s.bindingVersion, until: job.validUntil, action: job.plan.action, pair,
+    manualBatch: hedge.batchId, text: gate.text, id: gate.id, filled: gate.filled, gateAt: gate.at,
+    before: new D(s.owned[job.plan.short]).neg().toFixed(), done: job.done,
+    gate: originalId(account, 'GATE'), short: originalId(account, job.plan.short),
+    flatShort: total(account, job.plan.short).isZero(),
+  };
+}
+
 // 观察与归属分开。原号查无时仍须保留先见的反证，但不能据此结算或认领全户份额。
 function openingShort(job: Job, basis: Basis) {
   if (basis.shortCheck?.gate === basis.text) return basis.shortCheck.text;
@@ -351,7 +384,10 @@ export function checkKoruResidualIdentity(book: Book, account: Account, at: numb
 
 export function requireKoruHedge(s: Ledger, account: Account) {
   const job = s.job!;
-  if (job.autoResume?.generic || job.pendingHedge?.manual || (!job.autoResume && !job.koruPlanBasis)) return;
+  if (job.pendingHedge?.manual && job.koruPlanBasis?.manualBatch !== job.pendingHedge.batchId) {
+    throw conflict('补对冲确认与当前批次不符，请重新确认');
+  }
+  if (job.autoResume?.generic || (!job.autoResume && !job.koruPlanBasis)) return;
   for (const v of legs(job)) {
     if (!new D(s.owned[v]).isZero()) requireKoruPosition(s, account, v);
   }

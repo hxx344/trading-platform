@@ -3,6 +3,7 @@ import { inferPendingHedge, transition } from './execution.ts';
 import { computePairPricing, estimatePairBatchUsd } from './generic-exec.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { D, parsePlan, requireOwned, requirePlan } from './guards.ts';
+import { confirmKoruHedge } from './koru-basis.ts';
 import { conflict, makerCloseReview, type Ledger, type Book } from './ledger.ts';
 import type { Market, MarketFeed } from './market.ts';
 import { fxRateForCoin, isLegacyExecution, isLegacyKoruPair, ownedSymbolMap, quoteCoinOf, resolvePair, supportsMinSpread } from './pair.ts';
@@ -147,6 +148,7 @@ export function resumeHedge(
       draft.job!.nextAt = at;
       draft.job!.validUntil = at + 86_400_000;
       draft.job!.updatedAt = at;
+      confirmKoruHedge(draft, account);
       allowAutoResume(draft);
     });
   };

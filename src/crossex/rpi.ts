@@ -8,7 +8,7 @@ import type { Runtime } from './execution.ts';
 import { recordFirstLegResult } from './entry-rejects.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
 import { conflict, emptyEvidence, venues, type Ledger } from './ledger.ts';
-import { checkAssetFeed, harmlessAssetOverlap, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
+import { checkAssetFeed, harmlessAssetOverlap, makerPositionSource, makerRiskView, makerState, MAX_MAKER_RECONNECTS, recheckMakerGroup, verifySettledReports, type PushFault } from './maker-state.ts';
 import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
@@ -100,7 +100,7 @@ async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, 
       s.iocEvidence = emptyEvidence();
       job.message = '核对 ' + intent.venue + (isMarketOrder(intent) ? ' 市价对冲' : ' IOC 对冲');
     }
-    if (basis) recordKoruBasis(s, intent, basis);
+    if (basis) recordKoruBasis(s, intent, makerPositionSource(basis));
     job[slot] = intent;
   });
   const watch = watchEvidence(book, slot)!;
@@ -550,7 +550,7 @@ async function liveAccount(
     }
   }
   refresh?.(a, assetsChanged);
-  return { ...a, openOrders: [] };
+  return makerRiskView(a, { openOrders: [] });
 }
 
 async function liveAccountWithRetry(

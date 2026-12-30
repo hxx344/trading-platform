@@ -54,6 +54,17 @@ export type MakerLink = Awaited<ReturnType<Open>> & {
 };
 export const MAX_MAKER_RECONNECTS = 2;
 
+// 报价副本只关联原始核仓来源，不把过滤后的挂单列表标为完整，也不授予资产审计凭据。
+const positionSources = new WeakMap<Account, Account>();
+export function makerPositionSource(view: Account) {
+  return positionSources.get(view) ?? view;
+}
+export function makerRiskView(a: Account, changes: Partial<Pick<Account, 'openOrders' | 'available' | 'openBlocked'>>) {
+  const view = { ...a, ...changes };
+  positionSources.set(view, makerPositionSource(a));
+  return view;
+}
+
 export function validIdentity(a: Account, v: LegacyVenue) {
   const source = makerBase(a), pair = source?.positions[v], updated = source?.positionUpdates[v];
   return !!pair && /^[1-9]\d{0,39}$/.test(pair[0]) && /^\d{13}$/.test(pair[1]) &&
@@ -727,7 +738,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   const batchStartOwned = { ...initialBase.positions };
   const previousOrders = book.state.job!.lastOrders;
   const batchMeta = makerBase(initialBase);
-  let base: Account = { ...initialBase, openOrders: [] };
+  let base = makerRiskView(initialBase, { openOrders: [] });
   let baseHasOpenOrder = false;
   let baseMakerFilled = '0';
   let baseDebitCount = 0;
@@ -1481,7 +1492,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         else if (new D(entry.value).lt(a.leverage[key])) return { ...a, openBlocked: '推送的实时杠杆上限不足' };
       }
     }
-    return { ...a, available: availableAmt.toFixed() };
+    return makerRiskView(a, { available: availableAmt.toFixed() });
   }
   function resetBase(a: Account, withOpenOrder: boolean, before?: number) {
     if (a.uid !== base.uid) throw conflict('账户身份已变化');
@@ -1491,7 +1502,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     }
     const prevAt = base.at;
     meta = makerBase(a);
-    base = { ...a, openOrders: [] };
+    base = makerRiskView(a, { openOrders: [] });
     baseHasOpenOrder = withOpenOrder;
     baseMakerFilled = withOpenOrder ? (book.state.job?.makerFilled ?? '0') : '0';
     baseDebitCount = debits.length;
@@ -1868,7 +1879,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
       meta = makerBase(a);
       baseHasOpenOrder = a.openOrders.length > 0;
       baseMakerFilled = baseHasOpenOrder ? (book.state.job?.makerFilled ?? '0') : '0';
-      base = { ...a, openOrders: [] };
+      base = makerRiskView(a, { openOrders: [] });
       baseDebitCount = debits.length;
       if (direct && currentMaker) {
         basis = market;

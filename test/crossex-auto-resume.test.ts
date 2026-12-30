@@ -1148,3 +1148,100 @@ test('同一原因的复查记录合并计数，不挤掉其他原因', () => {
   for (let i = 0; i < 100; i++) logCheck(job, 3 + i, '甲', '通过');
   assert.deepEqual(job.pushChecks, [{ at: 102, reason: '甲', result: '通过', count: 101 }, { at: 2, reason: '乙', result: '未通过' }]);
 });
+
+test('CX-KORU-WAIT 双 FOK 空仓首成交等价差时保存原仓，换仓不得补空，同仓可只减', async t => {
+  for (const changed of [true, false]) await t.test(changed ? '换仓补空' : '原仓回退', async t => {
+    const f = await fixture(t);
+    const key = 'GATE_FUTURE_KORU_USDT';
+    f.flags.onPlaced = o => { if (o.text.startsWith('koru-f-')) f.flags.shortBid = '9.5'; };
+    await f.start({ spreadBps: '0' });
+    await f.service.tick();
+    const waiting = f.ledger().job!;
+    assert.equal(waiting.pendingHedge!.lastKind, 'spread');
+    if (changed) f.flags.identities[key] = ['1001', '1600000000000'];
+    else f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+    await f.run(75);
+    assert.equal(texts(f, 'koru-bh-').length, 0);
+    assert.equal(texts(f, 'koru-br-').length, changed ? 0 : 1);
+    assert.equal(net(f), changed ? '15' : '0');
+    assert.ok(waiting.autoResume?.koruBasis?.gate);
+    if (changed) {
+      assert.equal(f.sent, 1);
+      assert.equal(f.ledger().job!.autoResume, undefined);
+      delete f.flags.identities[key];
+      f.restart();
+      await f.run(4);
+      assert.equal(f.sent, 1);
+    }
+  });
+});
+
+test('双 FOK 对冲零成后续发须核对原多仓和原空仓，换号停发且重启不重新授权', async t => {
+  for (const action of ['open', 'close'] as const) for (const changed of [true, false]) {
+    await t.test(action + (changed ? ' 换号' : ' 同仓'), async t => {
+      const f = await fixture(t);
+      await f.start({ qty: '45' });
+      await f.run(60, status(f, 'completed'));
+      const previous = f.sent;
+      f.flags.place = i => i.text.startsWith('koru-h-') ? '0' : undefined;
+      await f.start({ action, qty: '30', spreadBps: '-100' });
+      await f.service.tick();
+      assert.equal(f.sent, previous + 2);
+      assert.equal(f.orders.at(-1)!.filled, '0');
+      const key = action === 'open' ? 'GATE_FUTURE_KORU_USDT' : 'BINANCE_FUTURE_KORU_USDT';
+      if (changed) f.flags.identities[key] = ['9521', '1600000000000'];
+      f.flags.place = () => undefined;
+      await f.run(4);
+      assert.equal(f.sent, previous + (changed ? 2 : 3));
+      assert.equal(net(f), changed ? (action === 'open' ? '15' : '-15') : '0');
+      if (!changed) return;
+      assert.equal(f.ledger().job!.autoResume, undefined);
+      delete f.flags.identities[key];
+      f.restart();
+      await f.run(4);
+      assert.equal(f.sent, previous + 2);
+    });
+  }
+});
+
+test('平仓只减入账后剩余空仓已换号，即使配平也不得继续下一批', async t => {
+  for (const restart of [false, true]) await t.test(restart ? '跨重启核仓' : '当轮核仓', async t => {
+    const f = await fixture(t);
+    await f.start();
+    await f.run(60, status(f, 'completed'));
+    f.flags.place = i => i.text.startsWith('koru-h-') ? REFUSED : undefined;
+    const key = 'BINANCE_FUTURE_KORU_USDT';
+    f.flags.onPlaced = o => {
+      if (!o.text.startsWith('koru-br-')) return;
+      f.flags.identities[key] = ['9521', '1600000000000'];
+      if (restart) f.flags.beforeAccount = () => { throw new Error('offline'); };
+    };
+    await f.start({ action: 'close', qty: '30', spreadBps: '-100' });
+    await f.run(10, async () => texts(f, 'koru-br-').length === 1);
+    assert.equal(net(f), '0');
+    assert.equal(f.ledger().job!.done, '15');
+    const { sent } = f;
+    if (restart) {
+      f.flags.beforeAccount = () => {};
+      f.restart();
+    }
+    await f.run(10);
+    assert.equal(f.sent, sent);
+    assert.equal(f.ledger().job!.autoResume, undefined);
+    assert.equal(f.ledger().owned.BINANCE, '-30');
+  });
+});
+
+test('CX-KORU-BOTH 双 FOK 重启后原多仓依据缺失时不得补空', async t => {
+  const f = await fixture(t);
+  f.flags.place = i => i.venue === 'BINANCE' ? REFUSED : undefined;
+  await f.start();
+  await f.service.tick();
+  assert.equal(net(f), '15');
+  const { sent } = f;
+  f.flags.place = () => undefined;
+  f.restart(s => { delete s.job!.autoResume!.koruBasis!.gate; });
+  await f.service.tick();
+  assert.equal(f.sent, sent);
+  assert.equal(net(f), '15');
+});

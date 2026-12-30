@@ -18,7 +18,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
-import { checkKoruResidualIdentity, recordKoruBasis } from './koru-basis.ts';
+import { captureFokGate, checkKoruResidualIdentity, recordKoruBasis, requireKoruHedge } from './koru-basis.ts';
 import { koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -789,6 +789,7 @@ async function waitOwned(
   const { book, client, now, pause } = runtime;
   let account = initialAccount;
   let waited = false;
+  checkKoruResidualIdentity(book, account, now());
   for (const delay of delays) {
     const current = now();
     const binding = book.state.binding;
@@ -802,6 +803,7 @@ async function waitOwned(
     await pause(delay);
     waited = true;
     account = await client().account();
+    checkKoruResidualIdentity(book, account, now());
   }
   if (waited && samePositions(account.positions, book.state.owned)) await refreshFresh?.();
   return account;
@@ -856,6 +858,7 @@ export async function executeHedgeTick(
     const info = residualInfo(book.state.owned, plan.short);
     if (info.kind === 'matched') {
       const acc = await client().account();
+      checkKoruResidualIdentity(book, acc, now());
       requireOwned(book.state, acc, now());
       requireKoruVetoClear(book);
       book.update(s => {
@@ -908,14 +911,20 @@ export async function executeHedgeTick(
     if (immediate) {
       const started = opts.startedAt ?? now();
       const freshAt = now();
-      [fresh, updated] = await Promise.all([readShort(), client().account()]);
+      const [quote, position] = await Promise.allSettled([readShort(), client().account()]);
+      if (position.status === 'rejected') throw position.reason;
+      updated = position.value;
+      let refreshed: typeof fresh | undefined;
       if (opts.beforeGate) {
         updated = await waitOwned(
           runtime, opts.beforeGate, updated, [250, 500, 750, 1000], started + 8500,
-          async () => { if (now() - freshAt > 2000) fresh = await readShort(); },
+          async () => { if (now() - freshAt > 2000) refreshed = await readShort(); },
         );
       }
       requireOwned(book.state, updated, now());
+      captureFokGate(book, updated);
+      if (quote.status === 'rejected') throw quote.reason;
+      fresh = refreshed ?? quote.value;
       if (now() - started >= 10_000 || now() < started) throw conflict('首腿成交后已超过即时对冲窗口');
     } else {
       fresh = await readShort();
@@ -932,7 +941,9 @@ export async function executeHedgeTick(
         if (fenceChanged()) throw conflict('任务已暂停或停止，不再补对冲');
         return {};
       }
+      checkKoruResidualIdentity(book, updated, now());
       requireOwned(book.state, updated, now());
+      requireKoruHedge(book.state, updated);
     }
 
     const slice = planHedgeSlice(fresh, plan, now(), unhedged, book.state.job!.pendingHedge!.gateAvgPrice, updated);
@@ -1014,7 +1025,7 @@ export async function executeHedgeTick(
         price: slice.limit,
         reduceOnly: closing,
         text: 'koru-h-' + batchId + '-' + randomBytes(8).toString('hex'),
-      }, immediate ? updated : undefined, dispatch.dispatched);
+      }, undefined, dispatch.dispatched);
     } catch (error) {
       if (error instanceof OrderRejected && !error.fatal && !book.state.job?.pending) {
         return handleNonFatalReject(error.message);

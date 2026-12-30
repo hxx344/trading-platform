@@ -939,6 +939,78 @@ function assertNoRepair(f: Sim) {
   return job!;
 }
 
+test('CX-KORU-BOTH 分批增仓后重启核对已有空腿，换号或多仓缺证均不得补空', async t => {
+  for (const mode of ['maker', 'rpi'] as const) for (const issue of ['空仓换号', '多仓缺证', '成交滞后', '同仓']) {
+    await t.test(mode + ' ' + issue, async t => {
+      const f = await exchange(t);
+      await f.start({ mode });
+      await f.service.tick();
+      await f.start({ mode, qty: '20' });
+      f.flags.denied = 'IOC';
+      await f.service.tick();
+      const before = f.ledger();
+      assert.deepEqual(before.owned, { GATE: '20', BINANCE: '-10', OKX: '0' });
+      assert.ok(before.job!.autoResume!.koruBasis!.short);
+      f.flags.denied = '';
+      if (issue === '空仓换号') f.ids.BINANCE = '9521';
+      if (issue === '多仓缺证') f.mutateLedger(s => { delete s.job!.autoResume!.koruBasis!.gate; });
+      if (issue === '成交滞后') f.hooks.restPosition = o => ({ ...o, update_time: o.create_time });
+      f.restart();
+      await f.service.tick();
+      const after = f.ledger();
+      assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, issue === '同仓' ? 1 : 0, after.job!.message);
+      assert.equal(after.owned.BINANCE, issue === '同仓' ? '-20' : '-10');
+      if (issue === '空仓换号') assert.equal(after.job!.autoResume, undefined);
+      if (issue === '成交滞后') assert.ok(after.job!.autoResume);
+    });
+  }
+});
+
+test('CX-KORU-WAIT Maker 和 RPI 撤零续挂保留双腿身份，同仓只减，重启换仓禁止补空', async t => {
+  for (const mode of ['maker', 'rpi'] as const) for (const changed of [true, false]) {
+    await t.test(mode + (changed ? ' 重启换仓' : ' 原仓只减'), async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const f = await exchange(t);
+      await f.start({ mode });
+      await f.service.tick();
+      assert.equal(f.ledger().job!.status, 'completed');
+      await f.start({ mode, qty: '20' });
+      let orders = 0;
+      f.flags.onMaker = o => {
+        if (!orders++) {
+          f.cancel(o);
+          t.mock.timers.tick(300);
+        } else {
+          f.flags.denied = 'IOC';
+          f.fill(o, o.qty);
+        }
+      };
+      await f.service.tick();
+      const basis = f.ledger().job!.autoResume!.koruBasis!;
+      assert.equal(orders, 2);
+      assert.equal(basis.before, '10');
+      assert.deepEqual(f.ledger().owned, { GATE: '20', BINANCE: '-10', OKX: '0' });
+      f.flags.denied = '';
+      if (changed) {
+        f.ids.GATE = '1001';
+        f.restart();
+      } else {
+        f.flags.asset = '1';
+        f.hooks.restPlace = o => o.text.startsWith('koru-bh-') ? Response.json({ label: 'TRADE_ORDER_LOT_SIZE_ERROR' }, { status: 422 }) : undefined;
+      }
+      for (let i = 0; i < 5; i++) {
+        await f.service.tick();
+        t.mock.timers.tick(1000);
+      }
+      assert.equal(f.orders.filter(o => o.text.startsWith('koru-bh-')).length, 0);
+      assert.equal(f.orders.filter(o => o.text.startsWith('koru-br-')).length, changed ? 0 : 1);
+      assert.deepEqual(f.ledger().owned, { GATE: changed ? '20' : '10', BINANCE: '-10', OKX: '0' });
+      assert.ok(basis.gate && basis.short);
+      if (changed) assert.equal(f.ledger().job!.autoResume, undefined);
+    });
+  }
+});
+
 for (const [kind, reason] of [
   ['available', /可用保证金不足/], ['balance', /可用保证金不足/], ['debt', /liability|负债|借款/],
   ['error', /错误或拒绝/], ['uid', /user_id/], ['missing', /缺少资产/], ['partial', /positions.*错误或拒绝/],

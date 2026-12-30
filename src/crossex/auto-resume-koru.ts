@@ -6,7 +6,7 @@ import { makerBase } from './client.ts';
 import { executeAcceptedBalance, type Runtime } from './execution.ts';
 import { D, requireBalanceReady, requireCurrent, requireJobWindow, requireOwned, residualInfo, type ResidualState } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, type Ledger } from './ledger.ts';
-import { checkKoruResidualIdentity, requireKoruReduction } from './koru-basis.ts';
+import { checkKoruResidualIdentity, requireKoruHedge, requireKoruReduction } from './koru-basis.ts';
 import { settleKoruReduction } from './koru-settlement.ts';
 import { watchCloseEcho } from './maker-state.ts';
 import type { Quote } from './market.ts';
@@ -196,6 +196,7 @@ export function createKoruRecovery(runtime: Runtime, plan: Plan, binding: string
     let view: BalancePreview, intent: Intent;
     try {
       if (target.reduceOnly) requireKoruReduction(book.state, account, target.venue);
+      else requireKoruHedge(book.state, account);
       if (strategy === 'hedge' && audit) account = audit.verify(account);
       if (restore) verifyRestorePositions(book.state, restore, account);
       const info = checkKoruBalance(book.state, plan, account, now, repair);

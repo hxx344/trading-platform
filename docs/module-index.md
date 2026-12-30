@@ -28,6 +28,7 @@
 | 原生规则暂停改参、批量暂停开仓、分时挂单、未配平单腿，CrossEx 通用条件退出 | [原生跨所](native-spread.md)、[CrossEx](crossex.md)、[回退预览](update.md) · [审查与验证](reviews/2026-12-30-dual-desk-controls.md) |
 | CrossEx 三栏工作台、手机组合卡、双腿价格与开仓价差走势 | [CrossEx](crossex.md#三栏工作台与手机组合卡2026-12-30) · [审查与验收](reviews/2026-12-30-crossex-workbench.md) |
 | CrossEx 当前组合筛选、已结束任务与历史组合切换 | [CrossEx](crossex.md#当前组合与历史组合2026-12-30r2) |
+| CrossEx 双腿持仓的开仓均价、成本参考、开仓价差与当前标记价差 | [持仓口径](crossex.md#双腿持仓的开仓价差与当前价差) · [审查与验证](reviews/2026-12-31-crossex-position-spreads.md) |
 | 合约价差独立入口（左侧栏「市场与机会」`#/perpetual`、共享运行监控开关状态机、旧 `?monitor=perpetual#/monitor` 深链无痕重定向，R2，回滚 `v0.418.0`） | [docs/frontend.md](frontend.md#合约价差独立入口perpetual2026-12-30r2回滚版本-v04180)、[docs/monitor.md](monitor.md#合约价差独立入口2026-12-30r2回滚版本-v04180) · [审查与验收](reviews/2026-12-30-perpetual-nav-and-crossex-entry-basis.md) |
 | CrossEx 组合工作台开仓加权实际成交价差与两腿均价展示（账本基数 + 连续成交双证据核验与 fail-closed 降级，R2，回滚 `v0.418.0`） | [docs/crossex.md](crossex.md#组合开仓实际价差与两腿均价展示r2回滚版本-v04180) · [审查与验收](reviews/2026-12-30-perpetual-nav-and-crossex-entry-basis.md) |
 | 原生开平价差、金额折算、净收益与规则复制，CrossEx 费率、组合收益和行内操作，双腿参数模板 | [原生跨所](native-spread.md)、[CrossEx](crossex.md) · [审查与验证](reviews/2026-12-30-dual-desk-insights.md) |

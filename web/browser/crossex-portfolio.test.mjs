@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createClient } from '../../src/crossex/client.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
+import { priceStepMs } from '../../src/crossex/price-window.ts';
 import { lateReply, launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { layout, tradingSite } from './crossex-fixture.mjs';
 
@@ -1723,4 +1724,233 @@ test('CrossEx 旧书签或上次查看成交后重进工作台仍先显示持仓
   await button('成交记录').click();
   await loaded;
   assert.deepEqual(reads, ['/api/crossex/state']);
+});
+
+async function noticeShot(page, label) {
+  const name = 'notice-' + label + '-' + page.viewportSize().width;
+  await layout(page, name);
+  if (process.env.TP_CROSSEX_NOTICE_DIR) {
+    await page.screenshot({ path: process.env.TP_CROSSEX_NOTICE_DIR + '/' + name + '.png', caret: 'initial' });
+  }
+}
+
+test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交和同账户其他组，1280 / 390', { timeout: 45000 }, async t => {
+  const { page, open, button, orders, flags } = await desk(t);
+  const pepe = {
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1000',
+  };
+  const notice = '两腿杠杆已核实，BINANCE_FUTURE_1000PEPE_USDT 25×，OKX_FUTURE_PEPE_USDT 18×';
+  flags.priceHistory = (pair, minutes) => {
+    const at = Date.now(), intervalMs = priceStepMs(minutes);
+    const to = Math.floor(at / intervalMs) * intervalMs, from = to - minutes * 60000;
+    const leg = (symbol, price) => ({ symbol, points: Array.from({ length: (to - from) / intervalMs }, (_, i) => ({
+      time: from + (i + 1) * intervalMs,
+      close: price * (1 + Math.sin(i / 5) / 1000 + (symbol === pepe.legB.symbol ? Math.sin(i / 3) / 10000 : 0)),
+    })) });
+    return { at, intervalMs, minutes, from, to, a: leg(pair.legA.symbol, 0.0038512), b: leg(pair.legB.symbol, 0.000003852) };
+  };
+  let phase = 'routine', binding = 'fixture-one', revision = 5;
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const now = s.now;
+    const pending = { text: 'cx-m-fixture-pepe', venue: 'OKX', symbol: pepe.legB.symbol, side: 'SELL',
+      qty: '50000000', price: '0.000003852', tif: 'POC', reduceOnly: false };
+    const job = { id: 'pepe-1', status: 'running', message: '盘口变化，已核清撤单，等待重挂',
+      plan: { pair: pepe, short: 'OKX', action: 'open', qty: '340000000', slice: '50000', mode: 'maker', makerLeg: 'B',
+        intervalSec: 30, capital: '50000', gateLeverage: '25', shortLeverage: '18', spreadBps: '1', slippageBps: '10',
+        feeBps: '7.5', dividend: '0' },
+      done: '2102000', batches: 42, updatedAt: now, createdAt: now - 20000, validUntil: now + 60000,
+      lastOrders: [], pending, nextAt: null };
+    const row = { pair: pepe, key: pairKey(pepe), revision: ++revision, ownedA: '2102000', ownedB: '-2102000000',
+      saved: true, reservedUsd: '100', exposureUsd: '16200', pnlUsd: '12', at: now, spreadBps: '2.08',
+      pending: true, residual: phase === 'residual', adl: false, rebalance: false, job, notice };
+    const other = { ...row, pair: binance, key: pairKey(binance), job: null, notice: '调仓委托待核',
+      ownedA: '0', ownedB: '0', spreadBps: null };
+    s.bindingVersion = binding;
+    s.portfolio.pairs = [row, other];
+    if (pairKey(s.activePair) === row.key) {
+      s.revision = row.revision;
+      s.notice = phase === 'mixed' ? notice + '，另一腿待核' : notice;
+      s.ownedPair = pepe;
+      s.job = job;
+      s.pendingId = phase === 'unknown' ? null : '2249543521423616';
+      s.pendingPositive = phase === 'partial';
+      s.pendingFill = phase === 'partial' ? '2000' : '0';
+      s.pendingConflict = phase === 'conflict';
+      s.ownedBySymbol = s.account.positionsBySymbol = { [pepe.legA.symbol]: row.ownedA, [pepe.legB.symbol]: row.ownedB };
+      s.account.openOrders = [{ ...pending, id: s.pendingId, filled: s.pendingFill, status: 'OPEN', terminal: false, at: now }];
+      for (const [quote, leg, price] of [[s.market.gate, pepe.legA, '0.0038512'], [s.market.short, pepe.legB, '0.000003852']]) {
+        Object.assign(quote, { symbol: leg.symbol, venue: leg.venue, mark: price, ask: price, bid: price,
+          bids: [[price, '50000000']], asks: [[price, '50000000']] });
+      }
+    }
+    await route.fulfill({ json: s });
+  });
+  const board = page.locator('.cx-workbench');
+  const blue = page.locator('.cx-desk > .callout.info').filter({ hasText: notice });
+  const warning = board.locator('.cxw-attention');
+  const select = async name => {
+    if (page.viewportSize().width === mobile.width) await button('切换组合').click();
+    await board.locator('.cxw-summary').filter({ hasText: name }).click();
+  };
+  const refresh = async () => {
+    await Promise.all([page.waitForResponse(r => r.url().includes('/api/crossex/state?')), button('刷新').click()]);
+    await board.locator('.cxw-connection[data-ready=true]').waitFor();
+  };
+  await open();
+  await select('1000PEPE');
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await blue.waitFor();
+    await board.locator('.cxw-title').getByText('1000PEPE / PEPE').waitFor();
+    if (size === viewport) {
+      await board.locator('.cxw-summary').getByText('挂单在途').waitFor();
+      assert.match(await board.locator('.cxw-tabs').innerText(), /需关注\s*1/);
+      assert.doesNotMatch(await board.locator('.cxw-title').innerText(), /已配平/);
+    }
+    await cxTask(page);
+    await board.locator('.cx-leg-order').getByText('挂单在途').waitFor();
+    assert.equal(await warning.count(), 0);
+    await button('委托详情').click();
+    await board.locator('.cx-job-detail').getByText(/cx-m-fixture-pepe.*2249543521423616/).waitFor();
+    await button('委托详情').click();
+    await cxView(page, '总览');
+    await board.locator('.cxh-legend').getByText(/OKX 空/).waitFor();
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await noticeShot(page, 'maker');
+    await blue.getByRole('button', { name: '关闭提示' }).press('Enter');
+    await blue.waitFor({ state: 'hidden' });
+    await refresh();
+    assert.equal(await blue.count(), 0);
+    await page.locator('.cx-receipt summary').click();
+    await page.locator('.cx-receipt p').getByText(notice).waitFor();
+    await noticeShot(page, 'record');
+    await page.locator('.cx-receipt summary').click();
+    await select('KORU');
+    await warning.getByText(/调仓委托待核/).waitFor();
+    assert.equal(await page.locator('.cx-receipt').count(), 0);
+    await select('1000PEPE');
+    await warning.waitFor({ state: 'hidden' });
+    assert.equal(await blue.count(), 0);
+    binding += '-changed';
+    await refresh();
+    await blue.getByRole('button', { name: '关闭提示' }).click();
+    await blue.waitFor({ state: 'hidden' });
+    for (phase of ['partial', 'unknown', 'residual', 'conflict']) {
+      await refresh();
+      await warning.waitFor();
+      assert.doesNotMatch(await warning.innerText(), /杠杆已核实/);
+      if (phase === 'residual') assert.match(await warning.innerText(), /残腿/);
+      await cxTask(page);
+      const detail = board.locator('.cx-progress .callout').filter({ hasText: 'cx-m-fixture-pepe' });
+      await detail.waitFor();
+      assert.equal(await detail.getByRole('button', { name: '关闭提示' }).count(), 0);
+      if (phase === 'partial') assert.match(await detail.innerText(), /已知成交下限 2000/);
+      if (phase === 'conflict') {
+        assert.match(await detail.innerText(), /回报冲突/);
+        await noticeShot(page, 'conflict');
+      }
+      await cxView(page, '总览');
+    }
+    phase = 'mixed';
+    await refresh();
+    const risk = page.locator('.cx-desk > .callout.warning').filter({ hasText: '另一腿待核' });
+    await risk.waitFor();
+    assert.equal(await risk.getByRole('button').count(), 0);
+    phase = 'routine';
+    binding += '-new';
+    await refresh();
+    await blue.waitFor();
+  }
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 工作台通知遇连续账本竞争时只补读一次，超时和其他错误仍提示，1280 / 390', { timeout: 35000 }, async t => {
+  const { page, open, button, orders } = await desk(t);
+  const changing = '任务或账户正在变化，等待最新现场';
+  let error = '';
+  const hits = [];
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    if (error) {
+      s.account = null;
+      s.accountError = s.leverageBlocked = s.historyError = error;
+      s.historyLoaded = false;
+      if (error === changing) hits.push(Date.now());
+    }
+    await route.fulfill({ json: s });
+  });
+  const board = page.locator('.cx-workbench');
+  const connection = board.locator('.cxw-connection');
+  const refresh = () => board.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  const alert = page.locator('.cx-desk > .callout.error');
+  await open();
+  await connection.getByText('已连接').waitFor();
+  await cxRecord(page, '历史委托');
+  await board.getByText(/账户近期委托 0/).waitFor();
+  await button('设置').click();
+  const drawer = page.locator('.cxw-drawer');
+  const close = drawer.getByRole('button', { name: '关闭面板' });
+  await close.focus();
+  const top = await page.evaluate(() => scrollY);
+  error = changing;
+  await connection.getByText('更新中').waitFor();
+  assert.equal(await close.evaluate(b => b === document.activeElement), true);
+  assert.equal(await page.evaluate(() => scrollY), top);
+  await close.click();
+  await board.getByText('正在更新账户与记录…').waitFor();
+  assert.equal(await alert.count(), 0);
+  assert.doesNotMatch(await board.innerText(), /任务或账户正在变化|历史读取失败|历史记录读取失败/);
+  await button('本组合约').click();
+  await board.getByText('正在更新账户与记录…').waitFor();
+  assert.equal(await button('预览实盘开仓').isDisabled(), true);
+  await noticeShot(page, 'updating');
+  await page.setViewportSize(mobile);
+  await cxView(page, '总览');
+  await noticeShot(page, 'updating');
+  await alert.filter({ hasText: changing }).waitFor({ timeout: 9000 });
+  assert.equal(await page.getByText(changing).count(), 1);
+  assert.ok(hits.length >= 2 && hits.length <= 5, '连续竞争只提前下一轮，不能反复快速重读');
+  const gaps = hits.slice(1).map((at, i) => at - hits[i]);
+  assert.ok(gaps[0] < 1700 && gaps.slice(1).every(ms => ms > 1200), '连续重读间隔（ms）' + gaps.join(', '));
+  await noticeShot(page, 'expired');
+  error = '';
+  await refresh();
+  await connection.getByText('已连接').waitFor();
+  await alert.waitFor({ state: 'hidden' });
+  error = changing + '，其他错误';
+  await refresh();
+  await alert.getByText(error).waitFor();
+  assert.equal(await alert.getByRole('button').count(), 0);
+  await page.setViewportSize(viewport);
+  await noticeShot(page, 'error');
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 工作台通知关闭后轮询不重现，再次向替身提交同文回执可见', { timeout: 25000 }, async t => {
+  const { page, open, button, confirm, flags, changes } = await desk(t, { GATE: '3', BINANCE: '4', OKX: '12' });
+  flags.adlSymbols = true;
+  const notice = '两腿杠杆已核实，GATE_FUTURE_KORU_USDT 25×，BINANCE_FUTURE_KORU_USDT 20×';
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.notice ??= notice;
+    await route.fulfill({ json: s });
+  });
+  const blue = page.locator('.cx-desk > .callout.info').filter({ hasText: notice });
+  await open();
+  await blue.getByRole('button', { name: '关闭提示' }).click();
+  await blue.waitFor({ state: 'hidden' });
+  await page.waitForResponse(r => r.url().includes('/api/crossex/state?'));
+  assert.equal(await blue.count(), 0);
+  await button('两腿调至上限').click();
+  await confirm('确认调整两腿杠杆');
+  await blue.waitFor();
+  assert.deepEqual(changes, [['GATE', '25'], ['BINANCE', '20']]);
+  await noticeShot(page, 'resubmitted');
+  await blue.getByRole('button', { name: '关闭提示' }).click();
+  await button('刷新').click();
+  await page.locator('.cxw-connection[data-ready=true]').waitFor();
+  assert.equal(await blue.count(), 0);
 });

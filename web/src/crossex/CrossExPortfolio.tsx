@@ -79,7 +79,7 @@ function PairRow({ item, vm, fresh, onSelect }: {
   const waiting = job?.status === 'running' && !row.pending && !row.residual && job.nextAt && job.nextAt > vm.now;
   const title = portfolioTitle(pair);
   const protection = [row.adl && 'ADL', row.rebalance && '自动调仓'].filter(Boolean).join(' · ');
-  const phase = job?.status === 'running' ? '执行中' : job?.status === 'paused' ? '已暂停' : '待核对';
+  const phase = item.routine ? '挂单在途' : job?.status === 'running' ? '执行中' : job?.status === 'paused' ? '已暂停' : '待核对';
   const status = job ? (job.plan.action === 'open' ? '开仓' : '平仓') + ' · ' + phase
     : issue || (held ? '持仓中' : protection ? '保护中' : row.saved ? '已收藏' : '空仓');
   const tone = attention ? 'warning' : job?.status === 'running' ? 'running' : job?.status === 'paused' ? 'paused' : 'quiet';
@@ -107,7 +107,7 @@ function PairRow({ item, vm, fresh, onSelect }: {
       </>}
       {waiting && <small>下次检查 {clock(job.nextAt!)}</small>}
       {protection && <small>{protection}</small>}
-      {row.notice && attention && <small className="cx-warn">{row.notice}</small>}
+      {item.reason && attention && <small className="cx-warn">{item.reason}</small>}
     </td>
     <td className="num" data-label="本组 A / B">
       <b>{formatDecimal(row.ownedA, 8, { signed: true })} / {formatDecimal(row.ownedB, 8, { signed: true })}</b>

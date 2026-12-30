@@ -16,8 +16,9 @@ export function pairName(pair: PairConfig) {
   return name(a) + ' / ' + name(b);
 }
 
-export function itemStatus({ job, attention, held, row }: PortfolioItem) {
+export function itemStatus({ job, attention, held, row, routine }: PortfolioItem) {
   if (attention) return '需核对';
+  if (routine) return '挂单在途';
   if (job?.status === 'paused') return '已暂停';
   if (job?.status === 'running') return '执行中';
   if (held) return '持仓中';
@@ -75,10 +76,10 @@ export function workbenchPosition(state: State, item: PortfolioItem, now: number
   const legs = ([0, 1] as const).map(index => legFigures(state, row, account, index, now));
   const mismatch = legs.some(leg => !leg.match);
   const shared = legs.some(leg => leg.shared);
-  const confirmed = !!account && !mismatch && !item.attention;
+  const confirmed = !!account && !mismatch && !item.attention && !item.routine;
   const funding = confirmed && !shared ? holdingResult(state, row, now)?.funding ?? holdingView(state, row, now)?.paid : null;
   const status = !account ? '账户待刷新' : mismatch ? '持仓归属待核' : item.attention ? item.issue || '需核对'
-    : shared ? '共享合约' : !item.held ? '本组空仓' : matchedStatus(state, row);
+    : item.routine ? '挂单在途' : shared ? '共享合约' : !item.held ? '本组空仓' : matchedStatus(state, row);
   // 摘要与两腿同口径。整组有账本数但单腿不可拆分时，保留来源，不用缺失腿补零。
   const [a, b] = legs;
   const complete = a.pnl != null && b.pnl != null;

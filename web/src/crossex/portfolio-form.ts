@@ -2,6 +2,7 @@ import { accountPosFor, baseCoinOf, isLegacyExecution, pairKey, quoteCoinOf, res
 import type { PairConfig, PortfolioLimits, PortfolioRow, State } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { tradeIdentity } from './trade-trend.ts';
+import { verifiedLeverageNotice } from './crossex-display.ts';
 
 export type PortfolioChange =
   | { action: 'save' | 'remove'; pair: PairConfig }
@@ -52,20 +53,23 @@ const pendingTask = (job: PortfolioRow['job']) => !!(job?.pending || job?.ioc ||
 export const settledTask = (job: PortfolioRow['job']) => endedTask(job) && !pendingTask(job);
 
 // 仅供页面分组。保留后端原行和任务，切换、移除、平仓及全部停发仍核对完整快照。
-export function portfolioItem(row: PortfolioRow) {
+export function portfolioItem(row: PortfolioRow, routineRow?: PortfolioRow) {
   const job = endedTask(row.job) ? null : row.job;
-  const pending = row.pending || pendingTask(row.job);
+  const routine = row === routineRow && !!job?.pending && job.status === 'running' && !row.residual && !row.pendingLeverage;
+  const pending = !routine && (row.pending || pendingTask(row.job));
   const issue = [row.pendingLeverage && '杠杆未决', pending && '未决', row.residual && '残腿'].filter(Boolean).join(' · ');
-  return { row, job, held: hasPosition(row), issue, attention: !!issue || job?.status === 'review' };
+  // 最近一次成功回执不是本次未决的原因。保留原始行供操作记录和业务校验读取。
+  const reason = verifiedLeverageNotice({ notice: row.notice, activePair: row.pair, pendingLeverage: null }) ? null : row.notice;
+  return { row, job, held: hasPosition(row), issue, routine, reason, attention: !!issue || job?.status === 'review' };
 }
 
 export type PortfolioItem = ReturnType<typeof portfolioItem>;
 
-export function portfolioLists(pairs: PortfolioRow[]) {
+export function portfolioLists(pairs: PortfolioRow[], routineRow?: PortfolioRow) {
   const current: PortfolioItem[] = [], history: PortfolioRow[] = [];
   for (const row of pairs) {
     if (settledTask(row.job) && !portfolioOccupied(row) && !row.dividendOwned) history.push(row);
-    else current.push(portfolioItem(row));
+    else current.push(portfolioItem(row, routineRow));
   }
   return { current, history };
 }

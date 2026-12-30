@@ -137,23 +137,24 @@ export function CrossExWorkbench(props: Props) {
   // 登录会话或绑定变化会卸载整个工作台，关闭旧账户设置并恢复委托区杠杆入口。
   useLayoutEffect(() => () => onSettings(false), [onSettings]);
   const previousJob = useRef(state.job?.id);
-  const feedback = useRef({ banner: vm.banner, notice: state.notice, error: state.accountError });
+  const error = vm.accountUpdating ? null : state.accountError;
+  const feedback = useRef({ banner: vm.banner, notice: state.notice, error });
   useLayoutEffect(() => {
     const prev = feedback.current;
-    feedback.current = { banner: vm.banner, notice: state.notice, error: state.accountError };
+    feedback.current = { banner: vm.banner, notice: state.notice, error };
     if (!sheet || sheet === 'create') return;
-    if ((vm.banner && vm.banner !== prev.banner) || (state.accountError && state.accountError !== prev.error)
+    if ((vm.banner && vm.banner !== prev.banner) || (error && error !== prev.error)
       || (state.notice && state.notice !== prev.notice)) {
       setSheet(null);
       onSettings(false);
       ref.current?.closest('.cx-desk')?.scrollIntoView({ block: 'start' });
     }
-  }, [vm.banner, state.accountError, state.notice, sheet, onSettings]);
+  }, [vm.banner, error, state.notice, sheet, onSettings]);
   const ready = !vm.switchingPair && !vm.switchingShort;
   const account = ready && !vm.unavailable ? currentTaskAccount(state, vm.now) : null;
   const risk = account && positionRiskThermometer(account);
   const row = ready ? portfolio?.pairs.find(r => r.key === vm.activeKey) : undefined;
-  const item = row && portfolioItem(row);
+  const item = row && (current.find(candidate => candidate.row === row) ?? portfolioItem(row));
   const active = ready && state.job && (portfolio
     ? item?.job?.id === state.job.id && item.job.status === state.job.status
     : vm.busyJob);
@@ -296,7 +297,7 @@ export function CrossExWorkbench(props: Props) {
       return <button type="button" key={key} aria-pressed={key === (mobile ? screen : tool)}
         onClick={() => navigate(key)}>{mobile && <Icon size={19} aria-hidden="true" />}
         {key === 'trade' && vm.marketOnly ? '盘口' : screens[key]}
-        {key === 'task' && !!active && <i className="cxw-dot" aria-hidden="true" title={item ? itemStatus(item) : '有进行中任务'} />}
+        {key === 'task' && !!active && <i className="cxw-dot" data-routine={vm.routine} aria-hidden="true" title={item ? itemStatus(item) : '有进行中任务'} />}
       </button>;
     })}
   </nav>;
@@ -309,8 +310,8 @@ export function CrossExWorkbench(props: Props) {
         {risk && <span className="cxw-margin">初始占用 <b>{risk.imr.pct == null ? '—' : risk.imr.pct.toFixed(1) + '%'}</b>
           维持占用 <b className={risk.mmr.level !== 'normal' ? 'cx-warn' : ''}>{risk.mmr.pct == null ? '—' : risk.mmr.pct.toFixed(1) + '%'}</b></span>}
       </>}
-      <span className="cxw-connection" data-ready={!!account} role="status" title={'快照 ' + clock(state.now)}>
-        {vm.switchingShort ? '切换中…' : vm.loadingHistory ? '读取记录…' : vm.marketOnly ? '只读行情'
+      <span className="cxw-connection" data-ready={!!account} data-updating={vm.accountUpdating} role="status" title={'快照 ' + clock(state.now)}>
+        {vm.switchingShort ? '切换中…' : vm.accountUpdating ? '更新中' : vm.loadingHistory ? '读取记录…' : vm.marketOnly ? '只读行情'
           : !state.configured ? '未连接' : account ? '已连接' : '待刷新'}
       </span>
       <button type="button" disabled={vm.busy} aria-label="刷新" onClick={() => void vm.resource.refresh()}><RefreshCw size={16} aria-hidden="true" /></button>
@@ -339,7 +340,7 @@ export function CrossExWorkbench(props: Props) {
           </div>
         </div>
         {ready && needsReview && <button type="button" className="cxw-attention cx-warn" onClick={() => navigate(active ? 'task' : 'risk')}>
-          <TriangleAlert size={15} aria-hidden="true" />{item?.issue || '需核对'} · {item?.row.notice || '查看委托与持仓'} <ChevronRight size={14} aria-hidden="true" />
+          <TriangleAlert size={15} aria-hidden="true" />{item?.issue || '需核对'} · {item?.reason || '查看委托与持仓'} <ChevronRight size={14} aria-hidden="true" />
         </button>}
         {showIncome ? <div className="cxw-income" hidden={!overview}>
           <div className="cxw-line"><button type="button" className="cxw-link" onClick={() => setIncome(false)}>

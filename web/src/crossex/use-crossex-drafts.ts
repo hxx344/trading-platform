@@ -15,7 +15,7 @@ import type { CalloutTone } from '../StateViews.tsx';
 import { currentTaskAccount } from './crossex-display.ts';
 import type { useCrossExRead } from './use-crossex-read.ts';
 
-type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number };
+type Banner = { tone: CalloutTone; text: string; untilRevisionChanges?: number; scope?: string };
 export const errorText = (e: unknown) => e instanceof Error ? e.message : '请求失败，请核对服务状态';
 
 export function useCrossExInputs(initialPair?: PairConfig) {
@@ -61,9 +61,9 @@ export function useCrossExDrafts(inputs: ReturnType<typeof useCrossExInputs>, re
     previousBinding.current = state?.bindingVersion;
     const sessionChanged = sessionScope !== previousScope.current;
     previousScope.current = sessionScope;
+    setBanner(null);
     if (!sessionChanged) return;
     revision.current++;
-    setBanner(null);
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);

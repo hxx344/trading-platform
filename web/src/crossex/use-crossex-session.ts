@@ -11,8 +11,44 @@ import { confirmedStepUpRefusal, handleCrossExSendError, type StepUpFailure } fr
 import { matchesPortfolio } from './portfolio-form.ts';
 import { useCrossExRead } from './use-crossex-read.ts';
 import { useCrossExInputs, useCrossExDrafts, errorText } from './use-crossex-drafts.ts';
+import { pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
+
+// 账本版本随普通挂撤推进，不能用作回执编号。仅在当前绑定内按组合记住已关闭的成功通知。
+function useReceipts(read: ReturnType<typeof useCrossExRead>, inputs: ReturnType<typeof useCrossExInputs>) {
+  const { sessionScope, state, activeKey, activePair, switchingShort } = read;
+  const { banner, setBanner } = inputs;
+  const scope = JSON.stringify([sessionScope, state?.bindingVersion, activeKey]);
+  const [dismissed, setDismissed] = useState(() => new Map<string, string>());
+  const notice = switchingShort ? null : state?.notice ?? null;
+  const verified = !!state && verifiedLeverageNotice({ notice, activePair, pendingLeverage: state.pendingLeverage });
+  const pairReceipt = verified && pairLeverageReceipt(notice, activePair) ? notice : null;
+  function reopen() {
+    setDismissed(current => {
+      if (!current.has(scope)) return current;
+      const next = new Map(current);
+      next.delete(scope);
+      return next;
+    });
+  }
+  useLayoutEffect(() => setDismissed(new Map()), [sessionScope, state?.bindingVersion]);
+  useLayoutEffect(() => {
+    if (!switchingShort && dismissed.has(scope) && dismissed.get(scope) !== notice) reopen();
+  }, [scope, notice, switchingShort, dismissed]);
+  const visible = (!banner?.scope || banner.scope === scope) &&
+    (banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision) ? banner : null;
+  return {
+    scope, reopen,
+    feedback: {
+      banner: visible, verified, pairReceipt: dismissed.get(scope) === pairReceipt ? null : pairReceipt,
+      dismissBanner: () => setBanner(current => current === visible ? null : current),
+      dismissReceipt: () => {
+        if (pairReceipt) setDismissed(current => new Map(current).set(scope, pairReceipt));
+      },
+    },
+  };
+}
 
 export function useCrossExSession(onExpired: () => void, retired: boolean, showHistory: boolean, initialPair?: PairConfig) {
   // 两处平仓估算沿用盘口组件的订阅，逐档推送不引起整个工作区重绘。
@@ -20,7 +56,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
   const [earningsExitHost, setEarningsExitHost] = useState<HTMLDivElement | null>(null);
   const inputs = useCrossExInputs(initialPair);
   const {
-    draft, updateDraft, banner, setBanner, busy, halting, setWriting, setHalting, lock, stopLock, revision,
+    draft, updateDraft, setBanner, busy, halting, setWriting, setHalting, lock, stopLock, revision,
     preview, setPreview, balancePreview, setBalancePreview, rebalancePreview, setRebalancePreview,
   } = inputs;
   const dialog = useDialogGuard();
@@ -32,6 +68,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     canDisarmAdl, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
     switchingShort, loadingHistory, switching, sessionScope, unavailable,
   } = read;
+  const { scope, reopen, feedback } = useReceipts(read, inputs);
   // 身份冲突同时取消待确认写入和在途预览。停止与未决核对不依赖该盘口。
   const mainSymbolKey = mainLeg?.symbol ?? (asterSelected ? activeKey : undefined);
   const tradeScope = useMemo(() => mainSymbolKey && !mainBlocked ? { activeKey } : undefined,
@@ -134,7 +171,12 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
         const makerChange = operation === 'start' ? isMakerMode(body.mode)
           : operation === 'control' && isMakerMode(job?.plan.mode) &&
             body.action !== 'reconcile' && body.action !== 'resolve-conflict' && body.action !== 'handoff-conflict';
-        setBanner({ tone: 'info', text: result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId),
+        const text = result.state === 'submitted' ? result.value.message : confirmedDomainTrade(result.requestId);
+        // 同文的新操作只由本次成功回执重新打开。旧请求复查、其他命令及普通轮询不触发。
+        if (operation === 'leverage' && result.state === 'submitted' && pairLeverageReceipt(text, activePair)) {
+          reopen();
+        }
+        setBanner({ tone: 'info', text, scope,
           untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ||
             operation === 'rebalance-config' ? state?.revision : undefined });
       }
@@ -172,7 +214,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       if (result?.state !== 'accepted' && result?.state !== 'rejected') throw new Error('无法确认封存结果，已保留原号');
       if (outstanding() && !acknowledgeTradeRequest('crossex', requestId, sessionScope)) throw new Error('原号已核实，本地回执未能清除，请重新核对');
       if (token !== revision.current) return;
-      setBanner({ tone: 'info', text: result.state === 'accepted' ? confirmedDomainTrade(requestId) : '原请求未受理，已封存原号 ' + requestId });
+      setBanner({ tone: 'info', scope, text: result.state === 'accepted' ? confirmedDomainTrade(requestId) : '原请求未受理，已封存原号 ' + requestId });
     } finally {
       readFence.current.bump();
       if (token === revision.current) await latest.current.refresh();
@@ -187,6 +229,8 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     livePreview, setPreview, liveBalancePreview, setBalancePreview, liveRebalancePreview, setRebalancePreview,
   };
   const view = {
+    accountUpdating: read.accountUpdating, historyChanging: read.historyChanging,
+    routine: !!job && !!state && routineMaker(job, state, unavailable || halting || switchingShort, now),
     boardExitHost, setBoardExitHost, earningsExitHost, setEarningsExitHost,
     additionRow, additionDisabled, fillAddition, fillClose, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
     activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts,
@@ -197,7 +241,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null),
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory,
     stale, now, deny, seal,
-    banner: banner?.untilRevisionChanges === undefined || banner.untilRevisionChanges === state?.revision ? banner : null,
+    ...feedback,
   };
   return { view, commands };
 }

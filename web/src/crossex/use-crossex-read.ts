@@ -1,6 +1,6 @@
 import { currentAsterQuote, hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Job, PairConfig, State } from '../../../src/crossex/types.ts';
 import { isLegacyExecution, isLegacyKoruPair, isTradingPair, legacyKoruSymbol, pairKey, samePair,
 } from '../../../src/crossex/pair.ts';
@@ -11,6 +11,7 @@ import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import { activePairOfDraft, type Draft, STATE_PATH } from './crossex-form.ts';
 import { createWriteReadFence } from './crossex-write.ts';
 import { matchesPortfolio, portfolioOccupied } from './portfolio-form.ts';
+import { accountWindow } from './crossex-display.ts';
 
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
@@ -36,7 +37,10 @@ export function useCrossExRead(
       if (!matchesPortfolio(snapshot, activeKey)) throw new Error('返回的组合或任务与所选双腿不符，请重新读取');
       return snapshot;
     }, signal), [path, activeKey]);
-  const resource = useLiveResource<State>(path, { onExpired, intervalMs: 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState });
+  const [retryPath, setRetryPath] = useState<string | null>(null);
+  const resource = useLiveResource<State>(path, {
+    onExpired, intervalMs: retryPath === path ? 500 : 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState,
+  });
   const { refresh, status } = resource;
   const accessDenied = readAccessDenied(resource.error);
   // 首次取历史或切腿途中切到后台，保持已有工作区挂载。旧快照只供切换期间展示。
@@ -51,6 +55,29 @@ export function useCrossExRead(
   receivedAtRef.current = receivedAt;
   const needSecondClock = Boolean(hasPreview || active(state?.job));
   const [rawClock, setRawClock] = useState(() => Date.now());
+  const previous = useRef<ReturnType<typeof accountWindow> | null>(null);
+  const timing = state && receivedAt ? accountWindow(previous.current, state, activeKey, receivedAt) : null;
+  const deadline = timing?.changing ? timing.until : null;
+  useLayoutEffect(() => {
+    if (!resource.data || !receivedAt || retired || resource.error) {
+      if (clearCache) previous.current = null;
+      setRetryPath(null);
+      return;
+    }
+    // 立即采用缺账户的快照。仅首轮竞争提前一次同订阅轮询，继续沿用隐藏暂停、取消和写入代次。
+    const last = previous.current;
+    const next = accountWindow(last, resource.data, activeKey, receivedAt);
+    previous.current = next;
+    setRetryPath(next.changing && next.until > Date.now() && (!last?.changing || next.scope !== last.scope) ? path : null);
+  }, [resource.data, receivedAt, resource.error, path, activeKey, retired, clearCache]);
+  useEffect(() => {
+    if (deadline === null || retired) return;
+    // 即使下一次请求悬挂，也要按原快照剩余时效恢复警示。
+    const timer = setTimeout(() => setRawClock(Date.now()), Math.max(0, deadline - Date.now()));
+    return () => clearTimeout(timer);
+  }, [deadline, retired]);
+  const accountUpdating = deadline !== null && Date.now() < deadline && !retired && !resource.error &&
+    status !== 'offline' && validSessionScope(state?.sessionScope);
   useEffect(() => startCoarseClock(needSecondClock ? 1000 : 2000, tickNow => {
     if (needSecondClock || tickNow - (receivedAtRef.current ?? 0) >= 2200) {
       setRawClock(tickNow);
@@ -100,6 +127,7 @@ export function useCrossExRead(
     activePair, activeKey, isLegacyPair, isLegacyExec, resource, path, refresh, readFence, now, serverNow, stale, state,
     switchingPair, portfolioFull, hyperliquidUnavailable, asterUnavailable, mainSymbol, mainBlocked, mainLeg, asterSelected,
     canDisarmAdl, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
-    switchingShort, loadingHistory, switching, sessionScope, unavailable, retired,
+    switchingShort, loadingHistory, switching, sessionScope, unavailable, retired, accountUpdating,
+    historyChanging: !!timing?.changing && !!state?.historyError,
   };
 }

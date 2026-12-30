@@ -29,6 +29,20 @@ test('CrossEx 只收起完整的杠杆回读成功通知，保留未决、未知
   }
 });
 
+test('双腿杠杆成功必须完整匹配当前两腿与有效倍数，旧成功不能替代当前未决提示', () => {
+  const notice = '两腿杠杆已核实，BINANCE_FUTURE_1000PEPE_USDT 25×，OKX_FUTURE_PEPE_USDT 18×';
+  const activePair = { legA: { symbol: 'BINANCE_FUTURE_1000PEPE_USDT' }, legB: { symbol: 'OKX_FUTURE_PEPE_USDT' } };
+  assert.equal(verifiedLeverageNotice({ notice, activePair }), true);
+  assert.equal(verifiedLeverageNotice({ notice, activePair, pendingLeverage: { requestId: 'new' } }), false);
+  assert.equal(verifiedLeverageNotice({ notice, activePair: PAIR_PRESETS[0] }), false);
+  for (const invalid of [notice + '，请核对残腿', notice + '\n', notice.slice(0, -1), '未决 · ' + notice,
+    notice.replace('25×', '0×'), notice.replace('18×', '-1×'), notice.replace('18×', '1000×'),
+    notice.replace('18×', '1.5×'), notice.replace('OKX_', 'UNKNOWN_'),
+    notice.replace(activePair.legB.symbol, activePair.legA.symbol)]) {
+    assert.equal(verifiedLeverageNotice({ notice: invalid }), false);
+  }
+});
+
 test('CrossEx 仅正常已回号且时限内账实一致的 Maker 收起长编号', () => {
   const now = 100000;
   const job = {

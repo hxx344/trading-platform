@@ -21,7 +21,7 @@ import {
 import { OrderRows, rejectionNote } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
-import { routineMaker, TASK_STATUS, taskMessage, taskPercent, taskQuantity } from './crossex-display.ts';
+import { TASK_STATUS, taskMessage, taskPercent, taskQuantity } from './crossex-display.ts';
 import { handoffReady, heldRows } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
@@ -83,7 +83,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
   const computedRemaining = useMemo(() => computeRemainingMargin(state), [state]);
   const remaining = vm.unavailable && !vm.reviewing ? null : checkRemainingMargin(computedRemaining, state, vm.now);
   const [detail, setDetail] = useState<'order' | 'plan' | 'log' | null>(null);
-  const routine = routineMaker(job, state, vm.unavailable || vm.stopBusy, vm.now);
+  const routine = vm.routine;
   const message = taskMessage(job, routine);
   const last = job.lastOrders[0];
   const conflict = state.pendingConflict || state.iocConflict;

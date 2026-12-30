@@ -90,7 +90,8 @@ export function WorkbenchRecords(props: Props) {
         : <TableEmpty>暂无可核实归属的本组账单，请先核对账户和持仓。</TableEmpty>
       : <div className="cx-history">
         {(tab === 'orders' || tab === 'trades') && <small className="cxw-counts">
-          {state.portfolio ? '本组视图' : '账户'}当前挂单 {account?.openOrders.length ?? '—'} · {state.historyError ? '账户近期委托 — · 成交 — · 历史读取失败'
+          {state.portfolio ? '本组视图' : '账户'}当前挂单 {account?.openOrders.length ?? '—'} · {vm.historyChanging ? '账户近期委托 — · 成交 —'
+            : state.historyError ? '账户近期委托 — · 成交 — · 历史读取失败'
             : state.historyLoaded === false ? '正在加载近期记录…' : `账户近期委托 ${state.orders.length} · 成交 ${state.trades.length}`}
         </small>}
         <div className="cxw-line"><div className="cxw-scope">
@@ -104,7 +105,8 @@ export function WorkbenchRecords(props: Props) {
         </div>
         <LazyBoundary what="CrossEx 账户记录" className="panel-note err">
           <Suspense fallback={<TableEmpty>正在读取账户记录…</TableEmpty>}>
-            {byContract && tab !== 'all' && tab !== 'open' ? <ContractRecords {...props} />
+            {vm.historyChanging && tab !== 'all' ? <TableEmpty>{vm.accountUpdating ? '正在更新账户与记录…' : '账户与记录待刷新'}</TableEmpty>
+              : byContract && tab !== 'all' && tab !== 'open' ? <ContractRecords {...props} />
               : <History state={{ ...state, account }} onExpired={onExpired} selected={tab} onSelect={select} />}
           </Suspense>
         </LazyBoundary>

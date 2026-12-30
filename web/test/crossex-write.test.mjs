@@ -13,6 +13,7 @@ import {
   classifyStepUpFailure, confirmedStepUpRefusal, createWriteReadFence, handleCrossExSendError, sealUnreachedStepUpRequest,
 } from '../src/crossex/crossex-write.ts';
 import { confirmedRefusal, refusalHint, STATE_PATH } from '../src/crossex/crossex-form.ts';
+import { accountWindow } from '../src/crossex/crossex-display.ts';
 
 function fakeEnv() {
   let now = 1000, hidden = false, online = true, nextId = 0;
@@ -177,6 +178,26 @@ test('P1-10: 写前 GET 未被中止且晚于写入返回（含反向完成顺�
     /状态持续更新/,
   );
   assert.equal(stormCalls, 3);
+});
+
+test('CrossEx 账本竞争不延长账户 6 秒时效，首读也有上限，错误和身份变化不沿用现场', () => {
+  const changing = '任务或账户正在变化，等待最新现场';
+  const fresh = { now: 8000, bindingVersion: 'b', sessionScope: 's', account: { at: 7000 }, accountError: null };
+  const race = { ...fresh, account: null, accountError: changing, historyError: changing };
+  const first = accountWindow(null, fresh, 'pair', 10000);
+  assert.equal(first.until, 15000);
+  const updating = accountWindow(first, race, 'pair', 12000);
+  assert.equal(updating.until, 15000);
+  assert.equal(updating.changing, true);
+  assert.equal(accountWindow(updating, race, 'pair', 16000).until, 15000);
+  assert.equal(accountWindow(null, race, 'pair', 16000).until, 22000);
+  assert.equal(accountWindow(updating, race, 'other', 16000).until, 22000);
+  assert.equal(accountWindow(updating, { ...race, sessionScope: 'new' }, 'pair', 16000).until, 22000);
+  assert.equal(accountWindow(updating, { ...race, bindingVersion: 'new' }, 'pair', 16000).until, 22000);
+  for (const accountError of ['账户现场已过期，请刷新', changing + '，身份冲突', '读取失败']) {
+    assert.equal(accountWindow(updating, { ...race, accountError }, 'pair', 13000).changing, false);
+  }
+  assert.equal(accountWindow(updating, { ...race, historyError: '授权失效' }, 'pair', 13000).changing, false);
 });
 
 test('CrossEx 普通写入与急停共用读取代次，重读途中切组或失权不再接收旧现场', async () => {

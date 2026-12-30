@@ -19,7 +19,7 @@ import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { useCrossExEntry } from './use-crossex-entry.ts';
-import { verifiedLeverageNotice } from './crossex-display.ts';
+import { pairLeverageReceipt } from './crossex-display.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
 import { Callout, StatePanel } from '../StateViews.tsx';
@@ -396,6 +396,30 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
   </StatePanel>;
 });
 
+function MarketOnlyNotice() {
+  const [closed, setClosed] = useState(false);
+  return closed ? null : <Callout tone="info" action={{ label: '关闭提示', onClick: () => setClosed(true) }}>
+    当前组合仅供查看行情，未开放下单、调杠杆和调仓。已有调仓设置不变。
+  </Callout>;
+}
+
+function DeskNotices({ state, vm }: { state: State; vm: CrossExVM }) {
+  const { banner, verified, pairReceipt } = vm;
+  const localInfo = banner?.tone === 'info' || banner?.tone === 'success';
+  const needsCheck = localInfo && /待核|未核|未决|冲突|异常|失败|拒绝|未确认|未知|未派发|残腿|请核查/.test(banner.text);
+  const notice = !vm.switchingShort && state.notice;
+  // 交易风险和错误没有关闭按钮。杠杆成功以当前账本为准，避免先关本地回执又被下一轮轮询打开。
+  const coalesced = localInfo && (banner.text === notice || pairLeverageReceipt(banner.text, vm.activePair));
+  return <>
+    {banner && !coalesced && <Callout tone={needsCheck ? 'warning' : banner.tone}
+      action={localInfo && !needsCheck ? { label: '关闭提示', onClick: vm.dismissBanner } : undefined}>{banner.text}</Callout>}
+    {pairReceipt && <Callout tone="info" action={{ label: '关闭提示', onClick: vm.dismissReceipt }}>{pairReceipt}</Callout>}
+    {verified && !pairReceipt && <details className="cx-receipt" key={vm.activeKey + notice}><summary>操作记录</summary><p>{notice}</p></details>}
+    {notice && !verified && <Callout tone={notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{notice}</Callout>}
+    {!vm.switchingPair && !vm.accountUpdating && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
+  </>;
+}
+
 function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialPair?: PairConfig }) {
   const [records, setRecords] = useState(false);
   const [liveHost, setLiveHost] = useState<HTMLDivElement | null>(null);
@@ -403,7 +427,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const [taskHost, setTaskHost] = useState<HTMLDivElement | null>(null);
   const vm = useCrossEx(onExpired, retired, records, initialPair);
   const [settings, setSettings] = useState(false);
-  const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
+  const { state, busy, resource: { status, error, refresh }, now } = vm;
   // 带参直达只展示核过的两腿。默认首页才可选择第一组。
   const initialBoard = useRef(!initialPair);
   useLayoutEffect(() => {
@@ -420,11 +444,11 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     </StatePanel>;
   }
   const pricing = vm.estimate?.pricing ?? null;
-  const verified = !vm.switchingPair && verifiedLeverageNotice(state);
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
   const positionKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
   const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} settings={settings} />;
-  const { current, history } = portfolioLists(state.configured ? state.portfolio?.pairs ?? [] : []);
+  const pairs = state.configured ? state.portfolio?.pairs ?? [] : [];
+  const { current, history } = portfolioLists(pairs, vm.routine ? pairs.find(row => row.key === vm.activeKey) : undefined);
   const accountSettings = settings && (
     <LazyBoundary what="CrossEx 账户与杠杆设置" className="panel-note err">
       <Suspense fallback={<StatePanel kind="loading" title="正在加载账户与杠杆设置…" />}>
@@ -464,15 +488,11 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
       : vm.hyperliquidUnavailable ? <Callout tone="warning">当前组合仅供查看行情。请确认 Hyperliquid 主盘合约及交易规格，刷新后再试。</Callout>
       : vm.asterUnavailable ? <Callout tone="warning">Aster 交易规格待确认，当前仅供查看行情。请刷新后重新预览。已有调仓设置不变。</Callout>
-      : vm.marketOnly && <Callout tone="info">当前组合仅供查看行情，未开放下单、调杠杆和调仓。已有调仓设置不变。</Callout>}
+      : vm.marketOnly && <MarketOnlyNotice key={bindingKey + vm.activeKey} />}
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
-    {vm.unavailable && !vm.reviewing && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
-    {verified && <details className="cx-receipt" key={bindingKey + state.notice}><summary>操作记录</summary><p>{state.notice}</p></details>}
-    {banner && !(verified && banner.tone === 'info' && banner.text === state.notice) && <Callout tone={banner.tone}>{banner.text}</Callout>}
-    {!vm.switchingPair && state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' :
-      state.notice.startsWith('两腿杠杆已核实，') ? 'info' : 'warning'}>{state.notice}</Callout>}
-    {!vm.switchingPair && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
+    {vm.unavailable && !vm.reviewing && !vm.accountUpdating && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
+    <DeskNotices state={state} vm={vm} />
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
     <QuoteSource key={bindingKey} short={vm.draft.short} now={now} enabled={!retired && !vm.switchingPair}
       market={state.market} pair={vm.activePair}>

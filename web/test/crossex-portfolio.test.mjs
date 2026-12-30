@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { currentSpread, workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
+import { routineMaker } from '../src/crossex/crossex-display.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { pairLeverageDraft } from '../src/crossex/crossex-form.ts';
@@ -510,4 +511,62 @@ test('工作台列表与行情图统一排除异标的及非等量比率，保�
   assert.equal(portfolioQuote(row(pepe), 5000), 'fresh');
   assert.equal(currentSpread(row(pepe), 5000, false), '17.33');
   assert.equal(currentSpread(row(pepe), 11000, false), null);
+});
+
+test('组合挂单仅将本组同号、账实相符的正常 Maker 显示为在途，不能推断配平或放开占用', () => {
+  const pair = {
+    legA: { venue: 'BINANCE', side: 'LONG', symbol: 'BINANCE_FUTURE_1000PEPE_USDT' },
+    legB: { venue: 'OKX', side: 'SHORT', symbol: 'OKX_FUTURE_PEPE_USDT' },
+    ratioMode: 'qty', ratio: '1000',
+  };
+  const now = 100000, owned = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const pending = { text: 'cx-m-one', venue: 'OKX', symbol: pair.legB.symbol, side: 'SELL', tif: 'POC',
+    price: '0.000003852', qty: '50000000', reduceOnly: false };
+  const job = { id: 'one', plan: { pair, mode: 'maker', makerLeg: 'B', action: 'open', short: 'OKX' }, status: 'running',
+    updatedAt: now, validUntil: now + 60000, pending, message: '盘口变化，已核清撤单，等待重挂' };
+  const row = { key: pairKey(pair), pair, ownedA: '2', ownedB: '-2000', job, pending: true, revision: 4, reservedUsd: '8' };
+  const other = { ...row, pair: PAIR_PRESETS[0], key: pairKey(PAIR_PRESETS[0]) };
+  const ownedBySymbol = { [pair.legA.symbol]: '2', [pair.legB.symbol]: '-2000' };
+  const order = { ...pending, id: '123', filled: '0', terminal: false, status: 'OPEN' };
+  const account = { at: now, uid: '42', positions: owned, positionsBySymbol: ownedBySymbol, openOrders: [order] };
+  const state = { activePair: pair, ownedPair: pair, job, owned, ownedBySymbol, revision: 4, account, market: { gate: {}, short: {} },
+    portfolio: { pairs: [row, other] }, pendingId: '123', pendingFill: '0', pendingConflict: false, pendingPositive: false };
+  assert.ok(routineMaker(job, state, false, now));
+  const [current, peer] = portfolioLists(state.portfolio.pairs, row).current;
+  assert.equal(current.attention, false);
+  assert.equal(itemStatus(current), '挂单在途');
+  assert.equal(peer.attention, true);
+  assert.equal(current.row.pending, true);
+  assert.equal(portfolioOccupied(current.row), true);
+  const position = workbenchPosition(state, current, now, false);
+  assert.equal(position.confirmed, false);
+  assert.equal(position.status, '挂单在途');
+  const trade = { orderId: order.id, venue: pending.venue, symbol: pending.symbol, qty: '1' };
+  assert.equal(routineMaker(job, { ...state, trades: [trade] }, false, now), false);
+  assert.equal(routineMaker(job, { ...state, trades: [{ ...trade, symbol: 'OKX_FUTURE_MAGMA_USDT' }] }, false, now), true);
+  assert.equal(routineMaker(job, { ...state, orders: [{ ...order, terminal: true }] }, false, now), false);
+  assert.equal(routineMaker(job, { ...state, notice: '执行账本暂不可写' }, false, now), false);
+  const unbalanced = { ...ownedBySymbol, [pair.legB.symbol]: '-1999' };
+  assert.equal(routineMaker(job, { ...state, ownedBySymbol: unbalanced, account: { ...account, positionsBySymbol: unbalanced },
+    portfolio: { pairs: [{ ...row, ownedB: '-1999' }] } }, false, now), false);
+  for (const patch of [{ revision: 5 }, { residual: true }, { pendingLeverage: true }, { ownedB: '-2001' },
+    { job: { ...job, id: 'two' } }, { job: { ...job, pending: { ...pending, text: 'cx-m-two' } } },
+    { job: { ...job, status: 'paused' } }, { job: { ...job, pending: { ...pending, symbol: pair.legA.symbol } } }]) {
+    assert.equal(routineMaker(job, { ...state, portfolio: { pairs: [{ ...row, ...patch }] } }, false, now), false);
+  }
+  for (const patch of [{ filled: '1' }, { terminal: true }, { text: 'cx-m-other' }, { id: '999' },
+    { symbol: pair.legA.symbol }, { status: 'PARTIALLY_FILLED' }]) {
+    assert.equal(routineMaker(job, { ...state, account: { ...account, openOrders: [{ ...order, ...patch }] } }, false, now), false);
+  }
+  for (const patch of [{ pendingPositive: true }, { pendingFill: '1' }, { pendingConflict: true }, { account: null },
+    { pendingPositive: undefined }, { pendingConflict: undefined }, { autoRecovering: true },
+    { activePair: other.pair }, { ownedPair: other.pair }, { rebalance: { pending: {} } },
+    { adl: { incident: { status: 'checking' } } }, { historyError: '读取失败' }]) {
+    assert.equal(routineMaker(job, { ...state, ...patch }, false, now), false);
+  }
+  for (const patch of [{ stopRequested: true }, { hedgeCheck: {} }, { genericRepair: { hedged: '1' } },
+    { message: '委托回报冲突，请核对' }, { autoResume: { checkingConflict: true } }]) {
+    const changed = { ...job, ...patch };
+    assert.equal(routineMaker(changed, { ...state, job: changed, portfolio: { pairs: [{ ...row, job: changed }] } }, false, now), false);
+  }
 });

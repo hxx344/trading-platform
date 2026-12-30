@@ -13,6 +13,7 @@ import { openCrossEx, type CrossExL205CheckInput, type Operation } from '../src/
 import type { Account, Intent, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 import type { OpenGate } from '../src/service/loss-breaker.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
 
 const OPEN = { code: 'loss_breaker_open', message: '当日亏损熔断已触发，已暂停新开仓' } as const;
@@ -68,7 +69,11 @@ async function fixture(t: TestContext) {
     checkL205(input) { checks.push(input); return l205.crossExCheck(input); },
     notifyOnce: (key, text) => { if (!keys.has(key)) { keys.add(key); notices.push(text); } },
     clientFactory: (_credentials, _fetch, guard) => ({
-      async account() { return structuredClone({ ...a, at: flags.now }); },
+      async account(_watch, _expected, options) {
+        const account = structuredClone({ ...a, at: flags.now });
+        return options?.requireComplete && Object.values(account.positions).some(qty => qty !== '0')
+          ? withPositionEvidence(account) : account;
+      },
       async history() { return { orders: [], trades: [] }; },
       async subscribe() { return () => {}; },
       async place(intent) {

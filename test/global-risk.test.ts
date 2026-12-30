@@ -32,6 +32,7 @@ import {
   type KillSwitchTarget,
 } from '../src/service/kill-switch.ts';
 import { createExecutorServer } from './executor-http-fixture.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { createHarness } from './harness.ts';
 import {
   buildKillSwitchBody,
@@ -2835,15 +2836,17 @@ test('P0-1 全局急停 CrossEx：扩展 hasInFlight 全覆盖，并抢占中止
     },
     holdLocks: async () => ({ release: () => {} }),
     clientFactory: (_creds, _fetch, guard) => ({
-      async account() {
+      async account(_watch, _expected, options) {
         if (accountEntered) accountEntered.release();
         if (accountGate) await accountGate.ready;
-        return {
+        const account = {
           uid: '42', at: nowMs, positions: { ...positions }, openOrders: [],
           leverage: { GATE: '5', BINANCE: '5', OKX: '5' }, risks: {},
           available: '10000', equity: '10000', initialMargin: '0', maintenanceMargin: '0',
           initialRate: '0', maintenanceRate: '0', openBlocked: null, positionVersion: 'pv-1',
         };
+        return options?.requireComplete && Object.values(account.positions).some(qty => qty !== '0')
+          ? withPositionEvidence(account) : account;
       },
       async history() { return { orders: orders as never[], trades: [] }; },
       async place(intent) {

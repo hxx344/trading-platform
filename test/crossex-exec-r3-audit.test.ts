@@ -8,7 +8,7 @@ import { adlPositions, createClient, OrderRejected, POST_ONLY_REJECTION } from '
 import { createMarket, loadBookMultiplier, type Quote, type Rule, type Tier } from '../src/crossex/market.ts';
 import { PAIR_PRESETS, pairKey, parseLegSpec, parsePairConfig, parseSymbolInfo, supportsQuote } from '../src/crossex/pair.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
-import type { Account, Intent, Order, PairConfig, Plan, Venue } from '../src/crossex/types.ts';
+import type { Account, Intent, Order, PairConfig, Plan, State, Venue } from '../src/crossex/types.ts';
 import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
 
 const defaultTiers: Tier[] = [
@@ -189,6 +189,37 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
     }
   }
 
+  function trackOverlap(orders: Record<string, unknown>[], trades: Record<string, unknown>[]) {
+    const posts: Record<string, string>[] = [];
+    const replies = { orders: 0, trades: 0 };
+    return {
+      posts,
+      history(kind: 'orders' | 'trades') {
+        const response = Response.json(kind === 'orders' ? orders : trades);
+        replies[kind]++;
+        return response;
+      },
+      async verify(mode: 'maker' | 'rpi', read: () => Promise<State>) {
+        const tif = mode === 'maker' ? 'POC' : 'RPI';
+        assert.deepEqual(posts.map(p => [p.type, p.time_in_force]), [['LIMIT', tif], ['LIMIT', 'IOC'], ['LIMIT', tif]]);
+        // 只计第三笔 POST 悬停期间的完整历史列表。首次读数使账本版本变化，state 会再读一次。
+        const before = { ...replies };
+        const state = await read();
+        assert.equal(replies.orders - before.orders, 2, '在途期间须返回两次 history_orders');
+        assert.equal(replies.trades - before.trades, 2, '在途期间须返回两次 history_trades');
+        assert.equal(state.job?.plan.mode, mode);
+        assert.equal(state.job.pending?.text, posts[2].text);
+        assert.equal(state.job.pending.tif, tif);
+        assert.equal(state.historyError, null);
+        assert.equal(state.historyLoaded, true);
+        assert.deepEqual(state.orders.map(o => [o.id, o.text, o.tif]), orders.map(o => [o.order_id, o.text, o.time_in_force]));
+        assert.deepEqual(state.trades.map(t => [t.orderId, t.id]), trades.map(t => [t.order_id, t.transaction_id]));
+        assert.ok(state.orders.every(o => o.text !== posts[2].text), '历史不得包含在途原号');
+        assert.ok(state.trades.some(t => !t.text && t.at < state.now - 120_000), '须实际读到窗口外无原号的成交');
+      },
+    };
+  }
+
   // 1. 通用双腿分批 Maker：第 1 批成交落入近 100 条历史，第 2 批 place() 在途重叠 state() 后抛 ORDER_POC_IMMEDIATE
   {
     const mode = 'generic';
@@ -212,6 +243,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
         text: '',
       },
     ];
+    const overlap = trackOverlap(historyOrders, historyTrades);
     const detailMap = new Map<string, Record<string, unknown>>();
     let postCount = 0;
     const secondPostEntered = signal();
@@ -255,10 +287,10 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
           const found = detailMap.get(textFilter);
           return Response.json(found ? [found] : []);
         }
-        return Response.json(historyOrders);
+        return overlap.history('orders');
       }
       if (method === 'GET' && u.pathname.endsWith('/crossex/history_trades')) {
-        return Response.json(historyTrades);
+        return overlap.history('trades');
       }
       if (method === 'GET' && u.pathname.includes('/crossex/orders/')) {
         const key = decodeURIComponent(u.pathname.split('/').pop()!);
@@ -269,6 +301,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
       if (method === 'POST' && u.pathname.endsWith('/crossex/orders')) {
         postCount++;
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, string>;
+        overlap.posts.push(body);
         // 第 1 批（首腿 + 对冲腿）正常成交并写入历史，第 2 批首腿在途重叠 state() 后抛 ORDER_POC_IMMEDIATE
         if (postCount <= 2) {
           const id = String(9000 + postCount);
@@ -287,7 +320,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
             attribute: 'COMMON',
             position_mode: 'SINGLE',
             type: isMarket ? 'MARKET' : 'LIMIT',
-            time_in_force: body.time_in_force ?? (isMarket ? 'IOC' : 'POC'),
+            time_in_force: body.time_in_force,
             reduce_only: String(body.reduce_only ?? 'false'),
             position_side: 'NONE',
             side: body.side,
@@ -376,7 +409,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
       credentials: { key: 'k-0123456789', secret: 's-0123456789' },
     }, 'tester');
 
-    const planMode = mode === 'generic' ? 'maker' : 'rpi';
+    const planMode = 'maker';
     const prev = await svc.preview(makePlan(pair, { mode: planMode, short: shortVenue }), 'tester');
     const started = await svc.command('start', {
       confirm: true,
@@ -397,7 +430,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
     try {
       await expectSecondPost('通用双腿', svc, tick2, secondPostEntered.ready);
       assert.equal(postCount, 3, '第 2 批首腿必须已进入 POST');
-      await svc.state(shortVenue, 'tester', { pair });
+      await overlap.verify(planMode, () => svc.state(shortVenue, 'tester', { pair }));
     } finally {
       releaseSecondPost.release();
     }
@@ -421,9 +454,9 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
     assert.equal((await svc.state(shortVenue, 'tester', { pair })).job?.status, 'stopped', mode);
   }
 
-  // 2. 旧 KORU rpi.ts 分批 RPI：第 1 批成交落入近 100 条历史，第 2 批 place() 在途重叠 state() 拉取 history_orders/history_trades 后拒单，不得误锁 pendingConflict
-  {
-    const dir = mkdtempSync(join(tmpdir(), 'cx-p08-legacy-rpi-'));
+  // 2. 旧 KORU 分别以普通 Maker 和 RPI 发单，在途读到首批历史后拒单，均不得误锁 pendingConflict。
+  for (const mode of ['maker', 'rpi'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), `cx-p08-legacy-${mode}-`));
     const pair = LEGACY_OKX_PAIR;
     const positions = firstBatchPositions(300);
     const historyOrders: Record<string, unknown>[] = [];
@@ -441,6 +474,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
         text: '',
       },
     ];
+    const overlap = trackOverlap(historyOrders, historyTrades);
     const detailMap = new Map<string, Record<string, unknown>>();
     let postCount = 0;
     const secondPlaceInFlight = signal();
@@ -472,9 +506,9 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
       if (method === 'GET' && u.pathname.endsWith('/crossex/open_orders')) return Response.json([]);
       if (method === 'GET' && u.pathname.endsWith('/crossex/history_orders')) {
         const tf = u.searchParams.get('text');
-        return Response.json(tf ? (detailMap.has(tf) ? [detailMap.get(tf)!] : []) : historyOrders);
+        return tf ? Response.json(detailMap.has(tf) ? [detailMap.get(tf)!] : []) : overlap.history('orders');
       }
-      if (method === 'GET' && u.pathname.endsWith('/crossex/history_trades')) return Response.json(historyTrades);
+      if (method === 'GET' && u.pathname.endsWith('/crossex/history_trades')) return overlap.history('trades');
       if (method === 'GET' && u.pathname.includes('/crossex/orders/')) {
         const key = decodeURIComponent(u.pathname.split('/').pop()!);
         return detailMap.has(key)
@@ -484,6 +518,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
       if (method === 'POST' && u.pathname.endsWith('/crossex/orders')) {
         postCount++;
         const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, string>;
+        overlap.posts.push(body);
         if (postCount <= 2) {
           const id = String(8100 + postCount);
           const sym = body.symbol;
@@ -499,7 +534,7 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
             attribute: 'COMMON',
             position_mode: 'SINGLE',
             type: 'LIMIT',
-            time_in_force: body.time_in_force ?? 'RPI',
+            time_in_force: body.time_in_force,
             reduce_only: String(body.reduce_only ?? 'false'),
             position_side: 'NONE',
             side: body.side,
@@ -583,9 +618,9 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
       confirm: true, requestId: 'p08-leg-setup', bindingVersion: init.bindingVersion,
       credentials: { key: 'k-0123456789', secret: 's-0123456789' },
     }, 'tester');
-    const prev = await svc.preview(makePlan(pair, { mode: 'maker', short: 'OKX', qty: '2', slice: '1', intervalSec: 5 }), 'tester');
+    const prev = await svc.preview(makePlan(pair, { mode, short: 'OKX', qty: '2', slice: '1', intervalSec: 5 }), 'tester');
     const started = await svc.command('start', {
-      confirm: true, requestId: 'p08-leg-start', previewId: prev.previewId, mode: 'maker',
+      confirm: true, requestId: 'p08-leg-start', previewId: prev.previewId, mode,
     }, 'tester');
 
     await svc.tick();
@@ -596,17 +631,17 @@ test('CX-PENDING-OVERLAP P0-8: 通用双腿与旧 KORU 分批 Maker/RPI 第 1 �
     t.mock.timers.tick(6000);
     const tick2 = svc.tick();
     try {
-      await expectSecondPost('旧 KORU', svc, tick2, secondPlaceInFlight.ready);
+      await expectSecondPost(`旧 KORU ${mode}`, svc, tick2, secondPlaceInFlight.ready);
       assert.equal(postCount, 3, '旧 KORU 第 2 批首腿必须已进入 POST');
-      await svc.state('OKX', 'tester', { pair });
+      await overlap.verify(mode, () => svc.state('OKX', 'tester', { pair }));
     } finally {
       releaseSecondPlace.release();
     }
     await tick2;
 
     const after2 = await svc.state('OKX', 'tester', { pair });
-    assert.equal(after2.job?.pending, null, 'legacy-koru rpi: 异号/超窗历史不得遗留 pending');
-    assert.equal(after2.pendingConflict, false, 'legacy-koru rpi: 不得误锁 pendingConflict=true');
+    assert.equal(after2.job?.pending, null, `旧 KORU ${mode} 异号/超窗历史不得遗留 pending`);
+    assert.equal(after2.pendingConflict, false, `旧 KORU ${mode} 不得误锁 pendingConflict=true`);
     assert.equal(svc.readonlyState().inBatch, false);
     assert.deepEqual(after2.owned, { GATE: '1', BINANCE: '0', OKX: '-1' });
     await svc.command('control', { confirm: true, requestId: 'p08-leg-stop', jobId: started.jobId!, action: 'stop' }, 'tester');

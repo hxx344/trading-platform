@@ -178,7 +178,8 @@ export function verifiedQueueEcho(
   data: Record<string, unknown>, job: Job, intent: Intent, uid: string, id: string, sentAt: number, now: number,
 ) {
   if (data.user_id !== uid || data.symbol !== intentSymbol(intent) || data.side !== intent.side ||
-      data.executed_qty == null || !cleanMakerFields(data) || data.attribute !== 'COMMON') return false;
+      typeof data.executed_qty !== 'string' || !STRICT_NONNEG.test(data.executed_qty) || !new D(data.executed_qty).isZero() ||
+      !cleanMakerFields(data) || data.attribute !== 'COMMON') return false;
   const previous = job.lastOrders[0];
   if (data.client_order_id === intent.text && data.order_id === id && !job.lastOrders.some(o => o.id === id)) {
     try {

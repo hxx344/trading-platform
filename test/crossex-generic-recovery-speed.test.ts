@@ -591,10 +591,10 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   };
 }
 
-function queueHarness(t: TestContext, makerLeg: 'A' | 'B' = 'B') {
+function queueHarness(t: TestContext, makerLeg: 'A' | 'B' = 'B', qty = '8000000') {
   const h = makeRealPepeHarness(t, {
     planOverrides: {
-      qty: '8000000', slice: '50000', intervalSec: 2, spreadBps: '1', slippageBps: '10',
+      qty, slice: '50000', intervalSec: 2, spreadBps: '1', slippageBps: '10',
       makerLeg, hedgeOrderType: 'market',
     },
     watchSettled: true,
@@ -712,6 +712,83 @@ test('普通 Maker 保留排位对照回放 · 固定三十秒十个撮合时点
   for (const maker of makers) assert.ok(new D(maker.price).gte(open));
 });
 
+test('普通 Maker 保留排位期间回到原价也须复核 L205、保证金及最初截止', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const scenario of ['l205', 'margin', 'deadline'] as const) {
+    const h = queueHarness(t);
+    const start = Date.now();
+    let fired = false;
+    h.runtime.pause = async ms => {
+      if (fired) { t.mock.timers.tick(ms); return; }
+      fired = true;
+      h.state.quoteBidB = '0.000010009';
+      h.state.quoteAskB = '0.000010010';
+      h.publishPublic();
+      if (scenario === 'deadline') t.mock.timers.setTime(start + 151);
+      else t.mock.timers.tick(100);
+      if (scenario === 'l205') h.state.checkL205Error = new Error('L205 denied');
+      if (scenario === 'margin') {
+        const prices = h.runtime.link!.prices, snapshot = prices.snapshot.bind(prices);
+        prices.snapshot = plan => {
+          const value = snapshot(plan);
+          return value && { ...value, gate: { ...value.gate, mark: '0.009980' } };
+        };
+      }
+      // 只推一帧，避免其他盘口事件先触发校验。
+      h.publicWs.push({ event: 'update', channel: 'order_book_5',
+        result: { s: SYM_B, ts: Date.now(), b: [['0.000010010', '500000000']], a: [['0.000010011', '500000000']] } });
+    };
+    await executePairBatch(h.runtime);
+    assert.equal(h.state.cancelCalls, 1, scenario);
+    assert.equal(h.orders.length, 1, scenario);
+    assert.equal(h.book.state.job!.lastOrders[0].makerCancel, scenario === 'deadline' ? 'chase' : 'risk', scenario);
+    assert.equal(h.book.state.job!.done, '40330');
+    assert.ok(Date.now() - start <= 151, scenario);
+  }
+});
+
+test('普通 Maker 同价排位复核按原量保护，少一份深度或原量末档不满足价差立即撤查', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const pulse of [true, false]) for (const short of [true, false]) {
+    const h = queueHarness(t, 'B', '90830');
+    h.state.quoteAskA = '0.010002';
+    h.state.quoteBidB = '0.000010000';
+    h.state.quoteAskB = '0.000010001';
+    const start = Date.now();
+    let fired = false;
+    h.runtime.pause = async ms => {
+      if (fired) { t.mock.timers.tick(ms); return; }
+      fired = true;
+      if (pulse) {
+        h.publicWs.push({ event: 'update', channel: 'order_book_20',
+          result: { s: SYM_A, ts: Date.now(), b: [['0.010000', '500000']], a: [['0.010001', '500000']] } });
+      }
+      t.mock.timers.tick(100);
+      // 最低名义额使末批多留 1 份，新试算只需 49999 份，算出的最优挂价恰与 50000 份原单相同。
+      const asks = [['0.009999', '1000'], ['0.010002', '48999']];
+      if (!short) asks.push(['0.010007', '50000']);
+      h.publicWs.push({ event: 'update', channel: 'order_book_20',
+        result: { s: SYM_A, ts: Date.now(), b: [['0.009998', '500000']], a: asks } });
+    };
+    await executePairBatch(h.runtime);
+    assert.equal(h.orders[0].qty, '50000000');
+    assert.equal(h.orders[0].price, '0.000010004');
+    assert.equal(h.state.cancelCalls, 1);
+    assert.equal(Date.now() - start, 100);
+    assert.equal(h.book.state.job!.lastOrders[0].makerCancel, 'size');
+    assert.equal(h.book.state.job!.done, '40330');
+  }
+});
+
+test('普通 Maker 保留排位不能把客户号回报中的空串当成零成交', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  const h = queueHarness(t);
+  h.state.onPlaceOrder = o => h.pushPrivate('order', { ...o, text: '', client_order_id: o.text, executed_qty: '' });
+  await executePairBatch(h.runtime);
+  assert.equal(h.state.cancelCalls, 1);
+  assert.equal(h.book.state.job!.lastOrders[0].makerCancel, 'order');
+});
+
 test('普通 Maker 排位防抖只限有授权的一跳追价，持续偏移、价差变差、深度不足、L205 或保证金变化均撤原号', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
   for (const scenario of ['silent', 'repeat', 'adverse', 'depth', 'margin', 'asset', 'position', 'l205', 'old', 'two', 'partial'] as const) {
@@ -781,6 +858,7 @@ test('普通 Maker 撤单归因只计已核零的相邻同价单，上一单的�
   const rows = [{}, { executed_qty: undefined }, { order_id: '1122' }, { attribute: 'ADL' },
     { price: '0.000010099' }, { executed_qty: '1000000' }, { state: 'OPEN' }, {}, { user_id: '999999' }];
   for (const [i, change] of rows.entries()) {
+    if (i === 3) h.state.quoteAskB = '0.000010013';
     if (i === 7) t.mock.timers.tick(6000);
     let sent = false;
     h.runtime.pause = async ms => {
@@ -794,7 +872,7 @@ test('普通 Maker 撤单归因只计已核零的相邻同价单，上一单的�
     assert.equal(h.state.cancelCalls, i + 1, String(i));
     assert.equal(j.pending, null, j.message);
     assert.equal(j.makerStats?.zeroCancelled, i + 1);
-    assert.equal(j.makerStats?.samePrice, i);
+    assert.equal(j.makerStats?.samePrice, i < 3 ? i : i - 1);
     assert.equal(j.lastOrders[0].makerCancel, i === 0 ? 'asset' : i === 8 ? 'disconnect' : 'order', String(i));
     assert.equal(j.done, '40330');
     t.mock.timers.tick(600);

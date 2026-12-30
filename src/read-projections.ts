@@ -125,7 +125,7 @@ function formatPairKey(pair: NonNullable<CrossExLocalSnapshot['activePair']>): s
 
 // 只读层不加载执行器。只允许固定原因码和非负整数，不导出交易所原始字段。
 const makerReasons: Record<MakerCancelReason, true> = {
-  chase: true, priceGuard: true, market: true, risk: true, position: true, asset: true, order: true, trade: true,
+  chase: true, priceGuard: true, market: true, size: true, risk: true, position: true, asset: true, order: true, trade: true,
   refresh: true, expired: true, ttl: true, stop: true, disconnect: true, fill: true, evidence: true, unknown: true,
 };
 function makerReason(value: MakerCancelReason | undefined) {

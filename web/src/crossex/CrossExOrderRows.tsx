@@ -9,7 +9,8 @@ import { formatFee, formatFeeSummary, sizeLabel, VENUE } from './crossex-form.ts
 const SIDE_LABEL = { BUY: '买', SELL: '卖' } as const;
 
 export const MAKER_CANCEL_LABEL: Record<MakerCancelReason, string> = {
-  chase: '跟进更优排位', priceGuard: '挂价保护收紧', market: '盘口、深度或滑点未通过', risk: '额度或风控复核未通过',
+  chase: '跟进更优排位', priceGuard: '挂价保护收紧', market: '盘口、深度或滑点未通过', size: '双腿可执行数量变化',
+  risk: '额度或风控复核未通过',
   position: '持仓变动或推送待核', asset: '资产变动或推送待核', order: '其他委托或身份待核', trade: '其他成交推送待核',
   refresh: '挂单保活未通过', expired: '保护快照到期', ttl: '挂单时限已到', stop: '停发或授权到期',
   disconnect: '连接中断', fill: '成交后撤余', evidence: '委托证据冲突', unknown: '未记录本地首撤原因',

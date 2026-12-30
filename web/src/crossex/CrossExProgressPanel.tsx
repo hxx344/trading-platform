@@ -37,7 +37,7 @@ function MakerStats({ job }: { job: Job }) {
   return <section aria-label="挂单成交与撤单原因">
     <strong>挂单成交与撤单原因</strong>
     <p>自 {stamp(stats.since)} 起已核清 {stats.settled} 笔首腿，{stats.withFill} 笔有成交（含部分成交），占 {(stats.withFill / stats.settled * 100).toFixed(2)}%。</p>
-    <p>零成交撤单 {stats.zeroCancelled} 笔，其中连续同价 {stats.samePrice} 次。</p>
+    <p>零成交撤单 {stats.zeroCancelled} 笔，相邻两笔同价的零成交撤单累计 {stats.samePrice} 对。</p>
     {reasons.map(key => <p key={key}>{MAKER_CANCEL_LABEL[key]} · {stats.zeroReasons[key]} 笔</p>)}
   </section>;
 }

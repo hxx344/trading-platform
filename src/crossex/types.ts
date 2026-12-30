@@ -263,7 +263,7 @@ export interface Intent {
   text: string;
 }
 // 只记录首撤触发条件。不会改变重挂、核单、拒单或恢复判断。
-export type MakerCancelReason = 'chase' | 'priceGuard' | 'market' | 'risk' | 'position' | 'asset'
+export type MakerCancelReason = 'chase' | 'priceGuard' | 'market' | 'size' | 'risk' | 'position' | 'asset'
   | 'order' | 'trade' | 'refresh' | 'expired' | 'ttl' | 'stop' | 'disconnect' | 'fill' | 'evidence' | 'unknown';
 export interface MakerStats {
   since: number;

@@ -6,7 +6,7 @@ import { openReadCheck } from './open-retry.ts';
 import { capturePush, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireJobWindow, requirePlan } from './guards.ts';
-import { accountMaxLevFor, hasContinuousReprice, intentSymbol } from './pair.ts';
+import { accountMaxLevFor, hasContinuousReprice, intentSymbol, splitOpenPlan } from './pair.ts';
 import { computePairPricing } from './pair-pricing.ts';
 import { onlyMarketIssues } from './pricing.ts';
 import { MAKER_CHASE_DEBOUNCE_MS, MAKER_TTL_MS } from './types.ts';
@@ -228,24 +228,24 @@ function immediateWithdrawal(
   runtime: Runtime, first: FirstPlan, state: MakerState, snap: Market, limit: string, until: number,
 ): MakerCancelReason | undefined {
   const { book, market, now } = runtime;
-  const { makerLeg, firstLimit, firstSide, plan, ownedMap, pricing, intentFirst } = first;
+  const { makerLeg, firstLimit, plan, ownedMap, pricing, intentFirst } = first;
   const job = book.state.job, sent = book.state.pendingAt, e = book.evidence;
   const maker = makerLeg === 'A' ? snap.gate : snap.short;
   if (!job || job.pending?.text !== intentFirst.text || !hasContinuousReprice(job) || plan.action !== 'open' ||
       first.firstSide === first.secondSide || book.blocked || sent === null || !e.pendingId ||
       e.pendingConflict || e.pendingIdentityConflict || e.pendingOrderRegressed || e.pendingPositive ||
-      e.pendingFill !== '0' || !maker.rule || !new D(limit).minus(firstLimit).abs().eq(maker.rule.tick) ||
-      (firstSide === 'BUY' ? new D(limit).lte(firstLimit) : new D(limit).gte(firstLimit))) return 'chase';
+      e.pendingFill !== '0' || !maker.rule || new D(limit).minus(firstLimit).abs().gt(maker.rule.tick)) return 'chase';
   if (until >= Math.min(job.validUntil, state.liveCancelBy, sent + MAKER_TTL_MS)) return 'chase';
-  if (!new D(firstLimit).mod(maker.rule.tick).isZero() ||
+  if (!new D(firstLimit).mod(maker.rule.tick).isZero() || !new D(limit).mod(maker.rule.tick).isZero() ||
       market.isBookCurrent?.(snap.gate) === false || market.isBookCurrent?.(snap.short) === false) return 'market';
   const account = state.currentAccount, at = now();
   requireJobWindow(job, at);
   requirePlan(book.state, account, plan, at, job.done, job.startOwned ?? '0');
   const held = computePairPricing(snap, plan, account, ownedMap, at, job.done, firstLimit);
   const px = makerLeg === 'A' ? held.gateLimit : held.shortLimit;
+  if (held.next !== pricing.next || held.nextB !== pricing.nextB) return 'size';
   if (held.errors.length || held.waitForSpread || !px || !new D(px).eq(firstLimit) ||
-      until >= held.expiresAt || held.next !== pricing.next || held.nextB !== pricing.nextB ||
+      until >= held.expiresAt ||
       !held.requiredMargin || !state.currentPricing.requiredMargin ||
       new D(held.requiredMargin).gt(state.currentPricing.requiredMargin)) return 'risk';
   runtime.checkL205BeforeOpen?.(plan, null, false);
@@ -284,7 +284,10 @@ function observeMakerPrices(
       const limit = makerLeg === 'A' ? current.gateLimit : current.shortLimit;
       if (current.errors.length || current.waitForSpread || !limit) return withdraw(
         current.waitForSpread || onlyMarketIssues(current) ? 'market' : 'risk');
-      if (new D(limit).eq(firstLimit)) return clear();
+      if (plan.mode === 'maker' && splitOpenPlan(plan) &&
+          (current.next !== first.pricing.next || current.nextB !== first.pricing.nextB)) return withdraw('size');
+      const atOriginal = new D(limit).eq(firstLimit);
+      if (atOriginal && !due) return;
       if (firstSide === 'BUY' ? new D(limit).lt(firstLimit) : new D(limit).gt(firstLimit)) return withdraw('priceGuard');
       // 只在首次偏移启动定时器。后续推送不能滚动延长窗口，静默时也必须唤醒原号撤查。
       const t = now();
@@ -293,6 +296,9 @@ function observeMakerPrices(
         if (t >= until || !live() || (api.readBackoff?.() ?? 0) > 0) return withdraw('chase');
         const reason = immediateWithdrawal(runtime, first, state, snap, limit, until);
         if (reason) return withdraw(reason);
+        // 回摆只消除追价动机。复核期间超时或已有风险信号，仍须原号撤查。
+        if (now() >= until) return withdraw('chase');
+        if (atOriginal) return clear();
       } catch { return withdraw('risk'); }
       if (timer === undefined) {
         due = until;

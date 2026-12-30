@@ -1881,7 +1881,7 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
       const stats = progress.getByRole('region', { name: '挂单成交与撤单原因' });
       if (phase === 'cancel') {
         await stats.getByText(/6 笔有成交.*0.68%/).waitFor();
-        await stats.getByText(/881 笔.*连续同价 418 次/).waitFor();
+        await stats.getByText(/881 笔.*相邻两笔同价的零成交撤单累计 418 对/).waitFor();
         await stats.getByText('挂价保护收紧 · 300 笔').waitFor();
         await stats.scrollIntoViewIfNeeded();
         await noticeShot(page, 'maker-stats');

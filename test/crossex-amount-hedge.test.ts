@@ -156,7 +156,8 @@ async function replay(t: TestContext, scenario: Scenario) {
           leverageBySymbol: { [a]: '10', [b]: '10' }, positionsBySymbol: { [a]: sent[0]?.filled ?? '0', [b]: second ? '-' + second.filled : '0' },
           positionVersion: ids.length ? digest(JSON.stringify(ids)) : undefined,
           assetPrices: { USDT: '1' }, openOrders: [], risks: {}, openBlocked: null };
-        return scenario.missingPosition ? account : withPositionEvidence(account, Object.fromEntries(ids));
+        // 首建仓先核实原仓。重启后补差时才模拟只剩同一份版本摘要。
+        return restarted && scenario.missingPosition ? account : withPositionEvidence(account, Object.fromEntries(ids));
       },
       async place(intent) {
         guard!();

@@ -19,6 +19,7 @@ import type { Account, AdlOrder, CrossExClient, LegSpec, Order, PairConfig, Plan
 import type { Quote } from '../src/crossex/market.ts';
 import type { ExecutionPrices } from '../src/crossex/maker-market.ts';
 import type { PrivatePush } from '../src/crossex/private-stream.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const pair = (asset: string, venue: 'BINANCE' | 'OKX' = 'BINANCE'): PairConfig => ({
   id: 'custom', ratioMode: 'qty', ratio: '1',
@@ -58,6 +59,7 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
     adlEvents: [] as AdlOrder[], wrongDetail: false, adlDetails: 0, fills: [] as string[], ticking: false,
     adjust: undefined as CrossExClient['setLeverage'] | undefined, readAccount: undefined as CrossExClient['account'] | undefined,
     onRead: undefined as undefined | (() => Promise<void>), lost: '', changes: 0, reads: [] as string[], targets: [] as string[],
+    onFill: undefined as undefined | ((symbol: string, before: string, after: string, at: number) => void),
     onMarket: undefined as undefined | ((p:PairConfig) => Promise<void>),
     editQuotes: undefined as undefined | ((m: {gate: Quote; short: Quote}) => void),
     fundingPage: undefined as CrossExClient['fundingPage'],
@@ -119,7 +121,9 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
         orders.push({ ...intent, id, at: a.at, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED',
           filled, average: filled === '0' ? null : intent.price || '10',
           ...(flags.fee && { fee: flags.fee, feeCoin: 'USDT' }) });
-        a.positionsBySymbol![sym] = String(Number(a.positionsBySymbol![sym] ?? 0) + (intent.side === 'BUY' ? 1 : -1) * Number(filled));
+        const before = a.positionsBySymbol![sym] ?? '0';
+        a.positionsBySymbol![sym] = String(Number(before) + (intent.side === 'BUY' ? 1 : -1) * Number(filled));
+        if (filled !== '0') flags.onFill?.(sym, before, a.positionsBySymbol![sym], a.at);
         if (sym.includes('_KORU_')) a.positions[intent.venue as 'GATE' | 'BINANCE' | 'OKX'] = a.positionsBySymbol![sym]!;
         if (sym === flags.lost) throw new Error('lost');
         return id;
@@ -157,6 +161,21 @@ async function fixture(t: TestContext, onAdlRead?: () => Promise<void>) {
   };
   return { dir, a, flags, orders, command, launch, state, manage, get svc() { return svc; },
     restart() { svc.close(); svc = openCrossEx(opts); } };
+}
+
+// 按全户合约记录实际成交。共享腿增减不换号，清零再开才建立下一段，读账户不生成身份。
+async function heldFixture(t: TestContext) {
+  const f = await fixture(t);
+  const identities: Record<string, [string, string]> = {}, updates: Record<string, number> = {};
+  f.flags.onFill = (symbol, before, after, at) => {
+    if (after === '0') delete identities[symbol];
+    else if (before === '0') identities[symbol] = [String(700 + f.orders.length), String(at)];
+    updates[symbol] = at;
+  };
+  f.flags.readAccount = async () => withPositionEvidence(structuredClone(f.a), Object.fromEntries(
+    Object.keys(f.a.positionsBySymbol!).map(symbol => [symbol, identities[symbol] ?? ['', '']]),
+  ), updates);
+  return Object.assign(f, { identities });
 }
 
 async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, secondary = false, positionPair = btc) {
@@ -1399,7 +1418,7 @@ test('组合只读状态用同绑定终态取实收费率，无需历史请求�
 });
 
 test('先持有 BTC 再开旧 KORU，平 BTC 时 KORU 仍配平，重启不串组', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   for (const p of [btc, koru]) { await f.launch(p); await f.svc.tick(); }
   assert.equal(f.orders.length, 4);
   assert.equal(f.svc.readonlyState().residualOwned, false);
@@ -1413,7 +1432,7 @@ test('先持有 BTC 再开旧 KORU，平 BTC 时 KORU 仍配平，重启不串�
 });
 
 test('共用 Gate 多仓分组持有，交集排队且只平本组，单向账户拒绝反向开仓', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   await f.launch(koru); await f.launch(okx);
   await f.svc.tick();
   assert.equal(f.orders.length, 2);
@@ -1494,24 +1513,24 @@ test('共享腿部分平仓后保留本组开仓参数，重启后加仓只发�
 });
 
 for (const action of ['open', 'close'] as const) test((action === 'close' ? '平仓' : '加仓') + '受理重读本组持仓，同量换仓、身份丢失、读取失败或预览过期均不能启动', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   await f.launch(koru);
   await f.svc.tick();
   const first = (await f.state(koru)).job!;
   assert.equal(first.status, 'completed');
+  const original = { ...f.identities };
   for (const change of ['replaced', 'missing', 'offline', 'expired']) {
-    f.a.positionVersion = 'original';
     const { previewId } = await f.svc.preview(plan(koru, action), 'mock');
     const confirm = () => f.command('start', { previewId, portfolioKey: pairKey(koru), mode: 'fok' });
     f.flags.onRead = async () => {
       if (change === 'offline') throw new Error('offline');
       if (change === 'expired') f.a.at += 30001;
-      if (change === 'missing') delete f.a.positionVersion;
-      if (change === 'replaced') f.a.positionVersion = 'other';
+      if (change === 'missing') for (const leg of [koru.legA, koru.legB]) delete f.identities[leg.symbol];
+      if (change === 'replaced') f.identities[koru.legA.symbol] = ['999', original[koru.legA.symbol][1]];
     };
     await assert.rejects(confirm(), change === 'offline' ? /CrossEx 请求失败/ : change === 'expired' ? /预览失效/ : /持仓状态已变化/);
     f.flags.onRead = undefined;
-    f.a.positionVersion = 'original';
+    Object.assign(f.identities, original);
     await assert.rejects(confirm(), /预览失效/);
     assert.equal((await f.state(koru)).job?.id, first.id);
     assert.equal(f.orders.length, 2);
@@ -1553,13 +1572,15 @@ test('并发增仓原子预留保证金，余额只能承载一组时另一组�
 });
 
 test('旧版已混合的额外持仓不能由 KORU 开仓或平仓命令认领', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   await f.launch(koru); await f.svc.tick();
   f.svc.close();
   const ledger = openLedger(f.dir, () => {});
   ledger.update(s => { s.ownedBySymbol = { ...s.ownedBySymbol, [btc.legA.symbol]:'3' }; });
   ledger.close();
   f.a.positionsBySymbol![btc.legA.symbol] = '3';
+  // 旧库混入的是有独立仓号的原仓，即使身份齐全也不能由 KORU 认领。
+  f.identities[btc.legA.symbol] = ['803', String(f.a.at - 1000)];
   f.restart();
   await assert.rejects(f.launch(koru), /两腿持仓不匹配/);
   await assert.rejects(f.launch(koru,'close'), /两腿持仓不匹配/);
@@ -2090,7 +2111,7 @@ test('命令历史裁剪和重启保留每组未决杠杆的受理回执，禁�
 });
 
 test('共享同向持仓逐组提示，旧 KORU 省略合约也不能调其他组持有的腿', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   for (const p of [koru, okx]) { await f.launch(p); await f.svc.tick(); }
   const state = await f.state(eth);
   const conflicts = state.leverageConflicts![koru.legA.symbol];
@@ -2126,14 +2147,14 @@ test('无关合约调整未决不打断已预留批次的第二腿，仍禁止�
 });
 
 test('不同合约的未决降杠杆跨重启扣减新增保证金，逐个原号结清互不覆盖', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   for (const p of [btc, koru]) { await f.launch(p); await f.svc.tick(); }
   f.a.available = '50';
   async function lower(p: PairConfig, requestId: string) {
     const state = await f.state(p);
     return f.command('leverage', { portfolioKey: pairKey(p), uid: f.a.uid, venue: 'GATE',
       symbol: p.legA.symbol, expectedLeverage: '5', expectedPosition: '10', revision: state.revision,
-      leverage: '2' }, requestId);
+      positionVersion: state.account!.positionVersion, leverage: '2' }, requestId);
   }
   await lower(btc, 'btc-lower');
   f.restart();
@@ -2154,7 +2175,7 @@ test('不同合约的未决降杠杆跨重启扣减新增保证金，逐个原�
   f.a.at += 121000;
   const current = await f.state(koru);
   await f.command('settle-leverage', { pendingRequestId: 'koru-lower', portfolioKey: pairKey(koru),
-    uid: f.a.uid, revision: current.revision, observed: '5' });
+    uid: f.a.uid, revision: current.revision, positionVersion: current.account!.positionVersion, observed: '5' });
   assert.equal((await f.state(koru)).pendingLeverage, null);
   assert.equal((await f.state(btc)).pendingLeverage?.requestId, 'btc-lower');
   assert.equal(f.flags.changes, 2);
@@ -2301,7 +2322,7 @@ test('编号组合指令执行二验分类，拒绝只读和跨会话回执，�
 
 test('共享仓交接需全户两轮原始实仓恰好等于其余组，全部已平可原子交接', async t => {
   for (const all of [false,true]) {
-    const f = await fixture(t);
+    const f = await heldFixture(t);
     await f.launch(koru); await f.svc.tick(); await f.launch(okx); await f.svc.tick();
     const s = await f.state(koru);
     f.a.at += 12_000;
@@ -2438,7 +2459,7 @@ test('并发设为一组时慢行情让出名额，两组平仓发单串行', as
 });
 
 test('仅推进批次不改变停发目标，交接和任务授权仍有严格版本', async t => {
-  const f = await fixture(t);
+  const f = await heldFixture(t);
   await f.launch(btc,'open',{slice:'5'});
   const before = f.svc.readonlyState();
   await f.svc.tick();
@@ -2628,7 +2649,7 @@ test('排队首腿在急停或续租失败后立即明确未发，另一组无�
 
 test('全户急停写库失败仍断发，标记保留至存储恢复和重启，旧授权不能续跑', async t => {
   for (const reboot of [false,true]) {
-    const f = await fixture(t);
+    const f = await heldFixture(t);
     await f.launch(btc,'open',{slice:'5'}); await f.launch(eth,'open',{slice:'5'});
     await f.svc.tick();
     assert.equal(f.orders.length,4);

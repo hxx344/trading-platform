@@ -13,7 +13,7 @@ import { openCrossEx, type CrossExL205CheckInput, type Operation } from '../src/
 import type { Account, Intent, LegacyVenue, Order, Plan, Venue } from '../src/crossex/types.ts';
 import { wireL205Arbiter } from '../src/service/l205-wiring.ts';
 import type { OpenGate } from '../src/service/loss-breaker.ts';
-import { koruPositionHistory, mockCrossExClock } from './crossex-positions-fixture.ts';
+import { koruPositionHistory, mockCrossExClock, withPositionEvidence } from './crossex-positions-fixture.ts';
 import { makeTempDir } from './helpers/temp-dir.ts';
 
 const OPEN = { code: 'loss_breaker_open', message: '当日亏损熔断已触发，已暂停新开仓' } as const;
@@ -222,6 +222,7 @@ async function koreaFixture(t: TestContext, presetId = 'bn-koru-gate-ewy-3x') {
   // 常规交易时段，调仓只在此时段放行。
   const flags = { now: Date.parse('2026-12-21T17:00:00Z'), ewy: '50', block: null as ReturnType<OpenGate>, onPlaced: (_: Order) => {} };
   const positions: Record<string, string> = { [koru]: '0', [ewy]: '0' }, orders: Order[] = [], notices: string[] = [];
+  const identities: Record<string, [string, string]> = {}, updates: Record<string, number> = {};
   const quote = (venue: Venue, symbol: string, mark: string): Quote => {
     const bid = new D(mark).minus('0.01').toFixed(), ask = new D(mark).plus('0.01').toFixed();
     return {
@@ -243,16 +244,20 @@ async function koreaFixture(t: TestContext, presetId = 'bn-koru-gate-ewy-3x') {
     notifyOnce: (_key, text) => { notices.push(text); },
     clientFactory: () => ({
       async account() {
-        return { uid: '1001', at: flags.now, equity: '50000', initialMargin: '1000', maintenanceMargin: '200', initialMarginRate: '5', maintenanceMarginRate: '20',
+        return withPositionEvidence({ uid: '1001', at: flags.now, equity: '50000', initialMargin: '1000', maintenanceMargin: '200', initialMarginRate: '5', maintenanceMarginRate: '20',
           available: '40000', leverage: { GATE: '20', BINANCE: '20', OKX: '20' }, leverageBySymbol: { [koru]: '20', [ewy]: '20' },
           positions: { GATE: '0', BINANCE: positions[koru]!, OKX: '0' }, positionsBySymbol: { ...positions }, assetPrices: { USDT: '1' }, assetCoins: ['USDT'],
-          openOrders: [], risks: {}, risksBySymbol: {}, openBlocked: null, positionVersion: 'v1' };
+          openOrders: [], risks: {}, risksBySymbol: {}, openBlocked: null }, identities, updates);
       },
       async history() { return { orders: [], trades: [] }; },
       async place(intent) {
         const order: Order = { ...intent, id: String(9000 + orders.length), at: flags.now, terminal: true, filled: intent.qty, average: intent.price, status: 'FILLED' };
         orders.push(order);
-        positions[intent.symbol!] = new D(positions[intent.symbol!]!).plus(new D(intent.qty).times(intent.side === 'BUY' ? 1 : -1)).toFixed();
+        const symbol = intent.symbol!, before = positions[symbol];
+        positions[symbol] = new D(before).plus(new D(intent.qty).times(intent.side === 'BUY' ? 1 : -1)).toFixed();
+        if (positions[symbol] === '0') delete identities[symbol];
+        else if (before === '0') identities[symbol] = [String(8000 + orders.length), String(order.at)];
+        updates[symbol] = order.at;
         flags.onPlaced(order);
         return order.id;
       },

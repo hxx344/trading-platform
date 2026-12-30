@@ -54,11 +54,11 @@ export function riskCommands(commands: CrossExCommands) {
     let saved = false;
     await perform(async () => {
       if (!state || !account || unavailable || !isTradingPair(pair) || (config.enabled && tradeInvalid())) return;
-      await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision, config: { ...config,
+      const result = await write('rebalance-config', { bindingVersion: state.bindingVersion, revision: state.revision, config: { ...config,
         maxEwyUsd: config.maxEwyUsd ?? null, maxDailyAddUsd: config.maxDailyAddUsd ?? null,
         minAvailableUsd: config.minAvailableUsd ?? null, maxCarryBps: config.maxCarryBps ?? null },
         ...(config.enabled || !state.rebalance?.config.enabled ? { activePair: pair } : {}) });
-      saved = true;
+      saved = result === 'submitted';
     });
     return saved;
   };
@@ -118,8 +118,7 @@ export function riskCommands(commands: CrossExCommands) {
           fresh.request.expectedPosition !== request.expectedPosition || fresh.request.expectedLeverage !== request.expectedLeverage) {
         throw new Error(fresh?.error ?? '账户、任务、持仓或杠杆已变化，请重新确认');
       }
-      await write('leverage', request);
-      submitted = true;
+      submitted = await write('leverage', request) === 'submitted';
     });
     return submitted;
   };
@@ -155,7 +154,8 @@ export function riskCommands(commands: CrossExCommands) {
     const sym = pendingSym ?? (isLegacyVenue(venue) ? legacyKoruSymbol(venue) : '');
     const observed = sym ? (accountLevFor(account, sym) ?? '') : '';
     const pos = sym ? accountPosFor(account, sym) : '0';
-    const prompt = '账户 ' + account.uid + ' 的 ' + (sym || VENUE[venue]) + ' 实仓 ' + pos + ' 股，目标 ' + target + '×，当前读数 ' +
+    const unit = sizeLabel(baseCoinOf(sym) ?? '标的单位');
+    const prompt = '账户 ' + account.uid + ' 的 ' + (sym || VENUE[venue]) + ' 实仓 ' + pos + ' ' + unit + '，目标 ' + target + '×，当前读数 ' +
       observed + '×。\n仅在已到 CrossEx 核实最终杠杆，确认原请求不再执行后继续。将按现场结果结清原号，不再修改杠杆。\n原号 ' + requestId;
     if (!await dialog.confirm(prompt, { title: '核实未决杠杆', confirmLabel: '确认按现场杠杆结清', tone: 'danger' })) return;
     const current = latest.current;

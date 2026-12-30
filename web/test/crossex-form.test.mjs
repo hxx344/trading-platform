@@ -66,6 +66,23 @@ test('CX-RECEIPT-RISK 仅同操作明确成功回执可关闭，一键平衡受�
   assert.equal(canDismissReceipt('rebalance', '调仓部分成交：GATE_FUTURE_KORU_USDT 买入 10 股', pair), false);
 });
 
+test('CX-REBALANCE-RECEIPT 只允许关闭同一请求与组合的完整调仓回执，文案不能消警', () => {
+  const pair = PAIR_PRESETS[0];
+  const message = '已核清调仓委托 9002（成交 2）';
+  const verified = { pairKey: pairKey(pair), requestId: 'this-write', orderIds: ['9001', '9002'] };
+  const dismiss = (proof, selected = pair) => canDismissReceipt('rebalance', message, selected, proof, 'this-write');
+  assert.equal(dismiss(verified), true);
+  assert.equal(dismiss(verified, PAIR_PRESETS[1]), false);
+  assert.equal(dismiss(verified, { ...pair, ratio: '2' }), false);
+  assert.equal(dismiss(undefined), false);
+  for (const patch of [{ requestId: 'old' }, { pairKey: '' }, { orderIds: [] }, { orderIds: [''] },
+    { orderIds: ['9002', '9002'] }, { orderIds: null }, { orderIds: [1] }]) {
+    assert.equal(dismiss({ ...verified, ...patch }), false);
+  }
+  assert.equal(canDismissReceipt('rebalance', '委托已成交：GATE_FUTURE_KORU_USDT 买入 10 股', pair), false);
+  assert.equal(canDismissReceipt('control', message, pair, verified, 'this-write'), false);
+});
+
 test('CrossEx 仅正常已回号且时限内账实一致的 Maker 收起长编号', () => {
   const now = 100000;
   const job = {

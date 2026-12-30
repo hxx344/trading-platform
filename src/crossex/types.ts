@@ -850,5 +850,10 @@ export interface State {
   autoRecovering?: boolean;
   notice: string | null;
 }
-export interface Receipt { message: string; jobId?: string }
+export interface Receipt {
+  message: string;
+  jobId?: string;
+  /** 仅本次手动调仓的全部切片全成、原号与实仓均核清且对齐时签发。 */
+  verifiedRebalance?: { requestId: string; pairKey: string; orderIds: string[] };
+}
 export type Control = 'pause' | 'edit-plan' | 'resume' | 'resume-hedge' | 'stop' | 'reconcile' | 'handoff' | 'archive-missing' | 'resolve-conflict' | 'handoff-conflict';

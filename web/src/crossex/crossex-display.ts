@@ -37,7 +37,8 @@ function positiveFill(value: string) {
 }
 
 // 受理 200 也可能是待核结果。只允许本操作的完整成功回执关闭，未知业务文案保留警示。
-export function canDismissReceipt(operation: string, text: string, activePair: PairConfig) {
+export function canDismissReceipt(operation: string, text: string, activePair: PairConfig,
+  verified?: import('../../../src/crossex/types.ts').Receipt['verifiedRebalance'], requestId?: string) {
   switch (operation) {
     case 'balance': {
       const match = /^双腿已一键平衡并核实持仓（(?:只减平仓|补齐缺失腿) (\S+?)(?: 股)?）$/.exec(text);
@@ -60,8 +61,10 @@ export function canDismissReceipt(operation: string, text: string, activePair: P
       return ['已关闭自动调仓', '已开启当前持仓的 ADL 自动只减', '已停用 ADL 自动只减，仍监测成交'].includes(text) ||
         /^已开启自动调仓（(?:美股收盘前窗口|每 [1-9]\d* 分钟)，超档保护：(?:减锚腿对齐|安全封顶)）$/.test(text);
     case 'rebalance': {
-      const match = /^委托已成交：(\S+) (?:买入|卖出) (\S+) 股$/.exec(text);
-      return !!match && [activePair.legA.symbol, activePair.legB.symbol].includes(match[1]) && positiveFill(match[2]);
+      if (!requestId || verified?.requestId !== requestId || verified.pairKey !== pairKey(activePair)) return false;
+      const ids = verified.orderIds;
+      return Array.isArray(ids) && ids.length > 0 && ids.every(id => typeof id === 'string' && !!id.trim()) &&
+        new Set(ids).size === ids.length;
     }
     default: return false;
   }

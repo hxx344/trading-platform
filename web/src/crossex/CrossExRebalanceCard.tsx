@@ -81,6 +81,7 @@ export function CrossExRebalanceCard({
 
   // L091 / #85 P2-5：持有最新服务端配置、组合与可用性快照，确认弹窗返回后二次核对防覆盖。
   const latestRef = useRef({
+    draft,
     cfg,
     cfgSig,
     pair,
@@ -89,6 +90,7 @@ export function CrossExRebalanceCard({
     configured: state.configured,
   });
   latestRef.current = {
+    draft,
     cfg,
     cfgSig,
     pair,
@@ -230,7 +232,7 @@ export function CrossExRebalanceCard({
       }
     }
     const saved = await vm.saveRebalanceConfig(parsed.config, snap.pair);
-    if (saved && dialog.isAlive()) {
+    if (saved && dialog.isAlive() && latestRef.current.draft === draft) {
       lastSyncedSigRef.current = rebalanceConfigSignature(parsed.config);
       lastSyncedCfgRef.current = parsed.config;
       setDraft(rebalanceDraftFromConfig(parsed.config));

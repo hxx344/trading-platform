@@ -5,6 +5,7 @@ import type { Runtime } from './execution.ts';
 import { currentAsterQuote } from './aster-rules.ts';
 import { conflict, digest, type Command, type Ledger } from './ledger.ts';
 import type { Market } from './market.ts';
+import type { VerifiedRebalance } from './rebalance.ts';
 import { resolveMakerLeg } from './pair.ts';
 import { isFokMode, isMakerMode, type Order, type PairConfig, type Preview, type Receipt } from './types.ts';
 import { sessionScope, reason } from './service-access.ts';
@@ -99,8 +100,11 @@ export function commandJournal(
     wake();
     return receipt;
   };
-  function recordRebalance(message: string) {
-    const receipt: Receipt = { message };
+  function recordRebalance(result: string | VerifiedRebalance) {
+    const receipt: Receipt = typeof result === 'string' ? { message: result } : {
+      message: result.message,
+      verifiedRebalance: { requestId: cmd.requestId, pairKey: result.pairKey, orderIds: result.orderIds },
+    };
     book.update(() => {}, { ...cmd, at: now(), receipt, rejection: null });
     accepted = receipt;
     alreadyRecorded = true;

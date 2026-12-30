@@ -1011,9 +1011,11 @@ function finalizePendingDraft(draft: Ledger, pending: RebalancePending, order: O
     daily.added = new D(daily.added).plus(filled.mul(pending.intent.price).mul(pending.usdtUsd ?? '1')).toFixed();
     reb.daily = daily;
   }
+  const base = baseCoinOf(sym);
+  const unit = base === 'KORU' || base === 'EWY' ? '股' : base ?? '标的单位';
   let msg = filled.isZero()
     ? `调仓委托 ${order.id} 未成交（${order.status}）`
-    : `${full ? '委托已成交' : '调仓部分成交'}：${sym} ${order.side === 'BUY' ? '买入' : '卖出'} ${order.filled} 股`;
+    : `${full ? '委托已成交' : '调仓部分成交'}：${sym} ${order.side === 'BUY' ? '买入' : '卖出'} ${order.filled} ${unit}`;
   if (filled.isZero()) {
     if (auto && isFatalOrderRejection(order.rejection)) {
       reb.config = { ...reb.config, enabled: false };
@@ -1101,7 +1103,7 @@ export async function resolvePendingRebalance(
     }
     const acc = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt }], beforeOwned);
     requireOwned(book.state, acc, now());
-    if (book.revision === revision && !book.blocked) opts?.onVerified?.(order, acc);
+    let verified = book.revision === revision && !book.blocked;
     if (!latest.adlOrderId && (koreaPair(latest.pair) || latest.pair.navQtyRatio) && new D(order.filled).gt(0)) {
       const state = book.state;
       const flat = [latest.pair.legA, latest.pair.legB].every(leg => new D(ownedQtyFor(state, leg.symbol)).isZero());
@@ -1110,6 +1112,7 @@ export async function resolvePendingRebalance(
       const checked = m && computeRebalanceMetrics({ ...state, pair: latest.pair, account: acc, market: m,
         config: state.rebalance!.config, daily: state.rebalance!.daily, now: now() });
       const aligned = flat || checked?.ready && !checked.needsRebalance && !checked.blockedReason && !checked.cappedReason;
+      verified = verified && book.revision === revision && !!aligned;
       book.update(s => {
         const reb = s.rebalance!;
         const result = reb.lastResult!;
@@ -1119,6 +1122,7 @@ export async function resolvePendingRebalance(
         if (aligned && latest.auto && latest.nyDate && reb.config.mode === 'close') reb.lastAutoNyDate = latest.nyDate;
       });
     }
+    if (verified && !book.blocked) opts?.onVerified?.(order, acc);
     return `已核清调仓委托 ${order.id}（成交 ${order.filled}）`;
   };
   // L212: WS push may fast-settle ONLY on a single pre-REST check (reads === 0) with a
@@ -1276,6 +1280,8 @@ export async function resolvePendingRebalance(
   throw conflict('调仓委托结果未确认，请按原编号核对，未重发');
 }
 
+export interface VerifiedRebalance { message: string; pairKey: string; orderIds: string[] }
+
 export async function executeRebalance(
   runtime: Runtime,
   pair: PairConfig,
@@ -1287,7 +1293,7 @@ export async function executeRebalance(
     assertCanSend?: () => void;
     checkL205?: (notionalUsd: number | null, reserve: boolean, pair: PairConfig) => (() => void) | void;
   } = {},
-): Promise<string> {
+): Promise<string | VerifiedRebalance> {
   const { book, market, client, now } = runtime;
   if (book.state.rebalance?.pending || book.state.inBatch || book.state.job?.pending || book.state.job?.ioc) {
     throw conflict('存在在途任务或未决委托，暂不执行调仓');
@@ -1315,6 +1321,7 @@ export async function executeRebalance(
   const api = client();
   const readPairMarket = () => market.readPair ? market.readPair(pair, true) : market.read(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', true);
   let lastMessage = '当前无需调仓';
+  const verifiedIds: string[] = [];
   let anySent = false;
   let previewRemainingQty = ceiling?.orderQty ? new D(ceiling.orderQty) : null;
 
@@ -1473,9 +1480,33 @@ export async function executeRebalance(
       auto,
     };
 
+    const resolveManualSlice = async (ack?: string) => {
+      const finalSlice = previewRemainingQty?.eq(intent.qty);
+      const message = await resolvePendingRebalance(runtime, {
+        onVerified(order, after) {
+          const reb = book.state.rebalance, result = reb?.lastResult;
+          // 只累计这次调用中逐片回读且核过实仓的原号。lastResult 单独不能证明核仓或前后切片成功。
+          if (verifiedIds.length !== sliceIdx || !order.id || verifiedIds.includes(order.id) || order.text !== intent.text ||
+              (ack !== undefined && order.id !== ack) || order.status !== 'FILLED' || !new D(order.filled).eq(intent.qty) ||
+              result?.status !== 'aligned' || result.auto !== false || result.orderId !== order.id || result.symbol !== intent.symbol ||
+              result.filledQty !== order.filled || reb?.pending || book.state.bindingVersion !== start.bindingVersion) return;
+          // 通用组合的 aligned 仅代表本片满成。用核仓后的归属和本片行情确认没有因限额等原因留下偏离。
+          if (finalSlice && !koreaPair(pair) && !pair.navQtyRatio) {
+            const checked = computeRebalanceMetrics({ ...book.state, pair, account: after, market: freshMarket,
+              config: currentReb.config, daily: currentReb.daily, now: now() });
+            if (!checked.ready || checked.needsRebalance || checked.blockedReason || checked.cappedReason) return;
+          }
+          verifiedIds.push(order.id);
+        },
+      });
+      return finalSlice && verifiedIds.length === sliceIdx + 1
+        ? { message, pairKey: pairKey(pair), orderIds: verifiedIds }
+        : message;
+    };
+
     const positions = close && closePositions(account, pair);
     // 正常回执和回执丢失均须在本次调用内按原号核清并重读实仓。后台核清没有此回调。
-    const resolveSlice = (ack?: string) => resolvePendingRebalance(runtime, !positions ? undefined : {
+    const resolveSlice = (ack?: string) => preview && !auto ? resolveManualSlice(ack) : resolvePendingRebalance(runtime, !positions ? undefined : {
       onVerified(order, after) {
         const reb = book.state.rebalance, result = reb?.lastResult;
         const slices = (rest?.slices ?? 0) + 1;
@@ -1570,7 +1601,9 @@ export async function executeRebalance(
       anySent = true;
       opts.onDispatched?.();
       watch.record([{ orderId }]);
-      lastMessage = await resolveSlice(orderId);
+      const result = await resolveSlice(orderId);
+      if (typeof result !== 'string') return result;
+      lastMessage = result;
       const filledThisSlice = book.state.rebalance?.lastResult?.filledQty;
       if (previewRemainingQty && filledThisSlice) {
         previewRemainingQty = D.max(0, previewRemainingQty.minus(filledThisSlice));

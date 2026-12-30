@@ -69,6 +69,9 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     switchingShort, loadingHistory, switching, sessionScope, unavailable,
   } = read;
   const { scope, reopen, feedback } = useReceipts(read, inputs);
+  // 回执会收起设置抽屉。目标倍数随工作台保留，仅属于本次登录、绑定和所选组合。
+  const [leverageInput, setLeverageInput] = useState<{ symbol: string; value: string }>();
+  useLayoutEffect(() => setLeverageInput(undefined), [scope]);
   // 身份冲突同时取消待确认写入和在途预览。停止与未决核对不依赖该盘口。
   const mainSymbolKey = mainLeg?.symbol ?? (asterSelected ? activeKey : undefined);
   const tradeScope = useMemo(() => mainSymbolKey && !mainBlocked ? { activeKey } : undefined,
@@ -135,6 +138,14 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     };
     checkScope();
     const token = revision.current;
+    const currentDraft = () => {
+      const { state: current, activeKey: selected } = latest.current;
+      // 写后刷新也会暂时使页面不可操作。按实际身份和写入代次判断回执归属。
+      return dialog.isAlive() && token === revision.current && current?.sessionScope === sessionScope &&
+        current.bindingVersion === state?.bindingVersion && current.account?.uid === accountId && selected === activeKey &&
+        (!scoped || (!!current.portfolio && matchesPortfolio(current, activeKey))) &&
+        (operation !== 'rebalance-config' || current.portfolio?.authorizationEpoch === authorizationEpoch);
+    };
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);
@@ -162,12 +173,13 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
         });
       }
     };
+    let result: Awaited<ReturnType<typeof submitDomainTrade<Receipt>>>;
     try {
-      const result = await submitDomainTrade<Receipt>('crossex', operation, send,
+      result = await submitDomainTrade<Receipt>('crossex', operation, send,
         { accepts: value => typeof value?.message === 'string' && !!value.message, stop, sessionScope });
       if (token === revision.current && result.state !== 'cancelled') {
-        if (operation === 'start' && draft.addition && result.state === 'submitted') {
-          updateDraft(entryDraft(activePair));
+        if (operation === 'start' && draft.addition && result.state === 'submitted' && currentDraft()) {
+          updateDraft(current => current === draft ? entryDraft(activePair) : current);
         }
         // A newer ledger notice or maker task state supersedes even a delayed acceptance receipt.
         const makerChange = operation === 'start' ? isMakerMode(body.mode)
@@ -178,10 +190,11 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
         if (operation === 'leverage' && result.state === 'submitted' && pairLeverageReceipt(text, activePair)) {
           reopen();
         }
-        const success = result.state === 'submitted' && canDismissReceipt(operation, text, activePair);
+        const success = result.state === 'submitted' &&
+          canDismissReceipt(operation, text, activePair, result.value.verifiedRebalance, sent);
         setBanner({ tone: success ? 'info' : 'warning', text, scope,
-          untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ||
-            operation === 'rebalance-config' ? state?.revision : undefined });
+          untilRevisionChanges: result.state === 'submitted' && (operation === 'leverage' || operation === 'settle-leverage' ||
+            makerChange || operation === 'rebalance-config') ? state?.revision : undefined });
       }
     } catch (error) {
       const stepUpRefusal = confirmedStepUpRefusal(sent, stepUp, error);
@@ -193,6 +206,8 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       readFence.current.bump();
       if (token === revision.current) await latest.current.refresh();
     }
+    // 原号已受理只说明找回旧回执。刷新期间切组、换户或被急停抢占也不得清理新输入。
+    return currentDraft() ? result.state : undefined;
   }
 
   const seal = (operation: string, requestId: string) => perform(async () => {
@@ -238,7 +253,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     routine: !!job && !!state && routineMaker(job, state, unavailable || halting || switchingShort, now),
     boardExitHost, setBoardExitHost, earningsExitHost, setEarningsExitHost,
     additionRow, additionDisabled, fillAddition, fillClose, cancelAddition: () => selectPair(activePair, entryDraft(activePair)),
-    activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts,
+    activeKey, switchingPair, portfolioFull, anyRunning, anyOccupied, rebalanceDrafts, pausedDrafts, leverageInput, setLeverageInput,
     reviewing, draft, activePair, marketOnly, hyperliquidUnavailable, asterUnavailable, canDisarmAdl, mainSymbol,
     onMainConflict, mainBlocked, tradeScope, isLegacyPair, isLegacyExec, selectPair, edit, estimate, existingQty,
     preview: livePreview, clearPreview: () => setPreview(null),

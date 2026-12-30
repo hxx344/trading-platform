@@ -5,7 +5,7 @@ import {
 } from '../../../src/crossex/pair.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { stamp } from '../labels.ts';
-import { credentialsInputError, leverageDraft, num, VENUE } from './crossex-form.ts';
+import { credentialsInputError, leverageDraft, num, sizeLabel, VENUE } from './crossex-form.ts';
 import { Metric } from './CrossExMarket.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
 import type { CrossExVM } from './use-crossex.ts';
@@ -39,8 +39,8 @@ function CredentialsForm({ vm, version }: { vm: CrossExVM; version: string }) {
 }
 
 export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State }) {
-  const [selectedSymbol, setSelectedSymbol] = useState<string>('GATE_FUTURE_KORU_USDT');
-  const [value, setValue] = useState('');
+  const { leverageInput, setLeverageInput } = vm;
+  const selectedSymbol = leverageInput?.symbol ?? 'GATE_FUTURE_KORU_USDT';
   const { account } = state;
   // The parent mounts a fresh editor on each binding revision, including same-UID key rotation.
   const [version] = useState(state.bindingVersion);
@@ -56,7 +56,10 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
     return [...syms].filter(s => parseSymbolInfo(s) !== null);
   }, [vm.switchingShort, vm.activePair, ownedMap, account?.positionsBySymbol]);
   const effectiveSym = levOptions.includes(selectedSymbol) ? selectedSymbol : levOptions[0] ?? 'GATE_FUTURE_KORU_USDT';
-  const venue: Venue = parseSymbolInfo(effectiveSym)?.venue ?? 'GATE';
+  const value = leverageInput?.symbol === effectiveSym ? leverageInput.value : '';
+  const info = parseSymbolInfo(effectiveSym);
+  const unit = sizeLabel(info?.base ?? '标的单位');
+  const venue: Venue = info?.venue ?? 'GATE';
   const removeLocked = vm.anyOccupied || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
   const exposure = account && (account.openOrders.length > 0 ||
     VENUES.some(v => !new Decimal(account.positions[v]).isZero()) ||
@@ -93,7 +96,8 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
             const own = ownedMap[sym] ?? '0';
             const lev = accountLevFor(account, sym) ?? '—';
             const isLegSym = Boolean(p && isLegacyVenue(p.venue) && sym === legacyKoruSymbol(p.venue));
-            const label = isLegSym && p ? `${VENUE[p.venue]} · ${lev}× · 实仓 / 本模块（股）` : `${p ? `${VENUE[p.venue]} ${p.base}` : sym} · ${lev}× · 实仓 / 本模块`;
+            const name = p ? VENUE[p.venue] + (isLegSym ? '' : ' ' + p.base) : sym;
+            const label = `${name} · ${lev}× · 实仓 / 本模块（${sizeLabel(p?.base ?? '标的单位')}）`;
             return <Metric key={sym} name={label} value={`${pos} / ${own}`} />;
           })}
         </div>}
@@ -101,13 +105,13 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
         {!vm.marketOnly && <><form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;
-          const submittedValue = value;
-          if (await vm.leverage(venue, submittedValue, effectiveSym)) setValue(cur => cur === submittedValue ? '' : cur);
+          if (await vm.leverage(venue, value, effectiveSym)) {
+            setLeverageInput(cur => cur === leverageInput ? undefined : cur);
+          }
         }}>
           <label>调整实盘杠杆<select disabled={vm.busy || vm.switchingShort} value={isLegacyVenue(venue) && effectiveSym === legacyKoruSymbol(venue) ? venue : effectiveSym} onChange={e => {
             const raw = e.target.value;
-            setSelectedSymbol(isLegacyVenue(raw) ? legacyKoruSymbol(raw) : raw);
-            setValue('');
+            setLeverageInput({ symbol: isLegacyVenue(raw) ? legacyKoruSymbol(raw) : raw, value: '' });
           }}>
             {vm.switchingShort ? <option>核对组合中…</option> : levOptions.map(sym => {
               const p = parseSymbolInfo(sym);
@@ -115,12 +119,13 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
               return <option key={sym} value={optVal} disabled={!isTradingVenue(p?.venue)}>{p ? `${VENUE[p.venue]} ${p.base}/${p.quote}` : sym}</option>;
             })}
           </select></label>
-          <label>目标倍数<input disabled={vm.busy} required inputMode="numeric" value={value} onChange={e => setValue(e.target.value)} maxLength={3} /></label>
+          <label>目标倍数<input disabled={vm.busy} required inputMode="numeric" value={value}
+            onChange={e => setLeverageInput({ symbol: effectiveSym, value: e.target.value })} maxLength={3} /></label>
           <button type="submit" className="button secondary" disabled={!!blocked || !change.request}>修改杠杆</button>
         </form>
         <div className="cx-line" role="status">
           {!vm.switchingShort && change.detail && <span>{change.detail}</span>}
-          <span className={blocked && value ? 'cx-warn' : 'muted'}>{blocked || '只调整所选合约，不改变持仓股数。'}</span>
+          <span className={blocked && value ? 'cx-warn' : 'muted'}>{blocked || `只调整所选合约，不改变持仓数量（${unit}）。`}</span>
         </div></>}
       </>}
       <details>

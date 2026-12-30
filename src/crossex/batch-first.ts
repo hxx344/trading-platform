@@ -82,13 +82,23 @@ export function firstSubmission(
       ...(makerMode ? { waitMs: Math.min(MAKER_TTL_MS, (job.plan.korea?.maxNakedSec ?? 45) * 1000) } : {}),
       cancelBy: conditional ? book.state.job!.validUntil : opening && (korea ? plan.korea : link) ? pricing.expiresAt : undefined,
       refreshCancelBy,
+      cancelReason: () => {
+        if (notRunning() || now() >= job.validUntil) return 'stop';
+        if (state.streamLost) return 'disconnect';
+        if (book.evidence.pendingConflict || book.evidence.pendingIdentityConflict) return 'evidence';
+        if (book.evidence.pendingPositive) return 'fill';
+        if (ruleRevoked()) return 'market';
+        if (state.reprice) return state.reprice;
+        if (now() >= state.liveCancelBy) return 'expired';
+        return book.state.pendingAt !== null && now() >= book.state.pendingAt + MAKER_TTL_MS ? 'ttl' : 'unknown';
+      },
       repricing: () => {
-        if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= state.liveCancelBy) state.reprice = true;
-        return state.reprice;
+        if (opening && (korea ? plan.korea : link) && !notRunning() && now() >= state.liveCancelBy) state.reprice ??= 'expired';
+        return !!state.reprice;
       },
       firstCheck: korea ? { beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0',
         maxA: pricing.next, targetB: pricing.nextB! } : undefined,
-      shouldStop: () => notRunning() || state.reprice || state.streamLost || ruleRevoked(),
+      shouldStop: () => notRunning() || !!state.reprice || state.streamLost || ruleRevoked(),
       sleep: sleepInterruptible,
     };
   }

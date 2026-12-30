@@ -18,7 +18,7 @@ import {
   inferGateAvgPrice, modeLabel, num, residualSummary, resumeHedgeScope, resumeScope, sizeLabel, spreadTerms, summary, VENUE,
   editScope, genericResidualRule, jobRecovery, pausedDraft, type PausedDraft, type ConflictSlot,
 } from './crossex-form.ts';
-import { OrderRows, rejectionNote } from './CrossExOrderRows.tsx';
+import { MAKER_CANCEL_LABEL, OrderRows, rejectionNote } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
 import { TASK_STATUS, taskMessage, taskPercent, taskQuantity } from './crossex-display.ts';
@@ -27,6 +27,20 @@ import type { CrossExVM } from './use-crossex.ts';
 
 const side = { BUY: '买', SELL: '卖' };
 const hasOwned = (state: State) => Object.values(ownedSymbolMap(state.owned, state.ownedBySymbol)).some(q => !new Decimal(q).isZero());
+
+function MakerStats({ job }: { job: Job }) {
+  const stats = job.makerStats;
+  if (!stats?.settled) return null;
+  const reasons = (Object.keys(MAKER_CANCEL_LABEL) as (keyof typeof MAKER_CANCEL_LABEL)[])
+    .filter(key => stats.zeroReasons[key])
+    .sort((a, b) => stats.zeroReasons[b]! - stats.zeroReasons[a]!);
+  return <section aria-label="挂单成交与撤单原因">
+    <strong>挂单成交与撤单原因</strong>
+    <p>自 {stamp(stats.since)} 起已核清 {stats.settled} 笔首腿，{stats.withFill} 笔有成交（含部分成交），占 {(stats.withFill / stats.settled * 100).toFixed(2)}%。</p>
+    <p>零成交撤单 {stats.zeroCancelled} 笔，其中连续同价 {stats.samePrice} 次。</p>
+    {reasons.map(key => <p key={key}>{MAKER_CANCEL_LABEL[key]} · {stats.zeroReasons[key]} 笔</p>)}
+  </section>;
+}
 
 function MakerProgress({ job, state }: { job: Job; state: State }) {
   const { pending, ioc, status, makerFilled } = job;
@@ -189,7 +203,8 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
         <h3>任务记录</h3>
         <div><time title={stamp(job.updatedAt)}>{clock(job.updatedAt)}</time><span>{statusText}{message && ' · ' + message}</span></div>
         {job.lastOrders.slice(0, 2).map((o, i) => <div key={i}>
-          <time title={stamp(o.at)}>{clock(o.at)}</time><span>{VENUE[o.venue]} {side[o.side]} · {o.status} · 已成 {o.filled}</span>
+          <time title={stamp(o.at)}>{clock(o.at)}</time><span>{VENUE[o.venue]} {side[o.side]} · {o.status} · 已成 {o.filled}
+            {o.makerCancel && ' · ' + MAKER_CANCEL_LABEL[o.makerCancel]}</span>
         </div>)}
         <div><time title={stamp(job.createdAt)}>{clock(job.createdAt)}</time><span>创建任务</span></div>
       </div>
@@ -357,6 +372,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
           <p>任务 {job.id}</p>
           <p>创建于 {stamp(job.createdAt)}</p>
           <p>{job.message}</p>
+          <MakerStats job={job} />
           {!!job.pushChecks?.length && <section aria-label="委托与私有推送复查记录">
             <strong>委托与私有推送复查记录</strong>
             {job.pushChecks.map((entry, index) => <p key={entry.at + '-' + index}>

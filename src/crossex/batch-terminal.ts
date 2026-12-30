@@ -5,9 +5,9 @@ import { confirmedRouterFailure, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAG
 import { validateReport, watchEvidence } from './evidence.ts';
 import { D } from './guards.ts';
 import { emptyEvidence, type Book, type Ledger } from './ledger.ts';
-import { hasContinuousReprice, intentSymbol, ownedQtyFor, resolvePair, setOwnedSymbol } from './pair.ts';
+import { hasContinuousReprice, intentSymbol, ownedQtyFor, resolvePair, setOwnedSymbol, splitOpenPlan } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericHedgeText, isMakerTif } from './order-identity.ts';
-import type { Job, Order } from './types.ts';
+import type { Job, MakerCancelReason, MakerStats, Order } from './types.ts';
 
 export interface MakerReceipts {
   live: () => boolean;
@@ -29,6 +29,8 @@ export interface PendingOptions {
   cancelBy?: number;
   refreshCancelBy?: (deadline: number, canWake: () => boolean) => Promise<number | null>;
   cancelNow?: boolean;
+  cancelReason?: () => MakerCancelReason;
+  cancelledFor?: MakerCancelReason;
   repricing?: () => boolean;
   shouldStop?: () => boolean;
   sleep?: (ms: number) => Promise<void>;
@@ -93,13 +95,41 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
 
 type Watch = NonNullable<ReturnType<typeof watchEvidence>>;
 
+// 只计原号核清的首腿，保留部分成交。连续同价按两个相邻的零成撤单统计，不从同价推断原因。
+function recordQueueResult(job: Job, order: Order, at: number) {
+  const stats: MakerStats = job.makerStats ??= {
+    since: at, settled: 0, withFill: 0, zeroCancelled: 0, samePrice: 0, zeroReasons: {},
+  };
+  const previous = job.lastOrders[0];
+  if (order.filled !== '0') stats.withFill++;
+  else if (order.status === 'CANCELLED') {
+    stats.zeroCancelled++;
+    const reason = order.makerCancel ?? 'unknown';
+    stats.zeroReasons[reason] = (stats.zeroReasons[reason] ?? 0) + 1;
+    if (stats.settled && previous?.status === 'CANCELLED' && previous.terminal && previous.filled === '0' &&
+        previous.tif === 'POC' && !previous.reduceOnly && previous.side === order.side &&
+        previous.venue === order.venue && intentSymbol(previous) === intentSymbol(order) &&
+        previous.text !== order.text && previous.price === order.price) stats.samePrice++;
+  }
+  stats.settled++;
+}
+
 // 仅在 reads.settle 的同步回调内调用。此时仍须读取最新反证，先核实再落盘。
 export function settleMakerTerminal(book: Book, now: () => number, terminal: Order, opts?: PendingOptions) {
   validateReport(book, terminal);
   opts?.onBeforeSettle?.(book.evidence.pendingTrades, terminal);
   // A recovered maker has lost the in-memory reason for its cancellation.
   const repricing = opts?.repricing?.() ?? Boolean(opts?.cancelNow);
-  book.update(s => applyGenericTerminal(s, terminal, now(), repricing, opts?.receipts), undefined, terminal);
+  const plan = book.state.job!.plan;
+  const track = plan.mode === 'maker' && splitOpenPlan(plan) && terminal.tif === 'POC' &&
+    isGenericFirstText(terminal.text) && !terminal.reduceOnly;
+  const order = track && terminal.status === 'CANCELLED'
+    ? { ...terminal, makerCancel: opts?.cancelledFor ?? 'unknown' as const } : terminal;
+  book.update(s => {
+    const at = now();
+    if (track) recordQueueResult(s.job!, order, at);
+    applyGenericTerminal(s, order, at, repricing, opts?.receipts);
+  }, undefined, order);
 }
 
 export function settleImmediateTerminal(book: Book, now: () => number, order: Order, watch: Watch, opts?: PendingOptions) {

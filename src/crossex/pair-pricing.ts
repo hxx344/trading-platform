@@ -270,6 +270,7 @@ export function computePairPricing(
   ownedMap: Readonly<Record<string, string>>,
   now: number,
   done = '0',
+  restingMakerPrice?: string,
 ): PairPricing {
   const pair = resolvePair(plan);
   const { legA, legB } = pair;
@@ -566,6 +567,12 @@ export function computePairPricing(
     }
   }
 
+  // 仅在挂单观察期复核原价。先执行原有对冲末档与价差约束，只能收紧，后续档位、保证金等按该价重算。
+  if (restingMakerPrice && opening && plan.mode === 'maker') {
+    const px = new D(restingMakerPrice);
+    if (makerLeg === 'A') finalMakerPxA = sideA === 'BUY' ? D.min(px, finalMakerPxA) : D.max(px, finalMakerPxA);
+    else finalMakerPxB = sideB === 'BUY' ? D.min(px, finalMakerPxB) : D.max(px, finalMakerPxB);
+  }
   finalMakerPxA = inwardPrice(qA, finalMakerPxA, sideA === 'BUY');
   finalMakerPxB = inwardPrice(qB, finalMakerPxB, sideB === 'BUY');
   if (makerMode && makerLeg === 'A') {

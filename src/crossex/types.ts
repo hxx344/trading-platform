@@ -262,7 +262,19 @@ export interface Intent {
   reduceOnly: boolean;
   text: string;
 }
+// 只记录首撤触发条件。不会改变重挂、核单、拒单或恢复判断。
+export type MakerCancelReason = 'chase' | 'priceGuard' | 'market' | 'risk' | 'position' | 'asset'
+  | 'order' | 'trade' | 'refresh' | 'expired' | 'ttl' | 'stop' | 'disconnect' | 'fill' | 'evidence' | 'unknown';
+export interface MakerStats {
+  since: number;
+  settled: number;
+  withFill: number;
+  zeroCancelled: number;
+  samePrice: number;
+  zeroReasons: Partial<Record<MakerCancelReason, number>>;
+}
 export interface Order extends Intent {
+  makerCancel?: MakerCancelReason;
   /** 本地发单决策时的最优对手价，仅供对冲成交统计。 */
   hedgeReferencePx?: string;
   /** Only populated by exact FOK lookup, never inferred from a missing refusal message. */
@@ -674,6 +686,7 @@ export interface Job {
   genericRepair?: import('./batch-rules.ts').GenericRepair;
   /** Display only. Never used to authorize execution or reconcile an order. */
   pushChecks?: { at: number; reason: string; result: string; count?: number; depth?: RepairDepth }[];
+  makerStats?: MakerStats;
   openRetry?: { done: string; attempts: number; version?: number; accountCheck?: { positionVersion?: string }; checkAt?: number };
   hedgeCheck?: { beforeA: string; beforeB: string; maxA: string; targetB: string; capped?: boolean; firstAt?: number };
   /** 分批任务的自动续跑授权。人工暂停、停止、急停、改参数、换连接、ADL 或账本故障时删除。 */

@@ -1791,6 +1791,11 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
         const status = phase === 'cancel' ? 'CANCELLED' : 'REJECT';
         job.message = first + ' 未成交（' + status + '），等待下一批';
         job.lastOrders = [{ ...maker, status, makerZero: phase === 'cancel' ? 'cancel' : 'touch', filled: '0', average: null }];
+        if (phase === 'cancel') {
+          job.lastOrders[0].makerCancel = 'priceGuard';
+          job.makerStats = { since: now - 600000, settled: 887, withFill: 6, zeroCancelled: 881, samePrice: 418,
+            zeroReasons: { chase: 500, priceGuard: 300, asset: 81 } };
+        }
       }
     }
     const row = { pair: pepe, key: pairKey(pepe), revision: ++revision, ownedA: '2102000', ownedB: '-2102000000',
@@ -1873,6 +1878,14 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
       await button('任务记录').click();
       await progress.locator('.cx-job-detail').getByText(phase === 'complete' ? /本批已完成/ :
         phase === 'cancel' ? /未成交（CANCELLED）/ : /未成交（REJECT）/).waitFor();
+      const stats = progress.getByRole('region', { name: '挂单成交与撤单原因' });
+      if (phase === 'cancel') {
+        await stats.getByText(/6 笔有成交.*0.68%/).waitFor();
+        await stats.getByText(/881 笔.*连续同价 418 次/).waitFor();
+        await stats.getByText('挂价保护收紧 · 300 笔').waitFor();
+        await stats.scrollIntoViewIfNeeded();
+        await noticeShot(page, 'maker-stats');
+      } else assert.equal(await stats.count(), 0);
       await button('任务记录').click();
       if (phase === 'reject') {
         await warning.waitFor();
@@ -1884,6 +1897,7 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
         assert.doesNotMatch(await progress.innerText(), /等待下一批/);
         await button('委托详情').click();
         await progress.locator('.cx-job-detail').getByText(/cx-m-11111111.*2249543521423616/).waitFor();
+        if (phase === 'cancel') await progress.locator('.cx-job-detail').getByText('挂价保护收紧', { exact: true }).waitFor();
         await button('委托详情').click();
         await page.evaluate(() => window.scrollTo(0, 0));
         await noticeShot(page, 'next-' + phase);

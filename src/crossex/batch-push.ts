@@ -5,7 +5,7 @@ import {
 } from './client.ts';
 import { D } from './guards.ts';
 import { accountLevFor, accountMaxLevFor, makerSpreadNeedsFx, intentSymbol, quoteCoinOf } from './pair.ts';
-import { isMarketOrder, type Account, type Job, type Order, type PairConfig } from './types.ts';
+import { isMarketOrder, type Account, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 const STRICT_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_NONNEG = /^\d{1,30}(?:\.\d{1,36})?$/;
@@ -171,6 +171,27 @@ export function isHarmlessSettledOrderEcho(
   } catch {
     return false;
   }
+}
+
+// capturePush 已照常记录证据。只对本单完整零成活单、紧邻上一张已核零撤单的原样副本保留排位。
+export function verifiedQueueEcho(
+  data: Record<string, unknown>, job: Job, intent: Intent, uid: string, id: string, sentAt: number, now: number,
+) {
+  if (data.user_id !== uid || data.symbol !== intentSymbol(intent) || data.side !== intent.side ||
+      data.executed_qty == null || !cleanMakerFields(data) || data.attribute !== 'COMMON') return false;
+  const previous = job.lastOrders[0];
+  if (data.client_order_id === intent.text && data.order_id === id && !job.lastOrders.some(o => o.id === id)) {
+    try {
+      const order = pushedOrder(data, { uid, intent, orderId: id, record() {} });
+      return cleanMakerReport(order) && (order.status === 'OPEN' || order.status === 'NEW') &&
+        order.filled === '0' && order.at >= sentAt - 1000 && order.at <= now + 1000 && now - order.at < 6000;
+    } catch { return false; }
+  }
+  return !!previous && previous.id !== id && previous.text !== intent.text && previous.tif === 'POC' &&
+    previous.makerZero === 'cancel' && previous.terminal && previous.filled === '0' && !previous.reduceOnly &&
+    previous.id === data.order_id && previous.text === data.text && previous.status === 'CANCELLED' &&
+    data.state === 'CANCELLED' && String(previous.at) === data.update_time && previous.at <= sentAt &&
+    isHarmlessSettledOrderEcho(data, job, uid, now);
 }
 
 export type SeenTradeFact = { filled: string; price: string; at: number };

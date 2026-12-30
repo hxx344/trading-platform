@@ -6,13 +6,15 @@ import { openReadCheck } from './open-retry.ts';
 import { capturePush, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D, requireJobWindow, requirePlan } from './guards.ts';
-import { accountMaxLevFor, intentSymbol } from './pair.ts';
+import { accountMaxLevFor, hasContinuousReprice, intentSymbol } from './pair.ts';
 import { computePairPricing } from './pair-pricing.ts';
-import type { Account, CrossExClient, Job, PairConfig } from './types.ts';
+import { onlyMarketIssues } from './pricing.ts';
+import { MAKER_CHASE_DEBOUNCE_MS, MAKER_TTL_MS } from './types.ts';
+import type { Account, CrossExClient, Job, MakerCancelReason, PairConfig } from './types.ts';
 import type { BatchControl, FirstPlan } from './batch-entry.ts';
 import {
   isHarmlessGenericPositionPush, isHarmlessGenericAssetPush, isHarmlessGenericCloseAssetPush,
-  isHarmlessSettledOrderEcho, classifyPostFirstPush, type HedgeGuardContext,
+  isHarmlessSettledOrderEcho, verifiedQueueEcho, classifyPostFirstPush, type HedgeGuardContext,
 } from './batch-push.ts';
 import { sameSymbolPositions, type PositionHint } from './batch-settlement.ts';
 import type { OrderEvents } from './batch-terminal.ts';
@@ -80,7 +82,7 @@ export function bufferMakerReads() {
 export type MakerReads = ReturnType<typeof bufferMakerReads>;
 interface MakerState {
   streamLost: boolean;
-  reprice: boolean;
+  reprice?: MakerCancelReason;
   currentAccount: Account;
   currentMarket: Market;
   currentPricing: FirstPlan['pricing'];
@@ -102,7 +104,7 @@ export function observeFirstOrder(
   const { initialVersion, preLost } = reads;
   const jobId = control.jobId;
   const state: MakerState = {
-    streamLost: preLost, reprice: false, currentAccount: account, currentMarket: freshMarket, currentPricing: pricing,
+    streamLost: preLost, currentAccount: account, currentMarket: freshMarket, currentPricing: pricing,
     liveCancelBy: opening && (korea ? plan.korea : (makerMode && !plan.dividendMandate ? runtime.link : undefined))
       ? pricing.expiresAt : Infinity,
     accountChanges: 0, foreignAccountChanges: 0, hedgeGuardCtx: null,
@@ -125,7 +127,7 @@ export function observeFirstOrder(
     link.prices.track(market, job.plan, freshMarket);
     link.notify = privateListener(runtime, link, api, control, first, state, positionHint, events, live);
     link.lost = () => { state.streamLost = true; state.accountChanges++; control.wakePending(); };
-    const unsubscribe = observeMakerPrices(runtime, link, job, control, first, state, ruleRevoked);
+    const unsubscribe = observeMakerPrices(runtime, link, job, control, first, state, ruleRevoked, live, api);
     reads.replaceDetach(() => { unsubscribe(); link.notify = undefined; link.lost = undefined; });
   }
   const refreshCancelBy = opening && !korea && link && market.protectionPair && !plan.dividendMandate
@@ -184,19 +186,28 @@ function privateListener(
             ? isHarmlessGenericAssetPush(data, state.currentAccount, pair, state.currentPricing.requiredMargin, uid)
             : isHarmlessGenericCloseAssetPush(data, state.currentAccount, pair, uid);
         if (!harmless) {
-          state.reprice = true;
+          state.reprice ??= channel;
           wakePending();
         }
       }
       return;
     }
     if (channel !== 'usertrades' && channel !== 'order') return;
-    if (data.text !== pending.text && (!book.evidence.pendingId || data.order_id !== book.evidence.pendingId)) {
-      state.reprice = true;
-      wakePending();
-    }
+    const unmatched = data.text !== pending.text && (!book.evidence.pendingId || data.order_id !== book.evidence.pendingId);
     try { capturePush(book, data, channel === 'usertrades'); }
     catch { state.streamLost = true; }
+    if (unmatched) {
+      const evidence = book.evidence, sent = book.state.pendingAt, current = book.state.job;
+      const echo = channel === 'order' && opening && pending.text === intentFirst.text && live() &&
+        current?.pending?.text === intentFirst.text && hasContinuousReprice(current) &&
+        evidence.pendingId && sent !== null && !evidence.pendingPositive && !evidence.pendingOrderRegressed &&
+        !evidence.pendingConflict && !evidence.pendingIdentityConflict && evidence.pendingFill === '0' &&
+        verifiedQueueEcho(data, current, pending, link.ws.uid, evidence.pendingId, sent, now());
+      if (!echo) {
+        state.reprice ??= channel === 'order' ? 'order' : 'trade';
+        wakePending();
+      }
+    }
     if (events && channel === 'order' && data.order_id === book.evidence.pendingId &&
         events.terminal?.text !== pending.text && live() && !book.evidence.pendingConflict) {
       try {
@@ -212,34 +223,88 @@ function privateListener(
   };
 }
 
+// 只允许向更容易成交的方向跟进一跳。原单更贵买入或更低卖出时必须立即撤核。
+function immediateWithdrawal(
+  runtime: Runtime, first: FirstPlan, state: MakerState, snap: Market, limit: string, until: number,
+): MakerCancelReason | undefined {
+  const { book, market, now } = runtime;
+  const { makerLeg, firstLimit, firstSide, plan, ownedMap, pricing, intentFirst } = first;
+  const job = book.state.job, sent = book.state.pendingAt, e = book.evidence;
+  const maker = makerLeg === 'A' ? snap.gate : snap.short;
+  if (!job || job.pending?.text !== intentFirst.text || !hasContinuousReprice(job) || plan.action !== 'open' ||
+      first.firstSide === first.secondSide || book.blocked || sent === null || !e.pendingId ||
+      e.pendingConflict || e.pendingIdentityConflict || e.pendingOrderRegressed || e.pendingPositive ||
+      e.pendingFill !== '0' || !maker.rule || !new D(limit).minus(firstLimit).abs().eq(maker.rule.tick) ||
+      (firstSide === 'BUY' ? new D(limit).lte(firstLimit) : new D(limit).gte(firstLimit))) return 'chase';
+  if (until >= Math.min(job.validUntil, state.liveCancelBy, sent + MAKER_TTL_MS)) return 'chase';
+  if (!new D(firstLimit).mod(maker.rule.tick).isZero() ||
+      market.isBookCurrent?.(snap.gate) === false || market.isBookCurrent?.(snap.short) === false) return 'market';
+  const account = state.currentAccount, at = now();
+  requireJobWindow(job, at);
+  requirePlan(book.state, account, plan, at, job.done, job.startOwned ?? '0');
+  const held = computePairPricing(snap, plan, account, ownedMap, at, job.done, firstLimit);
+  const px = makerLeg === 'A' ? held.gateLimit : held.shortLimit;
+  if (held.errors.length || held.waitForSpread || !px || !new D(px).eq(firstLimit) ||
+      until >= held.expiresAt || held.next !== pricing.next || held.nextB !== pricing.nextB ||
+      !held.requiredMargin || !state.currentPricing.requiredMargin ||
+      new D(held.requiredMargin).gt(state.currentPricing.requiredMargin)) return 'risk';
+  runtime.checkL205BeforeOpen?.(plan, null, false);
+}
+
 function observeMakerPrices(
   runtime: Runtime, link: Link, job: Job, control: BatchControl, first: FirstPlan, state: MakerState, ruleRevoked: () => boolean,
+  live: () => boolean, api: CrossExClient,
 ) {
   const { book, now } = runtime;
   const { wakePending, korea } = control;
   const { firstLeg, secondLeg, intentFirst, plan, ownedMap, makerLeg, firstLimit, firstSide } = first;
-  return link.prices.onUpdate(event => {
+  let timer: ReturnType<typeof setTimeout> | undefined, due = 0;
+  const clear = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+    due = 0;
+  };
+  const withdraw = (reason: MakerCancelReason) => {
+    clear();
+    if (book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive) return;
+    state.reprice ??= reason;
+    wakePending();
+  };
+  const unsubscribe = link.prices.onUpdate(event => {
     if (event === 'disconnect') { state.streamLost = true; wakePending(); return; }
     if ((event !== firstLeg.venue && (korea || event !== secondLeg.venue)) ||
-        book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive) return;
+        book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive || state.reprice) return;
     if (ruleRevoked()) { wakePending(); return; }
     const snap = link.prices.snapshot(job.plan);
-    if (!snap) return;
+    if (!snap) { if (timer !== undefined) withdraw('market'); return; }
     if (!korea) {
       // The quote may be clamped by the opposite leg's spread target.
       // Recompute that bound instead of blindly chasing the raw top.
       const current = computePairPricing(snap, plan, state.currentAccount, ownedMap, now(), job.done);
       const limit = makerLeg === 'A' ? current.gateLimit : current.shortLimit;
-      if (current.errors.length || current.waitForSpread || !limit || !new D(limit).eq(firstLimit)) {
-        state.reprice = true;
-        wakePending();
+      if (current.errors.length || current.waitForSpread || !limit) return withdraw(
+        current.waitForSpread || onlyMarketIssues(current) ? 'market' : 'risk');
+      if (new D(limit).eq(firstLimit)) return clear();
+      if (firstSide === 'BUY' ? new D(limit).lt(firstLimit) : new D(limit).gt(firstLimit)) return withdraw('priceGuard');
+      // 只在首次偏移启动定时器。后续推送不能滚动延长窗口，静默时也必须唤醒原号撤查。
+      const t = now();
+      const until = due || t + MAKER_CHASE_DEBOUNCE_MS;
+      try {
+        if (t >= until || !live() || (api.readBackoff?.() ?? 0) > 0) return withdraw('chase');
+        const reason = immediateWithdrawal(runtime, first, state, snap, limit, until);
+        if (reason) return withdraw(reason);
+      } catch { return withdraw('risk'); }
+      if (timer === undefined) {
+        due = until;
+        timer = setTimeout(() => withdraw('chase'), Math.max(0, due - now()));
       }
       return;
     }
     const quote = makerLeg === 'A' ? snap.gate : snap.short;
     const top = firstSide === 'BUY' ? quote.bid : quote.ask;
-    if (top && !new D(top).eq(firstLimit)) { state.reprice = true; wakePending(); }
+    if (top && !new D(top).eq(firstLimit)) { state.reprice ??= 'chase'; wakePending(); }
   });
+  return () => { clear(); unsubscribe(); };
 }
 
 function makerRefresh(
@@ -283,7 +348,7 @@ function makerRefresh(
       [ok, nextAcc] = refreshed;
     } catch (error) {
       if (error instanceof InvalidOpenProtection || error instanceof AccountDataError || error instanceof ContractError) {
-        state.reprice = true;
+        state.reprice ??= 'refresh';
         wakePending();
       }
       return null;
@@ -305,23 +370,23 @@ function extendProtection(
   const { book, now, market } = runtime;
   const { wakePending, pair: { legA, legB } } = control;
   const { intentFirst, firstLeg, plan, ownedMap, pricing, makerLeg, firstLimit } = first;
-  const reprice = () => {
-    state.reprice = true;
+  const reprice = (reason: MakerCancelReason) => {
+    state.reprice ??= reason;
     wakePending();
     return null;
   };
   const t = now();
   if (nextAcc.uid !== book.state.binding?.uid || nextAcc.openBlocked ||
       !Number.isSafeInteger(nextAcc.at) || t - nextAcc.at < 0 || t - nextAcc.at >= 6000) {
-    return reprice();
+    return reprice('risk');
   }
   if (!completeOpenOrderList(nextAcc.openOrders)) {
-    return reprice();
+    return reprice('order');
   }
   // 挂单已离场（成交或撤单）时不延长有效期也不抢发多余撤单，直接交给紧随其后的 lookup 读取终态。
   if (nextAcc.openOrders.length === 0) return null;
   if (!sameSymbolPositions(nextAcc, ownedMap) || nextAcc.positionVersion !== state.currentAccount.positionVersion) {
-    return reprice();
+    return reprice('position');
   }
   const own = nextAcc.openOrders.length === 1 ? nextAcc.openOrders[0]! : undefined;
   const sameOwn = Boolean(
@@ -333,7 +398,7 @@ function extendProtection(
     !own.rejection && !own.rejectionCode && !own.terminal && ['NEW', 'OPEN'].includes(own.status),
   );
   if (!sameOwn) {
-    return reprice();
+    return reprice('order');
   }
   const cleanAcc: Account = { ...nextAcc, openOrders: [] };
   try {
@@ -341,15 +406,15 @@ function extendProtection(
     requireJobWindow(book.state.job!, t);
     requirePlan(book.state, cleanAcc, plan, t, job.done, job.startOwned ?? '0');
   } catch {
-    return reprice();
+    return reprice('risk');
   }
   if (accountMaxLevFor(cleanAcc, legA.symbol) === null || accountMaxLevFor(cleanAcc, legB.symbol) === null) {
-    return reprice();
+    return reprice('risk');
   }
   const nextSnap = link.prices.snapshot(plan);
   if (!nextSnap) return null;
   if (market.isBookCurrent?.(nextSnap.gate) === false || market.isBookCurrent?.(nextSnap.short) === false) {
-    return reprice();
+    return reprice('market');
   }
   const nextPricing = computePairPricing(nextSnap, plan, cleanAcc, ownedMap, t, job.done);
   const nextLimit = makerLeg === 'A' ? nextPricing.gateLimit : nextPricing.shortLimit;
@@ -357,14 +422,14 @@ function extendProtection(
       !new D(nextLimit).eq(firstLimit) || nextPricing.next !== pricing.next ||
       nextPricing.nextB !== pricing.nextB || !nextPricing.requiredMargin ||
       (pricing.requiredMargin && new D(nextPricing.requiredMargin).gt(pricing.requiredMargin))) {
-    return reprice();
+    return reprice('refresh');
   }
   if (now() >= deadline) return null;
   try {
     runtime.priceRisk?.(nextPricing, nextSnap, cleanAcc);
     runtime.checkL205BeforeOpen?.(plan, null, false);
   } catch {
-    return reprice();
+    return reprice('risk');
   }
   const nextDeadline = Math.min(nextPricing.expiresAt, book.state.job!.validUntil);
   if (now() >= deadline || nextDeadline <= state.liveCancelBy) return null;

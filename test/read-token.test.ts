@@ -2667,6 +2667,9 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     },
     notice: '自动调仓委托 2249486671820135 被拒绝',
   };
+  Object.assign(snap.job!, { makerStats: { since: 100, settled: 3, withFill: 1, zeroCancelled: 2, samePrice: 1,
+    zeroReasons: { asset: 2, order: -1, [cxIoc]: 1, chase: cxMaker }, privateId: cxMaker } });
+  Object.assign(snap.job!.lastOrders[0]!, { makerCancel: cxMaker });
   const stateProj = readTokenCrossExStateView(snap);
   const histProj = readTokenCrossExLocalHistoryView({
     now: 1000, source: 'local_ledger', complete: false, note: 'local', pairKey, view: 'failures',
@@ -2674,6 +2677,7 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     summary: { totalOrders: 1, pairedCount: 0, unmatchedCount: 1, byStatus: { CANCELLED: 1 }, byRejectionCode: { INSUFFICIENT_DEPTH: 1 } },
     orders: [{
       id: 'ext-ord-77', text: cxIoc, venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT',
+      makerCancel: 'priceGuard',
       side: 'SELL', qty: '10', price: '0.98', reduceOnly: false, status: 'CANCELLED', terminal: true,
       filled: '0', average: null, at: 950, rejectionCode: 'INSUFFICIENT_DEPTH', rejectionReason: `拒单 ${cxRebAdl}`,
     }],
@@ -2685,6 +2689,10 @@ test('R2: CrossEx cx-* 脱敏、/api/crossex/state?pair 与 /api/crossex/local-h
     assert.equal(dump.includes(raw), false, `不得泄露原文: ${raw}`);
   }
   assert.equal(sOut.job.plan.hedgeOrderType, 'market');
+  assert.deepEqual(sOut.job.makerStats, { since: 100, settled: 3, withFill: 1, zeroCancelled: 2, samePrice: 1,
+    zeroReasons: { asset: 2 } });
+  assert.equal(sOut.job.lastOrders[0].makerCancel, undefined);
+  assert.equal(hOut.orders[0].makerCancel, 'priceGuard');
   const checks = sOut.job.pushChecks;
   assert.equal(checks.length, 20);
   assert.equal(checks[0].count, 7);

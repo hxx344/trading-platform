@@ -116,6 +116,11 @@ function cancellationWindow(runtime: Runtime, watch: Watch, jobId: string | unde
       return 'skip' as const;
     }
     try {
+      // 冻结首次实际撤查的触发条件。超时后的重撤、迟到推送均不能改写。
+      if (opts?.cancelReason && !opts.cancelledFor) {
+        try { opts.cancelledFor = opts.cancelReason(); }
+        catch { opts.cancelledFor = 'unknown'; }
+      }
       await runtime.cancelMaker(watch.intent, orderId);
       if (opts?.receipts) opts.receipts.cancelled = orderId;
       return 'sent' as const;

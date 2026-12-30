@@ -6,6 +6,7 @@ import type { ApyxExecStateView } from './apyx/exec-engine.ts';
 import type { FlashLoopStateView } from './apyx/flash-loop-engine.ts';
 import type { CapYtHistoryView, CapYtSnapshotView } from './cap-yt/model.ts';
 import type { CrossExLocalHistorySnapshot, CrossExLocalSnapshot } from './crossex/service.ts';
+import type { MakerCancelReason, MakerStats } from './crossex/types.ts';
 import Decimal from './vendor/decimal.mjs';
 import type { ExDivStateView } from './exdiv-arb/types.ts';
 import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from './funding-arb/types.ts';
@@ -122,6 +123,26 @@ function formatPairKey(pair: NonNullable<CrossExLocalSnapshot['activePair']>): s
   return `${pair.legA.symbol}:${pair.legA.side}|${pair.legB.symbol}:${pair.legB.side}|${pair.ratioMode}:${ratio}`;
 }
 
+// 只读层不加载执行器。只允许固定原因码和非负整数，不导出交易所原始字段。
+const makerReasons: Record<MakerCancelReason, true> = {
+  chase: true, priceGuard: true, market: true, risk: true, position: true, asset: true, order: true, trade: true,
+  refresh: true, expired: true, ttl: true, stop: true, disconnect: true, fill: true, evidence: true, unknown: true,
+};
+function makerReason(value: MakerCancelReason | undefined) {
+  return typeof value === 'string' && Object.hasOwn(makerReasons, value) ? { makerCancel: value } : {};
+}
+function projectMakerStats(stats?: MakerStats) {
+  if (!stats) return {};
+  const { since, settled, withFill, zeroCancelled, samePrice } = stats;
+  if (![since, settled, withFill, zeroCancelled, samePrice].every(n => Number.isSafeInteger(n) && n >= 0)) return {};
+  const zeroReasons: MakerStats['zeroReasons'] = {};
+  for (const key of Object.keys(makerReasons) as MakerCancelReason[]) {
+    const n = stats.zeroReasons?.[key];
+    if (n !== undefined && Number.isSafeInteger(n) && n > 0) zeroReasons[key] = n;
+  }
+  return { makerStats: { since, settled, withFill, zeroCancelled, samePrice, zeroReasons } };
+}
+
 /**
  * Read-only local projection for GET /api/crossex/state (portfolio scope, 0 external HTTP calls).
  * Drops credential fingerprint & sessionScope; maps UID into `accountId` and order/trade refs into redacted order fields.
@@ -210,6 +231,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
       done: job.done,
       ...(job.startOwned !== undefined ? { startOwned: job.startOwned } : {}),
       batches: job.batches,
+      ...projectMakerStats(job.makerStats),
       nextAt: job.nextAt,
       createdAt: job.createdAt,
       validUntil: job.validUntil,
@@ -297,6 +319,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
         } }),
       })),
       lastOrders: job.lastOrders.map(o => ({
+        ...makerReason(o.makerCancel),
         orderId: o.id,
         clientOrderId: o.text,
         ...(o.symbol !== undefined ? { symbol: o.symbol } : {}),
@@ -352,6 +375,7 @@ export function readTokenCrossExLocalHistoryView(snap: CrossExLocalHistorySnapsh
     },
     ...(snap.orders !== undefined ? {
       orders: snap.orders.map(o => ({
+        ...makerReason(o.makerCancel),
         orderId: o.id,
         clientOrderId: o.text,
         ...(o.symbol !== undefined ? { symbol: o.symbol } : {}),

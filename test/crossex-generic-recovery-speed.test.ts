@@ -591,6 +591,216 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   };
 }
 
+function queueHarness(t: TestContext, makerLeg: 'A' | 'B' = 'B') {
+  const h = makeRealPepeHarness(t, {
+    planOverrides: {
+      qty: '8000000', slice: '50000', intervalSec: 2, spreadBps: '1', slippageBps: '10',
+      makerLeg, hedgeOrderType: 'market',
+    },
+    watchSettled: true,
+  });
+  const hedge = (o: typeof h.orders[number]) => {
+    if (o.type !== 'MARKET') return;
+    o.price = '';
+    h.fillOrder(o, o.qty);
+    o.executed_avg_price = makerLeg === 'B' ? h.state.quoteAskA : h.state.quoteBidB;
+  };
+  h.state.onPlaceOrder = hedge;
+  return Object.assign(h, { hedge });
+}
+
+for (const noise of ['本单客户号', '前单撤单回声', '卖一回摆', '买一回摆'] as const) {
+  test('普通 Maker 同价排位保留 · ' + noise, async t => {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+    const h = queueHarness(t, noise === '买一回摆' ? 'A' : 'B');
+    const prior = noise === '前单撤单回声';
+    if (prior) {
+      h.runtime.pause = async () => h.pushPrivate('asset', h.usdtAssetFrame({ available_balance: '0' }));
+      await executePairBatch(h.runtime);
+      assert.equal(h.orders[0]?.state, 'CANCELLED', h.book.state.job!.message);
+      t.mock.timers.tick(600);
+    }
+    h.state.onPlaceOrder = o => {
+      if (o.type === 'MARKET') return h.hedge(o);
+      if (noise === '本单客户号') h.pushPrivate('order', { ...o, text: '', client_order_id: o.text });
+    };
+    let polls = 0;
+    h.runtime.pause = async ms => {
+      t.mock.timers.tick(Math.min(50, ms));
+      const active = h.orders.at(-1)!;
+      if (active.state !== 'OPEN' || ++polls > 3) return;
+      if (polls === 3) return h.fillOrder(active, active.qty);
+      if (prior) h.pushPrivate('order', h.orders[0]!);
+      if (noise === '卖一回摆') {
+        h.state.quoteBidB = polls === 1 ? '0.000010009' : '0.000010010';
+        h.state.quoteAskB = polls === 1 ? '0.000010010' : '0.000010011';
+      }
+      if (noise === '买一回摆') {
+        h.state.quoteAskA = polls === 1 ? '0.010002' : '0.010001';
+        h.state.quoteBidA = polls === 1 ? '0.010001' : '0.010000';
+        // 仅更新一档。标记价同时上涨导致原单保证金上升时，必须撤查。
+        h.publicWs.push({ event: 'update', channel: 'order_book_20',
+          result: { s: SYM_A, ts: Date.now(), b: [[h.state.quoteBidA, '500000']], a: [[h.state.quoteAskA, '500000']] } });
+        return;
+      }
+      h.publishPublic();
+    };
+    await executePairBatch(h.runtime);
+    assert.equal(h.state.cancelCalls, prior ? 1 : 0, h.book.state.job!.message);
+    assert.equal(h.orders.length, prior ? 3 : 2, h.book.state.job!.message);
+    assert.equal(h.book.state.job!.done, '90330', h.book.state.job!.message);
+    assert.equal(h.qtyBySym[SYM_B], '-90330000');
+    assert.equal(h.qtyBySym[SYM_A], '90330');
+    assert.equal(h.book.state.job!.makerStats?.withFill, 1);
+    assert.equal(h.book.state.job!.makerStats?.settled, prior ? 2 : 1);
+    assert.equal(h.book.state.job!.makerStats?.zeroCancelled, prior ? 1 : 0);
+  });
+}
+
+test('普通 Maker 保留排位对照回放 · 固定三十秒十个撮合时点，仅允许合规在挂单成交', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  const h = queueHarness(t);
+  // 每三秒有一次主动买入，出现在本段 300ms。四段模拟短暂一跳，两段须保护撤单，其余平稳。
+  // 撤单到重挂之间的撮合会自然错过。新旧版都从相同时间和仓量开始，不按版本或委托编号安排成交。
+  const tape = ['tick', 'guard', 'flat', 'tick', 'flat', 'tick', 'guard', 'flat', 'tick', 'flat'];
+  const start = Date.now();
+  h.state.quoteBidB = '0.000010002';
+  h.state.quoteAskB = '0.000010004';
+  const open = h.state.quoteAskB;
+  function updateMarket() {
+    const elapsed = Date.now() - start;
+    const mode = tape[Math.floor(elapsed / 3000)], offset = elapsed % 3000;
+    h.state.quoteAskB = mode === 'tick' && offset === 100 ? '0.000010003' : open;
+    h.state.quoteAskA = mode === 'guard' && offset === 100 ? '0.010004' : '0.010001';
+    return !!mode && offset === 300;
+  }
+  h.runtime.pause = async ms => {
+    t.mock.timers.tick(Math.min(100, ms));
+    const o = h.orders.at(-1)!;
+    const cross = updateMarket();
+    if (o.state !== 'OPEN') return;
+    h.publishPublic();
+    if (cross && new D(o.price).lte(open)) h.fillOrder(o, o.qty);
+  };
+  while (Date.now() - start < 30_000) {
+    const j = h.book.state.job!;
+    assert.equal(j.status, 'running', j.message);
+    if (j.nextAt! > Date.now()) t.mock.timers.tick(j.nextAt! - Date.now());
+    if (Date.now() - start >= 27_300) { t.mock.timers.tick(30_000 - (Date.now() - start)); break; }
+    updateMarket();
+    await executePairBatch(h.runtime);
+    assert.ok(h.orders.length <= 40);
+  }
+  const j = h.book.state.job!;
+  const makers = h.orders.filter(o => o.time_in_force === 'POC');
+  const paired = new D(j.done).minus('40330').toNumber();
+  const cancelled = makers.filter(o => o.state === 'CANCELLED');
+  const done = makers.filter(o => o.state === 'FILLED');
+  const hedges = h.orders.filter(o => o.type === 'MARKET');
+  const total = (rows: typeof done) => rows.reduce((sum, o) => sum.plus(new D(o.executed_avg_price).mul(o.executed_qty)), new D(0));
+  const bps = total(done).div(total(hedges)).minus(1).mul(10000).toFixed(4);
+  t.diagnostic(JSON.stringify({ paired, placed: makers.length, cancelled: cancelled.length, bps }));
+  assert.equal(Date.now() - start, 30000);
+  assert.equal(paired, 400000);
+  assert.equal(makers.length, 12);
+  assert.equal(cancelled.length, 4);
+  assert.equal(bps, '2.9997');
+  assert.equal(hedges.length, 8);
+  assert.deepEqual(j.makerStats?.zeroReasons, { priceGuard: 2, chase: 2 });
+  assert.equal(h.qtyBySym[SYM_B], '-440330000');
+  assert.equal(h.qtyBySym[SYM_A], '440330');
+  for (const maker of makers) assert.ok(new D(maker.price).gte(open));
+});
+
+test('普通 Maker 排位防抖只限有授权的一跳追价，持续偏移、价差变差、深度不足、L205 或保证金变化均撤原号', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  for (const scenario of ['silent', 'repeat', 'adverse', 'depth', 'margin', 'asset', 'position', 'l205', 'old', 'two', 'partial'] as const) {
+    const h = queueHarness(t, scenario === 'margin' ? 'A' : 'B');
+    if (scenario === 'old') h.book.update(s => { delete s.job!.autoResume!.continuousRepriceUntil; });
+    let attempt = 0;
+    const start = Date.now();
+    let cancelAt = 0;
+    const cancel = h.state.onCancelOrder;
+    h.state.onCancelOrder = o => {
+      cancelAt = Date.now();
+      // 首撤后才收到其他推送，不能覆盖原始归因。
+      if (scenario === 'silent') h.pushPrivate('asset', h.usdtAssetFrame({ liability: '8' }));
+      cancel(o);
+    };
+    h.runtime.pause = async ms => {
+      if (attempt++ > 0) { t.mock.timers.tick(ms); return; }
+      if (scenario === 'margin') {
+        h.state.quoteBidA = '0.010001';
+        h.state.quoteAskA = '0.010002';
+        return h.publishPublic();
+      }
+      h.state.quoteBidB = '0.000010008';
+      h.state.quoteAskB = scenario === 'two' ? '0.000010009' : '0.000010010';
+      if (scenario === 'l205') h.state.checkL205Error = new Error('L205 denied');
+      h.publishPublic();
+      if (['old', 'two', 'l205'].includes(scenario)) return;
+      t.mock.timers.tick(100);
+      if (scenario === 'asset') return h.pushPrivate('asset', h.usdtAssetFrame({ liability: '10' }));
+      if (scenario === 'position') return h.pushPrivate('position', h.positionFrame(SYM_B, { position_id: '9999' }));
+      if (scenario === 'partial') {
+        h.fillOrder(h.orders[0], '20000000');
+        return h.pushPrivate('order', h.orders[0]);
+      }
+      if (scenario === 'adverse') {
+        // OKX 卖一未动，Binance 对冲末档变贵，原单已不够 +1 bp。
+        h.state.quoteAskA = '0.010011';
+        return h.publishPublic();
+      }
+      if (scenario === 'depth') return h.publicWs.push({ event: 'update', channel: 'order_book_20',
+        result: { s: SYM_A, ts: Date.now(), b: [['0.010000', '500000']], a: [['0.010001', '49999']] } });
+      if (scenario === 'repeat') h.publishPublic();
+      t.mock.timers.tick(50);
+    };
+    await executePairBatch(h.runtime);
+    const j = h.book.state.job!;
+    assert.equal(h.state.cancelCalls, 1, scenario);
+    const delay = { silent: 150, repeat: 150, adverse: 100, depth: 100, margin: 0, asset: 100, position: 100,
+      l205: 0, old: 0, two: 0, partial: 100 }[scenario];
+    assert.equal(cancelAt - start, delay, scenario);
+    assert.equal(j.pending, null, scenario);
+    const expected = { silent: 'chase', repeat: 'chase', adverse: 'priceGuard', depth: 'market', margin: 'risk',
+      asset: 'asset', position: 'position', l205: 'risk', old: 'chase', two: 'chase', partial: 'fill' }[scenario];
+    assert.equal(j.lastOrders.at(-1)?.makerCancel, expected, scenario);
+    assert.equal(j.done, scenario === 'partial' ? '60330' : '40330', scenario + ' ' + j.message);
+    assert.equal(j.makerStats?.withFill, scenario === 'partial' ? 1 : 0);
+    assert.deepEqual(j.makerStats?.zeroReasons, scenario === 'partial' ? {} : { [expected]: 1 });
+    assert.equal(h.orders.length, scenario === 'partial' ? 2 : 1);
+    t.mock.timers.tick(1000);
+    assert.equal(h.state.cancelCalls, 1);
+  }
+});
+
+test('普通 Maker 撤单归因只计已核零的相邻同价单，上一单的残缺、过时和异号回报不能保留排位', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_100_000 });
+  const h = queueHarness(t);
+  const rows = [{}, { executed_qty: undefined }, { order_id: '1122' }, { attribute: 'ADL' },
+    { price: '0.000010099' }, { executed_qty: '1000000' }, { state: 'OPEN' }, {}, { user_id: '999999' }];
+  for (const [i, change] of rows.entries()) {
+    if (i === 7) t.mock.timers.tick(6000);
+    let sent = false;
+    h.runtime.pause = async ms => {
+      if (sent || h.orders.at(-1)?.state !== 'OPEN') { t.mock.timers.tick(ms); return; }
+      sent = true;
+      if (i === 0) h.pushPrivate('asset', h.usdtAssetFrame({ available_balance: '0' }));
+      else h.pushPrivate('order', { ...h.orders[i - 1], ...change });
+    };
+    await executePairBatch(h.runtime);
+    const j = h.book.state.job!;
+    assert.equal(h.state.cancelCalls, i + 1, String(i));
+    assert.equal(j.pending, null, j.message);
+    assert.equal(j.makerStats?.zeroCancelled, i + 1);
+    assert.equal(j.makerStats?.samePrice, i);
+    assert.equal(j.lastOrders[0].makerCancel, i === 0 ? 'asset' : i === 8 ? 'disconnect' : 'order', String(i));
+    assert.equal(j.done, '40330');
+    t.mock.timers.tick(600);
+  }
+});
+
 test('1000PEPE/PEPE 40.33% 持仓：批前读账窗口与挂单等待期无害 position/asset 推送零误撤，异常帧全 fail-closed', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   t.after(() => t.mock.timers.reset());

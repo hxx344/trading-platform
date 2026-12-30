@@ -383,6 +383,71 @@ test('P2-B4 在 CrossEx 对比时目录拒读，当前草稿不会随账户刷�
   assert.deepEqual(control.writes, []);
 });
 
+test('P2-B5 CrossEx 开仓写回执在途时对比与转通道不读目录，原号回执可见并主动刷新，随后拒读清除金额', async t => {
+  const { page, site, control } = await fixture(t);
+  await page.clock.install();
+  await page.goto(site.origin + '/' + destination);
+  const amount = page.getByLabel('主腿参考金额');
+  const compareButton = button(toolbar(page), '双通道对比');
+  const transfer = button(toolbar(page), '原生跨所');
+  await amount.fill('1420');
+  await page.route('**/api/crossex/preview', route => {
+    const { plan } = route.request().postDataJSON();
+    return json(route, { plan, account: control.account, expiresAt: Date.now() + 30000, previewId: 'held-preview',
+      pricing: { errors: [], next: plan.qty, nextB: plan.qty, gateLimit: '60030', shortLimit: '60060',
+        orderIM: '280', requiredMargin: '285' } });
+  });
+  await button(page.locator('.cx-ticket'), '单次').click();
+  await button(page, '预览实盘开仓').click();
+  await page.locator('.cx-ticket .cx-preview').waitFor();
+  assert.ok(await compareButton.isEnabled() && await transfer.isEnabled());
+  const path = '/api/trade-requests/v1/write/crossex/start';
+  const pending = await nextRequest(page, '**' + path);
+  await button(page, '确认实盘计划').click();
+  await button(page.getByRole('dialog'), '确认发送实盘委托').click();
+  const write = await pending.taken;
+  const { requestId, previewId } = write.request().postDataJSON();
+  assert.ok(requestId);
+  assert.equal(previewId, 'held-preview');
+  let catalogs = 0;
+  await page.route('**/api/crossex/catalog?*', route => {
+    catalogs++;
+    return json(route, { message: '拒绝核对目录' }, 403);
+  });
+  const blocked = [];
+  for (const target of [compareButton, transfer]) {
+    const disabled = await target.isDisabled();
+    blocked.push([disabled, await target.getAttribute('title')]);
+    await target.evaluate(el => el.click());
+    if (!disabled) {
+      await dialog(page).getByText('拒绝核对目录').waitFor();
+      await button(dialog(page), '关闭窗口').click();
+    }
+  }
+  assert.ok(await button(page, '全部急停').isEnabled());
+  // Freeze normal polling. Only a receipt-triggered refresh can satisfy the state read below.
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 200)));
+  const refresh = page.waitForRequest('**/api/crossex/state?*', { timeout: 2500 }).then(() => true, () => false);
+  const text = '已受理，将在每批发送前重新核对';
+  const receipt = page.getByText(text, { exact: true }).first().waitFor({ timeout: 2500 }).then(() => true, () => false);
+  await json(write, { message: text });
+  assert.deepEqual({ receipt: await receipt, refresh: await refresh, catalogs }, { receipt: true, refresh: true, catalogs: 0 });
+  for (const [disabled, reason] of blocked) {
+    assert.ok(disabled);
+    assert.match(reason, /请求处理中/);
+  }
+  await page.clock.resume();
+  await amount.fill('1650');
+  assert.ok(await compareButton.isEnabled() && await transfer.isEnabled());
+  await compareButton.click();
+  await dialog(page).getByText('拒绝核对目录').waitFor();
+  await button(dialog(page), '关闭窗口').click();
+  assert.equal(await amount.inputValue(), '');
+  assert.equal(catalogs, 1);
+  assert.deepEqual(control.writes, ['/api/crossex/preview', path]);
+  assert.deepEqual(control.orders, []);
+});
+
 test('站内返回只恢复同账户普通输入，预览和待核原号不跨通道，关页清理', async t => {
   const { page, site, control } = await fixture(t);
   await page.goto(site.origin + '/' + entry);

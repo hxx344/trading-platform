@@ -8,14 +8,15 @@ export type Selection = (
   | { channel: 'crossex'; pair: PairConfig }
 ) & { quantity?: string };
 
-export const DeskSelection = createContext<(value: Selection | null) => void>(() => {});
+export type DeskStatus = { selection: Selection | null; busy: boolean };
+export const DeskSelection = createContext<(value: DeskStatus | null) => void>(() => {});
 
-/** Publish only the visible legs and optional base quantity. Never expose a ticket or a command. */
-export function useDeskSelection(value: Selection | null) {
+/** Busy can outlast the selected quote. Do not expose any ticket or command. */
+export function useDeskSelection(value: Selection | null, busy = false) {
   const publish = useContext(DeskSelection);
   const key = JSON.stringify(value);
   useLayoutEffect(() => {
-    publish(value);
+    publish({ selection: value, busy });
     return () => publish(null);
-  }, [publish, key]);
+  }, [publish, key, busy]);
 }

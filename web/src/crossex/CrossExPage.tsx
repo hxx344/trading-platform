@@ -432,7 +432,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const multiplier = pepeHedge(vm.activePair)?.a ?? 1;
   const quantity = qty && /^\d+(?:\.\d+)?$/.test(qty) ? new D(qty).mul(multiplier).toFixed() : undefined;
   useDeskSelection(state && !retired && !vm.switchingShort && !vm.mainBlocked
-    ? { channel: 'crossex', pair: vm.activePair, quantity } : null);
+    ? { channel: 'crossex', pair: vm.activePair, quantity } : null, busy);
   // 带参直达只展示核过的两腿。默认首页才可选择第一组。
   const initialBoard = useRef(!initialPair);
   useLayoutEffect(() => {

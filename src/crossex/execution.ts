@@ -22,7 +22,8 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
-import { captureKoruFill, checkKoruResidualIdentity, firstKoruShortAt, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, requireKoruHedge, stopKoruPlan } from './koru-basis.ts';
+import { awaitingKoruShort, captureKoruFill, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, recordKoruShortCheck,
+  rememberKoruPositions, requireKoruHedge, stopKoruPlan, verifyKoruShort } from './koru-basis.ts';
 import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -193,6 +194,7 @@ async function resolvePending(runtime: Runtime, client: CrossExClient): Promise<
           validateReport(book, order);
           book.update(s => {
             applyFokTerminalDraft(s, order, runtime.now());
+            recordKoruShortCheck(book.state, s, order);
             if (failure) logCheck(s.job!, failure.at, failure.reason, '第 ' + (i + 1) + ' 次查询核实原号终态，未重发');
           }, undefined, order);
           runtime.link?.closeEcho?.settle(order);
@@ -366,7 +368,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
       s.notice = msg;
     };
   }
-  const prior = book.state, entry = job.pending, sentAt = prior.pendingAt;
+  const entry = job.pending, sentAt = book.state.pendingAt;
   const checkPosition = koruDispatchGuard(runtime, giveUp ?? (reason => stopKoruPlan(book, reason, now())));
   let settled: SettledOrder[] = [];
   if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
@@ -399,21 +401,11 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     checkPosition(account);
     captureKoruFill(book, account, 'GATE', sentAt);
   }
-  const short = job.ioc ?? entry;
-  const automaticShort = short && short.venue === job.plan.short && job.autoResume && !job.autoResume.generic &&
-    !job.pendingHedge?.manual && (job.ioc || (isJobFok(job.plan.mode, short) &&
-      (short.text.startsWith('koru-h-') || (koruBalanceKind(short.text) === 'hedge' && job.autoResume.koruHedge === short.text))));
-  const resolved = automaticShort
-    ? book.state.job?.lastOrders.find(o => o.text === short.text) : undefined;
-  if (resolved?.terminal && resolved.venue === job.plan.short && job.plan.action === 'open' && !source?.short &&
-      new D(prior.owned[job.plan.short]).isZero() && new D(resolved.filled).gt(0)) {
+  if (awaitingKoruShort(book.state)) {
     requireGateAmountClear(book);
     requireKoruVetoClear(book);
     checkPosition(account);
-    const shortSentAt = firstKoruShortAt(prior, book.state, resolved);
-    if (shortSentAt && Number.isSafeInteger(shortSentAt) && shortSentAt > 0) {
-      captureKoruFill(book, account, job.plan.short, shortSentAt);
-    }
+    verifyKoruShort(book, account);
     // 原号已结清，首次空仓归属不能靠后续读数补认，也不应把缺证当作补单失败转入回退。
     if (giveUp && !book.state.job?.autoResume?.koruBasis?.short) {
       const reason = '首次空腿持仓与本批原号或建仓时间无法核实';

@@ -3,7 +3,7 @@ import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { closePositionId, type MakerLink } from './maker-state.ts';
-import { iocBatch, isFokMode, koruFokBatch, makerBatch, MAKER_MODES } from './order-identity.ts';
+import { iocBatch, isFokMode, isJobFok, koruBalanceKind, koruFokBatch, makerBatch, MAKER_MODES } from './order-identity.ts';
 import { accountPosFor, isLegacyExecution, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
 import { positionIdentityFor } from './portfolio-account.ts';
 import type { Account, Intent, Job, LegacyVenue, Order } from './types.ts';
@@ -51,7 +51,7 @@ export function recordKoruBasis(s: Ledger, intent: Intent, account: Account) {
 
 type Basis = NonNullable<Job['koruPlanBasis']>;
 // 用查单前的意图和核清后的实成共同证明首次建空。核清后 pendingHedge 或 IOC 意图已清除。
-export function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
+function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
   const job = prior.job!, basis = job.autoResume?.koruBasis, source = s.job?.autoResume?.koruBasis;
   const intent = job.ioc ?? job.pending;
   const gate = s.job?.lastOrders.find(o => o.text === basis?.text);
@@ -80,6 +80,38 @@ export function firstKoruShortAt(prior: Ledger, s: Ledger, order: Order) {
       (intent.text.startsWith('koru-bh-') && job.autoResume?.koruHedge === intent.text)) return prior.pendingAt;
 }
 
+// 此处与原号入账同事务。未决标记已清，不能只靠首次核仓前进程内的意图判断能否恢复。
+export function recordKoruShortCheck(prior: Ledger, s: Ledger, order: Order) {
+  const job = prior.job!, basis = s.job?.autoResume?.koruBasis, intent = job.ioc ?? job.pending;
+  if (!basis || basis.short || !intent || intent.text !== order.text || order.venue !== job.plan.short ||
+      !order.terminal || order.filled === '0' || job.plan.action !== 'open' || job.pendingHedge?.manual ||
+      !job.autoResume || job.autoResume.generic || !new D(prior.owned[job.plan.short]).isZero()) return;
+  if (!job.ioc && !(isJobFok(job.plan.mode, intent) && (intent.text.startsWith('koru-h-') ||
+      (koruBalanceKind(intent.text) === 'hedge' && job.autoResume.koruHedge === intent.text)))) return;
+  basis.shortCheck = { text: order.text, id: order.id, gate: basis.text, sentAt: null };
+  try { basis.shortCheck.sentAt = firstKoruShortAt(prior, s, order) ?? null; }
+  catch { /* 旧账本缺证也须结算真实成交，保留待核，不授予补单权限。 */ }
+}
+
+export function awaitingKoruShort(s: Ledger) {
+  const job = s.job, basis = job?.autoResume?.koruBasis;
+  if (!job || !basis || basis.short || basis.action !== 'open' || job.pendingHedge?.manual) return false;
+  // 旧账本可能只记了首笔建空的成交时间。缺少原号关联时仍应待核，不能按补齐耗尽改走只减。
+  return !!basis.shortCheck || !!(basis.flatShort && basis.shortAt && !new D(s.owned[job.plan.short]).isZero());
+}
+
+export function verifyKoruShort(book: Book, account: Account) {
+  const s = book.state, job = s.job!, basis = job.autoResume?.koruBasis, proof = basis?.shortCheck;
+  if (!basis || !proof || !proof.sentAt || !Number.isSafeInteger(proof.sentAt) || proof.sentAt < 0 ||
+      basis.text !== proof.gate || !basis.flatShort || basis.until !== job.validUntil ||
+      !s.activePair || basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan))) return;
+  const order = job.lastOrders.find(o => o.text === proof.text);
+  if (!order?.terminal || order.id !== proof.id || order.at !== basis.shortAt ||
+      order.side !== 'SELL' || order.reduceOnly || order.venue !== job.plan.short ||
+      !new D(s.owned[job.plan.short]).neg().eq(order.filled) || !new D(job.done).minus(basis.done).eq(order.filled)) return;
+  captureKoruFill(book, account, job.plan.short, proof.sentAt);
+}
+
 function captureInitial(s: Ledger, source: Basis, a: Account, v: LegacyVenue, sentAt?: number) {
   const key = v === 'GATE' ? 'gate' : 'short';
   const at = v === 'GATE' ? source.gateAt : source.shortAt;
@@ -93,7 +125,10 @@ function captureInitial(s: Ledger, source: Basis, a: Account, v: LegacyVenue, se
     if (v === 'GATE' ? !source.flatGate : !source.flatShort || koruPositionStatus(s, a, 'GATE') !== 'same') return;
   }
   const id = closePositionId(a, v);
-  if (id) source[key] = id;
+  if (id) {
+    source[key] = id;
+    if (key === 'short') delete source.shortCheck;
+  }
 }
 
 // 只在本次原号成交后第一次核实归属时保存。普通恢复读数不能用于补齐历史缺证。
@@ -103,7 +138,11 @@ export function captureKoruFill(book: Book, account: Account, venue: LegacyVenue
   const draft = { ...source };
   captureInitial(s, draft, account, venue, sentAt);
   if (draft.gate !== source.gate || draft.short !== source.short) {
-    book.update(next => { Object.assign(basisOf(next.job)!, draft); });
+    book.update(next => {
+      const basis = basisOf(next.job)!;
+      Object.assign(basis, draft);
+      if (draft.short) delete basis.shortCheck;
+    });
   }
 }
 
@@ -121,7 +160,11 @@ export function captureMakerGate(book: Book, link: MakerLink) {
         !id || !/^[1-9]\d{0,39}$/.test(id[0]) || !/^\d{13}$/.test(id[1]) || Number(id[1]) > at) continue;
     fresh[key] = digest(JSON.stringify([binding.uid, v, id]));
   }
-  if (fresh.gate || fresh.short) book.update(s => { Object.assign(basisOf(s.job)!, fresh); });
+  if (fresh.gate || fresh.short) book.update(s => {
+    const basis = basisOf(s.job)!;
+    Object.assign(basis, fresh);
+    if (fresh.short) delete basis.shortCheck;
+  });
 }
 
 function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
@@ -153,7 +196,8 @@ function startWindow(rt: Observer, first: boolean) {
     window.legs.set(v, {
       epoch: restart ? 0 : rt.positionEpoch?.(symbol) ?? 0,
       state: restart ? 0 : rt.positionStateEpoch?.(symbol) ?? 0,
-      held: restart ? !new D(book.state.owned[v]).isZero() : latest ? accountPosFor(latest, symbol) !== '0' : false,
+      held: restart ? !new D(book.state.owned[v]).isZero() && !(v === job.plan.short && awaitingKoruShort(book.state))
+        : latest ? accountPosFor(latest, symbol) !== '0' : false,
     });
   }
   observed.set(book, window);

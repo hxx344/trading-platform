@@ -518,6 +518,66 @@ test('CX-KORU-SHORT-RECOVER 首次空腿原号跨重启核清，只有原仓证�
   }
 });
 
+test('CX-KORU-SHORT-MISSING 首次空腿核清后读失败或数量落后不算补齐失败，重启按原号确认后只补余量', async t => {
+  for (const error of ['读取失败', '数量滞后']) for (const scene of ['换仓', '原仓', '重启原仓', '重启换仓', '重启缺关联']) {
+    await t.test(error + ' ' + scene, async t => {
+      const f = await fok(t);
+      await f.start({ mode: 'fok', qty: '30', slice: '15' });
+      const read = f.market.readQuote!.bind(f.market), fill = f.flags.onMaker;
+      f.market.readQuote = async (...args) => {
+        const q = await read(...args);
+        return args[0] === 'BINANCE' ? { ...q, bids: [[q.bid!, '6']] } : q;
+      };
+      f.flags.onMaker = o => { fill(o); if (o.exchange_type === 'BINANCE') f.flags.missing = 'FOK'; };
+      await f.service.tick();
+      f.flags.onMaker = fill;
+      f.market.readQuote = read;
+      const short = f.orders[1], valid = scene.endsWith('原仓');
+      assert.equal(f.ledger().job!.pending?.text, short.text);
+      assert.equal(short.executed_qty, '6');
+      f.restart();
+      f.flags.missing = '';
+      let stale = true;
+      f.hooks.restPosition = row => {
+        if (row.symbol.startsWith('BINANCE')) {
+          if (stale) throw Error('测试替身首次读取中断');
+          row.create_time = String(Number(short.update_time) + (scene.endsWith('换仓') ? 1 : 0));
+        }
+        return row;
+      };
+      if (error === '数量滞后') f.qty.BINANCE = '0';
+      t.mock.timers.tick(4000);
+      await f.service.tick();
+      const after = f.ledger();
+      assert.equal(after.job!.pending, null);
+      assert.equal(after.job!.done, '6');
+      assert.deepEqual(after.owned, { GATE: '15', BINANCE: '-6', OKX: '0' });
+      const proof = after.job!.autoResume!.koruBasis!.shortCheck!;
+      assert.equal(proof.text, short.text);
+      assert.equal(proof.id, short.order_id);
+      assert.equal(proof.sentAt, Number(short.update_time));
+      assert.equal(f.orders.length, 2);
+      if (scene === '重启缺关联') f.mutateLedger(s => { delete s.job!.autoResume!.koruBasis!.shortCheck; });
+      if (scene.startsWith('重启')) f.restart();
+      stale = false;
+      f.qty.BINANCE = '-6';
+      for (let i = 0; i < 10 && f.orders.length === 2; i++) {
+        t.mock.timers.tick(4000);
+        await f.service.tick();
+      }
+      const { job, owned } = f.ledger();
+      assert.deepEqual(f.orders.slice(2).map(o => [o.side, o.qty, o.reduce_only]),
+        valid ? [['SELL', '9', 'false']] : [], job!.message);
+      assert.equal(after.job!.autoResume?.tries ?? 0, 0);
+      assert.equal(f.orders.filter(o => o.text === short.text).length, 1);
+      assert.equal(job!.done, valid ? '15' : '6');
+      assert.equal(owned.BINANCE, valid ? '-15' : '-6');
+      if (!valid) assert.equal(job!.autoResume, undefined);
+      else assert.equal(job!.autoResume!.koruBasis!.shortCheck, undefined);
+    });
+  }
+});
+
 test('CX-KORU-SHORT-RECOVER Maker 和 RPI 首次空腿 IOC 迟到只按同批发送时间核实，新仓与缺证均转人工', async t => {
   for (const mode of ['maker', 'rpi'] as const) for (const scene of ['原仓', '旧账本', '时间不符']) {
     await t.test(mode + ' ' + scene, async t => {

@@ -1,5 +1,6 @@
 import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { createKoruRecovery } from './auto-resume-koru.ts';
+import { awaitingKoruShort } from './koru-basis.ts';
 import { stopAutoResume } from './auto-resume-stop.ts';
 import {
   afterReconcile, autoResumeJob, genericRepairStop, genericResidualAction, hasResidual, nextRepairTry,
@@ -228,8 +229,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     let verified: Account | undefined;
     if (isLegacyExecution(plan)) {
       let change: ((s: Ledger) => void) | undefined;
-      // 单腿处理自己会读取并核对实仓。没有未决原单时不重复读一轮账户。
-      if (!hasResidual(book.state)) {
+      // 首次建空的原号已核清但身份未核实，必须先核仓，不能消耗补单预算。
+      if (!hasResidual(book.state) || awaitingKoruShort(book.state)) {
         const pending = book.state.job!.pending;
         if (pending?.tif === 'FOK' && koruBalanceKind(pending.text) && closeRestoreGrant(book.state.job!, binding)) {
           if (!runtime.link) {
@@ -241,7 +242,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         try { change = await verifyReconcile(runtime, giveUp); }
         catch (error) {
           const key = residualKey(book.state);
-          if (!alive() || key === undefined) throw error;
+          if (!alive() || key === undefined || awaitingKoruShort(book.state)) throw error;
           // 查清原号后才出现的缺口，从本轮修复开始计次。原号核零仍是同一缺口，不重复计次。
           const current = book.state.job!, auto = current.autoResume!;
           if (auto.done !== current.done || auto.residual !== key) {

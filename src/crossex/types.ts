@@ -733,6 +733,8 @@ export interface Job {
       flatGate?: boolean; flatShort?: boolean; gateRevoked?: true;
       /** 仅首次建空的在途 IOC。Gate 挂单的 pendingAt 不能作该子单的发送时间。 */
       firstIoc?: { text: string; sentAt: number };
+      /** 原号已结算，首次建空仍待核仓。未证实发送资格时只能人工处理。 */
+      shortCheck?: { text: string; id: string; gate: string; sentAt: number | null };
       id?: string; filled?: string; gateAt?: number; shortAt?: number; reduced?: string;
       /** 在途标记结算后仍须能核验本批只减冷却和补齐核零计次。 */
       bookedReduction?: BookedKoruReduction;

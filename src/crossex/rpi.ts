@@ -13,7 +13,7 @@ import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { applyKoruFill } from './koru-settlement.ts';
-import { captureKoruFill, captureMakerGate, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, stopKoruPlan } from './koru-basis.ts';
+import { captureKoruFill, captureMakerGate, koruDispatchGuard, recordKoruBasis, recordKoruShortCheck, rememberKoruPositions, stopKoruPlan } from './koru-basis.ts';
 import { intentSymbol, isLegacyVenue, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
@@ -227,6 +227,7 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
   book.update(s => {
     if (order.terminal) {
       applyMakerTerminalDraft(s, slot, order, at);
+      if (slot === 'ioc') recordKoruShortCheck(book.state, s, order);
       return;
     }
     const job = s.job!;

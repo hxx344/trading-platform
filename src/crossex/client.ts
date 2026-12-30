@@ -476,6 +476,20 @@ export function cleanMakerFields(row: Row) {
   return absent(row.error) && absent(row.label) && absent(row.reason);
 }
 
+function checkZeroExecutionFields(row: Row) {
+  for (const key of EXECUTION_FIELDS) {
+    if (!absent(row[key])) check(amount(row[key]) === '0');
+  }
+}
+
+// 核零回声须有显式累计量，且每个已提供的执行字段都必须能严格解析为零。
+export function confirmedZeroExecution(row: Row) {
+  return usable(() => {
+    checkZeroExecutionFields(row);
+    return amount(row.executed_qty, 'nonnegative');
+  }) === '0';
+}
+
 function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   const { state, side, reduce_only } = row;
   const text = row.text === '' ? row.client_order_id ?? '' : row.text ?? row.client_order_id;
@@ -497,9 +511,7 @@ function parseOrder(row: Row, venue: Venue, sym?: string): Order {
   let feeCoin: string | undefined;
   // A zero fill cannot override conflicting or unreadable execution evidence in the same report.
   if (filled === '0') {
-    for (const key of EXECUTION_FIELDS) {
-      if (!absent(row[key])) check(amount(row[key]) === '0');
-    }
+    checkZeroExecutionFields(row);
   } else {
     if (!absent(row.executed_amount)) executedAmount = amount(row.executed_amount, 'positive');
     if (!absent(row.last_executed_qty)) check(cmp(amount(row.last_executed_qty, 'nonnegative'), filled) <= 0);

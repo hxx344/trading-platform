@@ -1,4 +1,6 @@
-import { beforeRebalanceWindow, candidateAliases, classify, conflictObservation, paramConflict } from './client.ts';
+import {
+  beforeRebalanceWindow, candidateAliases, classify, confirmedZeroExecution, conflictObservation, paramConflict,
+} from './client.ts';
 import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
@@ -68,13 +70,8 @@ export function checkKoruVeto(
     if (intent.text === watch?.intent.text || !matches(intent, id)) continue;
     const target = { uid: binding.uid, intent, orderId: id ?? null, record() {} };
     const facts = factsFor(target);
-    if (id && !trade && row.order_id === id && row.state === status && facts.every(o => !o.conflict && !o.positive)) {
-      // classify 沿用查单的严格十进制解析。末笔零不能替代缺失或损坏的累计量。
-      const cumulative = row.last_executed_qty == null ? facts : classify(target, [
-        { row: { ...row, last_executed_qty: undefined }, trade },
-      ]).seen;
-      if (cumulative[0]?.filled === '0') continue;
-    }
+    if (id && !trade && row.order_id === id && row.state === status &&
+        facts.every(o => !o.conflict && !o.positive) && confirmedZeroExecution(row)) continue;
     const next = mergeObservations(disputed ?? emptyEvidence(), intent, identifyObservations(null, facts), {
       slot: 'pending', readDelta: 0, aliases: [], siblingAliases: [], provisional: false,
       checkingConflict: false, genericRepair: false,

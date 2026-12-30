@@ -310,6 +310,36 @@ test('CX-VETO-DECIMAL 查单与历史的等值小数零回声不阻止合法补�
   });
 });
 
+test('CX-VETO-DECIMAL-INVALID 小数零与无效执行字段并存时历史解析失败仍须停止补发', async t => {
+  for (const field of [...executionFields, '全零']) await t.test(field, async t => {
+    const f = fixture(t, 'koru-h-');
+    f.hooks.zero = true;
+    await f.first();
+    const fields = field === '全零' ? Object.fromEntries(executionFields.map(k => [k, '0.00'])) : { [field]: '1e0' };
+    f.hooks.history = [{ ...f.orders.get('2'), executed_qty: '0.0000', ...fields }];
+    f.hooks.zero = f.hooks.reject = false;
+    if (field === '全零') {
+      assert.equal((await f.history()).orders[0].filled, '0');
+      await f.retry();
+      assert.equal(f.sends.length, 3);
+      assert.equal(f.book.state.job?.done, '10');
+      return;
+    }
+    await assert.rejects(f.history(), /金额、价格或数量无效/);
+    await f.retry();
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.book.state.pendingConflict, true);
+    f.restart();
+    await f.retry(4000);
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.book.state.job?.pending?.text, f.sends[1]);
+    assert.equal(f.book.state.job?.status, 'review');
+    assert.equal(f.book.state.job?.done, '0');
+    assert.equal(f.book.state.owned.BINANCE, '0');
+    assert.deepEqual(f.book.currentExecutions(10).map(o => [o.id, o.filled]).sort(), [['1', '10'], ['2', '0']]);
+  });
+});
+
 test('KORU 缺失或无效累计量和非零末笔均不能伪装成核零回声', async t => {
   for (const qty of [undefined, '0e0', '0.0001', '0.0000']) await t.test(String(qty), async t => {
     const f = fixture(t, 'koru-bh-');

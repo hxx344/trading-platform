@@ -1,14 +1,19 @@
-// 总览 Gate 双池保证金展示与设置页「跨模块兼容 API 复用」双视口（1280×800 / 390×844）浏览器验收。
+// 总览 Gate 双池保证金展示、设置页「跨模块兼容 API 复用」与资产页 Bitget 一键复用双视口（1280×800 / 390×844）浏览器验收。
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
+import { CREDENTIAL_KEY_FILE } from '../../src/asset/credentials.ts';
+import { ASSET_DB_FILE } from '../../src/asset/db.ts';
+import { importLedger } from '../../src/asset/import.ts';
+import { createAssetStore } from '../../src/asset/store.ts';
 import { ContractError } from '../../src/contracts.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { cockpitHttp } from '../../src/service/cockpit-http.ts';
 import { CREDENTIAL_REUSE_FILE, createCredentialReuseManager } from '../../src/service/credential-reuse.ts';
 import { collectGlobalRiskOverview } from '../../src/service/global-risk.ts';
 import { createKillSwitchController } from '../../src/service/kill-switch.ts';
+import { OWNER, writeWorkbenchLedger } from '../../test/asset-fixture.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
@@ -36,9 +41,11 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       const site = await serve(t, h => {
         dataDir = h.dir;
         const ks = createKillSwitchController({ dir: h.dir, now: () => now, targets: [], log() {} });
+        let assetRef = null;
+        let clock = now;
         const reuse = createCredentialReuseManager({
           dir: h.dir,
-          now: () => now,
+          now: () => clock,
           providers: {
             crossex: () => ({
               apiKey: 'cx-browser-key',
@@ -56,12 +63,75 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
               walletAddress: '0x1234567890abcdef1234567890abcdef12345678',
               revision: 'hl-r1',
             }),
-            assetOwnConfigured: () => ({ gate: false, hyperliquid: false }),
+            nativeBitget: () => ({
+              apiKey: 'bg-native-key-8899',
+              apiSecret: 'bg-native-sec-7766',
+              passphrase: 'bg-native-pass-5544',
+              accountMode: 'uta',
+              uid: '6677889900',
+              revision: 'uta:6677889900:1',
+              accountModeHint: '统一账户（UTA）',
+            }),
+            assetOwnConfigured: () => assetRef?.ownConnectionFlags?.() ?? { gate: false, hyperliquid: false, bitget: false },
+          },
+          onChange: () => { assetRef?.onCredentialReuseChange?.(); },
+        });
+        const from = join(h.dir, 'workbench-ledger.sqlite');
+        writeWorkbenchLedger(from, { now: clock });
+        importLedger({ from, owner: OWNER, dataDir: h.dir, now: () => clock });
+        writeFileSync(join(h.dir, CREDENTIAL_KEY_FILE), '1'.repeat(64), { flag: 'wx', mode: 0o600 });
+        const asset = createAssetStore(join(h.dir, ASSET_DB_FILE), {
+          now: () => clock,
+          credentialFallback: reuse.assetFallback(),
+          sources: {
+            quotes: async () => {
+              const at = new Date(clock).toISOString();
+              return { VIRTUAL: { price: 1, at, source: 'fixture' }, USDT: { price: 1, at, source: 'fixture' }, USDC: { price: 1, at, source: 'fixture' } };
+            },
+            yuanQuote: async () => ({ rate: 7.2, status: { source: 'Coinbase', fetchedAt: new Date(clock).toISOString(), rateDate: null, error: null } }),
+            syncBitget: async () => ({
+              total: 10_011.74,
+              details: [{ coin: 'USDT', account: '统一账户（净权益）', quantity: 10_011.74, price: 1, value: 10_011.74 }],
+              updatedAt: new Date(clock).toISOString(),
+              verifiedAt: clock,
+            }),
           },
         });
-        t.after(() => ks.close());
+        assetRef = asset;
+        t.after(() => { asset.close(); ks.close(); });
 
         return {
+          views: {
+            asset: {
+              state: asset.state,
+              ledger: asset.ledger,
+              history: asset.history,
+              dailyChanges: asset.dailyChanges,
+              withdrawals: asset.withdrawals,
+              cashFlows: asset.cashFlows,
+              period: asset.period,
+              positions: asset.positions,
+              fills: asset.fills,
+              spotShield: asset.spotShield,
+              editAsset: asset.editAsset,
+              editFx: asset.editFx,
+              saveWithdrawal: asset.saveWithdrawal,
+              deleteWithdrawal: asset.deleteWithdrawal,
+              saveCashFlow: asset.saveCashFlow,
+              importSource: asset.importSource,
+              sync: async (body, opts) => { clock += 35_000; return asset.sync(body, opts); },
+              connect: asset.connect,
+              disconnect: asset.disconnect,
+              saveAsterAccount: asset.saveAsterAccount,
+              deleteAsterAccount: asset.deleteAsterAccount,
+              saveEvmKey: asset.saveEvmKey,
+              deleteEvmKey: asset.deleteEvmKey,
+              addEvmWallet: asset.addEvmWallet,
+              editEvmWallet: asset.editEvmWallet,
+              deleteEvmWallet: asset.deleteEvmWallet,
+              refreshEvmWallets: asset.refreshEvmWallets,
+            },
+          },
           moduleHttp: registerModuleHttp([cockpitHttp({
             overview: async () => collectGlobalRiskOverview({
               now: () => now,
@@ -228,6 +298,7 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
           'overview:gate-crossex': 'off',
           'asset:gate': 'off',
           'asset:hyperliquid': 'off',
+          'asset:bitget': 'off',
         },
       });
 
@@ -235,6 +306,45 @@ describe('Gate dual-pool margins & cross-module credential reuse', { concurrency
       await reusePanel.locator('.cr-static-details summary').click();
       await reusePanel.getByText('策略间下单交易密钥强制隔离').waitFor();
       await assertCleanLayout(page, `${label}-settings-reuse-expanded`);
+
+      // 8. 资产页 Bitget 卡片一键复用原生跨所账户（取消不发请求 → 确认后切已互通并同步 $10,011.74 入资产明细）
+      const postsBeforeBitget = postedBodies.length;
+      await page.goto(site.origin + '/#/asset/connections');
+      const bitgetCard = page.locator('[data-connection-card="bitget"]');
+      await bitgetCard.waitFor();
+      await bitgetCard.getByText('未连接').waitFor();
+      await bitgetCard.getByText(/统一账户（UTA）/).waitFor();
+      const quickBtn = bitgetCard.locator('[data-bitget-quick-reuse]');
+      await quickBtn.waitFor();
+      await assertCleanLayout(page, `${label}-asset-bitget-before-reuse`);
+
+      await quickBtn.click();
+      const bgDialog = page.getByRole('dialog');
+      await bgDialog.waitFor();
+      await bgDialog.getByRole('heading', { name: /Bitget/ }).waitFor();
+      await bgDialog.getByRole('button', { name: '取消' }).click();
+      assert.equal(postedBodies.length, postsBeforeBitget, '取消 Bitget 二次确认后不得发送写请求');
+
+      await quickBtn.click();
+      await bgDialog.waitFor();
+      await bgDialog.getByRole('button', { name: '确认只读复用' }).click();
+
+      await bitgetCard.getByText('已互通').waitFor();
+      await bitgetCard.getByText(/正只读复用「原生跨所 · Bitget 交易 API」/).waitFor();
+      assert.equal(await bitgetCard.locator('[data-bitget-quick-reuse]').count(), 0);
+      assert.deepEqual(postedBodies.at(-1), {
+        bindings: { 'asset:bitget': 'native-spread:bitget' },
+        confirmTradeKeyRead: true,
+      });
+      await assertCleanLayout(page, `${label}-asset-bitget-reused`);
+
+      // 切回资产总览验证 Bitget 余额已同步进资产明细
+      await page.getByRole('button', { name: '资产总览' }).click();
+      const holdings = page.locator('.holdings');
+      await holdings.waitFor();
+      await holdings.getByText('Bitget').waitFor();
+      await holdings.getByText(/10,011\.74/).waitFor();
+      await assertCleanLayout(page, `${label}-asset-overview-bitget-synced`);
     });
   }
 });

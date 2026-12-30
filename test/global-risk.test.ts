@@ -2642,7 +2642,8 @@ test('HTTP /api/credential-reuse：匿名 401、只读令牌 403、缺 CSRF 403�
   const getRes = await fetch(`${origin}/api/credential-reuse`, { headers: { cookie } });
   assert.equal(getRes.status, 200);
   const view = await getRes.json() as { providers: unknown[]; consumers: Array<{ id: string; selectedChoice: string }> };
-  assert.equal(view.consumers.length, 4);
+  assert.equal(view.consumers.length, 5);
+  assert.ok(view.consumers.some(c => c.id === 'asset:bitget' && c.selectedChoice === 'off'));
 
   // POST 缺 CSRF -> 403
   assert.equal((await fetch(`${origin}/api/credential-reuse`, {

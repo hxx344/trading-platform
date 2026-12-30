@@ -36,7 +36,9 @@ import type { Asset, AssetCredentialFallback, AsterAccount, AssetVariationalSess
 import type { Vault } from './credentials.ts';
 import { asterKey, aggregateAster, mergeAsterRefresh, readAsterAccounts, type AsterRefresh } from './aster-accounts.ts';
 import { knownAssetValue, refreshMarketAsset } from './asset-values.ts';
-import { isGateProject, isHyperliquidProject, isVariationalProject } from './source-ledger.ts';
+import { isBitgetProject, isGateProject, isHyperliquidProject, isVariationalProject } from './source-ledger.ts';
+import { BITGET_DEPOSIT_TTL } from '../chain-arb/bitget-deposit-proof.ts';
+import type { ExternalWalletPermission } from './wallet-deposit-source.ts';
 import { saveSetting, saveSnapshot, type PositionsPeek } from './writes.ts';
 import {
   aggregateDexSpread, DEX_DEDUP_IDENTITIES_KEY, DEX_SPREAD_ACCOUNTS_KEY, DEX_SPREAD_VENUE_NAMES, hashAddress,
@@ -61,7 +63,8 @@ import { quotes } from './sources/quotes.ts';
 import { syncBinance, syncBybit, type BinanceCredential, type BybitCredential } from './sources/exchanges.ts';
 import { syncAster, validateAsterWallet, type AsterCredential, type AsterWallet } from './sources/aster.ts';
 import { syncOkx, type OkxCredential } from './sources/okx.ts';
-import type { BitgetCredential } from './sources/bitget-deposit.ts';
+import { BitgetReadThrottle, bitgetDepositUnavailable, type BitgetAuthCredential, type BitgetCredential } from './sources/bitget-deposit.ts';
+import { syncBitget, type BitgetBalanceRead, type SyncBitgetOptions } from './sources/bitget.ts';
 import { syncGate, type GateCredential } from './sources/gate.ts';
 import { syncHyperliquid, type HyperliquidCredential } from './sources/hyperliquid.ts';
 import { readRhLighterSnapshot, syncRhLighter, type RhLighterCredential } from './sources/rh-lighter.ts';
@@ -88,6 +91,7 @@ export interface AssetSources {
   validateAsterWallet(c: AsterCredential): Pick<AsterWallet, 'address'>;
   syncOkx(c: OkxCredential): Promise<DatedRead>;
   syncGate(c: GateCredential): Promise<DatedRead>;
+  syncBitget(c: BitgetAuthCredential, options?: SyncBitgetOptions): Promise<BitgetBalanceRead>;
   syncVariational(c: VariationalCredential, signal?: AbortSignal): Promise<DatedRead>;
   syncHyperliquid(c: HyperliquidCredential, options: { verifyRole?: boolean }): Promise<DatedRead>;
   syncRhLighter(c: RhLighterCredential): Promise<DatedRead>;
@@ -101,7 +105,7 @@ export interface AssetSources {
   readHyperCoreSpotShield?(walletAddress: string, options?: HyperCoreShieldReadOptions): Promise<HyperCoreShieldReadResult>;
 }
 /** The copied readers over `fetcher`; Variational reads its portfolio through python3 (sources/variational-python.ts). */
-export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(source)): AssetSources {
+export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(source), now: () => number = Date.now): AssetSources {
   // One wrapper for the life of the store, the one its positions service also reads through: the Hyperliquid readers
   // key their market and token-name caches by the fetcher they are given.
   const { fetcher } = shared;
@@ -114,6 +118,7 @@ export function liveSources(source: Fetcher = fetch, shared = sharePublicReads(s
     validateAsterWallet,
     syncOkx: c => syncOkx(c, fetcher),
     syncGate: c => syncGate(c, fetcher),
+    syncBitget: (c, options) => syncBitget(c, { fetcher: source, quoteFetcher: fetcher, now, ...options }),
     syncVariational: (c, signal) => syncVariational(c, fetcher, undefined, signal),
     syncHyperliquid: (c, options) => syncHyperliquid(c, fetcher, options),
     syncRhLighter: c => syncRhLighter(c, fetcher),
@@ -146,6 +151,14 @@ export interface SyncContext {
   variationalSession?: AssetVariationalSession;
   /** Optional cross-module credential fallback (used only when asset.sqlite has no own connection for that exchange). */
   credentialFallback?: AssetCredentialFallback;
+  /** Shared Bitget throttle & L209 permission-revocation guard coordinated with bitgetDeposits in store.ts. */
+  bitgetGuard?: {
+    throttleRemaining(): number;
+    recordThrottle(error: unknown): void;
+    revocationTime(c: BitgetAuthCredential): number;
+    watchReconnect(c: BitgetAuthCredential): (() => void) | undefined;
+    externalPermission(revision: string): ExternalWalletPermission;
+  };
   /** Overrides of the EVM wallet pacing (tests). */
   evm?: Partial<EvmPacing>;
   /** Each EVM wallet's accrued Cap Pendle YT `$CAP` from the Cap YT module (docs/cap-yt.md); null or absent skips it. */
@@ -190,28 +203,82 @@ function snapshotNow(ctx: SyncContext, at: number): void { saveSnapshot(ctx.data
 const ledgerReader = (database: AssetDb, at: number, session?: AssetVariationalSession, fallback?: AssetCredentialFallback) => currentLedger(database, at, session?.view(), fallback);
 
 const MATCHED_BY_PROJECT: Partial<Record<ConnectionExchange, (project: string) => boolean>> = {
-  variational: isVariationalProject, gate: isGateProject, hyperliquid: isHyperliquidProject,
+  variational: isVariationalProject, gate: isGateProject, bitget: isBitgetProject, hyperliquid: isHyperliquidProject,
   binance: project => project.trim().toLowerCase() === 'binance', okx: project => project.trim().toLowerCase() === 'okx',
 };
-const CREATABLE: readonly ConnectionExchange[] = ['binance', 'okx', 'gate', 'variational', 'hyperliquid', 'rh-lighter'];
+const CREATABLE: readonly ConnectionExchange[] = ['binance', 'okx', 'gate', 'bitget', 'variational', 'hyperliquid', 'rh-lighter'];
+const BITGET_DEFAULT_SCOPE = 'Bitget 账户总资产估值（USD）与充值核验';
+const bitgetScope = (mode: BitgetCredential['accountMode']) =>
+  mode === 'uta' ? '统一账户净权益 + 资金账户（USD）与充值核验' : '经典各子账户折合 USDT（换算 USD）与充值核验';
 
-// This connection proves deposit routes only. Keep the balances, manually valued Bitget rows and daily snapshots intact.
-export function saveBitgetConnection(ctx: SyncContext, c: BitgetCredential, verifiedAt: number) {
-  const status = { configured: true, accountMode: c.accountMode, lastSync: iso(verifiedAt), error: null,
-    scope: c.accountMode === 'uta' ? '统一账户充值核验' : '经典账户充值核验' };
+/** 验证 Bitget 只读凭据与账户模式，完成首轮总资产估值同步并保存连接；同一凭据重连不重写密文以保留充值证明代际。 */
+export async function connectBitget(ctx: SyncContext, c: BitgetCredential): Promise<boolean> {
+  const { database, sources, vault, bitgetGuard } = ctx;
+  const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession);
+  const matches = ledger.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
+  if (matches.length > 1) throw new Error('已有多条交易所资产，请先合并重复记录');
+
+  const checkThrottle = () => {
+    const remaining = bitgetGuard?.throttleRemaining() ?? 0;
+    if (remaining > 0) throw new BitgetReadThrottle(remaining);
+  };
+  checkThrottle();
+  const deny = bitgetGuard?.watchReconnect(c);
+  const deniedAt = bitgetGuard?.revocationTime(c) ?? 0;
+  let result: BitgetBalanceRead;
+  try {
+    result = await sources.syncBitget(c, { signal: ctx.signal, deniedAt, check: checkThrottle });
+  } catch (error) {
+    bitgetGuard?.recordThrottle(error);
+    if (error instanceof PositionsPermissionError) deny?.();
+    throw error;
+  }
+  const nowMs = ctx.now();
+  const latestDenied = bitgetGuard?.revocationTime(c) ?? deniedAt;
+  if (result.verifiedAt <= latestDenied || nowMs < result.verifiedAt || nowMs >= result.verifiedAt + BITGET_DEPOSIT_TTL) {
+    throw bitgetDepositUnavailable();
+  }
+
   return ctx.lease.write(() => {
-    const saved = storedConnection(ctx.database, 'bitget');
+    const live = ledgerReader(database, nowMs, ctx.variationalSession);
+    const currentMatches = live.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
+    if (currentMatches.length > 1) throw new Error('已有多条交易所资产，请先合并重复记录');
+    let target = currentMatches[0];
+    if (!target) {
+      const allocated = nextRowAllocation(live.assets);
+      target = { id: allocated.id, project: 'Bitget', kind: '资产', quantity: 0, price: 1, value: 0, cell: allocated.cell, mode: 'bitget', updatedAt: '', status: '' };
+    }
+    const saved = storedConnection(database, 'bitget');
     let same = false;
     if (saved) {
       try {
-        const prior = parseConnection(ctx.vault.unseal(saved.encrypted, 'bitget'));
+        const prior = parseConnection(vault.unseal(saved.encrypted, 'bitget'));
         same = prior.exchange === 'bitget' && prior.accountMode === c.accountMode && prior.apiKey === c.apiKey &&
           prior.apiSecret === c.apiSecret && prior.passphrase === c.passphrase;
       } catch { /* A newly verified connection can replace damaged ciphertext. */ }
     }
-    // Preserve the generation across verification of the same key, including explicit refusals still in flight.
-    if (!same) saveConnection(ctx.database, 'bitget', ctx.vault.seal(c, 'bitget'), ctx.now())();
-    saveSetting(ctx.database, 'bitget-status', status);
+    if (!same) saveConnection(database, 'bitget', vault.seal(c, 'bitget'), nowMs)();
+    const next: Asset = {
+      ...withQuote(target, result),
+      mode: 'bitget',
+      quantity: result.total,
+      price: 1,
+      value: result.total,
+      details: result.details,
+      updatedAt: result.updatedAt,
+      status: DATED.bitget.status,
+      error: undefined,
+    };
+    upsertAsset(database, next)();
+    saveSetting(database, 'bitget-status', {
+      configured: true,
+      accountMode: c.accountMode,
+      lastSync: iso(result.verifiedAt),
+      error: null,
+      scope: bitgetScope(c.accountMode),
+      label: c.apiKey.slice(-4),
+    });
+    snapshotNow(ctx, nowMs);
     return !same;
   });
 }
@@ -260,22 +327,18 @@ export async function connect(ctx: SyncContext, input: Exclude<Credentials, Bitg
 }
 
 export async function disconnect(ctx: SyncContext, exchange: ConnectionExchange): Promise<void> {
-  if (exchange === 'bitget') {
-    ctx.lease.write(() => {
-      deleteConnection(ctx.database, exchange)();
-      ctx.database.prepare("DELETE FROM settings WHERE key='bitget-status'").run();
-    });
-    return;
-  }
   if (exchange === 'aster') return deleteAsterAccount(ctx, 'default', 'disconnect');
   const { database } = ctx;
   const ledger = ledgerReader(database, ctx.now(), ctx.variationalSession), asset = ledger.assets.find(a => a.mode === exchange);
+  const nextStatus = exchange === 'bitget'
+    ? { configured: false, lastSync: ledger.connections.bitget.lastSync, error: null, scope: BITGET_DEFAULT_SCOPE }
+    : { configured: false, lastSync: ledger.connections[exchange].lastSync, error: null, scope: ledger.connections[exchange].scope };
   commit(ctx, [
     deleteConnection(database, exchange),
     () => { database.prepare('DELETE FROM fill_cache WHERE account = ?').bind(exchange).run(); },
     () => { database.prepare('DELETE FROM asset_history_windows WHERE account = ?').bind(exchange).run(); },
     () => { database.prepare('DELETE FROM asset_position_snapshots WHERE account = ?').bind(exchange).run(); },
-    settingStatement(database, exchange + '-status', { configured: false, lastSync: ledger.connections[exchange].lastSync, error: null, scope: ledger.connections[exchange].scope }),
+    settingStatement(database, exchange + '-status', nextStatus),
     ...(asset ? [assetStatement(database, { ...asset, status: '已断开 · 保留旧值', error: undefined })] : []),
   ]);
 }
@@ -791,11 +854,12 @@ export async function refreshEvmWallets(ctx: SyncContext, id?: string): Promise<
 /** A sync within this long of the last attempt answers the ledger as it is (the workbench's refresh). */
 export const SYNC_THROTTLE_MS = 30_000;
 type Stored = { exchange: string; encrypted: string };
-type DatedSource = 'okx' | 'gate' | 'variational' | 'hyperliquid' | 'rh-lighter';
+type DatedSource = 'okx' | 'gate' | 'bitget' | 'variational' | 'hyperliquid' | 'rh-lighter';
 /** Each dated source's asset-row message, valuation status and the prefix its own messages start with (others are hidden). */
 const DATED: Record<DatedSource, { missing: string; status: string; prefix: string | null; hidden: string }> = {
   okx: { missing: '未找到交易所资产，请更新连接', status: '只读同步', prefix: null, hidden: '同步暂时失败' },
   gate: { missing: 'Gate 资产记录不存在，请更新连接', status: '只读同步 · 估值时间', prefix: 'Gate ', hidden: 'Gate 同步失败，请更新连接或稍后重试；已保留上次数据' },
+  bitget: { missing: 'Bitget 资产记录不存在，请更新连接', status: '只读同步 · 估值时间', prefix: 'Bitget ', hidden: 'Bitget 同步失败，请更新连接或稍后重试；已保留上次数据' },
   variational: { missing: '未找到 Var 资产，请更新连接', status: '只读同步 · 获取时间', prefix: 'Var ', hidden: 'Var 同步失败，请更新会话或稍后重试；已保留上次数据' },
   hyperliquid: { missing: 'Hyperliquid 资产记录不存在，请更新连接', status: '只读同步 · 估值时间', prefix: 'Hyperliquid ', hidden: 'Hyperliquid 同步失败，请更新连接或稍后重试；已保留上次数据' },
   'rh-lighter': { missing: 'Lighter RH 资产记录不存在，请更新连接', status: '只读同步 · 获取时间', prefix: 'Lighter RH ', hidden: 'Lighter RH 同步失败，请更新连接或稍后重试；已保留上次数据' },
@@ -948,7 +1012,7 @@ export async function markSharedVariationalDisconnected(ctx: SyncContext): Promi
 function cleanupDisconnectedReusedSource(
   ctx: SyncContext,
   ledger: Ledger,
-  exchange: 'gate' | 'hyperliquid',
+  exchange: 'gate' | 'hyperliquid' | 'bitget',
 ): void {
   const { database, lease } = ctx;
   const statusKey = `${exchange}-status`;
@@ -967,7 +1031,11 @@ function cleanupDisconnectedReusedSource(
   const at = ctx.now();
   lease.write(() => {
     if (storedConnection(database, exchange)) return;
-    const activeFb = exchange === 'gate' ? ctx.credentialFallback?.gate() : ctx.credentialFallback?.hyperliquid();
+    const activeFb = exchange === 'gate'
+      ? ctx.credentialFallback?.gate()
+      : exchange === 'hyperliquid'
+        ? ctx.credentialFallback?.hyperliquid()
+        : (ctx.credentialFallback?.bitget?.() ?? null);
     if (activeFb) return;
     const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
     for (const a of live.assets.filter(shouldCleanRow)) {
@@ -977,7 +1045,7 @@ function cleanupDisconnectedReusedSource(
       configured: false,
       lastSync: live.connections[exchange].lastSync,
       error: null,
-      scope: live.connections[exchange].scope,
+      scope: exchange === 'bitget' ? BITGET_DEFAULT_SCOPE : live.connections[exchange].scope,
     })();
   });
 }
@@ -1157,6 +1225,124 @@ async function syncReusedHyperliquidSource(
   }
 }
 
+async function syncReusedBitgetSource(ctx: SyncContext, ledger: Ledger): Promise<void> {
+  const startFb = ctx.credentialFallback?.bitget?.() ?? null;
+  if (!startFb) {
+    cleanupDisconnectedReusedSource(ctx, ledger, 'bitget');
+    return;
+  }
+  const { database, lease, sources, bitgetGuard } = ctx;
+  const scopeText = bitgetScope(startFb.accountMode);
+  const writeReusedError = (err: string) => {
+    const at = ctx.now();
+    lease.write(() => {
+      if (storedConnection(database, 'bitget')) return;
+      const curFb = ctx.credentialFallback?.bitget?.() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const row = live.assets.find(a => a.mode === 'bitget');
+      if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+      settingStatement(database, 'bitget-status', {
+        configured: true,
+        accountMode: startFb.accountMode,
+        lastSync: live.connections.bitget.lastSync,
+        error: err,
+        scope: scopeText,
+        reuseRevision: startFb.revision,
+      })();
+    });
+  };
+  const matches = ledger.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
+  if (matches.length > 1) {
+    writeReusedError('已有多条交易所资产，请先合并重复记录');
+    return;
+  }
+  const perm = bitgetGuard?.externalPermission(startFb.revision);
+  const stop = new AbortController();
+  const signal = anySignal([stop.signal, ctx.signal, perm?.signal]);
+  try {
+    const check = () => {
+      signal.throwIfAborted();
+      if (perm && !perm.current()) throw new Error(DATED.bitget.hidden);
+      const curFb = ctx.credentialFallback?.bitget?.() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision || storedConnection(database, 'bitget')) {
+        throw new Error(DATED.bitget.hidden);
+      }
+      const remaining = bitgetGuard?.throttleRemaining() ?? 0;
+      if (remaining > 0) throw new BitgetReadThrottle(remaining);
+    };
+    check();
+    const authCred: BitgetAuthCredential = {
+      exchange: 'bitget',
+      accountMode: startFb.accountMode,
+      apiKey: startFb.apiKey,
+      apiSecret: startFb.apiSecret,
+      passphrase: startFb.passphrase,
+      allowTradeKeyRead: true,
+      ...(startFb.uid ? { expectedUid: startFb.uid } : {}),
+    };
+    const result = await sources.syncBitget(authCred, {
+      signal,
+      deniedAt: perm?.deniedAt ?? 0,
+      check,
+    });
+    if (ctx.signal?.aborted) return;
+    const at = ctx.now(), syncedAt = iso(at);
+    lease.write(() => {
+      if (storedConnection(database, 'bitget')) return;
+      const curFb = ctx.credentialFallback?.bitget?.() ?? null;
+      if (!curFb || curFb.revision !== startFb.revision) return;
+      if (perm && (!perm.current() || result.verifiedAt <= perm.deniedAt)) return;
+      const live = currentLedger(database, at, ctx.variationalSession?.view(), ctx.credentialFallback);
+      const currentMatches = live.assets.filter(a => a.mode === 'bitget' || (a.mode === 'manual' && isBitgetProject(a.project)));
+      if (currentMatches.length > 1) {
+        const err = '已有多条交易所资产，请先合并重复记录';
+        const row = live.assets.find(a => a.mode === 'bitget');
+        if (row) assetStatement(database, { ...row, status: '同步失败 · 保留旧值', error: err })();
+        settingStatement(database, 'bitget-status', {
+          configured: true, accountMode: startFb.accountMode, lastSync: live.connections.bitget.lastSync,
+          error: err, scope: scopeText, reuseRevision: startFb.revision,
+        })();
+        return;
+      }
+      let target = currentMatches[0];
+      if (!target) {
+        const allocated = nextRowAllocation(live.assets);
+        target = { id: allocated.id, project: 'Bitget', kind: '资产', quantity: 0, price: 1, value: 0, cell: allocated.cell, mode: 'bitget', updatedAt: '', status: '' };
+      }
+      const next: Asset = {
+        ...withQuote(target, result),
+        mode: 'bitget',
+        quantity: result.total,
+        price: 1,
+        value: result.total,
+        details: result.details,
+        updatedAt: result.updatedAt,
+        status: DATED.bitget.status,
+        error: undefined,
+      };
+      upsertAsset(database, next)();
+      settingStatement(database, 'bitget-status', {
+        configured: true,
+        accountMode: startFb.accountMode,
+        lastSync: syncedAt,
+        error: null,
+        scope: scopeText,
+        reuseRevision: startFb.revision,
+      })();
+    });
+  } catch (error) {
+    bitgetGuard?.recordThrottle(error);
+    if (error instanceof PositionsPermissionError) perm?.deny();
+    if (ctx.signal?.aborted) return;
+    const { prefix, hidden } = DATED.bitget;
+    const err = prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
+    writeReusedError(err);
+  } finally {
+    stop.abort();
+  }
+}
+
 /** The workbench's refresh(): false when it was skipped (an attempt less than 30 s ago). */
 export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise<void>): Promise<boolean> {
   if (ctx.signal?.aborted) return false;
@@ -1167,6 +1353,7 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   lease.write(() => saveSetting(database, 'last-attempt', String(ctx.now())));
   const stored = database.prepare('SELECT exchange,encrypted FROM connections').rows<Stored>();
   const gateConn = stored.find(item => item.exchange === 'gate');
+  const bitgetConn = stored.find(item => item.exchange === 'bitget');
   const hlConn = stored.find(item => item.exchange === 'hyperliquid');
   const rhConn = stored.find(item => item.exchange === 'rh-lighter');
   const reusedHl = !hlConn ? (ctx.credentialFallback?.hyperliquid() ?? null) : null;
@@ -1212,17 +1399,17 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
     if (storedConnection(database, row.exchange)?.encrypted === row.encrypted) for (const run of statements) run();
   });
   /** Reads one source and writes its result, or its failure with the old values kept. */
-  async function source(exchange: ConnectionExchange, read: (row: Stored, asset: Asset) => Promise<{ asset: Asset }>, failure: (error: unknown) => string, extraOnSuccess: Run[] = []): Promise<void> {
+  async function source(exchange: ConnectionExchange, read: (row: Stored, asset: Asset, permission: ReturnType<typeof historyGeneration> | null) => Promise<{ asset: Asset }>, failure: (error: unknown) => string, extraOnSuccess: Run[] = []): Promise<void> {
     const row = stored.find(item => item.exchange === exchange);
     if (!row) return;
     const revision = revisionOf(row.encrypted);
-    const permission = (exchange === 'binance' || exchange === 'bybit' || exchange === 'okx' || exchange === 'gate') && storedConnection(database, exchange)?.encrypted === row.encrypted
+    const permission = (exchange === 'binance' || exchange === 'bybit' || exchange === 'okx' || exchange === 'gate' || exchange === 'bitget') && storedConnection(database, exchange)?.encrypted === row.encrypted
       ? historyGeneration(() => database, exchange, revision, ctx.now) : null;
     const asset = ledger.assets.find(a => a.mode === exchange);
     let outcome: { asset: Asset; at: number } | { error: string };
     try {
       if (!asset) throw new Error(exchange in DATED ? DATED[exchange as DatedSource].missing : '未找到交易所资产，请更新连接');
-      outcome = { ...(await read(row, asset)), at: ctx.now() };
+      outcome = { ...(await read(row, asset, permission)), at: ctx.now() };
     } catch (error) {
       if (ctx.signal?.aborted) return;
       if (error instanceof PositionsPermissionError && permission && storedConnection(database, exchange)?.encrypted === row.encrypted) permission.deny(error);
@@ -1292,6 +1479,47 @@ export async function refresh(ctx: SyncContext, refreshPositions?: () => Promise
   },
   () => dated('okx', c => sources.syncOkx(c)),
   () => gateConn ? dated('gate', c => sources.syncGate(c)) : syncReusedGateSource(ctx, ledger),
+  () => bitgetConn
+    ? source('bitget', async (row, asset, permission) => {
+        const credentials = parseConnection(vault.unseal(row.encrypted, 'bitget'));
+        if (credentials.exchange !== 'bitget') throw new Error(DATED.bitget.hidden);
+        const stop = new AbortController();
+        const signal = anySignal([stop.signal, ctx.signal, permission?.signal]);
+        const check = () => {
+          signal.throwIfAborted();
+          if (permission && !permission.current()) throw new Error(DATED.bitget.hidden);
+          const remaining = ctx.bitgetGuard?.throttleRemaining() ?? 0;
+          if (remaining > 0) throw new BitgetReadThrottle(remaining);
+        };
+        try {
+          check();
+          const result = await sources.syncBitget(credentials, { signal, deniedAt: permission?.deniedAt ?? 0, check });
+          if (permission && (!permission.current() || result.verifiedAt <= permission.deniedAt)) {
+            throw new Error(DATED.bitget.hidden);
+          }
+          return {
+            asset: {
+              ...withQuote(asset, result),
+              quantity: result.total,
+              price: 1,
+              value: result.total,
+              details: result.details,
+              updatedAt: result.updatedAt,
+              status: DATED.bitget.status,
+              error: undefined,
+            },
+          };
+        } catch (error) {
+          ctx.bitgetGuard?.recordThrottle(error);
+          throw error;
+        } finally {
+          stop.abort();
+        }
+      }, error => {
+        const { prefix, hidden } = DATED.bitget;
+        return prefix && error instanceof Error && error.message.startsWith(prefix) ? error.message : hidden;
+      })
+    : syncReusedBitgetSource(ctx, ledger),
   () => ctx.variationalSession ? syncSharedVariationalSource(ctx, ledger, false) : dated('variational', c => sources.syncVariational(c, ctx.signal)),
   async () => {
     if (hlConn) {

@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   buildCredentialReusePatch,
+  canQuickReuseBitget,
   canSaveCredentialReuse,
   consumerStatusSummary,
   effectiveChoiceOf,
   hasCredentialReuseChanges,
   requiresTradeKeyConfirmation,
+  tradeKeyConfirmDialog,
 } from '../src/settings/credential-reuse-form.ts';
 import { formatMarginReuseLabel, formatVenueModeLabel } from '../src/overview/overview-model.ts';
 
@@ -15,7 +17,18 @@ function sampleView() {
   return {
     updatedAt: '2026-12-18T12:00:00.000Z',
     configError: null,
-    providers: [],
+    providers: [
+      {
+        id: 'native-spread:bitget',
+        label: '原生跨所 · Bitget 交易 API',
+        exchange: 'bitget',
+        keyKind: 'trade',
+        available: true,
+        maskedIdentity: '6677…9900',
+        accountModeHint: '统一账户（UTA）',
+        scopeNote: '',
+      },
+    ],
     staticLinks: [],
     consumers: [
       {
@@ -60,6 +73,21 @@ function sampleView() {
         ownConfigured: true,
         active: false,
         requiresTradeKeyConfirm: false,
+        availableChoices: [],
+        note: '',
+      },
+      {
+        id: 'asset:bitget',
+        label: '资产账本 · Bitget 估值与充值核验',
+        moduleHref: '#/asset/connections',
+        boundary: 'readonly_over_trade_key',
+        defaultChoice: 'off',
+        selectedChoice: 'off',
+        effectiveProviderId: null,
+        effectiveProviderLabel: null,
+        ownConfigured: false,
+        active: false,
+        requiresTradeKeyConfirm: true,
         availableChoices: [],
         note: '',
       },
@@ -112,8 +140,30 @@ test('credential-reuse-form：草稿变更检测、交易密钥二次确认判�
       'overview:gate': 'off',
       'asset:gate': 'off',
       'asset:hyperliquid': 'off',
+      'asset:bitget': 'off',
     },
   });
+
+  // Bitget 二次确认文案、Gate+Bitget 组合确认文案与一键复用资格判定
+  assert.equal(tradeKeyConfirmDialog(view, { 'overview:gate': 'asset:gate' }), null);
+  assert.match(tradeKeyConfirmDialog(view, { 'asset:bitget': 'native-spread:bitget' })?.title ?? '', /Bitget/);
+  assert.match(tradeKeyConfirmDialog(view, { 'asset:bitget': 'native-spread:bitget' })?.message ?? '', /充值地址核验/);
+  assert.match(tradeKeyConfirmDialog(view, { 'asset:gate': 'crossex', 'asset:bitget': 'native-spread:bitget' })?.title ?? '', /Gate \/ Bitget/);
+  assert.deepEqual(canQuickReuseBitget(view, false), {
+    providerLabel: '原生跨所 · Bitget 交易 API',
+    accountModeHint: '统一账户（UTA）',
+    maskedIdentity: '6677…9900',
+  });
+  assert.equal(canQuickReuseBitget(view, true), null);
+  assert.equal(canQuickReuseBitget(brokenView, false), null);
+  assert.equal(canQuickReuseBitget({
+    ...view,
+    providers: [{ ...view.providers[0], available: false }],
+  }, false), null);
+  assert.equal(canQuickReuseBitget({
+    ...view,
+    consumers: view.consumers.map(c => (c.id === 'asset:bitget' ? { ...c, ownConfigured: true } : c)),
+  }, false), null);
 
   // 状态摘要覆盖独立优先、已生效、已关闭与待源配置
   assert.deepEqual(consumerStatusSummary(view.consumers[0]), { tone: 'ok', text: '已互通：CrossEx 专用 Gate API' });

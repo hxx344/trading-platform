@@ -34,7 +34,9 @@ import { readLedger } from './ledger-read.ts';
 export { currentLedger, readLedger } from './ledger-read.ts';
 import * as sync from './sync.ts';
 import type { AssetCredentialFallback, AssetVariationalSession } from './types.ts';
-export type { AssetCredentialFallback, AssetReusedGateCredential, AssetReusedHyperliquidCredential, AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
+export type { AssetCredentialFallback, AssetReusedBitgetCredential, AssetReusedGateCredential, AssetReusedHyperliquidCredential, AssetVariationalSession, AssetVariationalSessionView, AssetVariationalStatus } from './types.ts';
+import type { BitgetAuthCredential } from './sources/bitget-deposit.ts';
+import type { ExternalWalletPermission, WalletConnection } from './wallet-deposit-source.ts';
 import { connectionRow, createPositionsService, revisionOf, type PositionsReadOptions, type PositionsServiceOptions } from './positions-service.ts';
 import { createOkxScanDirectory } from './okx-scan-directory.ts';
 import type { OkxDirectorySource } from '../chain-arb/okx-network.ts';
@@ -220,7 +222,9 @@ export interface AssetStore extends OkxDirectorySource, GateDepositSource, Binan
     binance: ExternalArbBinanceSource | null;
   }>;
   /** 仅查询 asset.sqlite 自身 connections 表是否已配置独立连接（不含复用态）。 */
-  ownConnectionFlags?(): { gate: boolean; hyperliquid: boolean };
+  ownConnectionFlags?(): { gate: boolean; hyperliquid: boolean; bitget: boolean };
+  /** 跨模块 API 复用配置变更时即时撤销在途与已发外部复用凭证并失效读缓存（L207）。 */
+  onCredentialReuseChange?(): void;
   close(): void;
 }
 /** A write refused because the service may not write the file (opened read-only). */
@@ -276,7 +280,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
   const shared = sharePublicReads(fetcher, now);
   const boundFetcher = signalAware(fetcher);
   const boundSharedFetcher = signalAware(shared.fetcher);
-  const sources: AssetSources = { ...liveSources(boundFetcher, { fetcher: boundSharedFetcher, reset: shared.reset }), ...replaced };
+  const sources: AssetSources = { ...liveSources(boundFetcher, { fetcher: boundSharedFetcher, reset: shared.reset }, now), ...replaced };
   const vault = dataDirVault(dirname(file));
   const explicitSpotShield = Boolean(
     spotShieldOptions
@@ -312,6 +316,13 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     database, lease, vault, sources, now, positions: positionsService.peek,
     ...(dexAccounts ? { dexAccounts } : {}), ...(dexSpreadInactive ? { dexSpreadInactive } : {}),
     ...(variationalSession ? { variationalSession } : {}), ...(credentialFallback ? { credentialFallback } : {}),
+    bitgetGuard: {
+      throttleRemaining: bitgetDeposits.throttleRemaining,
+      recordThrottle: bitgetDeposits.recordThrottle,
+      revocationTime: bitgetDeposits.revocationTime,
+      watchReconnect: bitgetDeposits.watchReconnect,
+      externalPermission: externalBitgetPermission,
+    },
     ...(evm ? { evm } : {}), ...(capRewards ? { capRewards } : {}),
     ...(signal ? { signal } : {}),
   });
@@ -337,9 +348,60 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       return { database, importedAt: info.importedAt, encrypted: row.encrypted, keyFile: `${key.dev}:${key.ino}:${key.ctimeNs}` };
     });
   }
+  // 外部复用 Bitget 的有界内存 L209 拒权代次：供 bitgetDeposits 与 syncReusedBitgetSource 共用，任一侧拒权即同步撤销已发证明并更新 deniedAt。
+  type ExternalPermEntry = { data: AbortController; deniedAt: number };
+  const externalBitgetPerms = new Map<string, ExternalPermEntry>();
+  function externalBitgetPermission(revision: string): ExternalWalletPermission {
+    let entry = externalBitgetPerms.get(revision);
+    if (!entry) {
+      if (externalBitgetPerms.size >= 32) {
+        const oldest = externalBitgetPerms.keys().next().value;
+        if (oldest !== undefined) {
+          externalBitgetPerms.get(oldest)?.data.abort();
+          externalBitgetPerms.delete(oldest);
+        }
+      }
+      entry = { data: new AbortController(), deniedAt: 0 };
+      externalBitgetPerms.set(revision, entry);
+    }
+    const active = entry;
+    return {
+      current: () => externalBitgetPerms.get(revision) === active && !active.data.signal.aborted,
+      deny: () => {
+        if (externalBitgetPerms.get(revision) !== active || active.data.signal.aborted) return;
+        const next: ExternalPermEntry = { data: new AbortController(), deniedAt: Math.max(now(), active.deniedAt) };
+        externalBitgetPerms.set(revision, next);
+        active.data.abort();
+      },
+      get signal() { return active.data.signal; },
+      get deniedAt() { return active.deniedAt; },
+    };
+  }
+  function bitgetDepositConnection(): WalletConnection<BitgetAuthCredential> | null {
+    // 独立连接始终优先：即使密文损坏或主密钥缺失（savedConnection 返回行或抛 KEY_MISSING），绝不降级回退到复用源。
+    const own = savedConnection('bitget');
+    if (own) return own;
+    const fb = credentialFallback?.bitget?.() ?? null;
+    if (!fb) return null;
+    return {
+      kind: 'external',
+      sourceId: fb.sourceId,
+      revision: fb.revision,
+      credential: {
+        exchange: 'bitget',
+        accountMode: fb.accountMode,
+        apiKey: fb.apiKey,
+        apiSecret: fb.apiSecret,
+        passphrase: fb.passphrase,
+        allowTradeKeyRead: true,
+        ...(fb.uid ? { expectedUid: fb.uid } : {}),
+      },
+      permission: () => externalBitgetPermission(fb.revision),
+    };
+  }
   const okxDirectory = createOkxScanDirectory(() => savedConnection('okx'), vault.unseal, fetcher, now);
   const gateDeposits = createGateDepositSource(() => savedConnection('gate'), vault.unseal, fetcher, now);
-  const bitgetDeposits = createBitgetDepositSource(() => savedConnection('bitget'), vault.unseal, fetcher, now);
+  const bitgetDeposits = createBitgetDepositSource(bitgetDepositConnection, vault.unseal, fetcher, now);
   const binanceDeposits = createBinanceDepositSource(() => savedConnection('binance'), vault.unseal, fetcher, now);
   let checkpointTimer: ReturnType<typeof setInterval> | null = null;
   const stopCheckpointTimer = () => {
@@ -885,8 +947,7 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
       }
       await locked(generation, async (database, lease) => {
         if (input.exchange === 'bitget') {
-          const at = await bitgetDeposits.verifyConnection(input);
-          if (sync.saveBitgetConnection(context(database, lease), input, at)) bitgetDeposits.reset();
+          if (await sync.connectBitget(context(database, lease), input)) bitgetDeposits.reset();
           return;
         }
         const deny = input.exchange === 'gate' ? gateDeposits.watchReconnect(input)
@@ -1166,19 +1227,29 @@ export function createAssetStore(file: string, { now = Date.now, fetch: fetcher 
     },
     ownConnectionFlags() {
       try {
-        if (!attach() || !handle) return { gate: false, hyperliquid: false };
+        if (!attach() || !handle) return { gate: false, hyperliquid: false, bitget: false };
         return handle.snapshot(snap => {
           const info = importInfo(snap);
-          if (!info) return { gate: false, hyperliquid: false };
+          if (!info) return { gate: false, hyperliquid: false, bitget: false };
           return {
             gate: Boolean(connectionRow(snap, 'gate')),
             hyperliquid: Boolean(connectionRow(snap, 'hyperliquid')),
+            bitget: Boolean(connectionRow(snap, 'bitget')),
           };
         });
       } catch {
-        return { gate: false, hyperliquid: false };
+        return { gate: false, hyperliquid: false, bitget: false };
       }
     },
-    close() { okxDirectory.close(); gateDeposits.close(); binanceDeposits.close(); bitgetDeposits.close(); positionsService.close(); fillsService.close(); shared.reset(); drop(); },
+    onCredentialReuseChange() {
+      bitgetDeposits.reset();
+      localWriteSeq++;
+      readCache.clear();
+    },
+    close() {
+      for (const entry of externalBitgetPerms.values()) entry.data.abort();
+      externalBitgetPerms.clear();
+      okxDirectory.close(); gateDeposits.close(); binanceDeposits.close(); bitgetDeposits.close(); positionsService.close(); fillsService.close(); shared.reset(); drop();
+    },
   };
 }

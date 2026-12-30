@@ -56,6 +56,26 @@ function assembleLedger(
       continue;
     }
     const ownConfigured = connections.includes(name);
+    if (!ownConfigured && credentialFallback && name === 'bitget') {
+      const fb = credentialFallback.bitget?.() ?? null;
+      if (fb) {
+        const error = parsed && parsed.reuseRevision === fb.revision && typeof parsed.error === 'string' ? parsed.error : null;
+        const scope = fb.accountMode === 'uta'
+          ? '统一账户净权益 + 资金账户（USD）与充值核验'
+          : '经典各子账户折合 USDT（换算 USD）与充值核验';
+        ledger.connections.bitget = {
+          ...ledger.connections.bitget,
+          ...(parsed ? { lastSync: parsed.lastSync ?? null } : {}),
+          accountMode: fb.accountMode,
+          scope,
+          configured: true,
+          error,
+          reusedFrom: fb.sourceId,
+          reusedFromLabel: fb.sourceLabel,
+        };
+        continue;
+      }
+    }
     if (!ownConfigured && credentialFallback && (name === 'gate' || name === 'hyperliquid')) {
       const fb = name === 'gate' ? credentialFallback.gate() : credentialFallback.hyperliquid();
       if (fb) {
@@ -72,13 +92,27 @@ function assembleLedger(
       }
     }
     if (parsed) {
-      const { reuseRevision: _rr, reusedFrom: _rf, reusedFromLabel: _rfl, ...cleanParsed } = parsed;
-      ledger.connections[name] = {
-        ...ledger.connections[name],
-        ...cleanParsed,
-        ...(parsed.reuseRevision && !ownConfigured ? { error: null } : {}),
-        configured: ownConfigured,
-      } as Connection;
+      const { reuseRevision: _rr, reusedFrom: _rf, reusedFromLabel: _rfl, ...cleanParsed } = parsed as Connection & {
+        sessionRevision?: number;
+        reuseRevision?: string;
+        accountMode?: 'classic' | 'uta';
+      };
+      if (name === 'bitget' && !ownConfigured) {
+        const { accountMode: _mode, ...withoutMode } = cleanParsed;
+        ledger.connections.bitget = {
+          ...ledger.connections.bitget,
+          ...withoutMode,
+          ...(parsed.reuseRevision ? { error: null, scope: ledger.connections.bitget.scope } : {}),
+          configured: false,
+        };
+      } else {
+        ledger.connections[name] = {
+          ...ledger.connections[name],
+          ...cleanParsed,
+          ...(parsed.reuseRevision && !ownConfigured ? { error: null } : {}),
+          configured: ownConfigured,
+        } as Connection;
+      }
     } else {
       ledger.connections[name] = { ...ledger.connections[name], configured: ownConfigured } as Connection;
     }

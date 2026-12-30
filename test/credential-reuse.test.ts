@@ -10,6 +10,7 @@ import {
   createCredentialReuseManager,
   hashGateUid,
   maskCredentialIdentity,
+  type BitgetReuseCredential,
   type GateReuseCredential,
   type HyperliquidReuseAddress,
 } from '../src/service/credential-reuse.ts';
@@ -297,4 +298,96 @@ test('assetFallback：仅暴露允许字段（Hyperliquid 仅公开地址无私�
   assert.equal(c.ownConfigured, true);
   assert.equal(c.active, false);
   assert.equal(c.effectiveProviderId, null);
+});
+
+test('Bitget 跨模块复用：白名单、confirmTradeKeyRead 二次确认、零密钥落盘、off 回滚兼容与 revision 联动', t => {
+  const dir = makeDir(t);
+  let bitget: BitgetReuseCredential | null = {
+    apiKey: 'BITGET_TRADE_KEY_NEVER_DISK_8899',
+    apiSecret: 'BITGET_TRADE_SEC_NEVER_DISK_7766',
+    passphrase: 'BITGET_PASS_NEVER_DISK_5544',
+    accountMode: 'uta',
+    uid: '6677889900',
+    revision: 'uta:6677889900:1',
+    accountModeHint: '统一账户（UTA）',
+  };
+  let own = { gate: false, hyperliquid: false, bitget: false };
+
+  const mgr = createCredentialReuseManager({
+    dir,
+    providers: {
+      nativeBitget: () => bitget,
+      assetOwnConfigured: () => own,
+    },
+  });
+  const fb = mgr.assetFallback();
+
+  // 1. 默认关闭，且白名单拒绝非 native-spread:bitget 来源
+  const initial = mgr.view();
+  const bgProvider = initial.providers.find(p => p.id === 'native-spread:bitget')!;
+  const bgConsumer = initial.consumers.find(c => c.id === 'asset:bitget')!;
+  assert.equal(bgProvider.available, true);
+  assert.equal(bgProvider.exchange, 'bitget');
+  assert.equal(bgProvider.maskedIdentity, '6677…9900');
+  assert.equal(bgProvider.accountModeHint, '统一账户（UTA）');
+  assert.equal(bgConsumer.selectedChoice, 'off');
+  assert.equal(bgConsumer.requiresTradeKeyConfirm, true);
+  assert.equal(fb.bitget?.(), null);
+
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:bitget': 'crossex' }, confirmTradeKeyRead: true }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'invalid_reuse_binding',
+  );
+  assert.throws(
+    () => mgr.update({ bindings: { 'asset:bitget': 'native-spread:bitget' } }),
+    (err: unknown) => err instanceof ContractError && err.status === 400 && err.code === 'confirm_required',
+  );
+
+  // 2. 确认后生效，磁盘不落任何密钥/口令/完整 UID
+  const rev0 = fb.revision();
+  const enabled = mgr.update({ bindings: { 'asset:bitget': 'native-spread:bitget' }, confirmTradeKeyRead: true });
+  assert.equal(enabled.consumers.find(c => c.id === 'asset:bitget')?.active, true);
+  assert.equal(enabled.consumers.find(c => c.id === 'asset:bitget')?.effectiveProviderId, 'native-spread:bitget');
+
+  const filePath = join(dir, CREDENTIAL_REUSE_FILE);
+  const rawEnabled = readFileSync(filePath, 'utf8');
+  assert.doesNotMatch(rawEnabled, /BITGET_TRADE_KEY_NEVER_DISK|BITGET_TRADE_SEC_NEVER_DISK|BITGET_PASS_NEVER_DISK|6677889900/);
+  assert.match(rawEnabled, /"asset:bitget": "native-spread:bitget"/);
+
+  const bgFb = fb.bitget?.();
+  assert.ok(bgFb);
+  assert.equal(bgFb.apiKey, 'BITGET_TRADE_KEY_NEVER_DISK_8899');
+  assert.equal(bgFb.passphrase, 'BITGET_PASS_NEVER_DISK_5544');
+  assert.equal(bgFb.accountMode, 'uta');
+  assert.equal(bgFb.uid, '6677889900');
+  const rev1 = fb.revision();
+  assert.notEqual(rev1, rev0);
+
+  // 3. 源模式切换/轮换 -> revision 立即变化；独立连接优先时 view 标 ownConfigured=true & active=false
+  bitget = { ...bitget, accountMode: 'classic', revision: 'classic:6677889900:2', accountModeHint: '经典账户' };
+  const rev2 = fb.revision();
+  assert.notEqual(rev2, rev1);
+  assert.equal(fb.bitget?.()?.accountMode, 'classic');
+
+  own = { gate: false, hyperliquid: false, bitget: true };
+  const withOwn = mgr.view().consumers.find(c => c.id === 'asset:bitget')!;
+  assert.equal(withOwn.ownConfigured, true);
+  assert.equal(withOwn.active, false);
+  assert.equal(withOwn.effectiveProviderId, null);
+
+  // 4. 源删档 -> fallback 立即返回 null；切回 off 省略键序列化兼容 v0.433.1 回滚
+  own = { gate: false, hyperliquid: false, bitget: false };
+  bitget = null;
+  assert.equal(fb.bitget?.(), null);
+  assert.notEqual(fb.revision(), rev2);
+
+  mgr.update({ bindings: { 'asset:bitget': 'off' } });
+  const rawOff = JSON.parse(readFileSync(filePath, 'utf8')) as { bindings: Record<string, string> };
+  assert.equal('asset:bitget' in rawOff.bindings, false, 'asset:bitget 为 off 时须省略键以兼容旧版无损回滚');
+
+  // 5. 配置文件损坏安全降级为全 off
+  writeFileSync(filePath, '{ broken', { mode: 0o600 });
+  assert.ok(mgr.view().configError);
+  assert.equal(mgr.view().consumers.find(c => c.id === 'asset:bitget')?.selectedChoice, 'off');
+  assert.equal(fb.bitget?.(), null);
 });

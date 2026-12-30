@@ -46,6 +46,15 @@ export function invalidateMutationReads(path: string, finished: boolean): void {
     }
     return;
   }
+  if (path === '/api/credential-reuse') {
+    for (const groupPrefix of ['/api/credential-reuse', '/api/asset/', '/api/risk/overview']) {
+      views.deletePrefix(groupPrefix);
+      for (const key of pending.keys()) {
+        if (key.startsWith(groupPrefix)) pending.delete(key);
+      }
+    }
+    return;
+  }
   const monitor = /^\/api\/monitor\/(oil|goldoil|hynix|anthropic|perpetual)\//.exec(path);
   const tickerConfig = path === '/api/ticker-tape/config';
   const prefix = tickerConfig ? '/api/ticker-tape' : path.startsWith('/api/asset/') ? '/api/asset/' : path.startsWith('/api/cap-yt/') ? '/api/cap-yt' : monitor?.[0] ?? '/api/';

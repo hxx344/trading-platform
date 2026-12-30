@@ -17,6 +17,7 @@ import {
   hasCredentialReuseChanges,
   PROVIDER_KIND_LABELS,
   requiresTradeKeyConfirmation,
+  tradeKeyConfirmDialog,
   type CredentialReuseChoice,
   type CredentialReuseConsumerId,
   type CredentialReuseDraft,
@@ -106,11 +107,12 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
     try {
       let patch = initialPatch;
       if (needsConfirm) {
+        const confirmSpec = tradeKeyConfirmDialog(view, draft);
         const ok = await dialog.confirm(
-          '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate API 仅发送只读 GET 余额查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
+          confirmSpec?.message ?? '启用后，资产账本将在未配置独立只读连接时借用所选交易模块 API 仅发送只读 GET 查询（绝不下单、划转或持久化密钥副本）。是否仍要启用此复用？',
           {
-            title: '确认资产账本复用交易 API（仅只读）',
-            confirmLabel: '确认只读复用',
+            title: confirmSpec?.title ?? '确认资产账本复用交易 API（仅只读）',
+            confirmLabel: confirmSpec?.confirmLabel ?? '确认只读复用',
             tone: 'danger',
           },
         );
@@ -125,7 +127,7 @@ export const CredentialReusePanel = memo(function CredentialReusePanel({ onExpir
       if (!dialog.isAlive()) return;
       resource.commit(updated);
       setDraft({});
-      setMessage({ tone: 'ok', text: '已保存跨模块 API 复用配置，总览保证金缓存已安排即时刷新。' });
+      setMessage({ tone: 'ok', text: '已保存跨模块 API 复用配置，资产账本与总览保证金缓存已安排同步更新。' });
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         onExpired();

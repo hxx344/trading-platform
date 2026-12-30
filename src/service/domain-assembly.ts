@@ -168,9 +168,26 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
       },
       nativeHyperliquid: () => venues.hyperliquidAccount.publicAddress(),
       nativeHlXyz: () => venues.hlXyzAccount.publicAddress(),
-      assetOwnConfigured: () => assetRef?.ownConnectionFlags?.() ?? { gate: false, hyperliquid: false },
+      nativeBitget: () => {
+        const cred = venues.bitgetAccount.credentials();
+        if (!cred) return null;
+        const accountMode = cred.uta ? 'uta' : 'classic';
+        return {
+          apiKey: cred.apiKey,
+          apiSecret: cred.apiSecret,
+          passphrase: cred.passphrase,
+          accountMode,
+          uid: cred.userId,
+          revision: `${accountMode}:${cred.userId}:${cred.credentialVersion}`,
+          accountModeHint: cred.uta ? '统一账户（UTA）' : '经典账户',
+        };
+      },
+      assetOwnConfigured: () => assetRef?.ownConnectionFlags?.() ?? { gate: false, hyperliquid: false, bitget: false },
     },
-    onChange: () => { gateMarginCacheRef?.scheduleRefresh(); },
+    onChange: () => {
+      gateMarginCacheRef?.scheduleRefresh();
+      assetRef?.onCredentialReuseChange?.();
+    },
     log,
   });
 

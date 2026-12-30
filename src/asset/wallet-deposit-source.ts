@@ -15,7 +15,21 @@ import {
 } from './deposit-proof-guard.ts';
 import { untilAborted } from '../until-aborted.ts';
 
-export type WalletConnection = { database: AssetDb; importedAt: string; encrypted: string; keyFile: string };
+export type DbWalletConnection = { kind?: 'db'; database: AssetDb; importedAt: string; encrypted: string; keyFile: string };
+export interface ExternalWalletPermission {
+  current(): boolean;
+  deny(): void;
+  readonly signal: AbortSignal;
+  readonly deniedAt: number;
+}
+export type ExternalWalletConnection<C = unknown> = {
+  kind: 'external';
+  sourceId: string;
+  revision: string;
+  credential: C;
+  permission: () => ExternalWalletPermission;
+};
+export type WalletConnection<C = never> = DbWalletConnection | ExternalWalletConnection<C>;
 type Times = { at: number; expiresAt: number };
 export type WalletProof = Readonly<Times & { symbol: string; chain: Chain; contract: string; minDeposit: string }>;
 export type WalletNetwork = { symbol: string; chain: Chain; network: string; contract: string; minDeposit: string };
@@ -24,8 +38,19 @@ type Directory = Times & { rows: Map<string, WalletNetwork> };
 type Job<T> = { work: Promise<T>; stop: AbortController; waiters: number };
 type Slot<T> = { latest?: T; job?: Job<T>; retryAt?: number };
 type Deposit = Times & { proof: WalletProof; address: string };
-type Scope = WalletConnection & { directory: Slot<Directory>; deposits: Map<string, Slot<Deposit>>; stop: AbortController; permission: ReturnType<typeof historyGeneration> };
-const same = (a: WalletConnection, b: WalletConnection) => a.database === b.database && a.encrypted === b.encrypted && a.importedAt === b.importedAt && a.keyFile === b.keyFile;
+type ScopeBase<C> = DbWalletConnection | Omit<ExternalWalletConnection<C>, 'permission'>;
+type Scope<C> = ScopeBase<C> & {
+  directory: Slot<Directory>;
+  deposits: Map<string, Slot<Deposit>>;
+  stop: AbortController;
+  permission: ExternalWalletPermission;
+};
+function same<C>(a: ScopeBase<C>, b: ScopeBase<C>): boolean {
+  if (a.kind === 'external' || b.kind === 'external') {
+    return a.kind === 'external' && b.kind === 'external' && a.sourceId === b.sourceId && a.revision === b.revision;
+  }
+  return a.database === b.database && a.encrypted === b.encrypted && a.importedAt === b.importedAt && a.keyFile === b.keyFile;
+}
 export const evmAddress = (value: unknown): value is string => typeof value === 'string' && /^0x[0-9a-fA-F]{40}$/.test(value);
 
 interface WalletReader<C> {
@@ -39,9 +64,9 @@ interface WalletReader<C> {
   address(ctx: WalletRead<C>, row: WalletNetwork): Promise<{ at: number; address: string }>;
 }
 
-export function createWalletDepositSource<C>(reader: WalletReader<C>, connection: () => WalletConnection | null, unseal: Unseal, fetcher: typeof fetch, now: () => number) {
+export function createWalletDepositSource<C>(reader: WalletReader<C>, connection: () => WalletConnection<C> | null, unseal: Unseal, fetcher: typeof fetch, now: () => number) {
   const invalid = reader.invalid;
-  let scope: Scope | undefined, closed = false, changedAt = 0, retryAt = 0, permissionRetryAt = 0, running = 0;
+  let scope: Scope<C> | undefined, closed = false, changedAt = 0, retryAt = 0, permissionRetryAt = 0, running = 0;
   const allowRate = createDepositRateWindow(6, 1000);
   function recordThrottle(error: unknown) {
     const delay = reader.throttleDelay(error);
@@ -54,21 +79,26 @@ export function createWalletDepositSource<C>(reader: WalletReader<C>, connection
   }
   function observe() {
     if (closed) return;
-    let found: WalletConnection | null;
+    let found: WalletConnection<C> | null;
     try { found = connection(); } catch { reset(); throw invalid(); }
     if (scope && (!found || !same(scope, found))) reset();
     if (scope && !scope.permission.current()) { const old = scope; scope = undefined; old.stop.abort(); }
     if (!scope && found) {
-      const database = found.database;
-      scope = { ...found, directory: {}, deposits: new Map(), stop: new AbortController(),
-        permission: historyGeneration(() => database, reader.name, revisionOf(found.encrypted), now) };
+      if (found.kind === 'external') {
+        const { permission: getPerm, ...rest } = found;
+        scope = { ...rest, directory: {}, deposits: new Map(), stop: new AbortController(), permission: getPerm() };
+      } else {
+        const database = found.database;
+        scope = { ...found, directory: {}, deposits: new Map(), stop: new AbortController(),
+          permission: historyGeneration(() => database, reader.name, revisionOf(found.encrypted), now) };
+      }
     }
     return scope;
   }
-  function credential(saved: Scope) {
-    return reader.parse(unseal(saved.encrypted, reader.name));
+  function credential(saved: Scope<C>) {
+    return saved.kind === 'external' ? saved.credential : reader.parse(unseal(saved.encrypted, reader.name));
   }
-  function denyIfSame(saved: Scope) {
+  function denyIfSame(saved: Scope<C>) {
     const active = observe();
     if (active && same(active, saved)) active.permission.deny();
   }
@@ -87,7 +117,7 @@ export function createWalletDepositSource<C>(reader: WalletReader<C>, connection
     } catch { return; }
   }
   // Permissions and the balance-free network projection are shared across symbols. Address reads share only an exact coin/network.
-  async function load<T extends Times>(saved: Scope, slot: Slot<T>, caller: AbortSignal, read: (ctx: WalletRead<C>) => Promise<T>): Promise<T> {
+  async function load<T extends Times>(saved: Scope<C>, slot: Slot<T>, caller: AbortSignal, read: (ctx: WalletRead<C>) => Promise<T>): Promise<T> {
     caller.throwIfAborted();
     const value = fresh(slot);
     if (value) return value;

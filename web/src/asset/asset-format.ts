@@ -251,7 +251,7 @@ export const periodFxTitle = (p: Period): string => p.fxStatus ? (p.fxStatus.sou
 type Mode = Asset['mode'];
 const wallet = (mode: Mode) => mode === 'hyperliquid' || mode === 'rh-lighter' || mode === 'dex-spread' || mode === 'evm-wallet';
 export const detailTitle = (mode: Mode): string => mode === 'binance' ? '钱包资产明细' : mode === 'okx' || mode === 'gate' ? '账户资产估值明细' : wallet(mode) ? '账户总值明细' : '账户明细';
-export const detailSubtitle = (a: Asset): string => (a.mode === 'variational' || a.mode === 'gate' || a.mode === 'hyperliquid' || a.mode === 'dex-spread' || a.mode === 'evm-wallet' ? '估值时间 ' : a.mode === 'rh-lighter' ? '获取时间 ' : '最近同步 ') + stamp(a.updatedAt) + ' · '
+export const detailSubtitle = (a: Asset): string => (a.mode === 'variational' || a.mode === 'gate' || a.mode === 'bitget' || a.mode === 'hyperliquid' || a.mode === 'dex-spread' || a.mode === 'evm-wallet' ? '估值时间 ' : a.mode === 'rh-lighter' ? '获取时间 ' : '最近同步 ') + stamp(a.updatedAt) + ' · '
   + (a.mode === 'binance' ? '钱包资产估值 / USD' : a.mode === 'okx' || a.mode === 'gate' ? '账户资产估值 / USD' : wallet(a.mode) ? '账户总值 / USD' : '美元净权益');
 export const detailHeads = (mode: Mode): [string, string] => [
   mode === 'binance' || mode === 'okx' || mode === 'gate' ? '账户 / 估值单位' : '账户 / 币种',
@@ -267,6 +267,7 @@ const DETAIL_NOTES: Partial<Record<Mode, string>> = {
   hyperliquid: '总额采用 Hyperliquid 官方账户总值（覆盖现货、全部永续 DEX（含 io / xyz 等市场及未实现盈亏）、金库存款与质押 HYPE），按 USDC/USD 汇率换算美元。分项仅供核对，不再相加：统一账户与组合保证金模式下永续与现货共用余额，只列现货余额；其他模式分列各 DEX 永续权益与现货余额。非 USDC 代币按 Hyperliquid 现货中价折算，无报价的显示未估值；分项读取失败时只更新总额并标注。估值时间取账户值时间与汇率时间中较早者。',
   variational: '按 Omni 返回的 USDC 净权益与 USDC/USD 报价换算美元估值。净权益已包含未实现盈亏，不再累加保证金、盈亏或持仓名义价值；资产来源未提供时刻；估值时间取账户获取时间与汇率时间中较早者。',
   gate: '总额采用 Gate 返回的账户总资产 USDT 估值，再按 USDT/USD 汇率换算；分项显示原币种折合金额与美元价值，不代表实际持币量，旧记录以行内币种为准。范围以接口返回为准，不额外累加余额、保证金或未实现盈亏，不自动汇总子账户。Gate 数据最多缓存 1 分钟；估值时间取账户获取时间与汇率时间中较早者，汇率未提供源时间时采用获取时间。',
+  bitget: '统一账户（UTA）总额采用 Bitget 统一账户美元净权益（含现货、杠杆、合约与未实现盈亏）加上资金账户美元估值；经典账户按各子账户折合 USDT 估值汇总并按 USDT/USD 汇率换算美元。币种与子账户分项仅供核对，不重复累加保证金或持仓名义价值；估值时间取账户响应时间与汇率时间中较早者。',
   okx: '总额直接采用 OKX 返回的账户总资产美元估值；分项是各账户的折合金额，不代表实际 USD 持仓，分项与总额可能存在舍入差异。不额外累加保证金、未实现盈亏或持仓名义价值，不自动汇总子账户。',
   binance: '按 Binance 返回的各钱包折合 USDT 余额汇总，再按 USDT/USD 汇率换算；折合余额不是实际 USDT 持仓。不额外累加现货、合约或持仓名义价值，未实现盈亏是否包含以接口返回为准。',
   'dex-spread': '汇总 DEX 价差模块中录入的场所账户（Lighter 主网、Lighter RH 与 Entropy），并自动去重剔除已在「交易所连接」中连接的重复账户（Hyperliquid 同主账户地址、Lighter RH 同 L1 地址或其名下子账户）。Lighter 主网与 Entropy 按 USDC/USD 汇率换算美元，Lighter RH 以 USDG 按 1:1 计为美元；现货代币、挂单锁定与公共池份额仅作参考不计入总额。账户凭据请在「DEX 价差」页管理。',

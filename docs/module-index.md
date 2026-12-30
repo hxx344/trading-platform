@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| 资产账本 Bitget 总资产估值同步与原生跨所账户只读复用（`asset:bitget` / `native-spread:bitget`，UTA 净权益+资金账户与经典全子账户估值、链上充值核验复用、资产页 Bitget 卡片一键复用与设置页统一管理，R3，回滚 `v0.433.1`） | [资产账本 Bitget 复用](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04331) · [跨模块复用](global-risk.md#7-gate-双池保证金展示与跨模块-api-互通复用r3--v03260) · [前端入口](frontend.md#2026-12-31-资产账本-bitget-总资产估值同步与跨所一键复用r3回滚-v04331) |
 | CrossEx 双侧订单簿、本组挂单余量、首批拟挂价、市价对冲逐档估算和手机布局 | [CrossEx](crossex.md#双侧订单簿与市价范围) · [审查与验收](reviews/2026-12-31-crossex-ladder.md) |
 | Top 100 现货与链上原生币/包装币/LST 折价及「砸盘 vs 超发」归因监控（`#/onchain-discount`，独立 `onchain-discount.sqlite`、Multicall3/Solana 供给、按需 Mint 二跳取证与飞书迟滞告警，R2，回滚 `v0.432.1`） | [链上折价与超发监控](onchain-discount.md) · [前端入口](frontend.md) · [首版审查](reviews/2026-12-31-onchain-discount.md) · [实盘修复审查](reviews/2026-12-31-onchain-discount-live-fixes.md) |
 | 全平台说明精简、实盘委托预览、行情与盈亏口径 | [前端说明](frontend.md#全平台说明精简2026-12-31r2) · [CrossEx](crossex.md#实盘委托预览) · [审查与验收](reviews/2026-12-31-concise-ui.md) |

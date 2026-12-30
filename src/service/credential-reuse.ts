@@ -16,14 +16,16 @@ export type CredentialReuseConsumerId =
   | 'overview:gate'
   | 'overview:gate-crossex'
   | 'asset:gate'
-  | 'asset:hyperliquid';
+  | 'asset:hyperliquid'
+  | 'asset:bitget';
 
 export type CredentialReuseProviderId =
   | 'crossex'
   | 'asset:gate'
   | 'native-spread:gate'
   | 'native-spread:hyperliquid'
-  | 'native-spread:hl-xyz';
+  | 'native-spread:hl-xyz'
+  | 'native-spread:bitget';
 
 export type CredentialReuseChoice = 'auto' | 'off' | CredentialReuseProviderId;
 export type CredentialReuseBoundary = 'readonly' | 'readonly_over_trade_key';
@@ -43,6 +45,17 @@ export interface HyperliquidReuseAddress {
   revision: string;
 }
 
+export interface BitgetReuseCredential {
+  apiKey: string;
+  apiSecret: string;
+  passphrase: string;
+  accountMode: 'classic' | 'uta';
+  uid?: string | null;
+  apiKeyMasked?: string | null;
+  revision: string;
+  accountModeHint?: string | null;
+}
+
 export interface GateMarginCandidate {
   sourceId: 'crossex' | 'asset:gate';
   sourceLabel: string;
@@ -59,14 +72,15 @@ export interface CredentialReuseProviders {
   nativeGate?: () => GateReuseCredential | null;
   nativeHyperliquid?: () => HyperliquidReuseAddress | null;
   nativeHlXyz?: () => HyperliquidReuseAddress | null;
+  nativeBitget?: () => BitgetReuseCredential | null;
   /** 返回资产账本自身是否已配置独立连接（仅用于视图展示，决定是否处于回退生效态）。 */
-  assetOwnConfigured?: () => { gate: boolean; hyperliquid: boolean };
+  assetOwnConfigured?: () => { gate: boolean; hyperliquid: boolean; bitget?: boolean };
 }
 
 export interface CredentialReuseProviderView {
   id: CredentialReuseProviderId;
   label: string;
-  exchange: 'gate' | 'hyperliquid';
+  exchange: 'gate' | 'hyperliquid' | 'bitget';
   keyKind: ProviderKeyKind;
   available: boolean;
   maskedIdentity: string | null;
@@ -125,7 +139,7 @@ export interface CredentialReuseOptions {
 interface ProviderMeta {
   id: CredentialReuseProviderId;
   label: string;
-  exchange: 'gate' | 'hyperliquid';
+  exchange: 'gate' | 'hyperliquid' | 'bitget';
   keyKind: ProviderKeyKind;
   defaultAccountModeHint: string;
   scopeNote: string;
@@ -183,6 +197,14 @@ const PROVIDER_SPECS: readonly ProviderMeta[] = [
     defaultAccountModeHint: '公开交易账户地址',
     scopeNote: '仅读取公开 0x 交易账户地址调用官方只读 info 接口，绝不读取或暴露 API 钱包私钥',
   },
+  {
+    id: 'native-spread:bitget',
+    label: '原生跨所 · Bitget 交易 API',
+    exchange: 'bitget',
+    keyKind: 'trade',
+    defaultAccountModeHint: '统一/经典账户',
+    scopeNote: '原生跨所下单密钥；仅允许经二次确认后供资产账本只读同步总资产估值与链上充值地址核验',
+  },
 ];
 
 const PROVIDER_BY_ID = new Map<CredentialReuseProviderId, ProviderMeta>(
@@ -230,6 +252,16 @@ const CONSUMER_SPECS: readonly ConsumerSpec[] = [
     autoOrder: [],
     note: '仅当资产账本未配置独立 Hyperliquid 地址时动态生效；仅读取公开 0x 主账户地址，不接触私钥。',
   },
+  {
+    id: 'asset:bitget',
+    label: '资产账本 · Bitget 估值与充值核验',
+    moduleHref: '#/asset/connections',
+    boundary: 'readonly_over_trade_key',
+    defaultChoice: 'off',
+    allowedChoices: ['off', 'native-spread:bitget'],
+    autoOrder: [],
+    note: '仅当资产账本未配置独立 Bitget 只读连接时动态生效（绝不写入 asset.sqlite）；复用交易密钥仅发只读 GET，须二次确认。',
+  },
 ];
 
 const CONSUMER_BY_ID = new Map<CredentialReuseConsumerId, ConsumerSpec>(
@@ -265,7 +297,7 @@ type StoredBindings = Record<CredentialReuseConsumerId, CredentialReuseChoice>;
 interface StoredFile {
   version: 1;
   updatedAt: string | null;
-  bindings: StoredBindings;
+  bindings: Partial<StoredBindings>;
 }
 
 const DEFAULT_BINDINGS: StoredBindings = {
@@ -273,6 +305,7 @@ const DEFAULT_BINDINGS: StoredBindings = {
   'overview:gate-crossex': 'auto',
   'asset:gate': 'off',
   'asset:hyperliquid': 'off',
+  'asset:bitget': 'off',
 };
 
 const SAFE_OFF_BINDINGS: StoredBindings = {
@@ -280,6 +313,7 @@ const SAFE_OFF_BINDINGS: StoredBindings = {
   'overview:gate-crossex': 'off',
   'asset:gate': 'off',
   'asset:hyperliquid': 'off',
+  'asset:bitget': 'off',
 };
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -461,6 +495,7 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
     revision: string | null;
     gate?: GateReuseCredential;
     hl?: HyperliquidReuseAddress;
+    bitget?: BitgetReuseCredential;
   } {
     const meta = PROVIDER_BY_ID.get(id)!;
     try {
@@ -508,6 +543,17 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
           hl: h,
         };
       }
+      if (id === 'native-spread:bitget') {
+        const b = providers.nativeBitget?.() ?? null;
+        if (!b) return { available: false, maskedIdentity: null, accountModeHint: meta.defaultAccountModeHint, revision: null };
+        return {
+          available: true,
+          maskedIdentity: maskCredentialIdentity(b.uid) ?? b.apiKeyMasked ?? maskCredentialIdentity(b.apiKey),
+          accountModeHint: b.accountModeHint ?? (b.accountMode === 'uta' ? '统一账户（UTA）' : '经典账户'),
+          revision: b.revision,
+          bitget: b,
+        };
+      }
       const h = providers.nativeHlXyz?.() ?? null;
       if (!h) return { available: false, maskedIdentity: null, accountModeHint: meta.defaultAccountModeHint, revision: null };
       return {
@@ -544,8 +590,12 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
       liveMap.set(meta.id, readProviderLive(meta.id));
     }
     const ownAsset = (() => {
-      try { return providers.assetOwnConfigured?.() ?? { gate: false, hyperliquid: false }; }
-      catch { return { gate: false, hyperliquid: false }; }
+      try {
+        const flags = providers.assetOwnConfigured?.();
+        return { gate: Boolean(flags?.gate), hyperliquid: Boolean(flags?.hyperliquid), bitget: Boolean(flags?.bitget) };
+      } catch {
+        return { gate: false, hyperliquid: false, bitget: false };
+      }
     })();
 
     const providerViews: CredentialReuseProviderView[] = PROVIDER_SPECS.map(meta => {
@@ -568,7 +618,9 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
         ? ownAsset.gate
         : spec.id === 'asset:hyperliquid'
           ? ownAsset.hyperliquid
-          : false;
+          : spec.id === 'asset:bitget'
+            ? ownAsset.bitget
+            : false;
       const effectiveProviderId = ownConfigured ? null : resolveEffectiveProvider(spec, selectedChoice, liveMap);
       const effectiveMeta = effectiveProviderId ? PROVIDER_BY_ID.get(effectiveProviderId) ?? null : null;
       const availableChoices: CredentialReuseChoiceView[] = spec.allowedChoices.map(choice => {
@@ -654,7 +706,15 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
     }
 
     const updatedAt = new Date(now()).toISOString();
-    const payload: StoredFile = { version: 1, updatedAt, bindings: nextBindings };
+    // asset:bitget 为 off 时省略落盘键，确保未开启或关闭后回滚至 v0.433.1 零配置报错。
+    const storedBindings: Partial<StoredBindings> = {
+      'overview:gate': nextBindings['overview:gate'],
+      'overview:gate-crossex': nextBindings['overview:gate-crossex'],
+      'asset:gate': nextBindings['asset:gate'],
+      'asset:hyperliquid': nextBindings['asset:hyperliquid'],
+      ...(nextBindings['asset:bitget'] !== 'off' ? { 'asset:bitget': nextBindings['asset:bitget'] } : {}),
+    };
+    const payload: StoredFile = { version: 1, updatedAt, bindings: storedBindings };
     try {
       writeAtomic0600(file, `${JSON.stringify(payload, null, 2)}\n`);
     } catch {
@@ -724,13 +784,34 @@ export function createCredentialReuseManager(options: CredentialReuseOptions) {
           revision: `${choice}:${live.hl.revision}`,
         };
       },
+      bitget() {
+        const state = readCurrentState();
+        const choice = state.bindings['asset:bitget'];
+        if (choice !== 'native-spread:bitget') return null;
+        const live = readProviderLive(choice);
+        if (!live.available || !live.bitget) return null;
+        const meta = PROVIDER_BY_ID.get(choice)!;
+        return {
+          apiKey: live.bitget.apiKey,
+          apiSecret: live.bitget.apiSecret,
+          passphrase: live.bitget.passphrase,
+          accountMode: live.bitget.accountMode,
+          uid: live.bitget.uid ?? null,
+          sourceId: choice,
+          sourceLabel: meta.label,
+          revision: `${choice}:${live.bitget.accountMode}:${live.bitget.revision}`,
+        };
+      },
       revision() {
         const state = readCurrentState();
         const gChoice = state.bindings['asset:gate'];
         const hChoice = state.bindings['asset:hyperliquid'];
+        const bChoice = state.bindings['asset:bitget'];
         const gRev = (gChoice === 'crossex' || gChoice === 'native-spread:gate') ? (readProviderLive(gChoice).revision ?? 'none') : 'off';
         const hRev = (hChoice === 'native-spread:hyperliquid' || hChoice === 'native-spread:hl-xyz') ? (readProviderLive(hChoice).revision ?? 'none') : 'off';
-        return `${state.updatedAt ?? ''}|${state.configError ?? ''}|g:${gChoice}:${gRev}|h:${hChoice}:${hRev}`;
+        const bLive = bChoice === 'native-spread:bitget' ? readProviderLive(bChoice) : null;
+        const bRev = bLive?.available && bLive.bitget ? `${bLive.bitget.accountMode}:${bLive.revision ?? 'none'}` : 'off';
+        return `${state.updatedAt ?? ''}|${state.configError ?? ''}|g:${gChoice}:${gRev}|h:${hChoice}:${hRev}|b:${bChoice}:${bRev}`;
       },
     };
   }

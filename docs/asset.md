@@ -1,5 +1,30 @@
 # Asset 模块：实施方案 v1.0
 
+## Bitget 总资产估值同步与原生跨所账户只读复用（2026-12-31，R3，回滚版本 v0.433.1）
+
+针对资产账本 Bitget 卡片原本仅支持独立录入只读密钥做链上折价充值核验、无法复用原生跨所（`native-spread`）已有 Bitget 账户且不计入资产明细的问题，按 R3 扩展如下：
+
+- **用户可见行为**：
+  1. **Bitget 总资产估值同步（独立只读与跨模块复用一致支持）**：Bitget 接入资产账本交易所模式（`mode: 'bitget'`），参与资产明细、交易所资产汇总与每日快照。统一账户（UTA）读取 `GET /api/v3/account/assets` 顶层 USD 净权益（`accountEquity`，含现货、杠杆、合约与未实现盈亏，不重复累加分项）并叠加 `GET /api/v3/account/funding-assets` 资金账户折算美元；经典账户读取 `GET /api/v2/account/all-account-balance` 各子账户折合 USDT 估值并按 USDT/USD 汇率换算美元。首次连接/复用同步原位升级已有手动 `Bitget` 行，无原行时自动新增；断开时保留旧值，不改既有历史快照。
+  2. **原生跨所 Bitget 账户跨模块只读复用**：在 `设置 → 跨模块兼容 API 复用`（`#/settings`）新增来源 `native-spread:bitget`（原生跨所 · Bitget 交易 API）与消费端 `asset:bitget`（资产账本 · Bitget 估值同步与充值核验，默认 `off`，须 `confirmTradeKeyRead: true` 二次确认）。复用仅在资产账本未配置独立 Bitget 连接时动态生效，绝不将密钥写入 `asset.sqlite`，同时驱动 Bitget 资产估值同步与链上折价充值地址核验（`chain-arb`）。
+  3. **资产页 Bitget 卡片一键复用**：当资产账本未配置独立 Bitget 连接、原生跨所已配置 Bitget 账户且复用配置文件正常时，Bitget 卡片除前往设置页引导外，直接提供「一键复用原生跨所账户」按钮，点击后弹出交易密钥只读复用二次确认弹窗，经 `/api/credential-reuse`（含 Step-Up/2FA 防护）启用互通并立即刷新账本视图。
+- **影响面与待改文件**：
+  - 跨模块复用与装配：`src/service/credential-reuse.ts`、`src/service/domain-assembly.ts`。
+  - Bitget 权限分层、估值与充值核验：`src/asset/sources/bitget-deposit.ts`、`src/asset/sources/bitget.ts`（新增）、`src/asset/wallet-deposit-source.ts`、`src/asset/bitget-deposit-proof.ts`。
+  - 资产账本与同步：`src/asset/{types,asset-values,views,source-ledger,seed,source-import,ledger-read,sync,store}.ts`。
+  - 前端与缓存失效：`web/src/shared/read-view-client.ts`、`web/src/settings/{credential-reuse-form.ts,CredentialReusePanel.tsx}`、`web/src/asset/{asset-connection-form.ts,asset-format.ts,asset.css,AssetPage.tsx,AssetConnections.tsx}`。
+  - 测试与文档：`test/{credential-reuse,asset-bitget-deposit-proof,asset-sync,asset-store,asset-positions-service,global-risk}.test.ts`、`web/test/{credential-reuse-form,asset-connection-form}.test.mjs`、`web/browser/credential-reuse.test.mjs`、`docs/{asset,global-risk,module-index,frontend}.md`。
+- **失败路径与有界恢复（L207 / L209）及回滚版本**：
+  - **独立连接与复用权限边界**：资产账本独立录入的 Bitget 连接仍强制要求只读 Key（UTA 拒绝 `read-and-write`、经典仅放行只读权限白名单），HTTP 入口无法注入交易密钥放行标记；复用 `native-spread:bitget` 时仅发只读 GET，仍强制核对 `expectedUid`、UTA `uta_mgt` 读权与 `accountMode === 'unified'`（拒绝 `hybrid`/`upgrading`/`switching` 及 `40085`/`25245` 模式错配），绝不跨版本回退。
+  - **独立连接优先与 L207 吊销**：独立连接存在时（即使密文损坏或主密钥缺失）绝不静默降级回退到复用源；原生跨所 `bitget-account.json` 删档、轮换、切模式、复用关闭或配置损坏时，即时撤销全部已发充值证明并停止复用同步。
+  - **L209 拒权与 429 共享限流**：Bitget 估值同步与充值核验共用 429 退避窗及拒权时钟 `deniedAt`（独立连接走 `historyGeneration`，外部复用走有界内存代次）；任一侧收到 `401`/`403`/拒权错误码立即作废已发证明并拒绝早于拒绝时刻的旧缓存响应，错误文案不泄露任何密钥、Passphrase 或 UID。
+  - **经典账户权限不足与错误兜底**：原生跨所经典账户若未勾选钱包/现货读权，访问 `all-account-balance` 或充值地址接口会触发 `40014` 权限拒绝并明确展示错误、保留旧值，不写假 0。
+  - **回滚版本**：**`v0.433.1`**（`bf06a9a9`）。零 SQLite DDL 变更；`credential-reuse.json` 在 `asset:bitget` 为 `off` 时不写入该键，关闭后回滚旧版无感兼容（若未关闭直接回滚，旧版会按安全降级暂停复用并在设置页点击「按当前配置恢复保存」即可恢复）。
+- **范围外事项**：
+  - 不接入 Bitget 实时持仓与历史成交查询（`/api/asset/positions`、`/api/asset/fills` 与 MCP 保持现有 7 所范围）；
+  - 不允许 `asset:bitget` 反向向策略或总览保证金暴露凭据，不放宽策略间写密钥隔离与 `READ_TOKEN_ROUTES`；
+  - 不修改工作台导入白名单（`connectionExchange('bitget')` 维持返回 `null`）。
+
 ## 工作台导入前的 Aster 账号目录校验（2026-12-28，R3）
 
 复核扩展至 `aggregateAster` 读取的余额明细。明细须为可读取的数组，缺失、坏行或不可用数值均在准备阶段报错，不能在替换后才让账本页报错。覆盖导入失败保留原模拟连接的断言，空明细数组仍合法。回退和权限边界同下。

@@ -5,8 +5,18 @@
 // (/api/asset/evm-wallets/*) is this service's own and has no workbench counterpart.
 import { TriangleAlert, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { api, ApiError } from '../api.ts';
+import { useDialogGuard } from '../AppDialog.tsx';
 import { insecurePage } from '../page-transport.ts';
 import { newRequestId } from '../shared/request-ids.ts';
+import { useLiveResource } from '../use-live-resource.ts';
+import {
+  canQuickReuseBitget,
+  CREDENTIAL_REUSE_PATH,
+  CREDENTIAL_REUSE_REFRESH_MS,
+  tradeKeyConfirmDialog,
+  type CredentialReuseView,
+} from '../settings/credential-reuse-form.ts';
 import { ASSET_SYNC_STALE_MS, evmWalletSyncState, isTimestampStale, money, stamp } from './asset-format.ts';
 import { CONNECTION_NAMES, CONNECTIONS_PATH, SIDE_EXCHANGES, connectionCredentials, pendingText, type ConnectionExchange, type CardExchange, type DirectCardExchange, type BitgetMode } from './asset-connection-form.ts';
 import { VariationalSessionForm } from '../monitor/MonitorVariationalSession.tsx';
@@ -33,7 +43,7 @@ const ASTER_LIMIT = 10;
 const CARD_EXCHANGES = ['bybit', 'binance', 'okx', 'gate', 'bitget', 'variational', 'hyperliquid', 'rh-lighter'] as const satisfies readonly CardExchange[];
 
 const DESCRIPTIONS: Record<CardExchange, string> = {
-  bitget: '仅用于链上折价扫描，核验当前账户在所选网络的充值地址。',
+  bitget: '统一账户净权益与资金账户余额，或经典各子账户折合 USDT 换算美元估值；同时用于链上折价扫描的充值地址核验。',
   bybit: '统一账户净权益与资金账户余额；包含未实现盈亏，不重复累加保证金。',
   binance: '国际站钱包资产估值，读取各钱包折合 USDT 的余额并换算为美元；范围以 Binance 接口返回为准。',
   okx: '当前账户总资产的美元估值，查看交易、资金和理财账户分项；范围以 OKX 接口返回为准，不自动汇总子账户。',
@@ -44,7 +54,7 @@ const DESCRIPTIONS: Record<CardExchange, string> = {
 };
 
 const PANEL_INTRO: Record<DirectCardExchange, string> = {
-  bitget: '验证密钥的只读权限与账户模式后，加密保存连接。',
+  bitget: '验证密钥的只读权限、账户模式与总资产估值，成功后加密保存连接。',
   bybit: '验证只读权限与余额，成功后加密保存。', binance: '验证只读权限与余额，成功后加密保存。', okx: '验证只读权限与余额，成功后加密保存。',
   gate: '验证账户余额可读，成功后加密保存；无法自动验证密钥只读权限。',
   hyperliquid: '通过公开接口读取主账户总值，无需 API Key 或私钥；验证地址与账户总值后保存。',
@@ -52,7 +62,7 @@ const PANEL_INTRO: Record<DirectCardExchange, string> = {
 };
 
 const PANEL_HELP: Record<DirectCardExchange, string> = {
-  bitget: '选择与 Bitget 账户一致的模式。统一账户需要账户管理读取权限；经典账户使用只读密钥。关闭交易、划转和提现等写权限。',
+  bitget: '选择与 Bitget 账户一致的模式。统一账户需要账户管理读取权限（uta_mgt）；经典账户使用只读密钥。关闭交易、划转和提现等写权限。',
   bybit: 'HMAC 类型只读 API，需要账户与资产读取权限；不读取子账户及理财产品。',
   binance: '仅支持 Binance 国际站 HMAC API。开启读取权限，关闭交易、划转和提现等写入权限；首次验证成功后才保存连接与资产估值。',
   okx: '仅支持 OKX 国际站实盘 API。只开启读取权限，关闭交易与提现权限；验证账户总资产成功后保存。',
@@ -84,9 +94,64 @@ type Props = {
   onOpen: (exchange: CardExchange | null) => void;
   onExpired: () => void;
   onVarSessionChanged: () => void;
+  onReuseChanged?: () => void;
 };
 
-export function ConnectionsView({ connections, accounts, evmWallets, now, writer, opened, onOpen, onExpired, onVarSessionChanged }: Props) {
+export function ConnectionsView({ connections, accounts, evmWallets, now, writer, opened, onOpen, onExpired, onVarSessionChanged, onReuseChanged }: Props) {
+  const dialog = useDialogGuard();
+  const reuseResource = useLiveResource<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
+    intervalMs: CREDENTIAL_REUSE_REFRESH_MS,
+    onExpired,
+  });
+  const reuseViewRef = useRef(reuseResource.data);
+  reuseViewRef.current = reuseResource.data;
+  const connectionsRef = useRef(connections);
+  connectionsRef.current = connections;
+  const [reuseBusy, setReuseBusy] = useState(false);
+  const reuseBusyRef = useRef(false);
+  const [reuseNotice, setReuseNotice] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+
+  const enableBitgetReuse = async () => {
+    if (reuseBusyRef.current || writer.busy) return;
+    const currentView = reuseViewRef.current;
+    if (!canQuickReuseBitget(currentView, connectionsRef.current.bitget.configured) || !currentView) return;
+    const confirmSpec = tradeKeyConfirmDialog(currentView, { 'asset:bitget': 'native-spread:bitget' });
+    reuseBusyRef.current = true;
+    setReuseBusy(true);
+    setReuseNotice(null);
+    try {
+      const ok = await dialog.confirm(
+        confirmSpec?.message ?? '启用后，资产账本将在未配置独立只读连接时，借用原生跨所的 Bitget API 仅发送只读 GET 资产估值查询与链上充值地址核验（绝不下单、划转或复制密钥入资产库）。是否仍要启用此复用？',
+        {
+          title: confirmSpec?.title ?? '确认资产账本复用 Bitget 交易 API（仅只读）',
+          confirmLabel: confirmSpec?.confirmLabel ?? '确认只读复用',
+          tone: 'danger',
+        },
+      );
+      if (!ok || !dialog.isAlive()) return;
+      if (!canQuickReuseBitget(reuseViewRef.current, connectionsRef.current.bitget.configured)) return;
+      const updated = await api<CredentialReuseView>(CREDENTIAL_REUSE_PATH, {
+        body: { bindings: { 'asset:bitget': 'native-spread:bitget' }, confirmTradeKeyRead: true },
+      });
+      if (!dialog.isAlive()) return;
+      reuseResource.commit(updated);
+      setReuseNotice({ tone: 'ok', text: '已开启原生跨所 Bitget 只读复用，正在同步估值与充值核验状态。' });
+      onReuseChanged?.();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        onExpired();
+        return;
+      }
+      if (dialog.isAlive()) {
+        setReuseNotice({ tone: 'err', text: error instanceof Error ? error.message : String(error) });
+        void reuseResource.refresh();
+      }
+    } finally {
+      reuseBusyRef.current = false;
+      if (dialog.isAlive()) setReuseBusy(false);
+    }
+  };
+
   return <div className="connections-grid">
     {opened === 'variational'
       ? <SharedVarPanel now={now} onClose={() => onOpen(null)} onExpired={onExpired} onChanged={onVarSessionChanged} />
@@ -98,8 +163,12 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
       const connection = connections[name];
       if (!connection) return null;
       const reused = Boolean(connection.reusedFrom);
-      const supportsReuse = name === 'gate' || name === 'hyperliquid';
-      return <section className="panel connection-card" key={name}>
+      const supportsReuse = name === 'gate' || name === 'hyperliquid' || name === 'bitget';
+      const quickBitget = name === 'bitget' ? canQuickReuseBitget(reuseResource.data, connection.configured) : null;
+      const bitgetModeTag = name === 'bitget' && connection.configured && connections.bitget.accountMode
+        ? (connections.bitget.accountMode === 'uta' ? '统一账户（UTA） · ' : '经典账户 · ')
+        : '';
+      return <section className="panel connection-card" key={name} data-connection-card={name}>
         <div className="connection-card-title">
           <div className={'exchange-mark ' + name} aria-hidden="true">{CONNECTION_NAMES[name][0]}</div>
           <h2>{CONNECTION_NAMES[name]}</h2>
@@ -108,19 +177,48 @@ export function ConnectionsView({ connections, accounts, evmWallets, now, writer
           </span>
         </div>
         <p className="help">{DESCRIPTIONS[name]}</p>
-        <p className="help sync-time">{name === 'bitget' ? <>{connection.configured && connection.scope ? connection.scope + ' · ' : ''}
-          {connection.lastSync ? '最近验证：' + stamp(connection.lastSync) : '尚未验证'}</> : '最近成功同步：' + stamp(connection.lastSync)}</p>
+        <p className="help sync-time">{bitgetModeTag}最近成功同步：{stamp(connection.lastSync)}</p>
         {reused ? (
           <p className="help">
             当前未保存独立连接，正只读复用「{connection.reusedFromLabel ?? connection.reusedFrom}」。可在 <a href="#/settings">设置 → 跨模块兼容 API 复用</a> 中调整，或在下方配置独立连接覆盖。
+          </p>
+        ) : quickBitget ? (
+          <p className="help">
+            检测到「{quickBitget.providerLabel}」已配置{quickBitget.accountModeHint || quickBitget.maskedIdentity
+              ? `（${[quickBitget.accountModeHint, quickBitget.maskedIdentity ? 'UID ' + quickBitget.maskedIdentity : ''].filter(Boolean).join(' · ')}）`
+              : ''}，可一键只读复用，无需重复录入；也可在 <a href="#/settings">设置 → 跨模块兼容 API 复用</a> 中统一管理。
           </p>
         ) : !connection.configured && supportsReuse ? (
           <p className="help">
             若已在其他模块配置兼容账户，可前往 <a href="#/settings">设置 → 跨模块兼容 API 复用</a> 启用互通，无需重复录入。
           </p>
         ) : null}
+        {name === 'bitget' && reuseNotice ? (
+          <p className={reuseNotice.tone === 'err' ? 'error-text' : 'help'} role={reuseNotice.tone === 'err' ? 'alert' : 'status'} data-bitget-reuse-message="">{reuseNotice.text}</p>
+        ) : null}
         {connection.error ? <p className="error-text">{connection.error}</p> : null}
-        <div className="form-actions"><button type="button" className="button primary" disabled={writer.busy} aria-expanded={opened === name} onClick={() => { writer.clear(); onOpen(name); }}>{name === 'variational' ? (connection.configured ? '管理共享会话' : '配置共享会话') : reused ? '配置独立连接' : (connection.configured ? '更新连接' : '连接账户')}</button></div>
+        <div className="form-actions">
+          {quickBitget ? (
+            <button
+              type="button"
+              className="button primary"
+              data-bitget-quick-reuse=""
+              disabled={writer.busy || reuseBusy}
+              onClick={() => void enableBitgetReuse()}
+            >
+              {reuseBusy ? '启用中…' : '一键复用原生跨所账户'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className={quickBitget ? 'button' : 'button primary'}
+            disabled={writer.busy || reuseBusy}
+            aria-expanded={opened === name}
+            onClick={() => { writer.clear(); setReuseNotice(null); onOpen(name); }}
+          >
+            {name === 'variational' ? (connection.configured ? '管理共享会话' : '配置共享会话') : reused ? '配置独立连接' : (connection.configured ? '更新连接' : '连接账户')}
+          </button>
+        </div>
       </section>;
     })}
     <AsterAccounts accounts={accounts} now={now} writer={writer} />
@@ -179,7 +277,7 @@ function ConnectPanel({ exchange, configured, accountMode: savedMode, writer, on
       {error ? <p className="error-text" role="alert">{error}</p> : null}
       <div className="form-actions">
         <button type="button" className="button" disabled={writer.busy} onClick={onClose}>取消</button>
-        {configured ? <button type="button" className="button" disabled={writer.busy} onClick={() => void writer.run(CONNECTIONS_DELETE_PATH, { exchange }, onClose)}>{exchange === 'bitget' ? '断开充值核验连接' : '断开并保留估值'}</button> : null}
+        {configured ? <button type="button" className="button" disabled={writer.busy} onClick={() => void writer.run(CONNECTIONS_DELETE_PATH, { exchange }, onClose)}>断开并保留估值</button> : null}
         <button type="submit" className="button primary" disabled={writer.busy}>{writer.busy ? '验证中…' : '验证并连接'}</button>
       </div>
     </form>

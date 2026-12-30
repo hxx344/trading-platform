@@ -57,7 +57,9 @@ const demoSources: AssetSources = {
   async yuanQuote() { await pause(); return { rate: 7.12, status: { source: 'Coinbase', fetchedAt: new Date().toISOString(), rateDate: null, error: null } }; },
   syncBinance: c => read(c, 12_345.67), syncBybit: c => read(c, 8_765.43), syncAster: c => read(c, 2_500),
   validateAsterWallet: c => ({ address: c.walletAddress }),
-  syncOkx: c => read(c, 3_210), syncGate: c => read(c, 1_100), syncVariational: c => read(c as never, 640),
+  syncOkx: c => read(c, 3_210), syncGate: c => read(c, 1_100),
+  syncBitget: async c => ({ ...(await read(c, 5_600)), verifiedAt: Date.now() }),
+  syncVariational: c => read(c as never, 640),
   syncHyperliquid: c => read(c, 4_400), syncRhLighter: c => read(c, 950),
   syncLighterAccount: async accountIndex => {
     await pause();

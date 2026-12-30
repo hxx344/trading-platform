@@ -132,6 +132,12 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
   const goShield = useCallback(() => navigate('shield'), [navigate]);
   const connect = useCallback((exchange: CardExchange | 'aster') => { writer.clear(); setView('connections'); syncAssetHash('connections'); importOpenRef.current = false; setImportOpen(false); setConnecting(exchange === 'aster' ? null : exchange); window.scrollTo({ top: 0 }); }, [writer.clear]);
   const onVarSessionChanged = useCallback(() => { void state.refresh(); void refreshLedger(); void refreshHistory(); }, [state.refresh, refreshLedger, refreshHistory]);
+  const onReuseChanged = useCallback(() => {
+    void state.refresh();
+    void refreshLedger();
+    void refreshHistory();
+    if (!importOpenRef.current && !gate.held) void sync.current(false);
+  }, [state.refresh, refreshLedger, refreshHistory, gate]);
 
   const stateError = readFailure(state), ledgerError = readFailure(ledger);
   if (!state.data) return <div className="asset-desk"><div className="page"><header className="wb-heading"><div><h1>资产账本</h1></div></header>{stateError
@@ -214,7 +220,7 @@ export function AssetPage({ tab, onExpired }: { tab?: Exclude<View, 'overview'>;
             : view === 'history' ? <History key={matched?.generation ?? 'waiting'} history={matched} error={historyError} onMismatch={onWritten} />
             : view === 'withdrawals' ? <Withdrawals key={withdrawalView?.generation ?? 'waiting'} view={withdrawalView} today={data.today} error={readFailure(withdrawals) ?? (withdrawals.data && !withdrawalView ? '账本已变更，等待匹配的出金记录。' : null)} writer={writer} />
             : view === 'shield' ? <AssetSpotShieldPanel key={generation} generation={generation} initialData={data.spotShield} onConnect={() => connect('hyperliquid')} onExpired={onExpired} />
-            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={now} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} /></Suspense></LazyBoundary>}
+            : <LazyBoundary key="asset-connections" what="交易所连接管理" className="notice"><Suspense fallback={<StatePanel kind="loading" title="加载交易所连接…" />}><ConnectionsView connections={data.ledger.connections} accounts={data.ledger.asterAccounts} evmWallets={data.evmWallets} now={now} writer={writer} opened={connecting} onOpen={setConnecting} onExpired={onExpired} onVarSessionChanged={onVarSessionChanged} onReuseChanged={onReuseChanged} /></Suspense></LazyBoundary>}
           <footer className="page-footer">{VIEW_DESCRIPTIONS[view]} · {data.ledger.dataKind === 'example' ? '示例账本 · 尚未导入原表' : '源自《资产统计.xlsx》'} · 起始持仓 {data.ledger.baselineDate} · 自 {data.ledger.startedAt} 开始更新</footer>
         </Fragment>}
     </div>
@@ -400,7 +406,7 @@ function Overview({ data, now, history, chart, version, example, writer, onWithd
   }, [data.ledger.assets, onWithdrawals, writer]);
   const { ledger, summary } = data, { measures, valuation } = summary;
   const fx = useMemo(() => fxView(ledger.fxStatus, now), [ledger.fxStatus, now]);
-  const pending = Object.entries(ledger.connections).filter(([name, item]) => name !== 'bitget' && !item.configured).length;
+  const pending = Object.values(ledger.connections).filter(item => !item.configured).length;
   const rows = useMemo(
     () => data.rows.filter(asset => filter === 'all' || (filter === 'manual' ? asset.mode === 'manual' : asset.mode !== 'manual')),
     [data.rows, filter],
@@ -442,7 +448,7 @@ function Overview({ data, now, history, chart, version, example, writer, onWithd
             const connection = ledger.connections[name];
             if (!connection) return null;
             return <button type="button" className="connection-row" key={name} onClick={() => onConnect(name)}><div className={'exchange-mark ' + name} aria-hidden="true">{CONNECTION_NAMES[name][0]}</div>
-              <div><strong>{CONNECTION_NAMES[name]}</strong><small>{connection.configured ? (name === 'bitget' ? '充值核验 · ' : '已连接 · ') + stamp(connection.lastSync) : pendingText(name)}{connection.error ? <span className="warn-text"> · {name === 'bitget' ? '核验失败' : '同步失败'}</span> : null}</small></div>
+              <div><strong>{CONNECTION_NAMES[name]}</strong><small>{connection.configured ? (connection.reusedFrom ? '已互通 · ' : '已连接 · ') + stamp(connection.lastSync) : pendingText(name)}{connection.error ? <span className="warn-text"> · 同步失败</span> : null}</small></div>
               <ChevronRight size={16} aria-hidden="true" /></button>;
           })}
           <div className="connection-row"><div className="exchange-mark virtual" aria-hidden="true">V</div><div><strong>Virtual</strong><small>实时单价 · 数量手动</small></div></div>

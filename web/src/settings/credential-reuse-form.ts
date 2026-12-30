@@ -79,6 +79,69 @@ export function requiresTradeKeyConfirmation(
   });
 }
 
+export interface TradeKeyConfirmDialogSpec {
+  title: string;
+  message: string;
+  confirmLabel: string;
+}
+
+/** 按本次启用的 readonly_over_trade_key 目标生成准确的交易密钥只读复用二次确认文案。 */
+export function tradeKeyConfirmDialog(
+  view: CredentialReuseView | null | undefined,
+  draft: CredentialReuseDraft,
+): TradeKeyConfirmDialogSpec | null {
+  if (!view) return null;
+  const targets = view.consumers.filter(consumer => {
+    if (consumer.boundary !== 'readonly_over_trade_key') return false;
+    const next = draft[consumer.id];
+    return next !== undefined && next !== 'off' && next !== consumer.selectedChoice;
+  });
+  if (targets.length === 0) return null;
+  const hasGate = targets.some(item => item.id === 'asset:gate');
+  const hasBitget = targets.some(item => item.id === 'asset:bitget');
+  if (hasBitget && !hasGate) {
+    return {
+      title: '确认资产账本复用 Bitget 交易 API（仅只读）',
+      message: '启用后，资产账本将在未配置独立只读连接时，借用原生跨所的 Bitget API 仅发送只读 GET 资产估值查询与链上充值地址核验（绝不下单、划转或复制密钥入资产库）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
+      confirmLabel: '确认只读复用',
+    };
+  }
+  if (hasGate && hasBitget) {
+    return {
+      title: '确认资产账本复用 Gate / Bitget 交易 API（仅只读）',
+      message: '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate 与 Bitget API 仅发送只读 GET 余额与充值地址核验查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
+      confirmLabel: '确认只读复用',
+    };
+  }
+  return {
+    title: '确认资产账本复用交易 API（仅只读）',
+    message: '启用后，资产账本将在未配置独立只读连接时，借用所选交易模块的 Gate API 仅发送只读 GET 余额查询（绝不下单、划转或持久化密钥副本）。建议优先为资产账本配置独立只读 Key；是否仍要启用此复用？',
+    confirmLabel: '确认只读复用',
+  };
+}
+
+export interface BitgetQuickReuseInfo {
+  providerLabel: string;
+  accountModeHint: string | null;
+  maskedIdentity: string | null;
+}
+
+/** 仅当资产账本未配置 Bitget 连接、复用配置正常且原生跨所 Bitget 可用时，允许在资产页 Bitget 卡片直接一键启用复用。 */
+export function canQuickReuseBitget(
+  view: CredentialReuseView | null | undefined,
+  bitgetConfigured: boolean,
+): BitgetQuickReuseInfo | null {
+  if (bitgetConfigured || !view || view.configError) return null;
+  const provider = view.providers.find(item => item.id === 'native-spread:bitget');
+  const consumer = view.consumers.find(item => item.id === 'asset:bitget');
+  if (!provider?.available || !consumer || consumer.ownConfigured) return null;
+  return {
+    providerLabel: provider.label,
+    accountModeHint: provider.accountModeHint,
+    maskedIdentity: provider.maskedIdentity,
+  };
+}
+
 export function buildCredentialReusePatch(
   view: CredentialReuseView,
   draft: CredentialReuseDraft,

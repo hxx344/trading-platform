@@ -605,7 +605,7 @@ test('跨模块凭据回退：仅动态生效不写入 connections 表、独立�
 
   try {
     // 1. 无独立连接时：ownConnectionFlags 均为 false，readGateCredentialForReuse 返回 null（绝不递归暴露回退凭据）
-    assert.deepEqual(fallbackStore.ownConnectionFlags?.(), { gate: false, hyperliquid: false });
+    assert.deepEqual(fallbackStore.ownConnectionFlags?.(), { gate: false, hyperliquid: false, bitget: false });
     assert.equal(fallbackStore.readGateCredentialForReuse?.(), null);
 
     // 2. ledger 展示已互通态；sync 成功同步估值且 connections 表仍为空（绝不落盘借用密钥）
@@ -632,7 +632,7 @@ test('跨模块凭据回退：仅动态生效不写入 connections 表、独立�
     });
     assert.equal(connected.ledger?.connections.gate.configured, true);
     assert.equal(connected.ledger?.connections.gate.reusedFrom, undefined);
-    assert.deepEqual(fallbackStore.ownConnectionFlags?.(), { gate: true, hyperliquid: false });
+    assert.deepEqual(fallbackStore.ownConnectionFlags?.(), { gate: true, hyperliquid: false, bitget: false });
     const ownCred = fallbackStore.readGateCredentialForReuse?.();
     assert.equal(ownCred?.apiKey, 'own-gate-key-7777');
     assert.equal(connected.ledger?.assets.find(a => a.mode === 'gate')?.value, 8_888);

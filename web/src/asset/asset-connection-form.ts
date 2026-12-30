@@ -3,7 +3,7 @@ import { EXCHANGE_NAMES } from '../../../src/asset/views.ts';
 
 const { 'dex-spread': _dexSpread, 'evm-wallet': _evmWallet, ...LEDGER_EXCHANGE_NAMES } = EXCHANGE_NAMES;
 export type ConnectionExchange = keyof Ledger['connections'];
-export const CONNECTION_NAMES: Record<ConnectionExchange, string> = { ...LEDGER_EXCHANGE_NAMES, bitget: 'Bitget' };
+export const CONNECTION_NAMES: Record<ConnectionExchange, string> = LEDGER_EXCHANGE_NAMES;
 export type CardExchange = Exclude<ConnectionExchange, 'aster'>;
 export type DirectCardExchange = Exclude<CardExchange, 'variational'>;
 export type BitgetMode = NonNullable<Ledger['connections']['bitget']['accountMode']>;
@@ -19,7 +19,7 @@ export const SIDE_EXCHANGES = ['bybit', 'binance', 'okx', 'gate', 'bitget', 'ast
 
 /** The side panel's line for a connection that is not set up yet (dashboard.tsx 数据连接). */
 export function pendingText(exchange: ConnectionExchange): string {
-  if (exchange === 'bitget') return '待连接充值核验接口';
+  if (exchange === 'bitget') return '待连接资产与充值核验接口';
   return exchange === 'variational' ? '待配置共享 Omni 会话' : exchange === 'hyperliquid' ? '待填写主账户地址' : exchange === 'rh-lighter' ? '待填写 L1 钱包地址' : exchange === 'gate' ? '待连接资产读取接口' : '待连接只读接口';
 }
 

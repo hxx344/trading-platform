@@ -26,7 +26,7 @@ import type { Asset, Ledger } from './types.ts';
 import type { ImportSummary } from './views.ts';
 export type { ImportSummary } from './views.ts';
 import { seedLedger } from './seed.ts';
-import { EXAMPLE_SOURCE, isGateProject, isHyperliquidProject, parseSource, type SourceLedger } from './source-ledger.ts';
+import { EXAMPLE_SOURCE, isBitgetProject, isGateProject, isHyperliquidProject, parseSource, type SourceLedger } from './source-ledger.ts';
 import { quantityValue, withMarketQuantity, UNKNOWN_QUANTITY_ERROR } from './asset-values.ts';
 import { AssetInputError } from './validation.ts';
 import { saveSetting, saveSnapshot, type PositionsPeek } from './writes.ts';
@@ -72,7 +72,7 @@ export function parseImportBody(value: unknown): ImportInput {
 export function importPlan(source: SourceLedger, current: Ledger, previous: SourceLedger, at: number) {
   const imported = seedLedger(source), old = seedLedger(previous);
   const retained: string[] = [], matched = new Set<string>();
-  const key = (asset: Asset) => asset.mode === 'manual' ? isGateProject(asset.project) ? 'gate' : isHyperliquidProject(asset.project) ? 'hyperliquid' : asset.project + '\0' + asset.kind : asset.mode;
+  const key = (asset: Asset) => asset.mode === 'manual' ? isGateProject(asset.project) ? 'gate' : isBitgetProject(asset.project) ? 'bitget' : isHyperliquidProject(asset.project) ? 'hyperliquid' : asset.project + '\0' + asset.kind : asset.mode;
   const edited = (asset: Asset) => {
     const base = old.assets.find(a => a.id === asset.id);
     return !base || asset.quantity !== base.quantity || (asset.mode === 'manual' && (asset.price !== base.price || asset.value !== base.value));
@@ -83,7 +83,7 @@ export function importPlan(source: SourceLedger, current: Ledger, previous: Sour
     const saved = existing[0];
     if (!saved) return asset;
     matched.add(saved.id);
-    if ((asset.mode === 'bybit' || asset.mode === 'aster' || asset.mode === 'binance' || asset.mode === 'okx' || asset.mode === 'gate' || asset.mode === 'variational' || asset.mode === 'hyperliquid' || asset.mode === 'rh-lighter') && (current.connections[asset.mode].configured || current.connections[asset.mode].lastSync)) {
+    if ((asset.mode === 'bybit' || asset.mode === 'aster' || asset.mode === 'binance' || asset.mode === 'okx' || asset.mode === 'gate' || asset.mode === 'bitget' || asset.mode === 'variational' || asset.mode === 'hyperliquid' || asset.mode === 'rh-lighter') && (current.connections[asset.mode].configured || current.connections[asset.mode].lastSync)) {
       retained.push(asset.project + ' 已同步余额');
       return { ...saved, id: asset.id, cell: asset.cell };
     }
@@ -102,7 +102,7 @@ export function importPlan(source: SourceLedger, current: Ledger, previous: Sour
   });
   let nextId = Math.max(0, ...imported.assets.map(a => (/^row-(\d+)$/.test(a.id) ? Number(a.id.slice(4)) : 0))) + 1;
   for (const asset of current.assets) {
-    const syncedWallet = (asset.mode === 'binance' || asset.mode === 'okx' || asset.mode === 'gate' || asset.mode === 'variational' || asset.mode === 'hyperliquid' || asset.mode === 'rh-lighter') && (current.connections[asset.mode].configured || current.connections[asset.mode].lastSync);
+    const syncedWallet = (asset.mode === 'binance' || asset.mode === 'okx' || asset.mode === 'gate' || asset.mode === 'bitget' || asset.mode === 'variational' || asset.mode === 'hyperliquid' || asset.mode === 'rh-lighter') && (current.connections[asset.mode].configured || current.connections[asset.mode].lastSync);
     const syncedDex = asset.mode === 'dex-spread' || asset.mode === 'evm-wallet';
     if (!matched.has(asset.id) && (edited(asset) || syncedWallet || syncedDex)) {
       imported.assets.push({ ...asset, id: 'row-' + nextId++ });

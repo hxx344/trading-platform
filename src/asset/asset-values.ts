@@ -47,7 +47,7 @@ export const SNAPSHOT_SOURCE_MAX_AGE_MS = 15 * 60_000;
 /** EVM wallets are normally read every 30 minutes, so their snapshot freshness matches the page's 45-minute threshold. */
 export const EVM_SNAPSHOT_MAX_AGE_MS = 45 * 60_000;
 
-const EXCHANGE_MODES = ['bybit', 'aster', 'binance', 'okx', 'gate', 'variational', 'hyperliquid', 'rh-lighter'] as const;
+const EXCHANGE_MODES = ['bybit', 'aster', 'binance', 'okx', 'gate', 'bitget', 'variational', 'hyperliquid', 'rh-lighter'] as const;
 type ExchangeConnections = Record<(typeof EXCHANGE_MODES)[number], Pick<Connection, 'configured'>>;
 
 /** Exchanges whose credentials are currently saved; Aster counts as configured while any account is. */

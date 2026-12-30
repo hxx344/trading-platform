@@ -3,7 +3,7 @@ import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { intentSymbol } from './pair.ts';
-import { isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
+import { isGenericChildOrder, isIncrementalOrder, isMakerMode, isMarketOrder } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 type ActiveRead = { uid: string; jobId?: string; slot: Slot; aliases(orderId: string): Observation[] };
@@ -378,8 +378,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       if (job.genericRepair.first) {
         for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
       }
-      if (!job.pending || !/^cx-[ih]-/.test(job.pending.text) ||
-          !job.pending.text.slice(5).startsWith(job.genericRepair.batch + '-')) return;
+      if (!job.pending || !isGenericChildOrder(job.pending.text, job.genericRepair.batch)) return;
       const target = watchEvidence(book);
       if (!target) return;
       // 下限只否决少报，不能绑定 ID 或确认拒单。逐笔与订单累计取较大值。
@@ -545,8 +544,8 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
   async function settle<T>(text: string, commit: () => T): Promise<T> {
     const { job, binding, bindingVersion, rebalance } = book.state;
     const slot = rebalance?.pending?.intent.text === text ? 'rebalance' : job?.ioc?.text === text ? 'ioc' : 'pending';
-    const batch = slot === 'pending' && /^cx-[ih]-/.test(text) && job?.genericRepair?.first &&
-      text.slice(5).startsWith(job.genericRepair.batch + '-') ? job.genericRepair.batch : undefined;
+    const batch = slot === 'pending' && job?.genericRepair?.first &&
+      isGenericChildOrder(text, job.genericRepair.batch) ? job.genericRepair.batch : undefined;
     const current = () => binding && book.state.binding?.uid === binding.uid && intentFor(book, slot)?.text === text
       && (!batch || (book.state.bindingVersion === bindingVersion && book.state.job?.genericRepair?.batch === batch))
       && (slot === 'rebalance' || (job && book.state.job?.id === job.id));

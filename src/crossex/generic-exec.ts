@@ -10,7 +10,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { AccountDataError, cleanMakerFields, cleanMakerReport, completeOpenOrderList, confirmedRouterFailure, confirmedRuleIssue, inspectAuxiliary, isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, makerBase, OrderEvidence, OrderRejected, paramConflict, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, projectAccountEvidence, pushedOrder, ReadFailure } from './client.ts';
-import { InvalidOpenProtection, type Quote, type Tier } from './market.ts';
+import { executionRead, InvalidOpenProtection, type Quote, type Tier } from './market.ts';
 import { executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { koruWaitRisk, onlyMarketIssues, quoteErrors, riskHeld } from './pricing.ts';
 import { currentMarks, driftLimitPct } from './korea.ts';
@@ -63,7 +63,7 @@ import {
 } from './pair-pricing.ts';
 export { computeLegATargetQty, computeLegBTargetQty, computePairPricing, estimatePairBatchUsd, pickTierForNotional, qtyForPairAmount };
 import { readAccountAfterSettled, type SettledOrder } from './rpi.ts';
-import { isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
+import { isGenericChildOrder, isMakerMode, isMakerTif, isMarketOrder, MAKER_MODES, MAKER_TTL_MS, type Account, type BalancePreview, type CrossExClient, type Intent, type Job, type Order, type PairConfig } from './types.ts';
 
 const down = (v: Decimal, step: string) => v.div(step).floor().times(step);
 const up = (v: Decimal, step: string) => v.div(step).ceil().times(step);
@@ -452,6 +452,12 @@ function sameSymbolPositions(
   return true;
 }
 
+interface PositionHint {
+  live: () => boolean;
+  ready?: boolean;
+  wake?: () => void;
+}
+
 /** 复用 L234 刚结清挂单滞留重读 + L054 持仓滞后有界等待（异动外部仓位 0 重试立即中止）。 */
 export async function readAccountAfterGenericSettled(
   runtime: Runtime,
@@ -460,12 +466,15 @@ export async function readAccountAfterGenericSettled(
   beforeOwnedMap: Readonly<Record<string, string>>,
   delays: readonly number[] = [250, 500, 750],
   deadlineMs = 3000,
+  hint?: PositionHint,
 ): Promise<Account> {
   const { book, now, pause } = runtime;
   const deadline = now() + deadlineMs;
   let account = await readAccountAfterSettled(runtime, api, settled);
   const expectedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
-  for (const delay of delays) {
+  let deferred = 0, expedited = false;
+  const canWake = () => hint?.live() && !runtime.stopping() && !(api.readBackoff?.() ?? 0);
+  for (const [i, delay] of delays.entries()) {
     const current = now();
     const binding = book.state.binding;
     if (!binding || account.uid !== binding.uid || account.openOrders.length > 0
@@ -474,8 +483,24 @@ export async function readAccountAfterGenericSettled(
       || sameSymbolPositions(account, expectedMap)) {
       break;
     }
-    if (current + delay > deadline || runtime.stopping()) break;
-    await pause(delay);
+    // 只提前一次 REST 补读，若仍滞后，省下的等待加回下一轮。
+    // 末次复核既不提前，也不会因重复推送多读或缩短观察窗口。
+    const due = current + delay + deferred;
+    if (due > deadline || runtime.stopping()) break;
+    deferred = 0;
+    if (hint && !expedited && i + 1 < delays.length && canWake()) {
+      if (!hint.ready) {
+        await new Promise<void>((resolve, reject) => {
+          hint.wake = () => { if (canWake()) resolve(); };
+          void pause(delay).then(resolve, reject);
+        }).finally(() => { hint.wake = undefined; });
+      }
+      if (hint.ready && canWake()) {
+        expedited = true;
+        deferred = Math.max(0, due - now());
+      } else if (hint.ready && now() < due) await pause(due - now());
+    } else await pause(due - current);
+    if (runtime.stopping()) break;
     account = await readAccountAfterSettled(runtime, api, settled);
   }
   return account;
@@ -547,10 +572,18 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
     }
   }
   const repair = job.genericRepair;
-  const rollback = !!repair && order.text.startsWith('cx-br-' + repair.batch + '-');
-  const repairHedge = !!repair && isGenericHedgeText(order.text) && order.text.slice(5).startsWith(repair.batch + '-');
-  const partialRepair = (rollback || repairHedge) && filled.gt(0) && filled.lt(order.qty);
+  const child = !!repair && isGenericChildOrder(order.text, repair.batch);
+  const rollback = child && order.text.startsWith('cx-br-');
+  const partialRepair = child && filled.gt(0) && filled.lt(order.qty);
   if (repair) {
+    if (child && filled.gt(0)) {
+      const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
+        filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
+      if (trades.length) {
+        const veto = s.hedgeVeto ??= { batch: repair.batch };
+        (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
+      }
+    }
     if (isGenericFirstText(order.text) && order.text.endsWith('-' + repair.batch)) {
       if (filled.gt(0)) repair.first = order;
       else delete job.genericRepair;
@@ -560,15 +593,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
         repair.slices = (repair.slices ?? 0) + 1;
         repair.reductions = Math.max(0, repair.reductions - 1);
       }
-    } else if (repairHedge) {
-      if (filled.gt(0)) {
-        const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
-          filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
-        if (trades.length) {
-          const veto = s.hedgeVeto ??= { batch: repair.batch };
-          (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
-        }
-      }
+    } else if (child) {
       repair.hedged = new D(repair.hedged).plus(filled).toFixed();
       if (confirmedRouterFailure(order) && s.pendingRouterOutcome === 'busy' &&
           job.autoResume?.generic && job.autoResume.until === repair.until && job.validUntil === repair.until &&
@@ -635,13 +660,49 @@ interface OrderEvents {
   wake?: () => void;
 }
 
+// 补差、回退与重启核对共用同一原号监听。先采证，再用完整终态提前唤醒一次查询。
+function watchPendingOrder(runtime: Runtime, jobId: string, pendingText: string) {
+  const { book, link, now } = runtime;
+  if (!link || link.notify || link.lost || !link.ws.alive || link.job !== jobId ||
+      link.binding !== book.state.bindingVersion || link.ws.uid !== book.state.binding?.uid ||
+      book.state.job?.plan.dividendMandate) return;
+  let streamLost = false;
+  const current = () => book.state.job?.id === jobId && book.state.job.pending?.text === pendingText &&
+    book.state.bindingVersion === link.binding && book.state.binding?.uid === link.ws.uid;
+  const events: OrderEvents = {
+    live: () => !streamLost && runtime.link === link && link.ws.alive && current(),
+  };
+  const notify: NonNullable<(typeof link)['notify']> = (channel, data) => {
+    if (!current() || (channel !== 'usertrades' && channel !== 'order')) return;
+    try { capturePush(book, data, channel === 'usertrades'); }
+    catch { streamLost = true; return; }
+    if (channel !== 'order' || data.order_id !== book.evidence.pendingId || events.terminal ||
+        !events.live() || book.evidence.pendingConflict) return;
+    try {
+      const pushed = pushedOrder(data, watchEvidence(book)!);
+      if (pushed.terminal && cleanMakerReport(pushed) && book.state.pendingAt !== null &&
+          pushed.at >= book.state.pendingAt - 1000 && pushed.at <= now() + 1000 && now() - pushed.at < 6000) {
+        events.terminal = pushed;
+        events.wake?.();
+      }
+    } catch { /* 残缺帧仍是反证，不能提前查询。 */ }
+  };
+  const lost = () => { streamLost = true; };
+  link.notify = notify;
+  link.lost = lost;
+  return { events, detach() {
+    if (link.notify === notify) link.notify = undefined;
+    if (link.lost === lost) link.lost = undefined;
+  } };
+}
+
 async function resolvePendingOrder(
   runtime: Runtime,
   client: CrossExClient,
   opts?: {
     waitMs?: number;
     cancelBy?: number;
-    refreshCancelBy?: () => Promise<number | null>;
+    refreshCancelBy?: (deadline: number) => Promise<number | null>;
     cancelNow?: boolean;
     repricing?: () => boolean;
     shouldStop?: () => boolean;
@@ -696,7 +757,8 @@ async function resolvePendingOrder(
     const from = !opts?.cancelNow && (book.state.job?.hedgeCheck || runtime.link) ? book.state.pendingAt ?? now() : now();
     const hardDeadline = from + waitMs;
     let liveCancelBy = opts?.cancelBy ?? Infinity;
-    const currentDeadline = () => Math.min(hardDeadline, liveCancelBy);
+    const authorizedUntil = opts?.cancelNow ? Infinity : book.state.job?.validUntil ?? Infinity;
+    const currentDeadline = () => Math.min(hardDeadline, liveCancelBy, authorizedUntil);
     let cancelAttempts = 0;
     let cancelNextAt = 0;
     let lastCancelAt = 0;
@@ -706,14 +768,17 @@ async function resolvePendingOrder(
     const korea = book.state.job && koreaPair(resolvePair(book.state.job.plan));
     const streamed = korea || !!runtime.link;
     while (true) {
+      let checkedRefresh = false;
       if (opts?.refreshCancelBy && liveCancelBy < hardDeadline && resting && !cancelAttempts &&
+          !terminalSeen() && now() < currentDeadline() &&
           !book.evidence.pendingPositive && !book.evidence.pendingIdentityConflict && !book.evidence.pendingConflict &&
           !opts?.cancelNow && !runtime.stopping() && !opts?.shouldStop?.() && !book.state.job?.stopRequested &&
           book.state.job?.status === 'running' && canExpedite() && now() >= liveCancelBy - 2000 && now() >= nextRefreshAt) {
         nextRefreshAt = now() + 1000;
-        const extended = await opts.refreshCancelBy();
+        checkedRefresh = true;
+        const extended = await opts.refreshCancelBy(currentDeadline());
         const maxUntil = book.state.job?.validUntil ?? Infinity;
-        if (extended !== null && extended > liveCancelBy) {
+        if (now() < currentDeadline() && extended !== null && extended > liveCancelBy) {
           liveCancelBy = Math.min(extended, hardDeadline, maxUntil);
         }
       }
@@ -725,7 +790,7 @@ async function resolvePendingOrder(
       const full = terminalSeen() && events?.terminal?.status === 'FILLED' && canExpedite();
       if (streamed && known && !book.evidence.pendingIdentityConflict && !cancelAttempts &&
           (now() >= deadline || (!full && (book.evidence.pendingPositive ||
-            (resting?.id === known && opts?.shouldStop?.() && canExpedite()))))) {
+            (resting?.id === known && opts?.shouldStop?.() && (checkedRefresh || canExpedite())))))) {
         cancelAttempts++;
         lastCancelAt = now();
         cancelNextAt = lastCancelAt + 1000;
@@ -862,8 +927,8 @@ async function resolvePendingOrder(
     if (order.terminal) {
       await runtime.reads.settle(watch.intent.text, () => {
         const s = book.state, repair = s.job?.genericRepair;
-        if (repair && isGenericHedgeText(order.text) &&
-            (book.hasBatchHedgeId(repair.batch, order) ||
+        if (repair && isGenericChildOrder(order.text) &&
+            (!isGenericChildOrder(order.text, repair.batch) || book.hasBatchHedgeId(repair.batch, order) ||
               (confirmedRouterFailure(order) && (s.pendingRouterOutcome !== 'busy' || s.pendingAt === null ||
                 order.at < s.pendingAt - 1000 || order.at > now() + 1000 || s.pendingIdentityConflict ||
                 s.pendingOrderRegressed || s.pendingPositive)))) {
@@ -887,7 +952,7 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: () => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
+  opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: (deadline: number) => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
     firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
     reduction?: boolean; repricing?: () => boolean; hedgeQuote?: Quote;
     onBeforeSettle?: (pendingTrades: Record<string, { tradeId?: string; orderId?: string; filled?: string; tradePrice?: string; at?: number }>, terminal: Order) => void },
@@ -955,7 +1020,7 @@ async function submitAndWait(
           if (opts?.firstCheck) delete s.job!.hedgeCheck;
           if (opts?.start) delete s.job!.genericRepair;
           const repair = s.job!.genericRepair;
-          if (repair?.first && isGenericHedgeText(intent.text) && intent.text.slice(5).startsWith(repair.batch + '-')) {
+          if (repair?.first && isGenericChildOrder(intent.text, repair.batch)) {
             const veto = s.hedgeVeto ??= { batch: repair.batch };
             (veto.refused ??= []).push(intent.text);
           }
@@ -1099,8 +1164,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     let api: CrossExClient;
     let freshMarket: Awaited<ReturnType<NonNullable<typeof market.readPair>>>;
     let account: Account;
+    // Both initial orders use reduceOnly: closing. Keep full data for conditional and special plans.
+    const execution = conditional ? undefined : executionRead(job.plan, closing);
     const readPairMarket = () => market.readPair ? market.readPair(pair, true,
-      !!job.plan.exit?.negativePeriods && !job.conditionalExit?.trigger && !firstLegFilled) : market.read(job.plan.short, true);
+      !!job.plan.exit?.negativePeriods && !job.conditionalExit?.trigger && !firstLegFilled, execution) : market.read(job.plan.short, true);
     try {
       if (!job.plan.dividendMandate && isMakerMode(job.plan.mode)) {
         await runtime.prepareMaker?.();
@@ -1394,6 +1461,10 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       link.version === initialVersion;
     const live = () => !notRunning() && observing();
     const events: OrderEvents | undefined = link ? { live } : undefined;
+    const positionHint: PositionHint | undefined = link && !korea ? {
+      live: () => live() && !book.blocked && !book.state.job?.pending && !book.state.job?.ioc &&
+        !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict,
+    } : undefined;
     let accountChanges = 0;
     let foreignAccountChanges = 0;
     let hedgeGuardCtx: HedgeGuardContext | null = null;
@@ -1402,6 +1473,14 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       link.notify = (channel, data) => {
         if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
         const activePending = book.state.job.pending;
+        // 仅提示重读。照常记录账户变化，并在核仓后做原有的临发复核。
+        if (channel === 'position' && positionHint && !positionHint.ready && positionHint.live() &&
+            hedgeGuardCtx && !hedgeGuardCtx.account && data.symbol === firstLeg.symbol && !(api.readBackoff?.() ?? 0) &&
+            typeof data.update_time === 'string' && Number(data.update_time) >= hedgeGuardCtx.firstOrder.at &&
+            isHarmlessGenericPositionPush(data, currentAccount, pair, hedgeGuardCtx.ownedMap, book.state.binding?.uid, now())) {
+          positionHint.ready = true;
+          positionHint.wake?.();
+        }
         if (activePending?.text !== intentFirst.text) {
           const refsPending = !!activePending && (
             !isGenericHedgeText(activePending.text) ||
@@ -1483,7 +1562,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       detach = () => { unsubscribe(); link.notify = undefined; link.lost = undefined; };
     }
     const refreshCancelBy = opening && !korea && link && market.protectionPair && !plan.dividendMandate
-      ? async (): Promise<number | null> => {
+      ? async (deadline: number): Promise<number | null> => {
         if (!live() || reprice || notRunning() || ruleRevoked() ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
             book.evidence.pendingConflict || book.evidence.pendingIdentityConflict || (api.readBackoff?.() ?? 0) > 0) {
@@ -1491,17 +1570,40 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
         }
         let ok: boolean;
         let nextAcc: Account;
+        // 在启动两个读取前先安装唤醒。推送、停发或旧截止先到时，立刻按原号
+        // 撤查。读取本身仍受原 HTTP 超时约束，晚到的结果不得改动共享快照。
+        let active = true;
+        const refreshActive = () => active && now() < deadline && live() && !reprice &&
+          book.state.job?.pending?.text === intentFirst.text && !book.evidence.pendingPositive &&
+          !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict;
+        let interrupt!: () => void;
+        const interrupted = new Promise<null>(resolve => {
+          interrupt = () => { active = false; resolve(null); };
+        });
+        wakeWait = interrupt;
+        if (events) events.wake = interrupt;
+        const timer = setTimeout(interrupt, Math.max(0, deadline - now()));
         try {
-          [ok, nextAcc] = await Promise.all([
-            link.prices.refreshProtection(market, plan),
-            api.account(undefined, openReadCheck(runtime)),
+          const refreshed = await Promise.race([
+            interrupted,
+            Promise.all([
+              link.prices.refreshProtection(market, plan, refreshActive),
+              api.account(undefined, openReadCheck(runtime), { refreshActive }),
+            ]),
           ]);
+          if (!refreshed || !refreshActive()) return null;
+          [ok, nextAcc] = refreshed;
         } catch (error) {
           if (error instanceof InvalidOpenProtection || error instanceof AccountDataError || error instanceof ContractError) {
             reprice = true;
             wakePending();
           }
           return null;
+        } finally {
+          active = false;
+          clearTimeout(timer);
+          if (wakeWait === interrupt) wakeWait = undefined;
+          if (events?.wake === interrupt) events.wake = undefined;
         }
         if (!ok || !live() || reprice || notRunning() || ruleRevoked() ||
             book.state.job?.pending?.text !== intentFirst.text || book.evidence.pendingPositive ||
@@ -1573,6 +1675,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           wakePending();
           return null;
         }
+        if (now() >= deadline) return null;
         try {
           runtime.priceRisk?.(nextPricing, nextSnap, cleanAcc);
           runtime.checkL205BeforeOpen?.(plan, null, false);
@@ -1582,7 +1685,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
           return null;
         }
         const nextDeadline = Math.min(nextPricing.expiresAt, book.state.job!.validUntil);
-        if (nextDeadline <= liveCancelBy) return null;
+        if (now() >= deadline || nextDeadline <= liveCancelBy) return null;
         currentAccount = cleanAcc;
         currentMarket = nextSnap;
         currentPricing = nextPricing;
@@ -1749,7 +1852,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const beforeReads = accountChanges;
     const beforeForeign = foreignAccountChanges;
     const [prices, owner] = await Promise.allSettled([
-      quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap),
+      quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], preOwnedMap, undefined, undefined, positionHint),
     ]);
     if (owner.status === 'rejected') throw owner.reason;
     if (prices.status === 'rejected') throw prices.reason;
@@ -2368,7 +2471,9 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (hasPrivateRead(book)) await runtime.reads.settleJob(job.id, authorize);
   authorize();
   const [quotes, account] = await Promise.all([
-    market.readPair ? market.readPair(pair, true) : market.read(plan.short, true), api.account(),
+    // Repair can reduce an opening leg. Match the actual intent below (reduceOnly: !add).
+    market.readPair ? market.readPair(pair, true, false, executionRead(plan, !add)) : market.read(plan.short, true),
+    api.account(),
   ]);
   authorize();
   if (book.revision !== revision) throw conflict('自动修复期间账本已变化');
@@ -2494,6 +2599,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   };
   const release = add ? runtime.checkL205BeforeOpen!(plan, reserve!, true, singleMargin, 'hedge') : undefined;
   try {
+    const stream = watchPendingOrder(runtime, job.id, intent.text);
     const order = await submitAndWait(runtime, intent, () => {
       authorize();
       const cur = book.state;
@@ -2510,7 +2616,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
       }
       requireJobWindow(cur.job, now());
       requireOwned(cur, account, now());
-    }, { secondTarget: rollback ? undefined : target!.toFixed(), reduction: !add, hedgeQuote: rollback ? undefined : q });
+    }, { events: stream?.events, secondTarget: rollback ? undefined : target!.toFixed(),
+      reduction: !add, hedgeQuote: rollback ? undefined : q }).finally(stream?.detach);
     const after = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }],
       ownedSymbolMap(s.owned, s.ownedBySymbol));
     authorize();
@@ -2682,49 +2789,15 @@ export async function reconcileGenericAccount(runtime: Runtime) {
     const beforeOwned = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     const canAutoCancel = isMakerTif(book.state.job.pending.tif)
       && !book.evidence.pendingConflict && !book.evidence.pendingIdentityConflict;
-    const jobId = book.state.job.id;
-    const pendingText = book.state.job.pending.text;
-    const link = runtime.link && !runtime.link.notify && runtime.link.ws.alive &&
-      runtime.link.job === jobId && runtime.link.binding === book.state.bindingVersion &&
-      runtime.link.ws.uid === book.state.binding?.uid && !book.state.job.plan.dividendMandate
-      ? runtime.link : undefined;
-    let streamLost = false;
-    let detach: (() => void) | undefined;
-    let events: OrderEvents | undefined;
-    if (link) {
-      const live = () => !streamLost && link === runtime.link && link.ws.alive &&
-        link.job === jobId && link.binding === book.state.bindingVersion &&
-        link.ws.uid === book.state.binding?.uid && book.state.job?.id === jobId &&
-        book.state.job?.pending?.text === pendingText;
-      events = { live };
-      link.notify = (channel, data) => {
-        if (book.state.job?.id !== jobId || book.state.bindingVersion !== link.binding) return;
-        if (book.state.job.pending?.text !== pendingText) return;
-        if (channel !== 'usertrades' && channel !== 'order') return;
-        try { capturePush(book, data, channel === 'usertrades'); }
-        catch { streamLost = true; return; }
-        if (channel === 'order' && data.order_id === book.evidence.pendingId &&
-            events!.terminal?.text !== pendingText && live() && !book.evidence.pendingConflict) {
-          try {
-            const pushed = pushedOrder(data, watchEvidence(book)!);
-            if (pushed.terminal && cleanMakerReport(pushed) && book.state.pendingAt !== null &&
-                pushed.at >= book.state.pendingAt - 1000 && pushed.at <= now() + 1000 && now() - pushed.at < 6000) {
-              events!.terminal = pushed;
-              events!.wake?.();
-            }
-          } catch { /* Incomplete frames still count as evidence, never as fast confirmation. */ }
-        }
-      };
-      link.lost = () => { streamLost = true; };
-      detach = () => { link.notify = undefined; link.lost = undefined; };
-    }
+    const stream = watchPendingOrder(runtime, book.state.job.id, book.state.job.pending.text);
+    const events = stream?.events;
     let order: Order;
     try {
       order = await resolvePendingOrder(runtime, api, canAutoCancel
         ? { waitMs: 5000, cancelNow: true, events }
         : events ? { events } : undefined);
     } finally {
-      detach?.();
+      stream?.detach();
     }
     const fence = hedgeCloseFence(book, wasGranted);
     if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);

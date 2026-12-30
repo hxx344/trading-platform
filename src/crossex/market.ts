@@ -3,7 +3,7 @@ import { createTradingRuleHistory, createSpecHistory, needsBookSpec } from './bo
 import Decimal from '../vendor/decimal.mjs';
 import { readJsonResponse } from '../vendor/response.mjs';
 import { koreaPair, isHyperliquidTag, isTradingPair, READ_ONLY_MARKET, supportsQuote, type ParsedSymbol, legacyKoruPair, legacyKoruSymbol, parseSymbolInfo } from './pair.ts';
-import { isTradingVenue, REST_FUNDING_MAX_AGE_MS, type LegacyVenue, type LegSide, type PairConfig, type ShortVenue, type Venue } from './types.ts';
+import { isTradingVenue, REST_FUNDING_MAX_AGE_MS, type LegacyVenue, type LegSide, type PairConfig, type Plan, type ShortVenue, type Venue } from './types.ts';
 import { asterRule, type asterLimits } from './aster-rules.ts';
 import { aster, ASTER_INFO, asterInstrument, deribit } from './linear-books.ts';
 import { kraken } from './kraken.ts';
@@ -73,11 +73,18 @@ export interface Quote extends Book {
 }
 export interface Market { gate: Quote; short: Quote }
 export interface QuoteReadOptions { fresh?: boolean; capacity?: boolean; funding?: boolean; dividend?: boolean }
+// Special plans retain their full market inputs. Omitting capacity requires an
+// explicit reduce-only intent, never just a close or repair in the job history.
+export function executionRead(plan: Plan, reduceOnly = false) {
+  if (plan.exit || plan.dividendMandate || plan.korea || (plan.action !== 'open' && plan.action !== 'close')) return;
+  return reduceOnly ? 'reduceOnly' as const : 'withCapacity' as const;
+}
+
 export interface MarketFeed {
   isBookCurrent?(quote: Quote): boolean;
   isMarkCurrent?(quote: Quote): boolean;
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
-  readPair?(pair: PairConfig, fresh: boolean, fundingIntervals?: boolean): Promise<Market>;
+  readPair?(pair: PairConfig, fresh: boolean, fundingIntervals?: boolean, execution?: 'withCapacity' | 'reduceOnly'): Promise<Market>;
   readAdlPair?(pair: PairConfig, targetLeg: 'legA' | 'legB', needBothMarks: boolean): Promise<Market>;
   protection?(short: ShortVenue, opening: boolean): Promise<Market>;
   protectionPair?(pair: PairConfig, opening: boolean): Promise<Market>;
@@ -790,17 +797,24 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
       ]);
       return { gate, short: other };
     },
-    async readPair(pair, fresh, fundingIntervals = false) {
+    async readPair(pair, fresh, fundingIntervals = false, execution) {
       const ttl = fresh ? 0 : 1000;
       const ruleTtl = fresh ? 0 : 15_000;
       const syms = ruleQuery([pair.legA.symbol, pair.legB.symbol]);
       const contracts = load(`${GATE}/crossex/rule/symbols?symbols=${syms}`, ruleTtl);
       const trading = isTradingVenue(pair.legA.venue) || isTradingVenue(pair.legB.venue);
       const risks = trading ? load(`${GATE}/crossex/rule/risk_limits?symbols=${syms}`, ruleTtl) : Promise.resolve(null);
-      const capacity = trading ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
+      // Only fresh quantity executions may omit independent, unused REST calls.
+      // Default reads (including preview and display) still return both fields.
+      const direct = fresh && !fundingIntervals && pair.ratioMode === 'qty' && !koreaPair(pair) &&
+        pair.id !== 'exdiv' && (execution === 'withCapacity' || execution === 'reduceOnly');
+      const capacity = trading && !(direct && execution === 'reduceOnly')
+        ? depthOrCapacity(`${GATE}/crossex/rule/open_capacity`, ttl) : null;
       const [legA, legB] = await Promise.all([
-        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl, true, fundingIntervals || koreaPair(pair) || pair.id === 'exdiv'),
-        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl, true, fundingIntervals || pair.id === 'exdiv'),
+        quoteSymbol(pair.legA.symbol, pair.legA.side, contracts, risks, capacity, ttl, ruleTtl,
+          !direct || pair.legA.venue !== 'OKX', fundingIntervals || koreaPair(pair) || pair.id === 'exdiv'),
+        quoteSymbol(pair.legB.symbol, pair.legB.side, contracts, risks, capacity, ttl, ruleTtl,
+          !direct || pair.legB.venue !== 'OKX', fundingIntervals || pair.id === 'exdiv'),
       ]);
       return { gate: legA, short: legB };
     },

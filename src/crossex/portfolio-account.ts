@@ -335,7 +335,12 @@ export function portfolioClient(raw: CrossExClient, context: PortfolioAccountCon
     }) : options;
     let account: Account;
     try { account = await raw.account(watch, expected, opts); }
-    catch (error) { return projectError(error, current); }
+    catch (error) {
+      // TerminalOpenOrdersError 也带有可投影的账户快照。
+      if (options?.refreshActive?.() === false) throw error;
+      return projectError(error, current);
+    }
+    if (options?.refreshActive?.() === false) throw new AccountDataError('挂单保活已失效');
     return projectAccount(account, current);
   };
   if (raw.adlAccount) client.adlAccount = async opts => {

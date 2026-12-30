@@ -1,5 +1,14 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { executeBatch, type Runtime } from '../src/crossex/execution.ts';
+import { grantAutoResume } from '../src/crossex/auto-resume.ts';
+import { repairGenericResidual } from '../src/crossex/generic-exec.ts';
+import { privateReads } from '../src/crossex/evidence.ts';
+import { openLedger } from '../src/crossex/ledger.ts';
+import { setOwnedSymbol } from '../src/crossex/pair.ts';
 import { parsePlan } from '../src/crossex/guards.ts';
 import { createMarket, parseTiers, type Market } from '../src/crossex/market.ts';
 import { computePairPricing } from '../src/crossex/pair-pricing.ts';
@@ -7,7 +16,7 @@ import {
   checkHedge, checkMarketHedge, computePricing, evaluateMaker, evaluatePricing, hedgeLimitForFill, hedgeSize, leverageCheck,
   marketHedgeSize, planHedgeSlice, priceBalance, priceMakerOrder, pricePlan, qtyForAmount, makerHedgeLimit, trackMaker,
 } from '../src/crossex/pricing.ts';
-import type { Account, PairConfig, Plan } from '../src/crossex/types.ts';
+import type { Account, Intent, PairConfig, Plan } from '../src/crossex/types.ts';
 
 const gate = 'GATE_FUTURE_KORU_USDT', binance = 'BINANCE_FUTURE_KORU_USDT', okx = 'OKX_FUTURE_KORU_USDT';
 const plan: Plan = {
@@ -22,7 +31,7 @@ const tier = (tier: number, min: number, max: number, rate: string, deduction: n
 const gateTiers = [tier(1, 0, 1000000, '0.01', 0, 25)];
 const shortTiers = [tier(1, 0, 250000, '0.02', 0, 20), tier(2, 250000, 1000000, '0.025', 1250, 20)];
 
-function source(extra?: { headers?: (key: string) => Record<string, string> | undefined; onFetch?: (key: string) => void | Promise<void> }) {
+function source(extra?: { symbols?: string[]; headers?: (key: string) => Record<string, string> | undefined; onFetch?: (key: string) => void | Promise<void> }) {
   const now = Date.now(), next = (Math.floor(now / 1000) + 3600) * 1000;
   const ok = (data: unknown) => ({ code: '0', data: [data] });
   const payloads: Record<string, unknown> = {
@@ -53,7 +62,7 @@ function source(extra?: { headers?: (key: string) => Record<string, string> | un
     calls.push(key);
     assert.equal(init?.method ?? 'GET', 'GET');
     assert.ok(init?.signal);
-    if (key === 'symbols' || key === 'risk_limits') assert.equal(url.searchParams.get('symbols'), [gate, binance, okx].join(','));
+    if (key === 'symbols' || key === 'risk_limits') assert.equal(url.searchParams.get('symbols'), (extra?.symbols ?? [gate, binance, okx]).join(','));
     await extra?.onFetch?.(key);
     const payload = payloads[key];
     const headers = extra?.headers?.(key);
@@ -65,6 +74,160 @@ function source(extra?: { headers?: (key: string) => Record<string, string> | un
   };
   return { now, next, feed, calls, payloads, account };
 }
+
+const executionPair: PairConfig = {
+  id: 'okx-gate-koru', ratio: '1', ratioMode: 'qty',
+  legA: { venue: 'OKX', symbol: okx, side: 'SHORT' },
+  legB: { venue: 'GATE', symbol: gate, side: 'LONG' },
+};
+
+test('通用执行行情仅省无关的独立读取，展示、资金费条件和特殊组合仍取全量', async () => {
+  const { feed, calls } = source({ symbols: [gate, okx] });
+  for (const [fresh, intervals, execution, pair] of [
+    [true, false, 'reduceOnly', executionPair],
+    [true, false, 'withCapacity', executionPair],
+    [true, false, undefined, executionPair],
+    [true, true, 'reduceOnly', executionPair],
+    [true, false, 'reduceOnly', { ...executionPair, id: 'exdiv' }],
+    [true, false, 'reduceOnly', { ...executionPair, ratioMode: 'notional' }],
+    [false, false, 'reduceOnly', executionPair],
+  ] as const) {
+    calls.length = 0;
+    const market = await feed.readPair!(pair, fresh, intervals, execution);
+    const direct = fresh && !intervals && !!execution && pair === executionPair;
+    assert.equal(calls.includes('funding-rate'), !direct);
+    assert.equal(calls.includes('open_capacity'), !direct || execution === 'withCapacity');
+    assert.equal(market.gate.funding, direct ? null : '0.0001');
+    assert.equal(market.gate.capacityAt > 0, !direct || execution === 'withCapacity');
+    assert.equal(market.gate.mark, '10');
+    assert.equal(market.gate.error, null);
+    assert.equal(market.short.error, null);
+  }
+});
+
+test('通用首单和对冲不等无关 OKX 资金费，任何一腿开仓容量失败仍拦截，纯只减不读容量', async t => {
+  async function run(mode: Plan['mode'], action: Plan['action'], fault?: string, baseline = false,
+    repair?: 'add' | 'rollback' | 'close') {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-execution-quote-'));
+    const book = openLedger(dir, () => {});
+    try {
+      const writes: { time: number; reads: number; intent: Intent }[] = [];
+      let repairing = false;
+      const { feed, calls, account, payloads, now } = source({
+        symbols: [gate, okx],
+        async onFetch(key) {
+          if (key === 'funding-rate' && (fault === 'expire-first' || (writes.length && fault === 'expire-hedge'))) {
+            t.mock.timers.tick(1200);
+            throw new Error('slow funding');
+          }
+          if (repair && !repairing && writes.length && key === 'mark-price') throw new Error('missing hedge mark');
+          if (repairing && key === 'open_capacity' && fault === 'repair-capacity') throw new Error('missing repair capacity');
+          if (key === 'funding-rate' && fault === key) {
+            await new Promise(resolve => setTimeout(resolve, 120));
+            throw new Error('slow funding');
+          }
+          if (fault === key || (fault === 'hedge-capacity' && writes.length && key === 'open_capacity')) throw new Error('offline');
+        },
+      });
+      if (baseline) {
+        // Before the execution hint, readPair always read all public inputs.
+        const readPair = feed.readPair!;
+        feed.readPair = (p, fresh, intervals) => readPair(p, fresh, intervals);
+      }
+      (payloads.symbols as Record<string, unknown>[])[0]!.support_rpi = true;
+      if (fault?.startsWith('expire-') || fault === 'stale') {
+        // The remaining 1s of the 6s book lifetime cannot be renewed by a delayed funding response.
+        const at = now - (fault === 'stale' ? 6000 : 5000);
+        (payloads.order_book as { update: number }).update = at / 1000;
+        (payloads.books as { data: { ts: number }[] }).data[0].ts = at;
+      }
+      const closing = action === 'close';
+      const qty = repair ? '0.2' : '0.1';
+      const currentPlan: Plan = { ...plan, pair: executionPair, short: 'OKX', action, mode, qty, slice: '0.1',
+        makerLeg: mode === 'fok' ? 'A' : 'B', legALeverage: '12', legBLeverage: '25', spreadBps: '-100', slippageBps: '20' };
+      book.update(s => {
+        s.binding = { uid: account.uid, fingerprint: 'test' };
+        s.activePair = executionPair;
+        if (closing) { setOwnedSymbol(s, gate, qty); setOwnedSymbol(s, okx, '-' + qty); }
+        s.job = { id: 'quote', plan: currentPlan, status: 'running', message: '', done: '0', batches: 0,
+          nextAt: now, createdAt: now, updatedAt: now, validUntil: now + 60000, pending: null, lastOrders: [] };
+        if (repair) grantAutoResume(s.job);
+      });
+      const start = performance.now();
+      const runtime: Runtime = {
+        checkL205BeforeOpen() {},
+        book, market: feed, now: Date.now, reads: privateReads(book), stopping: () => false,
+        async pause() { throw new Error('unexpected pause'); }, async cancelMaker() { throw new Error('unexpected cancel'); },
+        client: guard => ({
+          async account() { return { ...account, positions: { ...book.state.owned } }; },
+          async place(intent) {
+            guard?.();
+            writes.push({ time: performance.now() - start, reads: calls.length, intent });
+            return String(writes.length);
+          },
+          async lookup(intent, orderId) {
+            return { ...intent, id: orderId!, at: Date.now(), terminal: true, status: 'FILLED', filled: intent.qty, average: intent.price };
+          },
+          async history() { return { orders: [], trades: [] }; },
+          async proveMissing() { throw new Error('unexpected missing'); }, async setLeverage() { throw new Error('unexpected leverage'); },
+        }),
+      };
+      await executeBatch(runtime);
+      if (repair) {
+        assert.equal(writes.length, 1, book.state.job!.message);
+        assert.equal(book.state.job!.status, 'review');
+        repairing = true;
+        const retry = repairGenericResidual(runtime, () => {}, repair === 'rollback', 3);
+        if (fault === 'repair-capacity') await assert.rejects(retry, /规则不符/);
+        else assert.equal(await retry, repair === 'rollback' ? 'reduced' : 'hedged');
+      }
+      return { calls, writes, status: book.state.job!.status, message: book.state.job!.message };
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  for (const mode of ['fok', 'maker', 'rpi'] as const) {
+    for (const action of ['open', 'close'] as const) {
+      const result = await run(mode, action);
+      assert.equal(result.writes.length, 2, mode + ' ' + result.message);
+      assert.equal(result.status, 'completed', result.message);
+      assert.ok(result.writes.every(w => w.intent.reduceOnly === (action === 'close')));
+      assert.equal(result.calls.includes('funding-rate'), false);
+      assert.equal(result.calls.filter(k => k === 'open_capacity').length, action === 'open' ? 2 : 0);
+    }
+  }
+  for (const fault of ['open_capacity', 'risk_limits', 'books', 'mark-price', 'instruments', 'hedge-capacity']) {
+    const r = await run('fok', 'open', fault);
+    assert.equal(r.writes.length, fault === 'hedge-capacity' ? 1 : 0, fault + ' ' + r.message);
+    assert.notEqual(r.status, 'completed');
+  }
+  for (const repair of ['add', 'rollback', 'close'] as const) {
+    const r = await run('fok', repair === 'close' ? 'close' : 'open', undefined, false, repair);
+    assert.equal(r.writes.length, 2, r.message);
+    assert.equal(r.writes[1].intent.reduceOnly, repair !== 'add');
+    assert.equal(r.calls.filter(k => k === 'open_capacity').length, repair === 'close' ? 0 : repair === 'add' ? 3 : 2);
+    assert.equal(r.calls.includes('funding-rate'), false);
+  }
+  const noCapacity = await run('fok', 'open', 'repair-capacity', false, 'add');
+  assert.equal(noCapacity.writes.length, 1);
+  for (const baseline of [true, false]) {
+    const r = await run('fok', 'open', 'funding-rate', baseline);
+    assert.equal(r.writes.length, 2, r.message);
+    assert.equal(r.calls.filter(k => k === 'funding-rate').length, baseline ? 2 : 0);
+    t.diagnostic(JSON.stringify({ baseline, slowFundingMs: 120, writes: r.writes.map(w => [w.time, w.reads]) }));
+  }
+  t.mock.timers.enable({ apis: ['Date'], now: 1797759445000 });
+  for (const fault of ['expire-first', 'expire-hedge']) {
+    const prior = await run('fok', 'open', fault, true);
+    const current = await run('fok', 'open', fault);
+    assert.equal(prior.writes.length, fault === 'expire-first' ? 0 : 1, prior.message);
+    assert.equal(prior.status, fault === 'expire-first' ? 'paused' : 'review', prior.message);
+    assert.equal(current.writes.length, 2, current.message);
+    assert.equal(current.status, 'completed');
+  }
+  assert.equal((await run('fok', 'open', 'stale')).writes.length, 0);
+});
 
 const maker: Plan = { ...plan, mode: 'rpi', spreadBps: '10', slippageBps: '20' };
 

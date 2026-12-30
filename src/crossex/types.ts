@@ -281,6 +281,13 @@ export function makerBatch(text: string, tif: unknown) {
 export const iocBatch = (text: string) =>
   text.match(/^(?:koru|cx)-i-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/)?.[1];
 
+// 手动平衡也用 cx-br-，但没有自动回退的子单后缀。旧对冲原号保留既有识别范围。
+export function isGenericChildOrder(text: string, batch?: string) {
+  if (/^cx-[ih]-/.test(text)) return batch === undefined || text.slice(5).startsWith(batch + '-');
+  const rollback = /^cx-br-([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})-[0-9a-f]{16}$/.exec(text);
+  return !!rollback && (batch === undefined || rollback[1] === batch);
+}
+
 export interface Credentials { key: string; secret: string }
 export interface Intent {
   orderType?: OrderType;
@@ -553,7 +560,11 @@ export interface CrossExClient {
     ownedBySymbol?: Record<string, string>;
     plan: Plan;
     closeAudit?: 'reduce' | 'restore';
-  }, opts?: { skipLeverage?: boolean; allowTerminalRisk?: boolean; requireComplete?: boolean }): Promise<Account>;
+  }, opts?: {
+    skipLeverage?: boolean; allowTerminalRisk?: boolean; requireComplete?: boolean;
+    /** 中断或过期的保活读取不得再写入组合账户快照。 */
+    refreshActive?: () => boolean;
+  }): Promise<Account>;
   history(watch?: ReadWatch): Promise<{
     orders: Order[];
     trades: Trade[];

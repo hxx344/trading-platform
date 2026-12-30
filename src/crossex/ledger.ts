@@ -6,7 +6,7 @@ import { ContractError } from '../contracts.ts';
 import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
-import { isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
+import { isGenericChildOrder, isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { intentSymbol, ownedSymbolMap } from './pair.ts';
 import type { PairLeverageProgress } from './pair-leverage.ts';
@@ -843,12 +843,12 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     assertOpen();
     if (!db || !state.job) return [];
     if (hedgeIndex?.snapshot === state && hedgeIndex.batch === batch) return hedgeIndex.orders;
-    const rows = db.prepare('SELECT jobId, payload FROM executions WHERE text GLOB ? OR text GLOB ?')
-      .all('cx-i-' + batch + '-*', 'cx-h-' + batch + '-*');
+    const rows = db.prepare('SELECT jobId, payload FROM executions WHERE text GLOB ? OR text GLOB ? OR text GLOB ?')
+      .all('cx-i-' + batch + '-*', 'cx-h-' + batch + '-*', 'cx-br-' + batch + '-*');
     const orders = rows.flatMap(row => {
       if (row.jobId !== state.job!.id) return [];
       const { order, binding, scope } = readExecution(String(row.payload));
-      return binding === state.bindingVersion && scope === id && order.text.slice(5).startsWith(batch + '-') ? [order] : [];
+      return binding === state.bindingVersion && scope === id && isGenericChildOrder(order.text, batch) ? [order] : [];
     });
     hedgeIndex = { snapshot: state, batch, orders };
     return orders;
@@ -908,8 +908,11 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     hasBatchHedgeId(batch: string, report: Order) {
       assertOpen();
       if (!db || !state.job) return true;
-      return batchHedges(batch).some(order => order.id === report.id && order.venue === report.venue &&
-        intentSymbol(order) === intentSymbol(report));
+      const reused = (order: Order) => order.id === report.id && order.venue === report.venue &&
+        intentSymbol(order) === intentSymbol(report);
+      // 回退单在首腿合约只减，不能复用该批首腿已入账的受理号。
+      const first = state.job.genericRepair?.first;
+      return !!(first && reused(first)) || batchHedges(batch).some(reused);
     },
     // 仅在已按原号确认当前任务、绑定和组合后查询，重复反证不产生新的写入。
     hedgeDisputed(text: string) {

@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { D } from '../src/crossex/guards.ts';
+import { aster, bybit, magma, magmaFeed } from './crossex-aster-fixture.ts';
 import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { logCheck } from '../src/crossex/open-retry.ts';
@@ -127,6 +128,33 @@ async function fixture(t: TestContext, extra: Partial<ServiceOptions> = {}) {
     },
   };
 }
+
+test('Aster 启动及继续保留容量和规格复查，预览维持完整读取，停牌拒绝授权', async t => {
+  const { feed, native } = magmaFeed();
+  const scopes: Array<string | undefined> = [];
+  const readPair = feed.readPair!;
+  feed.readPair = (...args) => {
+    if (args[1]) scopes.push(args[3]);
+    return readPair(...args);
+  };
+  const f = await fixture(t, { market: feed });
+  t.mock.method(Date, 'now', () => f.flags.now);
+  f.a.leverageBySymbol = { [aster]: '2', [bybit]: '2' };
+  await f.start({ pair: magma, mode: 'maker', makerLeg: 'A', gateLeverage: '2', shortLeverage: '2' });
+  assert.deepEqual(scopes, [undefined, 'withCapacity']);
+  await f.control('pause');
+  const resume = () => f.control('resume', { mode: 'maker', makerLeg: 'A', uid: f.a.uid, remaining: plan.qty,
+    revision: f.service.readonlyState().revision });
+  await resume();
+  assert.equal(scopes.at(-1), 'withCapacity');
+  assert.equal((await f.job()).status, 'running');
+  await f.control('pause');
+  native.status = 'HALT';
+  await assert.rejects(resume(), /Aster 交易规格或行情不可用/);
+  assert.equal((await f.job()).status, 'paused');
+  assert.equal(f.sent, 0);
+});
+
 type Fixture = Awaited<ReturnType<typeof fixture>>;
 const status = (f: Fixture, value: string) => async () => (await f.job()).status === value;
 const net = (f: Fixture) => new D(f.a.positions.GATE).plus(f.a.positions.BINANCE).toFixed();

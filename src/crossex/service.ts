@@ -38,7 +38,7 @@ import { requireExitBalance, requireExitOwnership } from './conditional-exit.ts'
 import { readFundingHistory } from './funding-history.ts';
 import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, digest, emptyEvidence, makerCloseReview, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
-import { createMarket, type Market, type MarketFeed } from './market.ts';
+import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
   accountLevFor,
   accountMaxLevFor,
@@ -101,7 +101,7 @@ import {
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
-import { ALL_VENUES, isTradingVenue, isFokMode, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery } from './types.ts';
+import { ALL_VENUES, isTradingVenue, isFokMode, isGenericChildOrder, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery } from './types.ts';
 import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
 
 const HISTORY_PAGE_SIZE = 100;
@@ -547,8 +547,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           try {
             const trade = channel === 'usertrades';
             checkLateRouterEvidence(book, row, trade, now());
-            // Repair and idle reconciliation have no batch listener of their own.
-            if (!runtime.link?.notify && /^cx-[ih]-/.test(book.state.job?.pending?.text ?? '')) capturePush(book, row, trade);
+            // 未安装专属监听时，空闲等待中的本批补差和只减回退仍须采集反证。
+            if (!runtime.link?.notify && isGenericChildOrder(book.state.job.pending?.text ?? '')) capturePush(book, row, trade);
           } catch { holdRouterReview(); }
         }
         if (makerClose && (channel === 'order' || channel === 'usertrades') &&
@@ -1686,7 +1686,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           confirmHedgeOrderType(job.plan);
           const pair = resolvePair(job.plan);
           const aster = hasAsterLeg(pair);
-          const quotes = aster ? await market.readPair?.(pair, true) : undefined;
+          const quotes = aster ? await market.readPair?.(pair, true, false,
+            job.conditionalExit ? undefined : executionRead(job.plan)) : undefined;
           const account = await client().account();
           assertNotPreempted();
           if (body.uid !== account.uid || body.remaining !== new D(job.plan.qty).minus(job.done).toFixed()) {
@@ -2125,7 +2126,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         requireTradingPair(pair);
         const isLegacy = isLegacyExecution(item.view.plan);
         const aster = hasAsterLeg(pair);
-        const quotes = aster ? await market.readPair?.(pair, true) : undefined;
+        const quotes = aster ? await market.readPair?.(pair, true, false, executionRead(item.view.plan)) : undefined;
         // 同量换仓不改变账本版本。确认时重读本组投影，不能以相同的数量代替原持仓身份。
         if (!mandate && item.view.account.positionVersion && !new D(ownedQtyFor(s, pair.legA.symbol)).isZero()) {
           try {

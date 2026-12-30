@@ -1973,6 +1973,237 @@ function orderFrame(o: Order) {
   };
 }
 
+test('通用首腿已报满成但只有末笔量，重启前后均不得按较少成交的撤单结清', async t => {
+  for (const mode of ['maker', 'rpi', 'fok'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    f.a.book.update(s => { s.job!.plan.mode = mode; });
+    f.flags.fill = o => f.orders.length === 0 ? '2' : o.qty;
+    f.flags.onPlace = o => {
+      if (f.orders.length !== 1) return;
+      capturePush(f.a.book, { ...orderFrame(o), state: 'FILLED', executed_qty: undefined, last_executed_qty: '2' }, false);
+      o.at++;
+    };
+    await executePairBatch(f.a.runtime);
+    const first = f.orders[0]!;
+    assert.equal(f.a.book.state.job!.pending?.text, first.text, mode);
+    assert.equal(f.a.book.evidence.pendingFill, '10');
+    f.restart();
+    await f.recover();
+    assert.equal(f.a.book.state.job!.pending?.text, first.text, mode);
+    assert.equal(f.a.book.state.job!.done, '0');
+    assert.equal(f.a.book.currentExecutions(10).length, 0);
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+async function residualFixture(t: TestContext, maker: 'A' | 'B' = 'A') {
+  const setup = await repricingFixture(t, 0, left, maker);
+  const { f, runtime, book } = setup;
+  f.flags.fill = o => f.orders.length === 1 ? '3' : o.qty;
+  await executePairBatch(runtime);
+  assert.equal(book.state.job!.genericRepair?.hedged, '3', book.state.job!.message);
+  assert.ok(runtime.link?.ws.alive);
+  return setup;
+}
+
+test('补差和只减回退的完整终态只提前唤醒一次原号复查，成交仍以 REST 核实', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  for (const rollback of [false, true]) for (const maker of ['A', 'B'] as const) {
+    const { f, runtime, book } = await residualFixture(t, maker);
+    const client = runtime.client, start = runtime.now(), reads: number[] = [];
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup;
+      api.lookup = async (intent, id, watch) => {
+        reads.push(runtime.now() - start);
+        const order = await lookup(intent, id, watch);
+        for (let n = 0; n < 5; n++) runtime.link!.notify?.('order', orderFrame(order!), runtime.now());
+        return reads.length === 1 ? null : order;
+      };
+      return api;
+    };
+    const outcome = await repairGenericResidual(runtime, () => {}, rollback, 3);
+    assert.equal(outcome, rollback ? 'reduced' : 'hedged');
+    assert.deepEqual(reads, [0, 0]);
+    assert.equal(runtime.link!.notify, undefined);
+    assert.equal(runtime.link!.lost, undefined);
+    assert.equal(f.orders.length, 3);
+    const o = f.orders[2]!;
+    assert.deepEqual([o.symbol, o.qty, o.reduceOnly], [rollback === (maker === 'A') ? hit : x, '7', rollback]);
+    assert.equal(book.currentExecutions(10).length, 3);
+    assert.equal(book.state.job!.pending, null);
+    assert.equal(book.state.job!.genericRepair![rollback ? 'reduced' : 'hedged'], rollback ? '7' : '10');
+  }
+});
+
+test('修复 IOC 遇限频、断线、缺字段及错号不抢查，重复终态与查无不触发重发', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
+  for (const mode of ['429', 'lost', 'other', 'partial', 'duplicate', 'conflict', 'failed'] as const) {
+    const { f, runtime, book } = await residualFixture(t);
+    const client = runtime.client, start = runtime.now(), reads: number[] = [];
+    runtime.client = guard => {
+      const api = client(guard);
+      api.readBackoff = () => mode === '429' && reads.length ? 1000 : 0;
+      api.lookup = async () => {
+        reads.push(runtime.now() - start);
+        const row = orderFrame(f.orders[2]!);
+        if (mode === 'other') Object.assign(row, { text: 'other', order_id: '999' });
+        if (mode === 'conflict') row.order_id = '999';
+        if (mode === 'partial') Object.assign(row, { attribute: undefined });
+        if (mode === 'lost') runtime.link!.lost?.();
+        runtime.link!.notify?.('order', row, runtime.now());
+        if (mode === 'failed') throw new Error('offline');
+        return null;
+      };
+      return api;
+    };
+    await assert.rejects(repairGenericResidual(runtime, () => {}, true, 3));
+    assert.deepEqual(reads, [0, mode === 'duplicate' ? 0 : 250, 750], mode);
+    assert.equal(book.state.job!.pending?.text, f.orders[2]!.text);
+    assert.equal(book.state.job!.genericRepair!.reduced, '0');
+    assert.equal(book.evidence.pendingIdentityConflict, mode === 'conflict', mode);
+    assert.equal(runtime.link!.notify, undefined);
+    assert.equal(runtime.link!.lost, undefined);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('自动只减回退结算等同户私有读取，回号前逐笔和矛盾满成跨重启禁止少记及再减', async t => {
+  for (const mode of ['peer', 'trade', 'terminal', 'clean'] as const) {
+    const { f, runtime, book } = await residualFixture(t);
+    let read: ReturnType<typeof f.b.runtime.reads.begin>;
+    f.flags.fill = () => '2';
+    f.flags.onPlace = o => {
+      if (mode === 'trade') runtime.link!.notify?.('usertrades', { user_id: uid, symbol: o.symbol,
+        order_id: o.id, transaction_id: '12', qty: '3', price: o.price, side: o.side, create_time: String(o.at) }, runtime.now());
+      else if (mode === 'terminal') capturePush(book, { ...orderFrame(o), state: 'FILLED',
+        executed_qty: undefined, last_executed_qty: '2' }, false);
+      else read = f.b.runtime.reads.begin();
+    };
+    const running = repairGenericResidual(runtime, () => {}, true, 3);
+    if (mode === 'peer' || mode === 'clean') {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const order = f.orders[2]!;
+      assert.equal(book.state.job!.pending?.text, order.text);
+      read!.watch.capture([{ ...orderFrame(order), executed_qty: mode === 'peer' ? '3' : '2' }], false);
+      read!.finish();
+    }
+    if (mode === 'clean') {
+      assert.equal(await running, 'partial_reduced');
+      assert.equal(book.state.job!.genericRepair!.reduced, '2');
+      continue;
+    }
+    await assert.rejects(running);
+    assert.equal(book.state.job!.pending?.text, f.orders[2]!.text, mode);
+    assert.equal(book.state.job!.genericRepair!.reduced, '0');
+    assert.equal(book.currentExecutions(10).length, 2);
+    f.restart();
+    await f.recover();
+    assert.equal(f.a.book.state.job!.pending?.text, f.orders[2]!.text, mode);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('自动只减部分成交后迟到逐笔按原号去重，跨重启遇反证撤权且保留已记减量', async t => {
+  for (const mode of ['echo', 'other', 'extra', 'price', 'terminal'] as const) {
+    const { f, runtime, book } = await residualFixture(t);
+    f.flags.fill = () => '2';
+    const trade = (o: Order) => ({ user_id: uid, symbol: o.symbol, order_id: o.id, transaction_id: '123',
+      qty: '2', price: o.price, side: o.side, create_time: String(o.at) });
+    f.flags.onPlace = o => capturePush(book, trade(o), true);
+    assert.equal(await repairGenericResidual(runtime, () => {}, true, 3), 'partial_reduced');
+    const order = f.orders[2]!;
+    f.restart();
+    const read = f.b.runtime.reads.begin()!;
+    if (mode === 'terminal') read.watch.capture([{ ...orderFrame(order), state: 'FILLED', executed_qty: order.qty }], false);
+    else read.watch.capture([{ ...trade(order), ...(mode === 'extra' && { transaction_id: '125' }),
+      ...(mode === 'price' && { price: '101' }), ...(mode === 'other' && { symbol: y, qty: '7' }) }], true);
+    read.finish();
+    const bad = mode !== 'echo' && mode !== 'other';
+    assert.equal(f.a.book.hedgeDisputed(order.text), bad, mode);
+    assert.equal(f.a.book.state.job!.genericRepair!.reduced, '2');
+    f.restart();
+    markRestart(f.a.book, f.a.runtime.now());
+    assert.equal(autoResumeAt(f.a.book.state) === null, bad);
+    assert.equal(f.orders.length, 3);
+  }
+});
+
+test('回退单不得复用本批首腿或上一片受理号，跨合约同号与手动平衡不归入回退', async t => {
+  for (const mode of ['first', 'previous', 'other'] as const) {
+    const { f, runtime, book } = await residualFixture(t);
+    const batch = book.state.job!.genericRepair!.batch;
+    if (mode === 'previous') {
+      f.flags.fill = () => '2';
+      assert.equal(await repairGenericResidual(runtime, () => {}, true, 3), 'partial_reduced');
+      f.flags.fill = o => o.qty;
+    }
+    const index = f.orders.length;
+    f.flags.onPlace = o => { o.id = f.orders[mode === 'first' ? 0 : mode === 'previous' ? 2 : 1]!.id; };
+    const reducing = repairGenericResidual(runtime, () => {}, true, 3);
+    if (mode === 'other') {
+      assert.equal(await reducing, 'reduced');
+      const order = f.orders[index]!;
+      const manual = { ...order, id: '800', text: 'cx-br-' + batch };
+      book.update(() => {}, undefined, manual);
+      assert.ok(book.currentMakerExecution('text', manual.text));
+      assert.deepEqual(book.batchHedges(batch).map(o => o.text).sort(), [f.orders[1]!.text, order.text].sort());
+      checkLateRouterEvidence(book, { ...orderFrame(manual), state: 'CANCELLED', executed_qty: '0' }, false, runtime.now());
+      assert.ok(book.state.job!.autoResume);
+      continue;
+    }
+    await assert.rejects(reducing);
+    assert.equal(book.state.job!.pending?.text, f.orders[index]!.text);
+    assert.equal(book.evidence.pendingConflict, true);
+    assert.equal(book.state.job!.genericRepair!.reduced, mode === 'first' ? '0' : '2');
+    assert.equal(book.currentExecutions(10).length, index);
+  }
+});
+
+test('回退原号同步拒绝后收到反证须撤权，重复回声不改变实际持仓和未决原号', async t => {
+  const { f, runtime, book } = await residualFixture(t);
+  let refused = '';
+  f.flags.beforeSend = async () => {
+    refused = book.state.job!.pending!.text;
+    throw new OrderRejected('同步拒绝');
+  };
+  await assert.rejects(repairGenericResidual(runtime, () => {}, true, 3), OrderRejected);
+  const owned = book.state.ownedBySymbol;
+  assert.match(refused, /^cx-br-/);
+  assert.equal(book.state.job!.pending, null);
+  assert.equal(runtime.link!.notify, undefined);
+  f.restart();
+  const row = { text: refused, user_id: uid, symbol: hit, order_id: '123', state: 'FILLED' };
+  for (let i = 0; i < 2; i++) f.b.runtime.reads.routerVeto(row, false);
+  assert.equal(f.a.book.state.job!.autoResume, undefined);
+  assert.equal(f.a.book.hedgeDisputed(f.orders[0]!.text), true);
+  assert.deepEqual(f.a.book.state.ownedBySymbol, owned);
+  assert.equal(f.a.book.state.job!.pending, null);
+  assert.equal(f.orders.length, 2);
+});
+
+test('只减回退单仅见满成推送时不记账，重启后按原号查到完整终态才减一次', async t => {
+  const { f, runtime, book } = await residualFixture(t);
+  f.flags.onPlace = o => {
+    runtime.link!.notify?.('order', { ...orderFrame(o), executed_qty: undefined, last_executed_qty: '2' }, runtime.now());
+    f.flags.hidden = true;
+  };
+  await assert.rejects(repairGenericResidual(runtime, () => {}, true, 3));
+  const order = f.orders[2]!;
+  assert.equal(book.state.job!.pending?.text, order.text);
+  assert.equal(book.evidence.pendingFill, '7');
+  assert.equal(book.state.job!.genericRepair!.reduced, '0');
+  assert.equal(book.currentExecutions(10).length, 2);
+  f.restart();
+  f.flags.hidden = false;
+  f.flags.detail = orderFrame;
+  await f.recover();
+  assert.equal(f.a.book.state.job!.pending, null);
+  assert.equal(f.a.book.currentMakerExecution('text', order.text)?.filled, '7');
+  assert.equal(f.a.book.currentExecutions(10).length, 3);
+  assert.equal(f.orders.length, 3);
+});
+
 test('通用六所双向挂单，IOC 终态在查单途中先到，按原号提前核实且每腿仅记一次', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_000 });
   const pairs: PairConfig[] = [

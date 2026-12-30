@@ -180,7 +180,8 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     quoteBidB: '0.000010010',
     quoteAskB: '0.000010011',
     onPlaceOrder: (_o: (typeof orders)[number]) => {},
-    onAccountRead: () => {},
+    onAccountRead(): void | Promise<void> {},
+    observedAccounts: [] as number[],
     onCancelOrder: (o: (typeof orders)[number]) => {
       o.state = 'CANCELLED';
       o.update_time = String(now());
@@ -272,7 +273,8 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     const method = (init?.method ?? 'GET').toUpperCase();
     if (method === 'GET' && path === 'accounts') {
       state.accountCalls++;
-      state.onAccountRead();
+      const waiting = state.onAccountRead();
+      if (waiting) await waiting;
       if (state.accountError) throw state.accountError;
       return json({
         user_id: UID,
@@ -472,7 +474,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
       self: () => book.state,
       peers: () => [],
       availableDebit: () => opts.portfolioDebit!,
-      observe() {},
+      observe(a) { state.observedAccounts.push(a.at); },
     });
   };
 
@@ -1073,6 +1075,223 @@ test('1000PEPE/PEPE 40.33% 持仓：批前读账窗口与挂单等待期无害 p
     await executePairBatch(cRuntime);
     assert.equal(cCancelCalls, 1, '非 Hyperliquid 跨币种 qty 平仓收到 USDC 资产推送必须 fail-closed 立即撤单');
     assert.equal(cBook.state.job!.pending, null);
+  }
+});
+
+const drainCallbacks = () => new Promise<void>(resolve => setImmediate(resolve));
+
+// 使用真实账户解析、WS 挂撤和 SQLite，只有网络回包与时间可控。
+async function replayRefresh(t: TestContext, event: 'fill' | 'partial' | 'stop' | 'move' | 'expired' | 'authorization' | 'missing' | 'depth',
+  slowMs: number) {
+  const h = makeRealPepeHarness(t, { portfolioDebit: '1' });
+  await h.runtime.prepareMaker!();
+  const start = Date.now();
+  if (event === 'authorization') h.book.update(s => { s.job!.validUntil = start + 4500; });
+  let release!: () => void;
+  const stalled = new Promise<void>(resolve => { release = resolve; });
+  let refreshAt = 0, lookupAt = 0, hedgeAt = 0, cancelAt = 0;
+  const pause = h.runtime.pause;
+  h.runtime.pause = async ms => {
+    await pause(ms);
+    h.publishPublic();
+  };
+  const originalClient = h.runtime.client;
+  h.runtime.client = guard => {
+    const api = originalClient(guard);
+    const lookup = api.lookup.bind(api);
+    api.lookup = async (...args) => {
+      if (refreshAt && !lookupAt) {
+        t.mock.timers.tick(5);
+        lookupAt = Date.now();
+      }
+      return lookup(...args);
+    };
+    return api;
+  };
+  const protection = h.runtime.market.protectionPair!;
+  const readPair = h.runtime.market.readPair!;
+  h.runtime.market.readPair = async (...args) => {
+    const quotes = await readPair(...args);
+    // 首腿成交 100ms 后，OKX 买盘已不足以对冲该笔 PEPE。
+    if (event === 'depth' && refreshAt && Date.now() >= refreshAt + 110) {
+      quotes.short.bids = [[quotes.short.bid!, '1000']];
+    }
+    return quotes;
+  };
+  h.runtime.market.protectionPair = async (...args) => {
+    const result = await protection(...args);
+    if (h.state.protectionCalls === 1) {
+      await stalled;
+      if (event === 'partial') throw new Error('late read failure');
+    }
+    return result;
+  };
+  h.state.onAccountRead = () => {
+    if (h.state.protectionCalls === 1 && !refreshAt) {
+      refreshAt = Date.now();
+      return stalled;
+    }
+    if (h.book.state.job!.lastOrders[0]?.tif === 'POC') t.mock.timers.tick(5);
+  };
+  const cancel = h.state.onCancelOrder;
+  h.state.onCancelOrder = o => {
+    cancelAt = Date.now();
+    cancel(o);
+  };
+  h.state.onPlaceOrder = o => {
+    if (o.time_in_force !== 'IOC') return;
+    hedgeAt = Date.now();
+    h.fillOrder(o, o.qty);
+  };
+  const batch = executePairBatch(h.runtime);
+  await drainCallbacks();
+  assert.equal(refreshAt - start, 4000);
+  t.mock.timers.tick(10);
+  const published = Date.now();
+  const maker = h.orders[0]!;
+  if (event === 'fill' || event === 'partial' || event === 'missing' || event === 'depth') {
+    h.fillOrder(maker, event === 'partial' ? '4000' : maker.qty);
+    if (event === 'missing') h.state.hideOrders = true;
+    h.pushPrivate('order', maker);
+  } else if (event === 'stop') {
+    h.runtime.stopMaker!();
+  } else if (event === 'move') {
+    h.state.quoteBidA = '0.010005';
+    h.state.quoteAskA = '0.010006';
+    h.publishPublic();
+  }
+  await drainCallbacks();
+  if (event === 'expired' || event === 'authorization') {
+    t.mock.timers.tick((event === 'expired' ? 6000 : 4500) - (Date.now() - start));
+    await drainCallbacks();
+  }
+  const beforeRelease = h.book.revision;
+  t.mock.timers.tick(Math.max(0, refreshAt + slowMs - Date.now()));
+  h.publishPublic();
+  release();
+  await batch;
+  await drainCallbacks();
+  const job = h.book.state.job!;
+  const stats = {
+    event, slowMs, lookupMs: lookupAt - published, hedgeMs: hedgeAt ? hedgeAt - published : null,
+    cancelMs: cancelAt ? cancelAt - start : null, cancels: h.state.cancelCalls, places: h.state.placeCalls,
+    hedged: h.orders[1]?.executed_qty ?? '0', status: job.status, pending: !!job.pending,
+  };
+  t.diagnostic(JSON.stringify(stats));
+  const trackedAt = h.runtime.link!.prices.snapshot(job.plan)?.gate.capacityAt;
+  return { h, stats, job, beforeRelease, refreshAt, trackedAt, start };
+}
+
+test('保活在途遇满成或部分成交立即核对原号，只对冲实成量一次，迟到读数不能回写', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_110_000 });
+  const cases = [
+    await replayRefresh(t, 'fill', 120),
+    await replayRefresh(t, 'fill', 1500),
+    await replayRefresh(t, 'partial', 1500),
+    await replayRefresh(t, 'depth', 1500),
+  ];
+  for (const { h, stats, beforeRelease, refreshAt, trackedAt, start } of cases) {
+    const partial = stats.event === 'partial';
+    assert.equal(stats.lookupMs, 5);
+    assert.equal(stats.hedgeMs, 10);
+    assert.equal(stats.cancels, partial ? 1 : 0);
+    assert.equal(stats.places, 2);
+    assert.equal(stats.hedged, partial ? '4000000' : '10000000');
+    assert.equal(stats.pending, false);
+    assert.equal(stats.status, 'running');
+    assert.equal(h.book.revision, beforeRelease);
+    assert.equal(h.state.observedAccounts.includes(refreshAt), false);
+    assert.equal(trackedAt, start, '迟到保护数据不能覆盖已终结批次的执行快照');
+    assert.equal(h.state.protectionCalls, 1);
+  }
+});
+
+test('保活异步读取不能越过原始截止、确认期限、停发或变价，晚到成功不能使已过期挂单续期', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_140_000 });
+  const cases = [];
+  for (const event of ['stop', 'move', 'expired', 'authorization'] as const) {
+    cases.push(await replayRefresh(t, event, 2500));
+  }
+  for (const { h, stats, beforeRelease, refreshAt } of cases) {
+    assert.equal(stats.cancelMs, stats.event === 'expired' ? 6000 : stats.event === 'authorization' ? 4500 : 4010);
+    assert.equal(stats.cancels, 1);
+    assert.equal(stats.places, 1);
+    assert.equal(stats.pending, false);
+    assert.equal(h.book.revision, beforeRelease);
+    assert.equal(h.state.observedAccounts.includes(refreshAt), false);
+    assert.equal(h.state.protectionCalls, 1);
+    if (stats.event === 'stop') assert.equal(stats.status, 'paused');
+  }
+});
+
+test('保活中收到满成推送但原号查无，须保留待核且不得按推送先发 IOC', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_800_000_170_000 });
+  const { h, job, stats } = await replayRefresh(t, 'missing', 1500);
+  assert.equal(stats.lookupMs, 5);
+  assert.equal(stats.places, 1);
+  assert.equal(stats.status, 'review');
+  assert.equal(job.pending?.text, h.orders[0]!.text);
+  assert.equal(h.book.state.pendingId, h.orders[0]!.order_id);
+  assert.equal(h.book.state.pendingPositive, true);
+  assert.equal(job.done, '40330');
+});
+
+test('持仓滞后等待只由有效本腿推送提前一次，仍按实际持仓核验并保留最后复查时点', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_190_000 });
+  const cases = [];
+  for (const mode of ['match', 'lag-again', 'never', 'limited', 'wrong-position', 'old', 'other-leg', 'margin'] as const) {
+    const h = makeRealPepeHarness(t);
+    await h.runtime.prepareMaker!();
+    const start = Date.now();
+    const reads: number[] = [];
+    let hedgeAt: number | null = null;
+    let release: (() => void) | undefined;
+    h.state.onPlaceOrder = o => {
+      h.fillOrder(o, o.qty);
+      if (o.time_in_force === 'IOC') hedgeAt = Date.now() - start;
+      else h.qtyBySym[SYM_A] = '40330'; // 持仓接口先返回首腿成交前的仓位
+    };
+    h.state.onAccountRead = () => {
+      if (h.orders.length === 1) reads.push(Date.now() - start);
+    };
+    h.runtime.pause = async ms => {
+      if (!release) return new Promise<void>(resolve => { release = resolve; });
+      t.mock.timers.tick(ms);
+      if (mode === 'lag-again') {
+        h.pushPrivate('position', h.positionFrame(SYM_A, { position_qty: '50330' }));
+        if (Date.now() - start >= 1500) h.qtyBySym[SYM_A] = '50330';
+      }
+    };
+    const batch = executePairBatch(h.runtime);
+    await drainCallbacks();
+    assert.ok(release);
+    t.mock.timers.tick(10);
+    if (mode !== 'lag-again' && mode !== 'never') h.qtyBySym[SYM_A] = '50330';
+    if (mode === 'limited') h.state.readBackoffMs = 100;
+    if (mode === 'margin') h.state.available = '0';
+    const frame = mode === 'other-leg' ? h.positionFrame(SYM_B) : h.positionFrame(SYM_A, {
+      position_qty: '50330',
+      ...(mode === 'wrong-position' ? { position_id: '8001' } : {}),
+      ...(mode === 'old' ? { update_time: String(start - 100) } : {}),
+    });
+    h.pushPrivate('position', frame);
+    await drainCallbacks();
+    if (Date.now() - start < 250) t.mock.timers.tick(250 - (Date.now() - start));
+    h.state.readBackoffMs = 0;
+    release();
+    await batch;
+    const stats = { mode, reads, hedgeAt, places: h.state.placeCalls, status: h.book.state.job!.status };
+    t.diagnostic(JSON.stringify(stats));
+    cases.push(stats);
+  }
+  for (const { mode, reads, hedgeAt, places, status } of cases) {
+    const canWake = ['match', 'lag-again', 'never', 'margin'].includes(mode);
+    assert.equal(reads[1], canWake ? 10 : 250, mode);
+    if (mode === 'never' || mode === 'lag-again') assert.deepEqual(reads.slice(0, 4), [0, 10, 750, 1500]);
+    const blocked = mode === 'never' || mode === 'margin';
+    assert.equal(places, blocked ? 1 : 2, mode);
+    assert.equal(status, blocked ? 'review' : 'running', mode);
+    assert.equal(hedgeAt, blocked ? null : mode === 'lag-again' ? 1500 : canWake ? 10 : 250);
   }
 });
 

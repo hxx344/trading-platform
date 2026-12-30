@@ -213,7 +213,7 @@ export function executionPrices(
     },
     // Refresh only protection metadata (rules, specs, opening capacity) in place
     // while keeping independent live WS depth and mark streams intact.
-    async refreshProtection(feed: MarketFeed, plan: Plan): Promise<boolean> {
+    async refreshProtection(feed: MarketFeed, plan: Plan, active?: () => boolean): Promise<boolean> {
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);
       if (closed || isLegacyKoruPair(pair) || !feed.protectionPair || !protection ||
@@ -224,7 +224,7 @@ export function executionPrices(
       isBookCurrent = feed.isBookCurrent;
       connect();
       const refreshed = await feed.protectionPair(pair, opening);
-      if (closed || ticket !== generation) return false;
+      if (closed || ticket !== generation || active?.() === false) return false;
       if (refreshed.gate.capacityUnavailable || refreshed.short.capacityUnavailable) return false;
       if (refreshed.gate.error || refreshed.short.error ||
           (opening && (refreshed.gate.capacityError || refreshed.short.capacityError))) {
@@ -240,6 +240,7 @@ export function executionPrices(
           throw new InvalidOpenProtection('主盘规格已撤销，请重新核对');
         }
       }
+      if (active?.() === false) return false;
       protection = refreshed;
       return true;
     },

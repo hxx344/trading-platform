@@ -4,8 +4,8 @@ import { disarmAdl } from './adl-outcome.ts';
 import { retainFillEvidence } from './batch-budget.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
-import { MAX_KORU_REFUSALS, openingHedge, rememberKoruRefusal } from './koru-hedge-veto.ts';
+import { disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, koruVetoWatch, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
+import { MAX_KORU_REFUSALS, isKoruRepair, rememberKoruRefusal } from './koru-hedge-veto.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
@@ -89,9 +89,15 @@ export function markRestart(book: Book, now: number, autoResume = true) {
     const auto = autoResume && valid && !interrupted && !job!.stopRequested && canAutoResume(job!.plan) &&
       (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
     book.update(s => {
-      if (openingHedge(s) && s.pendingConflict) {
+      const { pendingHedge, autoResume: recovery } = s.job!;
+      // 旧版本只保存了尝试次数。持仓或最近 20 笔不足以重建所有已拒原号，不能据此续发。
+      if (s.inBatch && !s.koruRefusals && isLegacyExecution(s.job!.plan) &&
+          ((pendingHedge?.consecutiveRejects ?? 0) > 0 || pendingHedge?.lastKind === 'rejected' ||
+           (recovery?.tries ?? 0) > (isKoruRepair(s) ? 1 : 0))) s.koruHistoryMissing = true;
+      if (s.koruHistoryMissing || (isKoruRepair(s) && s.pendingConflict)) {
         delete s.job!.autoResume;
-        transition(s, 'review', '开仓对冲原号存在冲突，请人工核对原单及持仓', now);
+        transition(s, 'review', s.koruHistoryMissing ? '本批拒单原号记录缺失，请人工核对并在外部全平后交接'
+          : 'KORU 原号 ' + s.job!.pending!.text + ' 存在冲突，请人工核对原单及持仓', now);
         return;
       }
       if (s.closeReview) {
@@ -130,7 +136,10 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 legacy 归属');
   const job = s.job!;
   const filled = new D(order.filled);
-  if (filled.isZero()) rememberCloseZero(s, order, fokZeroKey(order));
+  if (filled.isZero()) {
+    if (isKoruRepair(s)) rememberKoruRefusal(s, order);
+    rememberCloseZero(s, order, fokZeroKey(order));
+  }
   const batch = koruFokBatch(order.text);
   if (batch && order.venue === 'GATE' && filled.gt(0) && filled.eq(order.qty)) {
     s.hedgeVeto = { batch, koruGate: order };
@@ -203,10 +212,12 @@ function recordFokAck(watch: EvidenceWatch, id: string | undefined) {
 }
 
 // 临发、核仓及关账都要重验。核仓期间也可能有新读取，不能提前清掉本批拒单原号。
-function requireKoruVetoClear(book: Book) {
-  const refusals = book.state.koruRefusals;
-  if (refusals && (hasPrivateRead(book) || refusals.some(r => r.disputed))) {
-    throw conflict('开仓对冲拒单原号仍需核对，已停止补发');
+function requireKoruVetoClear(book: Book, reviewedClose?: string) {
+  const { koruRefusals, koruHistoryMissing } = book.state;
+  if (koruHistoryMissing) throw conflict('本批拒单原号记录缺失，请人工核对并在外部全平后交接');
+  if (koruRefusals?.length && (hasPrivateRead(book) || koruRefusals.some(r => r.disputed &&
+      !(r.restore && r.id && r.intent.text === reviewedClose)))) {
+    throw conflict('KORU 拒单原号仍需核对，已停止补发');
   }
 }
 
@@ -217,12 +228,12 @@ function hedgeDispatch(runtime: Runtime, guard: () => void) {
     guard();
     const { book } = runtime;
     const refusals = book.state.koruRefusals;
-    if (openingHedge(book.state) && hasSubmissionEvidence(book.evidence)) {
+    if (isKoruRepair(book.state) && hasSubmissionEvidence(book.evidence)) {
       throw conflict('临发前已出现该对冲原号的回报，请人工核对');
     }
-    if (openingHedge(book.state) && refusals && refusals.length >= MAX_KORU_REFUSALS) {
+    if (isKoruRepair(book.state) && refusals && refusals.length >= MAX_KORU_REFUSALS) {
       book.update(s => { delete s.job!.autoResume; });
-      throw conflict('本批开仓对冲拒单原号已达上限，请人工核对');
+      throw conflict('本批 KORU 拒单原号已达上限，请人工核对');
     }
     requireKoruVetoClear(book);
     dispatched = true;
@@ -232,14 +243,14 @@ function hedgeDispatch(runtime: Runtime, guard: () => void) {
 
 function rejectWithEvidence(book: Book, intent: Intent) {
   return hasSubmissionEvidence(book.evidence) || (hasUnboundPendingCandidate(book.evidence, book.state.pendingAt) &&
-    (openingHedge(book.state, intent) || (splitOpenPlan(book.state.job!.plan) && koruFokBatch(intent.text))));
+    (isKoruRepair(book.state, intent) || (splitOpenPlan(book.state.job!.plan) && koruFokBatch(intent.text))));
 }
 
 function holdRejectedHedge(book: Book, now: number) {
   if (!book.evidence.pendingConflict) watchEvidence(book)!.record([{ conflict: true }]);
   book.update(s => {
     delete s.job!.autoResume;
-    transition(s, 'review', '开仓对冲拒绝与已见证据不符或读取未结束，保留原号，请人工核对', now);
+    transition(s, 'review', 'KORU 委托拒绝与已见证据不符或读取未结束，保留原号，请人工核对', now);
   });
 }
 
@@ -261,7 +272,17 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
   catch (error) {
     if (book.blocked || book.state.job?.pending?.text !== intent.text) throw error;
     if (error instanceof OrderRejected) {
-      const hedge = openingHedge(book.state, intent);
+      const hedge = isKoruRepair(book.state, intent);
+      const clear = (s: Ledger) => {
+        s.job!.pending = null;
+        s.pendingAt = null;
+        Object.assign(s, emptyEvidence());
+        if (intent.venue === 'GATE' && matched(s.owned, s.job!.plan.short)) s.inBatch = false;
+      };
+      if (hedge && !dispatched?.()) {
+        book.update(clear);
+        throw error;
+      }
       try {
         await runtime.reads.settle(intent.text, () => {
           if (rejectWithEvidence(book, intent)) {
@@ -269,11 +290,8 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
             throw conflict('委托拒绝与已见证据不符，保留原号');
           }
           book.update(s => {
-            if (hedge && dispatched?.()) rememberKoruRefusal(s);
-            s.job!.pending = null;
-            s.pendingAt = null;
-            Object.assign(s, emptyEvidence());
-            if (intent.venue === 'GATE' && matched(s.owned, s.job!.plan.short)) s.inBatch = false;
+            if (hedge) rememberKoruRefusal(s);
+            clear(s);
           });
         });
       } catch (cause) {
@@ -301,7 +319,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
 // 平衡原号查清后已移入 lastOrders。首次核仓、延迟重读和重启恢复都不能接受截断列表。
 function readKoruSettlement(client: CrossExClient, book: Book) {
   const balance = koruBalanceKind(book.state.job?.lastOrders[0]?.text ?? '');
-  return client.account(undefined, undefined, balance ? { requireComplete: true } : undefined);
+  return client.account(koruVetoWatch(book), undefined, balance ? { requireComplete: true } : undefined);
 }
 
 export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string) => void): Promise<(s: Ledger) => void> {
@@ -344,12 +362,14 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   return (s: Ledger) => {
     // 人工核对期间才出现的反证，不在本次核对范围内。
     if (s.closeReview !== closeReview) throw conflict('核实期间委托或账本已变化，请重新核对');
-    requireKoruVetoClear(book);
+    requireKoruVetoClear(book, closeReview);
+    const rejected = rejectPause(s.job!);
+    if (closeReview) s.koruRefusals = s.koruRefusals?.filter(r => r.intent.text !== closeReview || !r.id);
     s.inBatch = false;
     if (s.job) s.job.pendingHedge = null;
     const repairStop = clearMatchedKoruRepair(s, now());
     if (s.job!.status === 'review') {
-      transition(s, postMatchedStatus(s.job!, s.owned), rejectPause(s.job!) ?? repairStop ?? '两腿与委托已核实，未追加委托', now());
+      transition(s, postMatchedStatus(s.job!, s.owned), rejected ?? repairStop ?? '两腿与委托已核实，未追加委托', now());
     }
   };
 }
@@ -444,6 +464,9 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   }
   if (!current.pendingConflict) {
     throw conflict('该委托无冲突标记，请使用普通「核对订单与持仓」');
+  }
+  if (book.state.koruRefusals?.some(r => r.id && r.intent.text === intent.text)) {
+    throw conflict('该原号已按零成交入账，不能重复结算，请人工核对并在外部全平后交接');
   }
   if (input.uid !== binding.uid || input.revision !== book.revision) {
     throw conflict('账户或任务状态已变化，请刷新后重新确认');
@@ -769,7 +792,7 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   if (!job || job.pending || job.ioc || book.state.rebalance?.pending || job.status === 'running' || isFlat(owned, ownedBySymbol)) throw conflict('请先停止计划并查清全部在途委托');
   const api = client();
   const flatRead = async () => {
-    const snapshot = await api.account();
+    const snapshot = await api.account(koruVetoWatch(book));
     requireCurrent(snapshot, now());
     if (snapshot.uid !== binding?.uid || !isFlat(snapshot.positions, snapshot.positionsBySymbol)) {
       throw conflict(nonFlatMessage(snapshot.positionsBySymbol));
@@ -783,7 +806,11 @@ export async function verifyHandoff({ book, now, client, pause }: Runtime) {
   if (second - first < 3000) throw conflict('两次空仓现场间隔不足');
   return (s: Ledger) => {
     if (s.closeReview !== closeReview) throw conflict('核实期间委托或账本已变化，请重新核对');
-    requireKoruVetoClear(book);
+    if (s.job?.pending || (hasPrivateRead(book) && (s.koruHistoryMissing || s.koruRefusals?.length))) {
+      throw conflict('核实期间委托或账本已变化，请重新核对');
+    }
+    delete s.koruRefusals;
+    delete s.koruHistoryMissing;
     delete s.closeReview;
     s.inBatch = false;
     s.owned = flat();
@@ -863,11 +890,11 @@ export async function executeHedgeTick(
   let submitted = false;
   try {
     if (!immediate) requireWindow();
-    if (!closing && book.state.koruRefusals) {
+    if (book.state.koruRefusals?.length) {
       if (book.state.koruRefusals.length >= MAX_KORU_REFUSALS) {
         book.update(s => {
           delete s.job!.autoResume;
-          transition(s, 'review', '本批开仓对冲拒单原号已达上限，请人工核对', now());
+          transition(s, 'review', '本批 KORU 拒单原号已达上限，请人工核对', now());
         });
         return {};
       }
@@ -877,7 +904,7 @@ export async function executeHedgeTick(
     }
     const info = residualInfo(book.state.owned, plan.short);
     if (info.kind === 'matched') {
-      const acc = await client().account();
+      const acc = await client().account(koruVetoWatch(book));
       checkKoruResidualIdentity(book, acc, now());
       requireOwned(book.state, acc, now());
       requireKoruVetoClear(book);
@@ -937,7 +964,7 @@ export async function executeHedgeTick(
       const started = opts.startedAt ?? now();
       const freshAt = now();
       const quoteRead = Promise.allSettled([readShort()]);
-      updated = await client().account();
+      updated = await client().account(koruVetoWatch(book));
       let refreshed: typeof fresh | undefined;
       if (opts.beforeGate) {
         updated = await waitOwned(
@@ -964,7 +991,7 @@ export async function executeHedgeTick(
       if (pre.belowMinOrder) throw conflict(pre.errors[0]);
       if (pre.waitForSpread) return recordSpreadWait(pre.targetPrice);
       if (pre.errors.length) throw conflict(pre.errors[0]);
-      updated = await client().account();
+      updated = await client().account(koruVetoWatch(book));
       if (book.state.job?.id !== job.id || book.state.job.pending) {
         return {};
       }
@@ -1074,7 +1101,7 @@ export async function executeHedgeTick(
     }
 
     const postHedge = await waitOwned(
-      runtime, beforeHedge, await client().account(), [250, 500, 750], now() + 3000,
+      runtime, beforeHedge, await client().account(koruVetoWatch(book)), [250, 500, 750], now() + 3000,
     );
     requireOwned(book.state, postHedge, now());
     requireKoruVetoClear(book);
@@ -1149,19 +1176,24 @@ export async function executeAcceptedBalance(
       return { status: 'pending', message: '一键平衡委托状态待核对，已保留原号' };
     }
     if (error instanceof OrderRejected) {
+      // 临发守卫明确未放行：无号候选不能归给这张本地新号，也不能遮住已送达旧号的争议。
+      if (isKoruRepair(book.state, intent) && !dispatched()) {
+        onRejected?.(error.message);
+        return { status: 'rejected', message: error.message };
+      }
       let rejected = false;
       try {
         await runtime.reads.settle(intent.text, () => {
-          if (openingHedge(book.state, intent)) {
+          if (isKoruRepair(book.state, intent)) {
             if (rejectWithEvidence(book, intent)) throw conflict('委托拒绝与已见证据不符，保留原号');
             // 原号先入反证索引，随后由原调用方同步清意图并保留其命令回执语义。
-            if (dispatched()) book.update(rememberKoruRefusal);
+            book.update(s => rememberKoruRefusal(s));
           } else if (book.state.orderEvidence || book.state.pendingId) throw conflict('委托拒绝与已见证据不符，保留原号');
           onRejected?.(error.message);
           rejected = true;
         });
       } catch {
-        if (openingHedge(book.state, intent) && book.state.job?.pending?.text === intent.text) {
+        if (isKoruRepair(book.state, intent) && book.state.job?.pending?.text === intent.text) {
           if (!book.blocked) holdRejectedHedge(book, now());
           return hold();
         }

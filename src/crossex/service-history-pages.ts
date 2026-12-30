@@ -199,10 +199,12 @@ export function historyWorkers(
       let finish!: () => void;
       const wait = new Promise<void>(resolve => { finish = resolve; });
       pages.pending.add(wait);
+      const onRotation = reads.watchKoruHistory(wait);
       let captured = false;
       try {
         reply = await api.historyPage!(stream.kind, stream.venue, pageNum, stream.symbol, raw => {
-          if (book.state.bindingVersion !== currentBindingVersion || book.state.binding?.uid !== binding.uid) return;
+          if (book.state.binding?.uid !== binding.uid) return;
+          if (book.state.bindingVersion !== currentBindingVersion) return onRotation?.(raw, stream.kind === 'trades');
           reads.routerVeto(raw, stream.kind === 'trades', true);
           captured = true;
         });

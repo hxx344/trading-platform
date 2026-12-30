@@ -21,7 +21,7 @@ import {
   verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile,
   verifyResolveConflict, type Runtime,
 } from './execution.ts';
-import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
+import { capturePush, checkLateRouterEvidence, disputedFirstMessage, koruVetoWatch, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
@@ -888,7 +888,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         const balance = prepareBalance({ runtime, balancePreviews, connected, guardL205Open, assertNotPreempted, cmd, journal },
           s, body, subject);
         const [quote, account] = await Promise.all([balance.readTarget(),
-          client().account(undefined, undefined, balance.requireComplete ? { requireComplete: true } : undefined)]);
+          client().account(koruVetoWatch(book), undefined, balance.requireComplete ? { requireComplete: true } : undefined)]);
         const pending = balance.price(quote, account);
         try {
           const outcome = await pending.dispatch();

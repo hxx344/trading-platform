@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { EngineHooks } from './portfolio.ts';
 import { exactSecretKeys } from '../contracts.ts';
 import type { Runtime } from './execution.ts';
+import { koruVetoWatch } from './evidence.ts';
 import { computePairPricing } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { hasAsterLeg } from './aster-rules.ts';
@@ -292,7 +293,7 @@ export function createServicePreviews(options: PreviewOptions) {
     };
     // 行情可能晚到，账户一返回就固定这次读数的持仓身份与代次。
     const readAccount = async () => {
-      const account = await client().account(undefined, undefined, { requireComplete: true });
+      const account = await client().account(koruVetoWatch(book), undefined, { requireComplete: true });
       return { account, position: balancePosition(account, localInfo.shortVenue) };
     };
     const [targetQuote, { account, position }] = await Promise.all([readTarget(), readAccount()]);

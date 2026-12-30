@@ -2,7 +2,7 @@ import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, col
 import { MISSING_REASON } from './rejection-reason.ts';
 import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, settledReport, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
-import { checkKoruVeto, openingHedge } from './koru-hedge-veto.ts';
+import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { isGenericFirstOfBatch, mentionsOrderText } from './order-identity.ts';
 import { confirmedOtherContract, otherOrderContract } from './order-contract.ts';
@@ -28,12 +28,12 @@ function routerReads(book: Book) {
   const { binding, bindingVersion, job } = book.state;
   const waits: Promise<void>[] = [];
   // 单批对冲没有自动补差授权，人工全平交接也必须等同绑定的跨组历史返回。
-  const koru = openingHedge(book.state) || !!book.state.koruRefusals;
+  const koru = isKoruRepair(book.state) || !!book.state.koruRefusals?.length;
   if (!binding || (!koru && !job?.genericRepair?.first &&
       !(job?.status === 'review' && job.pending && isGenericLimitIoc(job.pending)))) return waits;
   if (koru) waits.push(...book.historyPages.pending);
   for (const [wait, read] of book.accountReads) {
-    if (read.uid === binding.uid && read.bindingVersion === bindingVersion) waits.push(wait);
+    if (read.uid === binding.uid && (koru || (!read.koruOnly && read.bindingVersion === bindingVersion))) waits.push(wait);
   }
   return waits;
 }
@@ -133,8 +133,22 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   return false;
 }
 
+// 挂单原始页可能含已成终态，解析账户时会拒绝整页。先留同户本批原号反证，不给当前委托绑定受理号。
+export function koruVetoWatch(book: Book): ReadBatch | undefined {
+  const { binding, job, koruRefusals } = book.state;
+  if (!binding || !job || !koruRefusals?.length) return;
+  const texts = new Set(koruRefusals.map(r => r.intent.text));
+  return {
+    uid: binding.uid, record() {}, openOrdersDone() {},
+    capture(data, trade) {
+      if (book.state.binding?.uid !== binding.uid || book.state.job?.id !== job.id) return;
+      for (const { row } of evidenceRows(data, trade)) checkKoruVeto(book, row, trade, Date.now(), undefined, texts);
+    },
+  };
+}
+
 export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
-  if (book.state.koruRefusals || openingHedge(book.state)) {
+  if (book.state.koruRefusals?.length || isKoruRepair(book.state)) {
     checkKoruVeto(book, row, trade, now, watchEvidence(book));
     if (!book.state.hedgeVeto?.koruGate) return;
   }
@@ -164,11 +178,11 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
 
 export function capturePush(book: Book, data: unknown, trade: boolean) {
   const rows = evidenceRows(data, trade);
-  if (settledFirst(book.state) || book.state.koruRefusals || openingHedge(book.state)) {
+  if (settledFirst(book.state) || book.state.koruRefusals?.length || isKoruRepair(book.state)) {
     for (const { row } of rows) checkLateRouterEvidence(book, row, trade, Date.now());
   }
   for (const slot of ['pending', 'ioc', 'rebalance'] as const) {
-    if (slot === 'pending' && openingHedge(book.state)) continue;
+    if (slot === 'pending' && isKoruRepair(book.state)) continue;
     const watch = watchEvidence(book, slot);
     if (!watch) continue;
     collectEvidence(watch, rows);
@@ -255,7 +269,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     if (!job || (!job.genericRepair && !book.state.inBatch)) return;
     try {
       const rows = evidenceRows(data, trade);
-      if (settledFirst(book.state) || book.state.koruRefusals || openingHedge(book.state)) {
+      if (settledFirst(book.state) || book.state.koruRefusals?.length || isKoruRepair(book.state)) {
         for (const { row } of rows) checkLateRouterEvidence(book, row, trade, now());
       }
       // 单批 IOC 落盘后即须接收反证，不能等 POST 失败转入待核再开始观察。
@@ -270,6 +284,30 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
         ({ ...peerVeto(o), orderId: o.orderId })) : [];
       if (seen.length || aliases.length) target.record(seen, aliases);
     } catch (error) { onRouterError?.(); throw error; }
+  }
+
+  // 换凭据使旧页面失效。仅保留读取开始时同 UID、同任务的拒单原号，不向新绑定重放普通证据。
+  function watchKoruHistory(wait?: Promise<void>) {
+    const { binding, bindingVersion } = book.state;
+    if (!binding) return;
+    const watches = [book, ...peers()].flatMap(target => {
+      if (target.state.binding?.uid !== binding.uid) return [];
+      return koruVetoWatch(target) ?? [];
+    });
+    if (!watches.length) return;
+    if (wait) {
+      // historyPages 随绑定版本重建，同 UID 仍须等原分页返回后才能派发修复单。
+      book.accountReads.set(wait, { uid: binding.uid, bindingVersion, koruOnly: true });
+      void wait.then(() => book.accountReads.delete(wait));
+    }
+    return (data: unknown, trade: boolean) => {
+      if (book.state.binding?.uid !== binding.uid) return;
+      let failure: unknown;
+      for (const watch of watches) {
+        try { watch.capture(data, trade); } catch (error) { failure = error; }
+      }
+      if (failure) throw failure;
+    };
   }
 
   function beginSlot(slot: Slot, share = false) {
@@ -290,6 +328,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       return intent.text === text ? watchEvidence(book, slot) : undefined;
     }
     if (share) book.accountReads.set(wait, { uid, bindingVersion });
+    const onRotation = share ? watchKoruHistory() : undefined;
     active.set(wait, {
       uid, jobId, slot,
       aliases(orderId) {
@@ -307,6 +346,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       openOrdersDone() { openDone = true; if (historyDone) finish(); },
       capture(data, trade) {
         if (!active.has(wait)) return;
+        if (book.state.bindingVersion !== bindingVersion) onRotation?.(data, trade);
         if (share && book.state.binding?.uid === uid && book.state.bindingVersion === bindingVersion) {
           try { routerVeto(data, trade); }
           catch { /* 对应组合已停发，本组仍需采集当前委托证据。 */ }
@@ -317,10 +357,10 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
         // with a different one. Check prior IDs before filtering on current().
         const live = book.state;
         if (slot === 'pending' && live.job?.id === jobId && live.binding?.uid === uid &&
-            live.bindingVersion === bindingVersion && (settledFirst(live) || live.koruRefusals || openingHedge(live))) {
+            live.bindingVersion === bindingVersion && (settledFirst(live) || live.koruRefusals?.length || isKoruRepair(live))) {
           try {
             for (const { row } of evidenceRows(data, trade)) checkLateRouterEvidence(book, row, trade, now());
-            if (openingHedge(book.state)) return;
+            if (isKoruRepair(book.state)) return;
           } catch (error) { onRouterError?.(); throw error; }
         }
         const target = current();
@@ -424,7 +464,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
     const slot = rebalance?.pending?.intent.text === text ? 'rebalance' : job?.ioc?.text === text ? 'ioc' : 'pending';
     const batch = slot === 'pending' && job?.genericRepair?.first &&
       isGenericChildOrder(text, job.genericRepair.batch) ? job.genericRepair.batch : undefined;
-    const koru = slot === 'pending' && (openingHedge(book.state) || !!book.state.koruRefusals);
+    const koru = slot === 'pending' && (isKoruRepair(book.state) || !!book.state.koruRefusals?.length);
     const failures = book.historyPages.failures;
     const current = () => binding && book.state.binding?.uid === binding.uid && intentFor(book, slot)?.text === text
       && (!batch || (book.state.bindingVersion === bindingVersion && book.state.job?.genericRepair?.batch === batch))
@@ -479,7 +519,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
       closing = false;
     }
   }
-  return { begin, settle, settleJob, routerVeto };
+  return { begin, settle, settleJob, routerVeto, watchKoruHistory };
 }
 
 export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc' = 'pending', opts?: ReportOptions) {

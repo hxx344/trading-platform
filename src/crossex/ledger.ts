@@ -10,7 +10,7 @@ import { isGenericChildOrder, isIncrementalOrder, isMakerMode, makerBatch, MAKER
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { koruBalanceKind } from './order-identity.ts';
 import { sameOrderContract } from './order-contract.ts';
-import { ownedSymbolMap } from './pair.ts';
+import { isLegacyExecution, ownedSymbolMap } from './pair.ts';
 import type { PairLeverageProgress } from './pair-leverage.ts';
 import { markSharedPositions, trackCosts, type PortfolioCost } from './portfolio-cost.ts';
 import { applyPortfolioStop, importBudgets, readBudget, syncBudget, type DailyBudgets } from './portfolio-ledger.ts';
@@ -76,8 +76,12 @@ export interface Ledger extends PendingEvidence {
     amounts?: Record<string, string | null>;
     trades?: Record<string, Record<string, { filled?: string; at?: number; tradePrice?: string }>>;
   };
-  /** 仅在本次开仓残腿核清前有效。拒单原号不构成成交、核零或重试授权。 */
-  koruRefusals?: { intent: NonNullable<Job['pending']>; at: number; reservation?: Ledger['reservation']; disputed?: PendingEvidence }[];
+  /** 仅在本批残腿核清前有效。拒单原号不构成成交、核零或重试授权。 */
+  koruRefusals?: {
+    intent: NonNullable<Job['pending']>; at: number; reservation?: Ledger['reservation'];
+    id?: string; status?: string; restore?: boolean; disputed?: PendingEvidence;
+  }[];
+  koruHistoryMissing?: true;
   /** 独立于交易请求和授权。只给同一原号的本地执行记录补充参考价。 */
   hedgeReference?: { text: string; px: string };
   costs?: PortfolioCost;
@@ -116,7 +120,8 @@ export interface Ledger extends PendingEvidence {
 export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
   const intent = s.job?.pending;
   if (!s.job?.autoResume?.restoreClose || !intent || intent.tif !== 'FOK' || !koruBalanceKind(intent.text) ||
-      !s.pendingAt || (order && (order.text !== intent.text || order.filled !== '0'))) return;
+      !s.pendingAt || (order ? order.text !== intent.text || order.filled !== '0' :
+        !s.koruRefusals?.some(r => r.intent.text === intent.text))) return;
   // 同进度至多 40 次只减复查和 3 次回补，显示用的 20 条成交记录不能覆盖全部原号。
   s.closeZeros = [{ intent, at: s.pendingAt, id: order?.id, key, reservation: s.reservation },
     ...(s.closeZeros ?? [])].slice(0, 48);
@@ -125,16 +130,23 @@ export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
 // 旧拒单的反证可在新单派发后才到。先保留在途单的全部证据，待它核清后再交回争议原号。
 function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
   const job = s.job, prior = s.koruRefusals;
-  if (!prior) return;
-  if (!job || job.id !== before.job?.id || s.bindingVersion !== before.bindingVersion ||
-      s.binding?.uid !== before.binding?.uid) {
+  // 同 UID 更换凭据不改变已送达交易所的原号归属，包括被另一张在途单遮住的争议。
+  if (!job || job.id !== before.job?.id || !s.binding || s.binding.uid !== before.binding?.uid) {
     delete s.koruRefusals;
+    delete s.koruHistoryMissing;
+    return;
+  }
+  if (!s.inBatch) delete s.koruHistoryMissing;
+  if (!prior) {
+    // 新版本也会为未送达交易所的本地检查计次。显式空索引与旧账本的缺失索引分开。
+    if (s.inBatch && !before.koruRefusals && !s.koruHistoryMissing && job.autoResume?.tries &&
+        job.autoResume.tries !== before.job?.autoResume?.tries && isLegacyExecution(job.plan)) s.koruRefusals = [];
     return;
   }
   // 争议原号只能由原号终态人工结清或整批外部全平交接清除。
-  const pending = prior.filter(r => r.intent.text !== settled?.text);
+  const pending = prior.filter(r => !r.disputed || r.intent.text !== settled?.text);
   const held = pending.find(r => r.disputed);
-  if (!pending.length || (!s.inBatch && !held)) {
+  if (!s.inBatch && !held) {
     delete s.koruRefusals;
     return;
   }
@@ -144,12 +156,15 @@ function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
   delete job.autoResume;
   job.status = 'review';
   job.nextAt = null;
-  job.message = '开仓对冲原号 ' + held.intent.text + ' 的拒绝与已见证据冲突，已停发，请人工核对原单及持仓';
-  if (!job.pending && !job.ioc && !s.rebalance?.pending) {
+  job.message = 'KORU 原号 ' + held.intent.text + ' 的迟到推送或读取与拒绝或核零记录冲突，已停发，请人工核对原单及持仓';
+  if (held.restore) s.closeReview = held.intent.text;
+  // 平仓回补已入账的核零沿用 closeReview，绝不能重复结算。
+  if (!(held.restore && held.id) && !job.pending && !job.ioc && !s.rebalance?.pending) {
     job.pending = held.intent;
     s.pendingAt = held.at;
     if (held.reservation) s.reservation = held.reservation;
     Object.assign(s, held.disputed);
+    if (held.id) s.pendingId = held.id;
   }
   if (job.pending?.text === held.intent.text) s.pendingConflict = s.orderEvidence = true;
 }
@@ -216,7 +231,7 @@ export function ledgerStore() {
     budgets: {} as DailyBudgets,
     rows: new Map<string, Entry>(),
     // 同一账户所有近期私有读取的等待句柄。独立于发起读取的组合生命周期，不持久化。
-    accountReads: new Map<Promise<void>, { uid: string; bindingVersion: string }>(),
+    accountReads: new Map<Promise<void>, { uid: string; bindingVersion: string; koruOnly?: boolean }>(),
     historyPages: historyPages(),
     listeners: new Map<string, (entry: Entry) => void>(),
     notify: undefined as CrossExNotify | undefined,
@@ -720,13 +735,14 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       throw error;
     }
   }
-  function disputeKoruRefusal(text: string, at: number, evidence: PendingEvidence) {
+  function disputeKoruRefusal(text: string, at: number, evidence: PendingEvidence, log?: (s: Ledger) => void) {
     const prior = state.koruRefusals?.find(r => r.intent.text === text);
     if (!prior) return;
     try {
       update(s => {
         s.koruRefusals!.find(r => r.intent.text === text)!.disputed = evidence;
         s.job!.updatedAt = at;
+        log?.(s);
       });
     } catch (error) {
       const firstBlock = !blocked();

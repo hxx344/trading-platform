@@ -2,51 +2,75 @@ import { candidateAliases, classify } from './client.ts';
 import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
+import { logCheck } from './open-retry.ts';
 import { confirmedOtherContract } from './order-contract.ts';
-import { mentionsOrderText } from './order-identity.ts';
-import type { EvidenceWatch } from './types.ts';
+import { koruBalanceKind, mentionsOrderText } from './order-identity.ts';
+import type { EvidenceWatch, Order } from './types.ts';
 
 // 一轮等价差最多连续拒绝 10 次，单腿恢复同一进度最多 40 轮。还有手工续等和分段成交，
 // 故不按时间或显示尾部淘汰旧原号。用完本批容量先转人工，不能丢掉最早一笔。
 export const MAX_KORU_REFUSALS = 64;
 
-export function openingHedge(s: Ledger, intent = s.job?.pending) {
-  return !!intent && s.job?.plan.action === 'open' && intent.tif === 'FOK' && !intent.reduceOnly &&
-    intent.venue === s.job.plan.short && intent.side === 'SELL' && /^koru-(?:h|bh)-/.test(intent.text);
+export function isKoruRepair(s: Ledger, intent = s.job?.pending) {
+  return intent?.tif === 'FOK' && (intent.text.startsWith('koru-h-') || !!koruBalanceKind(intent.text));
 }
 
-export function rememberKoruRefusal(s: Ledger) {
+export function rememberKoruRefusal(s: Ledger, zero?: Order) {
   const intent = s.job?.pending;
-  if (!intent || !openingHedge(s, intent) || !s.pendingAt || (s.koruRefusals?.length ?? 0) >= MAX_KORU_REFUSALS) {
-    throw conflict('开仓对冲拒单记录无法核实，请人工核对原号');
+  if (!intent || !isKoruRepair(s, intent) || !s.pendingAt ||
+      (zero && (zero.text !== intent.text || !zero.id || !zero.terminal))) {
+    throw conflict('KORU 拒单记录无法核实，请人工核对原号');
   }
-  (s.koruRefusals ??= []).push({ intent, at: s.pendingAt, reservation: s.reservation });
+  const prior = (s.koruRefusals ??= []);
+  const index = prior.findIndex(r => r.intent.text === intent.text);
+  if (index < 0 && prior.length >= MAX_KORU_REFUSALS) throw conflict('本批 KORU 拒单原号已达上限，请人工核对');
+  // 人工按原号核零时，将同步拒绝升级为已入账的零成交，仍须防范之后到达的矛盾回报。
+  prior[index < 0 ? prior.length : index] = {
+    intent, at: s.pendingAt, reservation: s.reservation, id: zero?.id, status: zero?.status,
+    restore: prior[index]?.restore || !!s.job!.autoResume?.restoreClose,
+  };
 }
 
 // 同户反证不能绑定受理号或确认成交。只有明确的其他 UID 才能排除，客户号命中但
 // 方向、合约或两个客户号相互矛盾时同样停发。裸受理号不能跨合约匹配。
 export function checkKoruVeto(
   book: Book, row: Record<string, unknown>, trade: boolean, now: number, watch?: EvidenceWatch,
+  priorTexts?: ReadonlySet<string>,
 ) {
   const { binding, koruRefusals } = book.state;
   if (!binding || (typeof row.user_id === 'string' && /^[1-9]\d{0,39}$/.test(row.user_id) &&
       row.user_id !== binding.uid)) return;
-  const lines = [{ row, trade }];
-  for (const { intent, disputed } of koruRefusals ?? []) {
-    if (intent.text === watch?.intent.text || !mentionsOrderText(row, intent.text)) continue;
-    const result = classify({ uid: binding.uid, intent, orderId: null, record() {} }, lines);
-    const facts = result.seen.length && !result.conflict ? result.seen.map(peerVeto) : [{ identityConflict: true }];
+  const invalidUid = row.user_id != null && row.user_id !== binding.uid;
+  // 显式坏 UID 不能证明属于别户。仅在否决通道按缺失处理，使无客户号候选也参与时间窗核对。
+  const lines = [{ row: invalidUid ? { ...row, user_id: undefined } : row, trade }];
+  const matches = (intent: EvidenceWatch['intent'], id?: string | null) => mentionsOrderText(row, intent.text) ||
+    (!!id && row.order_id === id && !confirmedOtherContract(row, intent));
+  const factsFor = (target: EvidenceWatch) => {
+    const { seen, conflict } = classify(target, lines);
+    const wrongId = target.orderId && row.order_id != null && row.order_id !== target.orderId;
+    if (!invalidUid && !wrongId && !conflict && seen.length) return seen.map(peerVeto);
+    // 越价等冲突可证明出现正成交，却不能据此采信数量、价格或受理号。
+    return [{ conflict: true, identityConflict: true, positive: seen.some(o => o.positive) }];
+  };
+  for (const { intent, disputed, id, status, restore } of koruRefusals ?? []) {
+    if (priorTexts && !priorTexts.has(intent.text)) continue;
+    if (intent.text === watch?.intent.text || !matches(intent, id)) continue;
+    const facts = factsFor({ uid: binding.uid, intent, orderId: id ?? null, record() {} });
+    if (id && !trade && row.order_id === id && row.state === status && row.executed_qty === '0' &&
+        facts.every(o => !o.conflict && !o.positive)) continue;
     const next = mergeObservations(disputed ?? emptyEvidence(), intent, identifyObservations(null, facts), {
       slot: 'pending', readDelta: 0, aliases: [], siblingAliases: [], provisional: false,
       checkingConflict: false, genericRepair: false,
     });
-    if (next) book.disputeKoruRefusal(intent.text, now, next);
+    if (next) book.disputeKoruRefusal(intent.text, now, next, restore && !disputed ? s => {
+      logCheck(s.job!, now, '平仓修复原号 ' + intent.text + ' 的迟到推送与拒绝或核零记录冲突', '已停止自动恢复，需人工核对原单及持仓');
+    } : undefined);
   }
-  if (!watch || !openingHedge(book.state, watch.intent)) return;
-  const exact = mentionsOrderText(row, watch.intent.text);
-  if (!exact && confirmedOtherContract(row, watch.intent)) return;
-  const { seen, conflict } = classify(watch, lines);
-  if (exact && (!seen.length || conflict)) return watch.record([{ conflict: true, identityConflict: true }]);
-  const aliases = watch.orderId ? [] : candidateAliases(watch, lines).map(o => ({ ...peerVeto(o), orderId: o.orderId }));
-  if (seen.length || aliases.length) watch.record(seen.map(peerVeto), aliases);
+  if (!watch || !isKoruRepair(book.state, watch.intent)) return;
+  if (matches(watch.intent, watch.orderId)) return watch.record(factsFor(watch));
+  if (watch.orderId || confirmedOtherContract(row, watch.intent)) return;
+  const aliases = candidateAliases(watch, lines).map(o => invalidUid
+    ? { at: o.at, orderId: o.orderId, conflict: true, positive: o.positive }
+    : { ...peerVeto(o), orderId: o.orderId });
+  if (aliases.length) watch.record([], aliases);
 }

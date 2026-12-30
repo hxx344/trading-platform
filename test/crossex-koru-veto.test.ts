@@ -11,6 +11,8 @@ import { executeBatch, executeHedgeTick, markRestart, type Runtime } from '../sr
 import { MAX_KORU_REFUSALS } from '../src/crossex/koru-hedge-veto.ts';
 import { ledgerStore, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
+import { legacyKoruPair } from '../src/crossex/pair.ts';
+import { exchange, type Row } from './crossex-ws-fixture.ts';
 
 type Route = 'koru-h-' | 'koru-bh-';
 const uid = '42', gate = 'GATE_FUTURE_KORU_USDT', short = 'BINANCE_FUTURE_KORU_USDT';
@@ -39,10 +41,14 @@ function fixture(t: TestContext, route: Route) {
   const sends: string[] = [], orders = new Map<string, Record<string, unknown>>();
   const hooks = {
     reject: true,
+    zero: false,
+    latest: {} as Record<string, unknown>,
+    open: [] as Record<string, unknown>[],
     lost: false,
     beforeGuard() {},
     afterSend() {},
     readingPositions() {},
+    beforeLookup() {},
   };
   const fake: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('/crossex/')[1];
@@ -55,25 +61,34 @@ function fixture(t: TestContext, route: Route) {
       [gate]: '10', [short]: '10', OKX_FUTURE_KORU_USDT: '10',
     });
     if (path === 'positions') hooks.readingPositions();
-    if (path === 'positions') return Response.json([...orders.values()].map(o => ({
+    if (path === 'positions') return Response.json([...orders.values()].filter(o => o.state === 'FILLED').map(o => ({
       user_id: uid, symbol: o.symbol, position_side: 'NONE', margin_mode: 'CROSS', leverage: '10',
       position_qty: o.side === 'BUY' ? '10' : '-10', position_id: o.order_id,
       create_time: o.update_time, update_time: o.update_time,
     })));
-    if (['open_orders', 'history_orders', 'history_trades'].includes(path)) return Response.json([]);
+    if (path === 'open_orders') return Response.json(hooks.open);
+    if (['history_orders', 'history_trades'].includes(path)) return Response.json([]);
     if (path === 'orders' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
       sends.push(body.text);
       const id = String(sends.length);
       if (body.side === 'SELL') {
+        hooks.latest = { ...body, user_id: uid, order_id: '22', state: 'FILLED', executed_qty: '10',
+          executed_avg_price: '10.01', update_time: String(at) };
         hooks.afterSend();
         if (hooks.lost) throw new Error('断线');
+        if (hooks.zero) {
+          orders.set(id, { ...body, user_id: uid, order_id: id, state: 'REJECT', reason: 'TRADE_ORDER_FOK_FAILED',
+            executed_qty: '0', executed_avg_price: '', update_time: String(at) });
+          return Response.json({ text: body.text, order_id: id });
+        }
         if (hooks.reject) return Response.json({ label: 'TRADE_ORDER_FOK_FAILED' }, { status: 400 });
       }
       orders.set(id, { ...body, user_id: uid, order_id: id, state: 'FILLED', executed_qty: body.qty,
         executed_avg_price: body.price, update_time: String(at) });
       return Response.json({ text: body.text, order_id: id });
     }
+    if (path.startsWith('orders/') && sends.length > 1) hooks.beforeLookup();
     const order = orders.get(path.slice('orders/'.length));
     return order ? Response.json(order) : Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
   };
@@ -104,9 +119,12 @@ function fixture(t: TestContext, route: Route) {
     markRestart(book, at);
   }
   const resume = () => runAutoResume({ runtime: runtime(), lock: async () => {}, checkLock() {}, guardL205() {} });
-  async function first() {
+  async function start() {
     await executeBatch(runtime());
     assert.equal(book.state.owned.GATE, '10', book.state.job?.message);
+  }
+  async function first() {
+    await start();
     if (wait) {
       wait = false;
       assert.equal(sends.length, 1);
@@ -149,9 +167,239 @@ function fixture(t: TestContext, route: Route) {
     t.after(() => group.close());
     return privateReads(group, now, undefined, () => [book]);
   }
-  return { first, retry, restart, now, sends, hooks, recent, trade, held, peer, dir, advance,
+  return { start, first, retry, restart, now, sends, hooks, recent, trade, held, peer, dir, advance, orders,
+    waitSpread(value: boolean) { wait = value; },
     get book() { return book; }, get reads() { return reads; } };
 }
+
+test('CX-VETO-READ 对冲与补齐重读挂单列表时保留仅出现一次的原号成交反证', async t => {
+  for (const route of ['koru-h-', 'koru-bh-'] as const) for (const state of ['OPEN', 'FILLED']) await t.test(route + state, async t => {
+    const f = fixture(t, route);
+    await f.first();
+    f.hooks.open = [state === 'OPEN' ? { ...f.hooks.latest, state, executed_qty: '0', executed_avg_price: '' } : f.hooks.latest];
+    await f.retry();
+    f.hooks.open = [];
+    await f.retry(4000);
+    f.held();
+    f.restart();
+    f.held();
+  });
+});
+
+test('KORU 平仓只减和买开回补在 HTTP 422 前收到无客户号成交，重启不再自动发单', async t => {
+  for (const prefix of ['koru-br-', 'koru-bh-']) await t.test(prefix, async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+    const f = await exchange(t, undefined, { pause: async () => {} });
+    await f.start({ qty: '20', slice: '20' });
+    await f.service.tick();
+    f.flags.gateMinNotional = '1';
+    await f.start({ action: 'close', qty: '20', slice: '10' }, true);
+    f.flags.onIoc = o => { f.fill(o, '9.8'); f.cancel(o); f.flags.denied = 'IOC'; };
+    await f.service.tick();
+    f.flags.denied = '';
+    f.flags.onIoc = o => f.fill(o, o.qty);
+    const attempts: Row[] = [];
+    f.hooks.restPlace = o => {
+      attempts.push(o);
+      if (o.text.startsWith(prefix)) f.push('usertrades', { user_id: uid, symbol: o.symbol, side: o.side,
+        order_id: '987654', transaction_id: '6789', price: o.price, qty: o.qty, create_time: String(Date.now()) });
+      return Response.json({ label: 'TRADE_ORDER_AMOUNT_MIN_ERROR' }, { status: 422 });
+    };
+    await f.service.tick();
+    const original = attempts.find(o => o.text.startsWith(prefix))!;
+    assert.ok(original, f.ledger().job!.message);
+    f.restart();
+    t.mock.timers.tick(4000);
+    await f.service.tick();
+    const s = f.ledger();
+    assert.equal(attempts.length, prefix === 'koru-br-' ? 1 : 2, s.job!.message);
+    assert.equal(s.job?.pending?.text, original.text);
+    assert.equal(s.pendingConflict, true);
+    assert.equal(s.job?.autoResume, undefined);
+    assert.equal(s.job?.done, '9.8');
+    assert.deepEqual(s.owned, { GATE: '10', BINANCE: '-10.2', OKX: '0' });
+  });
+});
+
+test('KORU 开仓补齐连续失败转自动只减，拒前候选和拒后迟到均阻止再次卖出 Gate', async t => {
+  for (const early of [true, false]) await t.test(early ? '早到' : '迟到', async t => {
+    const f = fixture(t, 'koru-h-');
+    f.book.update(s => { s.activePair = legacyKoruPair('BINANCE'); });
+    await f.first();
+    f.restart();
+    const reducing = () => f.sends.at(-1)?.startsWith('koru-br-');
+    const report = () => f.recent({ ...f.trade(early ? '' : f.sends.at(-1)), symbol: gate, price: '10' });
+    f.hooks.afterSend = () => { if (early && reducing()) report(); };
+    for (let i = 0; i < 8 && !reducing(); i++) await f.retry(4000);
+    assert.ok(reducing(), f.book.state.job!.message);
+    const count = f.sends.length;
+    assert.ok(f.sends.filter(text => text.startsWith('koru-bh-')).length >= 3);
+    if (!early) report();
+    f.restart();
+    await f.retry(4000);
+    assert.equal(f.sends.length, count);
+    assert.equal(f.book.state.job?.pending?.text, f.sends.at(-1));
+    assert.equal(f.book.state.pendingConflict, true);
+    assert.equal(f.book.state.job?.autoResume, undefined);
+    assert.equal(f.book.state.job?.done, '0');
+    assert.equal(f.book.state.owned.GATE, '10');
+    assert.equal(f.book.currentExecutions(10).length, 1);
+  });
+});
+
+test('CX-VETO-ZERO 回号后已核零的拒单收到迟到成交不得换号补发或重复入账', async t => {
+  for (const route of ['koru-h-', 'koru-bh-'] as const) {
+    for (const restart of [false, true]) await t.test(route + (restart ? ' 重启' : ' 不重启'), async t => {
+      const f = fixture(t, route);
+      f.hooks.zero = true;
+      await f.first();
+      assert.equal(f.book.state.job?.lastOrders[0].status, 'REJECT');
+      assert.equal(f.book.state.job?.lastOrders[0].filled, '0');
+      if (restart) f.restart();
+      f.advance(25);
+      f.reads.routerVeto({ ...f.trade(), order_id: '2' }, true, true);
+      await f.retry();
+      assert.equal(f.sends.length, 2);
+      f.restart();
+      await f.retry(4000);
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.book.state.job?.status, 'review');
+      assert.equal(f.book.state.job?.autoResume, undefined);
+      assert.equal(f.book.state.job?.done, '0');
+      assert.equal(f.book.state.owned.BINANCE, '0');
+      assert.equal(f.book.currentExecutions(10).length, 2);
+      assert.ok(f.book.state.job?.message.includes(f.sends[1]));
+    });
+  }
+});
+
+test('CX-VETO-LOCAL 临发已明确拦截的新号不能因无客户号候选遮住旧拒单争议', async t => {
+  const f = fixture(t, 'koru-bh-');
+  await f.first();
+  const read = f.peer().begin()!;
+  const tick = f.retry();
+  await new Promise(resolve => setImmediate(resolve));
+  read.watch.capture([f.trade('')], true);
+  read.watch.capture([f.hooks.latest], false);
+  read.finish();
+  await tick;
+  f.held();
+  f.restart();
+  f.held();
+});
+
+test('KORU 本地未发仅消耗一次补齐检查，重启不误判为遗失交易所拒单', async t => {
+  const f = fixture(t, 'koru-bh-');
+  await f.start();
+  f.waitSpread(false);
+  f.hooks.beforeGuard = () => { throw new Error('本地临发拦截'); };
+  f.restart();
+  await f.retry();
+  assert.equal(f.sends.length, 1);
+  assert.equal(f.book.state.job?.pending, null);
+  assert.equal(f.book.state.job?.autoResume?.tries, 1);
+  f.hooks.beforeGuard = () => {};
+  f.hooks.reject = false;
+  f.restart();
+  await f.retry(4000);
+  assert.equal(f.sends.length, 2, f.book.state.job!.message);
+  assert.equal(f.book.state.job?.done, '10');
+});
+
+test('KORU 已核零的原样回声和其他合约同号成交不妨碍正常补齐', async t => {
+  for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {
+    const f = fixture(t, route);
+    f.hooks.zero = true;
+    await f.first();
+    f.reads.routerVeto(f.orders.get('2'), false, true);
+    f.reads.routerVeto({ ...f.trade(''), order_id: '2', symbol: gate }, true, true);
+    f.hooks.zero = f.hooks.reject = false;
+    await f.retry();
+    assert.equal(f.sends.length, 3, f.book.state.job?.message);
+    assert.equal(f.book.state.job?.done, '10');
+    assert.equal(f.book.state.koruRefusals, undefined);
+  });
+});
+
+test('KORU 旧账本仅有拒单或补齐次数，丢失原号索引时重启不得按旧仓恢复', async t => {
+  for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {
+    const f = fixture(t, route);
+    await f.first();
+    f.book.update(s => { delete s.koruRefusals; });
+    f.restart();
+    f.recent(f.trade());
+    await f.retry();
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.book.state.job?.status, 'review');
+    assert.equal(f.book.state.job?.autoResume, undefined);
+    assert.equal(f.book.state.job?.done, '0');
+    assert.match(f.book.state.job!.message, /缺失|不完整/);
+  });
+});
+
+test('KORU 旧拒单已转等待价差，最近原因被覆盖仍须按连续拒单次数停发', async t => {
+  const f = fixture(t, 'koru-h-');
+  await f.first();
+  f.book.update(s => { delete s.koruRefusals; });
+  f.waitSpread(true);
+  await f.retry(2000);
+  const pending = f.book.state.job!.pendingHedge!;
+  assert.equal(pending.lastKind, 'spread');
+  assert.equal(pending.consecutiveRejects, 1);
+  assert.equal(pending.attempts, 1);
+  f.waitSpread(false);
+  f.restart();
+  await f.retry(4000);
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.book.state.job!.autoResume, undefined);
+  assert.equal(f.book.state.koruHistoryMissing, true);
+  assert.equal(f.book.state.job!.status, 'review');
+  assert.match(f.book.state.job!.message, /缺失/);
+});
+
+test('KORU 同户换凭据不能抹去另一张在途单遮住的旧拒单争议', async t => {
+  const f = fixture(t, 'koru-h-');
+  await f.first();
+  f.hooks.zero = true;
+  f.hooks.afterSend = () => {
+    f.recent(f.trade());
+    assert.equal(f.book.state.job?.pending?.text, f.sends[2]);
+    f.book.update(s => {
+      s.binding!.fingerprint = 'next';
+      s.bindingVersion = 'next';
+    });
+  };
+  await f.retry();
+  f.restart();
+  assert.equal(f.book.state.job?.pending?.text, f.sends[1]);
+  assert.equal(f.book.state.job?.autoResume, undefined);
+  assert.equal(f.book.state.pendingConflict, true);
+});
+
+test('KORU 已知受理号的同合约错客户号逐笔在核零前后均拦截', async t => {
+  for (const before of [true, false]) await t.test(before ? '核零前' : '核零后', async t => {
+    const f = fixture(t, 'koru-h-');
+    f.hooks.zero = true;
+    const evidence = () => f.recent({ ...f.trade('other'), order_id: '2' });
+    if (before) f.hooks.beforeLookup = evidence;
+    await f.first();
+    if (!before) evidence();
+    await f.retry();
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.book.state.job?.status, 'review');
+    assert.equal(f.book.state.pendingConflict, true);
+  });
+});
+
+test('KORU 同合约无客户号候选的空白 UID 不能证明属于别户', async t => {
+  for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {
+    const f = fixture(t, route);
+    f.hooks.afterSend = () => f.recent({ ...f.trade(''), user_id: '   ' });
+    await f.first();
+    await f.retry();
+    f.held();
+  });
+});
 
 test('CX-HEDGE-VETO KORU 同步拒单前的无客户号逐笔阻止换号再次开空', async t => {
   for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {

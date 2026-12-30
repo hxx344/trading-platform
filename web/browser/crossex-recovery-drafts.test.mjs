@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { cxDismiss, cxView, layout, tradingSite } from './crossex-fixture.mjs';
+import { cxDefaultPair, cxDismiss, cxPick, cxView, layout, tradingSite } from './crossex-fixture.mjs';
 
 async function desk(t, size) {
   const { site, service, changes, orders } = await tradingSite(t);
@@ -77,6 +77,134 @@ test('CX-RECOVERED 调仓规则找回旧号保留新草稿，保存期间的后�
   assert.equal((await service.state('BINANCE')).rebalance.config.minDriftPct, 8.25);
   assert.equal(writes.length, 3);
   assert.equal(new Set(writes.map(w => w.requestId)).size, 3);
+  assert.deepEqual(orders, []);
+});
+
+test('CX-DRAFT-RETURN 调仓规则丢回执后填回原值，刷新和旧号恢复保留草稿直到本次保存', { timeout: 30000 }, async t => {
+  const { page, service, button, writes, loseReceipt, orders } = await desk(t, viewport);
+  await cxView(page, '风险');
+  await button('展开详情').click();
+  const summary = page.locator('summary', { hasText: '调仓规则设置' });
+  await summary.click();
+  const drift = page.getByLabel('最小偏离 (%)');
+  const save = button('保存规则');
+  assert.equal(await drift.inputValue(), '2');
+  await drift.fill('4.25');
+  const receipt = await loseReceipt('rebalance-config', () => save.click());
+  await page.getByText(/服务端调仓规则已更新/).waitFor();
+  await drift.fill('2');
+  const read = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  assert.equal((await (await read).json()).rebalance.config.minDriftPct, 4.25);
+  await button('收起详情').click();
+  await button('展开详情').click();
+  assert.equal(await drift.inputValue(), '2');
+  assert.match(await summary.innerText(), /有未保存修改/);
+  await page.getByLabel('收盘自动调仓').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByText(/偏离 ≥ 4\.25%/).waitFor();
+  await dialog.getByText(/未保存的规则草稿/).waitFor();
+  await button('取消').click();
+  assert.equal(writes.length, 1);
+  await drift.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  await layout(page, '1280-rules-return');
+  await page.setViewportSize(mobile);
+  await save.click();
+  await receipt.waitFor();
+  await page.locator('.cx-rebalance button:not([disabled])', { hasText: '保存规则' }).waitFor();
+  assert.equal(writes.length, 1);
+  assert.equal((await service.state('BINANCE')).rebalance.config.minDriftPct, 4.25);
+  assert.equal(await drift.inputValue(), '2');
+  assert.match(await summary.innerText(), /有未保存修改/);
+  await drift.scrollIntoViewIfNeeded();
+  await layout(page, '390-rules-return');
+  await save.click();
+  await page.getByText(/有未保存修改/).waitFor({ state: 'hidden' });
+  assert.equal((await service.state('BINANCE')).rebalance.config.minDriftPct, 2);
+  assert.deepEqual(writes.map(w => w.config.minDriftPct), [4.25, 2]);
+  assert.notEqual(writes[0].requestId, writes[1].requestId);
+  assert.deepEqual(orders, []);
+});
+
+test('CX-DRAFT-RETURN 保存途中填回原值也保留，主动载入后继续跟随服务端', { timeout: 30000 }, async t => {
+  const { page, service, button, writes, orders } = await desk(t, mobile);
+  await cxView(page, '风险');
+  await button('展开详情').click();
+  const summary = page.locator('summary', { hasText: '调仓规则设置' });
+  await summary.click();
+  const drift = page.getByLabel('最小偏离 (%)');
+  const received = Promise.withResolvers(), release = Promise.withResolvers();
+  await page.route('**/write/crossex/rebalance-config', async route => {
+    received.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await drift.fill('4.25');
+  await button('保存规则').click();
+  await received.promise;
+  try { await drift.fill('2'); } finally { release.resolve(); }
+  await page.locator('.cx-rebalance button:not([disabled])', { hasText: '保存规则' }).waitFor({ state: 'attached' });
+  const s = await service.state('BINANCE');
+  assert.equal(s.rebalance.config.minDriftPct, 4.25);
+  assert.equal(await drift.inputValue(), '2');
+  assert.match(await summary.innerText(), /有未保存修改/);
+  await button('载入最新').click();
+  assert.equal(await drift.inputValue(), '4.25');
+  assert.doesNotMatch(await summary.innerText(), /有未保存修改/);
+  await service.command('rebalance-config', {
+    confirm: true, requestId: 'restore-original', revision: s.revision, bindingVersion: s.bindingVersion,
+    config: { ...s.rebalance.config, minDriftPct: 2 },
+  }, 'fixture');
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  await drift.and(page.locator('[value="2"]')).waitFor({ state: 'attached' });
+  assert.equal(await drift.inputValue(), '2');
+  assert.doesNotMatch(await summary.innerText(), /有未保存修改/);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(orders, []);
+});
+
+test('CX-DRAFT-RETURN 原值草稿只在同一组合恢复，切换绑定或登录会话均清除', { timeout: 30000 }, async t => {
+  const { page, button, writes, loseReceipt, orders } = await desk(t, viewport);
+  const drift = page.getByLabel('最小偏离 (%)');
+  const summary = page.locator('summary', { hasText: '调仓规则设置' });
+  const open = async () => {
+    await button('展开详情').click();
+    await summary.click();
+  };
+  await cxView(page, '风险');
+  await open();
+  await drift.fill('4.25');
+  await loseReceipt('rebalance-config', () => button('保存规则').click());
+  await page.getByText(/服务端调仓规则已更新/).waitFor();
+  await drift.fill('2');
+  await cxPick(page);
+  await page.getByRole('button', { name: /^Gate KORU 多 \+ OKX KORU 空/ }).click();
+  await cxView(page, '风险');
+  await open();
+  assert.doesNotMatch(await summary.innerText(), /有未保存修改/);
+  await cxDefaultPair(page);
+  await cxView(page, '风险');
+  await drift.waitFor();
+  assert.equal(await drift.inputValue(), '2');
+  assert.match(await summary.innerText(), /有未保存修改/);
+  let sessionChanged = false;
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.bindingVersion += '-replaced';
+    if (sessionChanged) s.sessionScope = 'b'.repeat(64);
+    await route.fulfill({ json: s });
+  });
+  for (const rotate of [false, true]) {
+    sessionChanged = rotate;
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+    await drift.waitFor({ state: 'detached' });
+    await cxView(page, '风险');
+    await open();
+    assert.equal(await drift.inputValue(), '4.25');
+    assert.doesNotMatch(await summary.innerText(), /有未保存修改/);
+    if (!rotate) await drift.fill('6');
+  }
+  assert.equal(writes.length, 1);
   assert.deepEqual(orders, []);
 });
 

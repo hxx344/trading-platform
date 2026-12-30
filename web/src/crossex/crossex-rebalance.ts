@@ -25,7 +25,7 @@ export interface RebalanceDraftEnvelope {
   draft: RebalanceConfigDraft;
   syncedSig: string;
   syncedCfg: RebalanceConfig;
-  serverUpdated: boolean;
+  saveAttempted: boolean;
   dirty: boolean;
 }
 

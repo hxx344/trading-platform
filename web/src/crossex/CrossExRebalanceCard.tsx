@@ -65,9 +65,7 @@ export function CrossExRebalanceCard({
   ));
   const [formError, setFormError] = useState<string | null>(null);
   const [toggleError, setToggleError] = useState<string | null>(null);
-  const [serverUpdated, setServerUpdated] = useState(() => (
-    persistedDraft?.dirty ? (persistedDraft.serverUpdated || persistedDraft.syncedSig !== cfgSig) : false
-  ));
+  const [saveAttempted, setSaveAttempted] = useState(persistedDraft?.saveAttempted ?? false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const lastSyncedSigRef = useRef(persistedDraft?.dirty ? persistedDraft.syncedSig : cfgSig);
   const lastSyncedCfgRef = useRef(persistedDraft?.dirty ? persistedDraft.syncedCfg : cfg);
@@ -76,7 +74,9 @@ export function CrossExRebalanceCard({
   const onPersistedRef = useRef(onPersistedDraftChange);
   onPersistedRef.current = onPersistedDraftChange;
 
-  const dirty = rebalanceDraftDirty(draft, lastSyncedCfgRef.current);
+  // 写入后旧基线可能已经失效。手动填回原值也是新编辑，直到本次保存成功或主动载入。
+  const dirty = saveAttempted || rebalanceDraftDirty(draft, lastSyncedCfgRef.current);
+  const serverUpdated = dirty && cfgSig !== lastSyncedSigRef.current;
   dirtyRef.current = dirty;
 
   // L091 / #85 P2-5：持有最新服务端配置、组合与可用性快照，确认弹窗返回后二次核对防覆盖。
@@ -105,23 +105,18 @@ export function CrossExRebalanceCard({
       draft,
       syncedSig: lastSyncedSigRef.current,
       syncedCfg: lastSyncedCfgRef.current,
-      serverUpdated,
+      saveAttempted,
       dirty: true,
     } : null);
-  }, [draft, dirty, serverUpdated]);
+  }, [draft, dirty, saveAttempted]);
 
   // L089：后台轮询更新配置时，若用户正在编辑本地草稿则禁止静默覆盖，提示手动载入最新。
   useEffect(() => {
-    if (cfgSig === lastSyncedSigRef.current) return;
-    if (!dirtyRef.current) {
-      lastSyncedSigRef.current = cfgSig;
-      lastSyncedCfgRef.current = cfg;
-      setDraft(rebalanceDraftFromConfig(cfg));
-      setServerUpdated(false);
-      setFormError(null);
-    } else {
-      setServerUpdated(true);
-    }
+    if (dirtyRef.current || cfgSig === lastSyncedSigRef.current) return;
+    lastSyncedSigRef.current = cfgSig;
+    lastSyncedCfgRef.current = cfg;
+    setDraft(rebalanceDraftFromConfig(cfg));
+    setFormError(null);
   }, [cfgSig, cfg]);
 
   useEffect(() => () => {
@@ -161,7 +156,7 @@ export function CrossExRebalanceCard({
     lastSyncedSigRef.current = cfgSig;
     lastSyncedCfgRef.current = cfg;
     setDraft(rebalanceDraftFromConfig(cfg));
-    setServerUpdated(false);
+    setSaveAttempted(false);
     setFormError(null);
     setToggleError(null);
   }
@@ -231,12 +226,13 @@ export function CrossExRebalanceCard({
         return;
       }
     }
+    if (dirty) setSaveAttempted(true);
     const saved = await vm.saveRebalanceConfig(parsed.config, snap.pair);
     if (saved && dialog.isAlive() && latestRef.current.draft === draft) {
       lastSyncedSigRef.current = rebalanceConfigSignature(parsed.config);
       lastSyncedCfgRef.current = parsed.config;
       setDraft(rebalanceDraftFromConfig(parsed.config));
-      setServerUpdated(false);
+      setSaveAttempted(false);
       setFormError(null);
       onPersistedRef.current?.(null);
     }
@@ -383,9 +379,9 @@ export function CrossExRebalanceCard({
         调仓规则设置
         {dirty ? <span className="cx-warn"> · 有未保存修改</span> : null}
       </summary>
-      {serverUpdated && (
+      {(serverUpdated || (saveAttempted && !vm.busy)) && (
         <div className="cx-line cx-rebalance-sync-note" role="status">
-          <small className="cx-warn">服务端调仓规则已更新，当前保留本地未保存草稿。</small>
+          <small className="cx-warn">{serverUpdated && '服务端调仓规则已更新，'}当前保留本地未保存草稿。</small>
           <button type="button" className="button secondary" onClick={loadLatestServerConfig}>载入最新</button>
         </div>
       )}

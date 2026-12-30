@@ -13,24 +13,19 @@ import { needsRejectCheck, rejectPause, REJECT_REVIEW } from './entry-rejects.ts
 import { exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
-import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { validTradeRequestId } from '../trade-request.ts';
-import { createClient, makerBase, OrderRejected } from './client.ts';
+import { createClient, makerBase } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
-import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
+import { readCredentials, validateCredentials } from './credentials.ts';
 import {
   absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge,
   markRestart, reconcile, transition, unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing,
   verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime,
 } from './execution.ts';
 import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
-import {
-  computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, pickTierForNotional,
-  reconcileGenericPending,
-} from './generic-exec.ts';
+import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, reconcileGenericPending } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
-import { mainHyperliquidQuote } from './limit-orders.ts';
 import {
   active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps,
   requireBalanceDirection, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned,
@@ -43,14 +38,13 @@ import { requireExitBalance, requireExitOwnership } from './conditional-exit.ts'
 import { conflict, digest, emptyEvidence, makerCloseReview, openLedger, venues, type Command, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
-  accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor, continuousRepriceScope, closeOrderSide,
-  collectRequiredSymbols, defaultPair, fxRateForCoin, hasNonLegacyOwned, intentSymbol, koreaPair, isLegacyExecution,
-  canRestoreClose, closeRestoreGrant, isLegacyKoruPair, isLegacyVenue, isVenue, legacyKoruPair, legacyKoruSymbol,
-  limitOnlyVenue, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey, parsePairConfig, isTradingPair, isTradingSymbol,
-  READ_ONLY_MARKET, quoteCoinOf, residualInfoForPair, resolveMakerLeg, resolvePair, splitKoruOpen, supportsMinSpread,
-  resolveRoleSpecs,
+  accountLevFor, accountPosFor, continuousRepriceScope, closeOrderSide, collectRequiredSymbols, defaultPair,
+  fxRateForCoin, hasNonLegacyOwned, intentSymbol, koreaPair, isLegacyExecution, canRestoreClose, closeRestoreGrant,
+  isLegacyKoruPair, isLegacyVenue, legacyKoruPair, legacyKoruSymbol, limitOnlyVenue, openOrderSide, ownedQtyFor,
+  ownedSymbolMap, pairKey, parsePairConfig, isTradingPair, quoteCoinOf, residualInfoForPair, resolveMakerLeg,
+  resolvePair, splitKoruOpen, supportsMinSpread, resolveRoleSpecs,
 } from './pair.ts';
-import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
+import { priceBalance, pricePlan } from './pricing.ts';
 import {
   assertRebalancePreviewReady, computeRebalanceMetrics, emptyRebalanceState, observeClosePositions, executeRebalance,
   parseRebalanceConfig, resolvePendingRebalance, rebalancePositionVersion, verifyHandoffRebalanceConflict,
@@ -60,9 +54,9 @@ import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
-  isTradingVenue, isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES,
-  usesKoruOpenRecovery, type Account, type BalancePreview, type Credentials, type Intent, type Job, type PairConfig,
-  type Preview, type RebalancePreview, type Receipt, type ShortVenue, type State, type Venue,
+  isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES,
+  usesKoruOpenRecovery, type Account, type BalancePreview, type Intent, type Job, type PairConfig, type Preview,
+  type RebalancePreview, type Receipt, type ShortVenue, type State, type Venue,
 } from './types.ts';
 import { fingerprint, reason, sessionScope, normL205Sym } from './service-access.ts';
 import { createServiceHistory } from './service-history.ts';
@@ -70,6 +64,8 @@ import { createServiceViews } from './service-views.ts';
 import { createBatchSchedule } from './service-scheduler.ts';
 import { prepareAutoRebalance } from './service-auto-rebalance.ts';
 import { isOperation, normalizeCommand, checkInFlight, executionConfirmation, commandJournal, type Operation } from './service-command.ts';
+import { prepareLeverage } from './service-leverage.ts';
+import { createBindingCommands, prepareRotation } from './service-setup.ts';
 
 export { sessionScope } from './service-access.ts';
 
@@ -940,6 +936,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     return { state: 'rejected' } as const;
   }
 
+  const { bind, unbind } = createBindingCommands({ book, now, dir, acquire, release, assertActive, clearHistoryCache, clearAccount });
+
   async function command(operation: Operation, raw: unknown, subject: string, portfolioRefusal?: string): Promise<Receipt> {
     const entryFence = killFence;
     const entryOpenPause = openPauseFence;
@@ -981,47 +979,6 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       }
     }, wake);
     const { accept } = journal;
-    // 解绑不重置当日预算，其他 UID 的计数仅留在私有账本。
-    function switchRebalanceOwner(draft: Ledger, uid?: string) {
-      const reb = draft.rebalance;
-      if (!reb) return;
-      if (uid && uid === draft.binding?.uid) {
-        // 同 UID 换凭据仍需保留原单证据和所有冷却计数。
-        reb.config.enabled = false;
-        delete reb.authorization;
-        return;
-      }
-      if (reb.pending) throw conflict('存在待核调仓委托，请先核对调仓');
-      const date = nyseMarketCloseInfo(now()).nyDate;
-      const days = Object.fromEntries(Object.entries(reb.dailyByUid ?? {}).filter(([, d]) => d.date === date));
-      if (draft.binding && reb.daily?.date === date) days[draft.binding.uid] = reb.daily;
-      draft.rebalance = { ...emptyRebalanceState(), config: { ...reb.config, enabled: false },
-        dailyByUid: days, daily: uid ? days[uid] : undefined };
-    }
-    // Commit intent, generation and receipt together before changing the credential file.
-    // A crash in the gap leaves a fingerprint mismatch, never an active unrecorded key.
-    const bind = async (uid: string, credentials: Credentials) => {
-      await acquire(uid);
-      clearHistoryCache();
-      clearAccount();
-      const receipt = accept({ message: '已核实账户并受理连接变更，请以最新账户读数为准' }, draft => {
-        draft.bindingVersion = randomUUID();
-        if (draft.job) delete draft.job.autoResume;
-        disarmAdl(draft, '连接已变化，请人工核查 ADL');
-        switchRebalanceOwner(draft, uid);
-        draft.binding = { uid, fingerprint: fingerprint(credentials) };
-        if (!draft.leverage) draft.notice = null;
-      });
-      try {
-        assertActive();
-        saveCredentials(dir, credentials);
-      } catch {
-        const message = '凭据写入未确认，请核对账户并使用同一 UID 重新验证连接';
-        try { book.update(draft => { draft.notice = message; }); } catch { /* ignore */ }
-        return { message };
-      }
-      return receipt;
-    };
     try {
       const s = book.state;
       // 只解析一次。省略 enabled 的局部更新也可能保留增仓授权。
@@ -1370,12 +1327,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (working) throw conflict('请先等待当前批次完成');
       if (operation === 'setup' && body.bindingVersion !== s.bindingVersion) throw conflict('账户连接版本已变化，请刷新后重新确认');
       if (operation === 'setup' && body.credentials !== null && s.binding) {
-        if (s.job?.status === 'running') throw conflict('请先暂停计划');
-        const credentials = validateCredentials(body.credentials);
-        const trackedRotate = () => collectRequiredSymbols(currentActivePair(), book.state.owned, book.state.ownedBySymbol, [
-          ...(book.state.leverage?.symbol ? [book.state.leverage.symbol] : []),
-          ...(book.state.rebalance?.pending ? [book.state.rebalance.pending.pair.legA.symbol, book.state.rebalance.pending.pair.legB.symbol] : []),
-        ]);
+        const { credentials, trackedRotate } = prepareRotation(runtime, s, body.credentials, currentActivePair);
         let account: Account;
         if (s.job?.pending || s.job?.ioc || s.rebalance?.pending) {
           const read = reads.begin();
@@ -1391,7 +1343,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           account = await clientFactory(credentials, undefined, undefined, undefined, undefined, trackedRotate).account();
           if (account.uid !== s.binding.uid) throw conflict('仅可更换同一 UID 的凭据');
         }
-        return await bind(account.uid, credentials);
+        return await bind(account.uid, credentials, accept);
       }
       if (operation === 'balance') {
         const item = typeof body.previewId === 'string' && balancePreviews.get(body.previewId);
@@ -1845,32 +1797,13 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (s.leverage) throw conflict('上次杠杆变更结果待核实，暂不能解绑或再次调整');
       if (operation === 'setup') {
         if (!isFlat(s.owned, s.ownedBySymbol)) throw conflict('仍有归属持仓，不能移除连接或变更账户');
-        if (body.credentials === null) {
-          clearAccount();
-          clearHistoryCache();
-          const receipt = accept({ message: '已停用专用连接' }, draft => {
-            draft.bindingVersion = randomUUID();
-            delete draft.adl;
-            switchRebalanceOwner(draft);
-            draft.binding = null; draft.job = null; draft.notice = null;
-          });
-          release();
-          try {
-            assertActive();
-            saveCredentials(dir, null);
-          } catch {
-            const message = '连接已停用，未能确认原凭据文件已删除，请核查';
-            try { book.update(draft => { draft.notice = message; }); } catch { /* ignore */ }
-            return { message };
-          }
-          return receipt;
-        }
+        if (body.credentials === null) return unbind(accept);
         if (s.binding) throw conflict('请先移除原连接');
         const credentials = validateCredentials(body.credentials);
         const account = await clientFactory(credentials, undefined, undefined, undefined, undefined, () => ['*']).account();
         requireCurrent(account, now());
         if (!isFlat(account.positions, account.positionsBySymbol)) throw conflict('专用账户须无未平 CrossEx 持仓');
-        return await bind(account.uid, credentials);
+        return await bind(account.uid, credentials, accept);
       }
       if (maxPair) {
         return await executePairLeverage({
@@ -1884,107 +1817,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           },
         }, body, cmd.requestId);
       }
-      const venue = isVenue(body.venue) ? body.venue : undefined;
-      if (venue && !isTradingVenue(venue)) throw conflict(READ_ONLY_MARKET);
-      const target = body.leverage;
-      const requestedSymbol = body.symbol === undefined && venue && isLegacyVenue(venue)
-        ? legacyKoruSymbol(venue) : typeof body.symbol === 'string' ? body.symbol : undefined;
-      if (!venue || !requestedSymbol || !isTradingSymbol(venue, requestedSymbol) ||
-          typeof target !== 'string' || !/^[1-9]\d{0,2}$/.test(target) || !s.binding || body.uid !== s.binding.uid) {
-        throw conflict('杠杆参数、合约或账户身份无效');
-      }
-      const isLegacyLev = isLegacyVenue(venue) && requestedSymbol === legacyKoruSymbol(venue);
-      const revision = book.revision;
-      const legacyFlat = body.revision === undefined && body.expectedPosition === undefined && isFlat(s.owned, s.ownedBySymbol);
-      const targetQuote = !isLegacyLev && market.readQuoteBySymbol
-        ? await market.readQuoteBySymbol(requestedSymbol, 'LONG', { fresh: true, capacity: false, funding: false })
-        : market.readQuote
-          ? await market.readQuote(venue, { fresh: true, capacity: false, funding: false })
-          : await market.read(venue === 'OKX' ? 'OKX' : 'BINANCE', true);
-      const guardMargin = hooks.guardLeverageMargin(requestedSymbol);
-      const account = await client(undefined, [requestedSymbol]).account();
-      const liveLev = accountLevFor(account, requestedSymbol) ?? '';
-      const livePos = accountPosFor(account, requestedSymbol);
-      const checkLeverage = (dispatch: boolean) => {
-        assertNotPreempted();
-        hooks.validate('leverage', body, false);
-        const at = now();
-        requireLeverageReady(book.state, account, at);
-        if ((!legacyFlat && (body.revision !== revision || body.expectedPosition !== livePos)) ||
-            body.positionVersion !== account.positionVersion || book.revision !== revision + Number(dispatch) ||
-            (dispatch && book.state.leverage?.requestId !== cmd.requestId)) {
-          throw conflict('账户、任务或持仓已变化，请重新确认杠杆');
-        }
-        if (!liveLev || !/^[1-9]\d{0,2}$/.test(liveLev)) throw conflict('当前杠杆无效，请重新核对');
-        if (body.expectedLeverage !== liveLev) throw conflict('当前杠杆已变化，请重新核对');
-        let additionalMargin = '0';
-        if (isLegacyLev) {
-          const { error, additionalIM } = leverageCheck(targetQuote, account, venue, target, at);
-          if (error && additionalIM) guardMargin(new D(additionalIM).minus(account.available));
-          if (error) throw conflict(error);
-          additionalMargin = additionalIM ?? '0';
-        } else {
-          const q = 'short' in targetQuote ? (venue === 'GATE' ? targetQuote.gate : targetQuote.short) : targetQuote;
-          if (account.at > at || at >= account.at + 6000) throw conflict('账户现场已过期，请重新核对');
-          if (!q.rule || q.ruleAt > at + 1000 || at >= q.ruleAt + 30_000 ||
-              (venue === 'HYPERLIQUID' && (q.symbol !== requestedSymbol || !mainHyperliquidQuote(q) || market.isBookCurrent?.(q) === false)) ||
-              (venue === 'ASTER' && (!currentAsterQuote(q, requestedSymbol, at) || market.isBookCurrent?.(q) === false)) ||
-              (venue === 'LIGHTER' && (q.symbol !== requestedSymbol || q.venue !== venue || !q.bookSpec?.lighter ||
-                market.isBookCurrent?.(q) === false))) throw conflict('合约规则或风险档位缺失或过期');
-          const shares = new D(livePos).abs();
-          let notionalUsd = new D(0);
-          if (!shares.isZero()) {
-            if (account.openBlocked) throw conflict('账户保证金率不足，暂不能带仓调整杠杆');
-            if (!q.mark || !new D(q.mark).gt(0) || q.markAt > at + 1000 || at >= q.markAt + 12_000) {
-              throw conflict('标记价缺失或过期，暂不能带仓调整杠杆');
-            }
-            const fx = fxRateForCoin(quoteCoinOf(requestedSymbol), account.assetPrices);
-            if (!fx) throw conflict('缺少计价币折 USD 汇率，暂不能带仓调整杠杆');
-            notionalUsd = shares.times(q.mark).times(fx);
-          }
-          const tiers = accountRisksFor(account, requestedSymbol) ?? q.rule.tiers;
-          const picked = pickTierForNotional(tiers, notionalUsd);
-          if (!picked) throw conflict('实际持仓超出风险档位');
-          const posMax = shares.isZero() ? undefined : accountMaxLevFor(account, requestedSymbol);
-          if (posMax === null) throw conflict('持仓杠杆上限无效，请刷新后核对');
-          const maxLev = posMax ? D.min(picked.maxLeverage, posMax) : new D(picked.maxLeverage);
-          if (new D(target).gt(maxLev)) throw conflict(`目标杠杆 ${target}× 超过当前档位上限 ${maxLev.toFixed()}×`);
-          if (!shares.isZero() && liveLev && new D(target).lt(liveLev)) {
-            const addIM = notionalUsd.times(new D(1).div(target).minus(new D(1).div(liveLev)));
-            additionalMargin = addIM.toFixed();
-            if (new D(account.available).lt(addIM)) {
-              guardMargin(addIM.minus(account.available));
-              throw conflict(`可用保证金不足以降低杠杆：需补约 ${addIM.toFixed(2)}，当前 ${new D(account.available).toFixed(2)}`);
-            }
-          }
-        }
-        if (new D(additionalMargin).gt(0)) guardMargin();
-        return additionalMargin;
-      };
-      const additionalMargin = checkLeverage(false);
-      if (liveLev && new D(liveLev).eq(target)) {
-        return accept({ message: '已核实当前杠杆，无需调整' }, draft => { draft.leverage = null; draft.notice = null; });
-      }
-      const levLabel = isLegacyLev ? venue : requestedSymbol;
-      const notice = levLabel + ' 调整至 ' + target + ' 倍已受理，结果待核对。未调整其他合约';
-      const receipt = accept({ message: notice }, (draft, at) => {
-        if (!draft.activePair && !draft.job && body.portfolioKey !== undefined) draft.activePair = hooks.selection();
-        draft.leverage = { venue, ...(isLegacyLev ? {} : { symbol: requestedSymbol }), target, additionalMargin,
-          requestedAt: at, requestId: cmd.requestId };
-        draft.notice = notice;
-      });
-      try { await client(() => checkLeverage(true)).setLeverage(venue, target, requestedSymbol); }
-      catch (error) {
-        if (error instanceof OrderRejected) {
-          const msg = levLabel + ' 杠杆未调整，' + error.message;
-          book.rejectAccepted(cmd.requestId, msg, draft => { draft.leverage = null; draft.notice = msg; });
-          journal.rejected();
-          throw conflict(msg);
-        }
-        return receipt;
-      }
+      const change = prepareLeverage({ book, hooks, market, now, client, assertNotPreempted }, s, body, cmd, journal);
+      const check = change.withQuote(await change.targetQuote);
+      const leverage = check.confirm(await check.accountRead);
+      if (!leverage.send) return leverage.receipt;
+      try { await leverage.send(); }
+      catch (error) { return leverage.failed(error); }
       await refreshLeverage();
-      return { ...receipt, message: book.state.notice ?? notice };
+      return leverage.result();
     } catch (error) {
       return journal.failed(error, release);
     } finally { commanding = undefined; retireIdleLink(); commandDone?.(); wake(); }

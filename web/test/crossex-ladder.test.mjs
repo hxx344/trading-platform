@@ -15,12 +15,15 @@ const pepe = {
 };
 
 function fixture(pair = koru, makerLeg = 'A', action = 'open') {
-  const plan = { pair, makerLeg, mode: 'maker', action, short: 'BINANCE' };
+  const plan = { pair, makerLeg, mode: 'maker', action, short: 'BINANCE', qty: '150', slice: '30' };
   const pricing = { next: '30', nextB: pair === pepe ? '30000' : undefined, gateLimit: '100.0', shortLimit: '100.13',
     errors: [], expiresAt: now + 1500 };
   const vm = { activePair: pair, estimate: { plan, pricing }, busyJob: false, now };
   const quote = leg => ({ ...leg, rule: { tick: '0.01', step: '1' }, ruleAt: now });
+  const ownedA = action === 'close' ? '150' : '0', ownedB = action === 'close' ? (pair === pepe ? '-150000' : '-150') : '0';
   const state = { configured: true, activePair: pair, revision: 2, orders: [], trades: [],
+    owned: pair === pepe ? { GATE: '0', BINANCE: '0' } : { GATE: ownedA, BINANCE: ownedB },
+    ownedBySymbol: { [pair.legA.symbol]: ownedA, [pair.legB.symbol]: ownedB },
     account: { at: now, uid: '1', openOrders: [] }, market: { gate: quote(pair.legA), short: quote(pair.legB) } };
   const view = (data = books) => bookOverlay(state, vm, data);
   function start(filled = '0') {
@@ -31,9 +34,10 @@ function fixture(pair = koru, makerLeg = 'A', action = 'open') {
       price: side === 'BUY' ? '100' : '100.13', qty: makerLeg === 'A' ? pricing.next : pricing.nextB };
     const order = { ...pending, id: '123', filled, terminal: false, status: filled === '0' ? 'OPEN' : 'PARTIALLY_FILLED' };
     state.account.openOrders = [order];
-    const job = { id: 'job', status: 'running', updatedAt: now, validUntil: now + 60000, pending, plan, lastOrders: [] };
+    const job = { id: 'job', status: 'running', updatedAt: now, validUntil: now + 60000, pending, plan, lastOrders: [],
+      done: '0', makerFilled: pair === koru ? filled : undefined };
     Object.assign(state, { job, pendingId: order.id, pendingFill: filled, pendingPositive: filled !== '0', pendingConflict: false,
-      portfolio: { pairs: [{ key: pairKey(pair), pair, job: structuredClone(job), revision: state.revision, pending: true }] } });
+      portfolio: { pairs: [{ key: pairKey(pair), pair, job: structuredClone(job), revision: state.revision, pending: true, ownedA, ownedB }] } });
     return order;
   }
   return { plan, pricing, vm, state, view, start };
@@ -45,7 +49,8 @@ test('KORU 试算按首批而非总量，活动单优先，部分成交只扣一
   assert.deepEqual(view().sweep, { side: 'SELL', qty: '30', first: '100.12', last: '100.10',
     takes: ['8', '12', '10'], missing: '0' });
   start('10');
-  state.job.makerFilled = '10';
+  state.owned.GATE = state.portfolio.pairs[0].ownedA = '10';
+  state.owned.BINANCE = state.portfolio.pairs[0].ownedB = '-10';
   vm.estimate = null;
   const before = structuredClone(state);
   assert.deepEqual(view().maker, { live: true, price: '100', leg: 'A', side: 'BUY', qty: '20', rpi: false });
@@ -81,7 +86,7 @@ test('B 腿挂单使用原生数量和比例，反向平仓、RPI 与 IOC/FOK �
   plan.mode = 'maker';
   start('1100');
   assert.equal(view().maker.qty, '28900');
-  assert.equal(view().sweep.qty, '28');
+  assert.equal(view().sweep.qty, '30');
   const close = fixture(pepe, 'B', 'close');
   close.plan.hedgeOrderType = 'market';
   close.start();
@@ -89,6 +94,44 @@ test('B 腿挂单使用原生数量和比例，反向平仓、RPI 与 IOC/FOK �
   assert.equal(close.view().sweep.side, 'SELL');
   const okx = fixture(legacyKoruPair('OKX'));
   assert.equal(okx.view().sweep, undefined);
+});
+
+test('部分成交全成试算按累计待对冲量，通用首腿保留已成量，KORU 只扣已对冲量', () => {
+  const generic = fixture(pepe, 'B');
+  generic.plan.hedgeOrderType = 'market';
+  generic.start('1100');
+  const thin = { ...books, a: { ...gate, asks: [['100.01', '10'], ['100.02', '19']] } };
+  assert.equal(generic.view(thin).maker.qty, '28900');
+  assert.deepEqual(generic.view(thin).sweep, { side: 'BUY', qty: '30', first: '100.01', last: '100.02',
+    takes: ['10', '19'], missing: '1' });
+  generic.state.job.genericRepair = { first: {}, hedged: '10', reduced: '0' };
+  assert.equal(generic.view().sweep, undefined);
+  const capped = fixture(pepe, 'B');
+  capped.plan.hedgeOrderType = 'market';
+  capped.start('1100');
+  capped.state.job.done = capped.state.portfolio.pairs[0].job.done = '135.6';
+  assert.equal(capped.view().sweep.qty, '14');
+  const last = fixture(pepe, 'B', 'close');
+  last.plan.hedgeOrderType = 'market';
+  last.start('1100');
+  const { ownedBySymbol, portfolio } = last.state;
+  ownedBySymbol[pepe.legA.symbol] = portfolio.pairs[0].ownedA = '29';
+  ownedBySymbol[pepe.legB.symbol] = portfolio.pairs[0].ownedB = '-30000';
+  assert.equal(last.view().sweep.qty, '29');
+  for (const action of ['open', 'close']) {
+    const { state, start, view } = fixture(koru, 'A', action);
+    start('10');
+    const row = state.portfolio.pairs[0];
+    state.owned.GATE = row.ownedA = action === 'open' ? '10' : '140';
+    state.owned.BINANCE = row.ownedB = action === 'open' ? '-7' : '-143';
+    assert.equal(view().maker.qty, '20');
+    assert.equal(view().sweep.qty, '23');
+    state.job.makerFilled = row.job.makerFilled = '7';
+    state.owned.GATE = row.ownedA = action === 'open' ? '7' : '143';
+    assert.equal(view().sweep.qty, '23');
+    row.ownedB = '0';
+    assert.equal(view().sweep, undefined);
+  }
 });
 
 test('同价无归属、错原号、回报冲突、持仓组错版或撤单中均不显示挂单和推算', () => {

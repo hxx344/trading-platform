@@ -27,7 +27,7 @@ function priceColumn(book: Book | null, levels: number) {
   };
 }
 
-function summaryFor(view: BookOverlay, id: MakerLeg, leg: Leg, visible: number, inside: boolean, price: (text: string) => string) {
+function summaryFor(view: BookOverlay, id: MakerLeg, leg: Leg, visible: number, position: string, price: (text: string) => string) {
   const { maker, sweep, note } = view;
   if (!maker) return note && id === 'A' ? <small className="cx-warn">{note}</small> : null;
   const size = unit(leg);
@@ -36,7 +36,7 @@ function summaryFor(view: BookOverlay, id: MakerLeg, leg: Leg, visible: number, 
     return <div className="cxl-maker" data-live={maker.live}>
       <span><Diamond size={13} aria-hidden="true" />{label}{maker.side === 'BUY' ? '买单' : '卖单'}{maker.rpi && ' · RPI'}</span>
       <b>{price(maker.price)} × {value(maker.qty)} {size}</b>
-      <small>{maker.live ? '挂单余量' : '拟挂 · 未下单'}{!inside && ' · 当前档位外'}</small>
+      <small>{maker.live ? '挂单余量' : '拟挂 · 未下单'}{position && ' · ' + position}</small>
     </div>;
   }
   if (!sweep) return <small>{note}</small>;
@@ -60,7 +60,11 @@ function Ladder({ leg, id, book, view, levels, source, picker, summary }: {
   const side = own?.side === 'BUY' ? 'bids' : 'asks';
   const makerIndex = own && book ? book[side].slice(0, levels).findIndex(row => new D(row[0]).eq(own.price)) : -1;
   const price = priceColumn(book, levels);
-  const description = summaryFor(view, id, leg, levels, makerIndex >= 0, price);
+  const edge = book?.[side][levels - 1];
+  const position = !own || makerIndex >= 0 ? '' : !book ? '位置待刷新'
+    : edge && (side === 'bids' ? new D(own.price).lt(edge[0]) : new D(own.price).gt(edge[0]))
+      ? '当前档位外' : '当前档未见同价';
+  const description = summaryFor(view, id, leg, levels, position, price);
   const venue = VENUE[leg.venue], long = leg.side === 'LONG';
   const symbol = baseCoinOf(leg.symbol);
   const header = <span className="cxl-title"><VenueMark venue={leg.venue} />{venue}

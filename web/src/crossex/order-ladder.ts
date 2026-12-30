@@ -1,7 +1,7 @@
 import type { Book } from '../../../src/crossex/market.ts';
 import {
-  closeOrderSide, intentSymbol, isLegacyExecution, openOrderSide, pairKey, resolveMakerLeg,
-  resolvePair, resolveRoleSpecs, samePair, usesAnyMarketHedge,
+  closeOrderSide, intentSymbol, isLegacyExecution, openOrderSide, ownedQtyFor, pairKey, resolveMakerLeg,
+  resolvePair, resolveRoleSpecs, samePair, signedFactor, usesAnyMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import { computeLegATargetQty, computeLegBTargetQty, D } from '../../../src/crossex/pair-pricing.ts';
 import {
@@ -63,8 +63,10 @@ function resting(state: State, plan: Plan, now: number) {
   if (!state.activePair || !samePair(state.activePair, pair) || (state.ownedPair && !samePair(state.ownedPair, pair))) return null;
   if (state.portfolio) {
     const row = state.portfolio.pairs.find(r => r.key === pairKey(pair)), peer = row?.job;
-    if (!row?.pending || !samePair(row.pair, pair) || row.revision !== state.revision ||
+    if (!row?.pending || !samePair(row.pair, pair) || row.revision !== state.revision || row.pendingLeverage ||
+        !new D(row.ownedA).eq(ownedQtyFor(state, pair.legA.symbol)) || !new D(row.ownedB).eq(ownedQtyFor(state, pair.legB.symbol)) ||
         !peer?.pending || peer.id !== job.id || peer.status !== job.status || peer.updatedAt !== job.updatedAt ||
+        peer.validUntil !== job.validUntil || peer.makerFilled !== job.makerFilled || peer.done !== job.done ||
         peer.stopRequested || peer.ioc || peer.pendingHedge || peer.hedgeCheck || !sameMaker(pending, peer.pending) ||
         !samePair(resolvePair(peer.plan), pair) || resolveMakerLeg(peer.plan) !== resolveMakerLeg(plan) ||
         peer.plan.action !== plan.action || peer.plan.mode !== plan.mode ||
@@ -96,6 +98,38 @@ function resting(state: State, plan: Plan, now: number) {
     if (observed.gt(filled)) return null;
   }
   return { price: order.price, qty: new D(order.qty).minus(filled).toFixed() };
+}
+
+// 假设原单余量全成。挂单栏显示尚未成交量，对冲栏还需计入已成交但尚未对冲的部分。
+function liveHedgeQty(state: State, step: string) {
+  const job = state.job!, { plan, pending, genericRepair: repair } = job;
+  if (!pending) return;
+  const total = new D(pending.qty);
+  if (isLegacyExecution(plan)) {
+    // 与 KORU 的 makerGap 一致。只扣账本已配平量，不能再扣活动单回报里尚未入账的成交。
+    const recorded = new D(job.makerFilled ?? '0');
+    const gap = new D(state.owned.GATE).plus(state.owned[plan.short]).times(plan.action === 'open' ? 1 : -1);
+    if (gap.lt(0) || gap.gt(recorded)) return;
+    return total.minus(recorded).plus(gap).div(step).floor().times(step).toFixed();
+  }
+  // 通用首腿等终态后才对冲，按累计成交量换算一次。若已进入修复阶段，不能重算整单。
+  const pair = resolvePair(plan), leg = resolveMakerLeg(plan);
+  if (pair.ratioMode !== 'qty' || (repair && (repair.first || repair.target || repair.hedged !== '0' || repair.reduced !== '0'))) return;
+  const one = new D(1), convert = leg === 'A' ? computeLegBTargetQty : computeLegATargetQty;
+  let target = convert(pair, total, one, one, one, one, step);
+  if (plan.action === 'close') {
+    const { makerSpec, hedgeSpec } = resolveRoleSpecs(pair, leg);
+    const first = new D(ownedQtyFor(state, makerSpec.symbol)).times(signedFactor(makerSpec.side));
+    const second = new D(ownedQtyFor(state, hedgeSpec.symbol)).times(signedFactor(hedgeSpec.side));
+    if (total.gt(first) || !second.gt(0)) return;
+    target = total.eq(first) ? second : D.min(target, second);
+  }
+  if (leg === 'B') {
+    const remaining = new D(plan.qty).minus(job.done);
+    const limit = plan.action === 'open' ? D.min(remaining, repair?.maxA ?? plan.slice) : remaining;
+    target = D.min(target, limit.div(step).floor().times(step));
+  }
+  return target.toFixed();
 }
 
 function overlay(state: State, vm: Input, books: MakerBooks): BookOverlay {
@@ -138,15 +172,8 @@ function overlay(state: State, vm: Input, books: MakerBooks): BookOverlay {
   const maker: Marker = { ...order, live, leg, side: side(makerSpec.side), rpi: plan.mode === 'rpi' };
   if (!usesAnyMarketHedge(plan)) return { maker, note: '限价 IOC 对冲' };
   if (!valid) return { maker, note: synced ? '规则待刷新' : '盘口待同步' };
-  // 在途仅试算本单余量全部成交的情形，不合并已成交、已对冲或其他批次。
-  let qty: string | undefined;
-  if (isLegacyExecution(plan)) qty = order.qty;
-  else if (!live) qty = onA ? pricing?.nextB : pricing?.next;
-  else if (pair.ratioMode === 'qty') {
-    const convert = onA ? computeLegBTargetQty : computeLegATargetQty;
-    const one = new D(1);
-    qty = convert(pair, new D(order.qty), one, one, one, one, (onA ? short : gate).rule!.step).toFixed();
-  }
+  const qty = live ? liveHedgeQty(state, (onA ? short : gate).rule!.step)
+    : isLegacyExecution(plan) ? order.qty : onA ? pricing?.nextB : pricing?.next;
   if (!qty || !new D(qty).gt(0)) return { maker, note: '对冲量待核' };
   return { maker, sweep: marketSweep(onA ? b : a, side(hedgeSpec.side), qty) };
 }

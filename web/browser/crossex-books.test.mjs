@@ -17,7 +17,7 @@ test('CrossEx 双侧订单簿区分拟挂与本组实挂，逐档估算并共用
   t.after(async () => browser.close());
   page = await openPage(t, browser, site, { width: 1280, height: 800 });
   const pair = legacyKoruPair('BINANCE');
-  let live = false, conflict = false, streams = 0;
+  let live = false, conflict = false, withdrawn = false, streams = 0;
   const writes = [];
   page.on('request', request => {
     if (new URL(request.url()).pathname === '/api/crossex/books') streams++;
@@ -32,6 +32,7 @@ test('CrossEx 双侧订单簿区分拟挂与本组实挂，逐档估算并共用
       Object.assign(q, { bids, asks, at: now, markAt: now, ruleAt: now, mark: bids[0][0], bid: bids[0][0], ask: asks[0][0] });
       q.rule.tick = '0.01';
     }
+    if (withdrawn) s.market.gate.withdrawnAt = now;
     s.account.at = now;
     if (live) {
       const pending = { text: 'koru-m-123', venue: 'GATE', tif: 'POC', side: 'BUY', price: '100', qty: '30', reduceOnly: false };
@@ -120,6 +121,10 @@ test('CrossEx 双侧订单簿区分拟挂与本组实挂，逐档估算并共用
   await chart.locator('dialog[open] [data-order=live]').waitFor();
   await inspect('ladder-landscape');
   await page.keyboard.press('Escape');
+  withdrawn = true;
+  await refresh();
+  await chart.getByText(/挂单余量 · 位置待刷新/).waitFor({ timeout: 4000 });
+  assert.equal(await chart.locator('[data-order],.cxl-sweep').count(), 0);
   conflict = true;
   await refresh();
   await chart.getByText('挂单待核').waitFor({ timeout: 4000 });

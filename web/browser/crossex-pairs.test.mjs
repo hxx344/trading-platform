@@ -53,14 +53,25 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
   let mode = 'normal';
   await page.route('**/api/crossex/state?*', async route => {
     const body = await (await route.fetch()).json();
-    body.job = { id: 'pepe-task', plan, status: 'running', createdAt, validUntil, updatedAt: Date.now() - 500,
+    body.job = { id: 'pepe-task', plan, status: 'running', createdAt, validUntil, updatedAt: body.now - 500,
       done: '40000', batches: 4, message, lastOrders: [],
       autoResume: { until: validUntil, generic: true, continuousRepriceUntil: validUntil },
-      pending: { venue: 'OKX', symbol: b, side: 'SELL', tif: 'POC', qty: '10000000', price: '0.0000101001', text: 'pepe-making' } };
+      pending: { venue: 'OKX', symbol: b, side: 'SELL', tif: 'POC', orderType: 'LIMIT', reduceOnly: false,
+        qty: '10000000', price: '0.0000101001', text: 'pepe-making' } };
     body.pendingId = 'pepe-1';
     body.pendingFill = '0';
+    body.ownedPair = pair;
     body.ownedBySymbol = { [a]: '40000', [b]: '-40000000' };
     body.account.positionsBySymbol = { ...body.ownedBySymbol };
+    body.account.openOrders = [{ ...body.job.pending, id: body.pendingId, at: body.job.updatedAt,
+      filled: '0', average: null, terminal: false, status: 'OPEN' }];
+    // 直达合约尚未创建任务，替身须像 portfolio-risk.view 一样同步投影当前账本。
+    body.portfolio.pairs = mode === 'missing-row' ? [] : [{
+      key: pairKey(pair), pair, revision: body.revision, saved: false, job: body.job, pending: true,
+      ownedA: body.ownedBySymbol[a], ownedB: body.ownedBySymbol[b], residual: false, pendingLeverage: false,
+      adl: false, rebalance: false, reservedUsd: '0', exposureUsd: '804', pnlUsd: null,
+      spreadBps: '100', at: body.market.gate.at, notice: body.notice,
+    }];
     if (mode === 'mismatch') body.account.positionsBySymbol[b] = '-41000000';
     if (mode === 'stale') body.account.at -= 7000;
     await route.fulfill({ json: body });
@@ -96,6 +107,13 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
   await task.getByText(/原号 pepe-making，订单号 pepe-1/).waitFor();
   await toggle('委托详情');
   const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  mode = 'missing-row';
+  await refresh();
+  await task.locator('.callout.warning').getByText(/原号 pepe-making，订单号 pepe-1/).waitFor();
+  assert.equal(await task.getByText('挂单在途').count(), 0);
+  mode = 'normal';
+  await refresh();
+  await task.getByText('挂单在途').waitFor();
   mode = 'mismatch';
   await refresh();
   await task.getByText('与本模块不一致').waitFor();

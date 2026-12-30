@@ -354,9 +354,11 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   let mode = 'pending';
   await page.route('**/api/crossex/state?*', async route => {
     const body = await (await route.fetch()).json();
-    body.job.pending = { venue: 'GATE', side: 'BUY', tif: 'POC', qty: '200', price: '9.99', text: 'pending-maker' };
+    body.job.pending = { venue: 'GATE', side: 'BUY', tif: 'POC', reduceOnly: false, qty: '200', price: '9.99', text: 'pending-maker' };
+    body.job.makerFilled = '0';
+    if (mode === 'missing-reduce-only') delete body.job.pending.reduceOnly;
     body.job.message = 'Gate 普通 Maker 批内自动追价挂单，按已成交股数对冲';
-    if (mode === 'confirmed') body.job.pushChecks = [
+    if (mode === 'confirmed' || mode === 'missing-reduce-only') body.job.pushChecks = [
       { at: Date.now(), reason: 'Gate 撤单复查时原单查询超时或连接异常', result: '复查未完成' },
       { at: Date.now(), reason: 'Gate 零成交委托推送晚到，比撤单回报早 1 毫秒', result: '第 1 次复查通过，原单、对冲、挂单和持仓已核实' },
       { at: Date.now() - 10000, reason: 'GATE 持仓编号格式无效', result: '未通过校验，已停止追加委托' },
@@ -385,6 +387,9 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
       body.job.pending = { venue: 'BINANCE', side: 'SELL', qty: '1.5', price: '10.01', tif: 'FOK', text: 'koru-h-test' };
       body.job.message = '核对 BINANCE 委托';
     }
+    // 同一份账本的任务与组合行须同时反映已落盘的意图。
+    const row = body.portfolio.pairs.find(row => row.job?.id === body.job.id);
+    Object.assign(row, { job: body.job, pending: true, ownedA: body.owned.GATE, ownedB: body.owned.BINANCE });
     await route.fulfill({ json: body });
   });
   await page.goto(site.origin + '/#/crossex');
@@ -395,6 +400,10 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   await progress.getByText(/Gate 普通 Maker 买 200 股/).waitFor();
   await progress.locator('.callout.warning').getByText(/订单号 待核实/).waitFor();
   const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  mode = 'missing-reduce-only';
+  await refresh();
+  await progress.locator('.callout.warning').getByText(/原号 pending-maker，订单号 confirmed-id/).waitFor();
+  assert.equal(await progress.getByText('挂单在途').count(), 0);
   mode = 'confirmed';
   await refresh();
   await progress.getByText('挂单在途').waitFor();

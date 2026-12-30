@@ -1,11 +1,13 @@
 import { pepeHedge } from './pepe.ts';
-import { active, D, isFlat } from './guards.ts';
+import { autoResumeJob } from './auto-resume.ts';
+import { active, D, isFlat, requireJobWindow } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
 import { leverageConflictMessage, leverageReserveConflict, leverageSymbol } from './leverage-conflicts.ts';
-import { accountDetailFor, accountPosFor, fxRateForCoin, intentSymbol, isLegacyKoruPair, ownedQtyFor, ownedSymbolMap,
-  pairKey, quoteCoinOf, resolvePair, signedFactor, supportsMinSpread } from './pair.ts';
+import { accountDetailFor, accountPosFor, canAutoResume, closeOrderSide, fxRateForCoin, intentSymbol, isLegacyExecution,
+  isLegacyKoruPair, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey, quoteCoinOf, resolveMakerLeg, resolvePair,
+  resolveRoleSpecs, signedFactor, supportsMinSpread } from './pair.ts';
 import { defaultLimits, portfolioErrors as error } from './portfolio-policy.ts';
-import type { Account, Intent, PairConfig, PortfolioRow, PortfolioView } from './types.ts';
+import { isGenericChildOrder, type Account, type Intent, type PairConfig, type PortfolioRow, type PortfolioView } from './types.ts';
 import type { Market } from './market.ts';
 import type { Pricing } from './pricing.ts';
 import { isPairCleanlyMatched } from './generic-exec.ts';
@@ -128,6 +130,23 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
       }
     }
   }
+  // 原号已结清的残腿仍需及时处理。只用于调度，不扩大未决、预留或交接的范围。
+  function currentRepair(s: Ledger) {
+    const job = autoResumeJob(s), batch = job?.genericRepair, first = batch?.first, pair = s.activePair;
+    if (!job?.autoResume?.generic || !batch || !first?.terminal || !first.id || !pair || !s.binding ||
+        job.ioc || job.pendingHedge || job.hedgeCheck || s.pendingConflict || s.dividendPosition ||
+        s.bindingVersion !== primary().bindingVersion || s.binding.uid !== primary().binding?.uid ||
+        batch.binding !== s.bindingVersion || batch.until !== job.validUntil || batch.pair !== pairKey(pair) ||
+        batch.pair !== pairKey(resolvePair(job.plan)) || isLegacyExecution(job.plan) || !canAutoResume(job.plan)) return;
+    try { requireJobWindow(job, now()); } catch { return; }
+    const { makerSpec: lead } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
+    const prefix = job.plan.mode === 'maker' ? 'cx-m-' : job.plan.mode === 'rpi' ? 'cx-r-' : 'cx-f-';
+    const opening = job.plan.action === 'open';
+    if (first.text !== prefix + batch.batch || first.venue !== lead.venue || intentSymbol(first) !== lead.symbol ||
+        first.reduceOnly === opening || first.side !== (opening ? openOrderSide(lead.side) : closeOrderSide(lead.side)) ||
+        !new D(first.filled).gt(batch.reduced) || isPairCleanlyMatched(s, pair)) return;
+    return { batch, first, lead };
+  }
   function enter(id: string, s: Ledger) {
     const p = currentPair(s);
     if (!p) return true;
@@ -135,7 +154,11 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     for (const [other, pair] of running) if (other !== id && overlaps(pair, p)) return false;
     for (const [, { state: peer }] of peers(id)) {
       const other = currentPair(peer);
-      if (other && overlaps(other, p) && unsettled(peer) && !unsettled(s)) return false;
+      if (!other || !overlaps(other, p) || unsettled(s)) continue;
+      if (unsettled(peer)) return false;
+      // 退避中也不能让另一组先挂长单。两个修复者仍按 running 互斥，不互相等待。
+      if (s.job?.status === 'running' && s.job.plan.action === 'open' && !s.job.stopRequested &&
+          !store.blocked.get(id)?.() && currentRepair(peer)) return false;
     }
     running.set(id, p);
     return true;
@@ -143,9 +166,26 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   function wakeQueue() { for (const notify of [...queued]) notify(); }
   const isHedge = (intent: Intent) => /^(?:cx|koru)-(?:i|h)-/.test(intent.text);
   const lostQuota = (id: string, intent: Intent) => !intent.reduceOnly && !isHedge(intent) && holds.get(id)?.lost;
+  function isPendingRollback(id: string, intent: Intent) {
+    if (!intent.text.startsWith('cx-br-') || !intent.reduceOnly || intent.orderType !== 'LIMIT' || intent.tif !== 'IOC') return false;
+    const s = store.rows.get(id)?.state, locked = running.get(id), pending = s?.job?.pending;
+    if (!s?.inBatch || !locked || !pending || s.job?.plan.action !== 'open' || s.pendingAt === null ||
+        !fresh(s.pendingAt, now()) || s.pendingId || s.pendingPositive || store.blocked.get(id)?.() ||
+        pending.text !== intent.text || pending.reduceOnly !== intent.reduceOnly || pending.orderType !== intent.orderType ||
+        pending.tif !== intent.tif || pending.side !== intent.side || pending.venue !== intent.venue ||
+        pending.symbol !== intent.symbol || pending.qty !== intent.qty || pending.price !== intent.price) return false;
+    const repair = currentRepair(s);
+    if (!repair) return false;
+    const { batch, first, lead } = repair;
+    const qty = new D(intent.qty);
+    return batch.pair === pairKey(locked) && batch.reductions > 0 && isGenericChildOrder(intent.text, batch.batch) &&
+      intent.venue === lead.venue && intent.symbol === lead.symbol && intent.side === closeOrderSide(lead.side) &&
+      qty.gt(0) && qty.lte(new D(first.filled).minus(batch.reduced)) &&
+      qty.lte(new D(ownedQtyFor(s, lead.symbol)).times(signedFactor(lead.side)));
+  }
   // 行情、账户和查单不占发单名额。第一张单临发时拿到名额，批内后续对冲沿用。
   function dispatch(id: string, intent: Intent, cancelled: () => boolean): void | Promise<void> {
-    if (sending.has(id) || intent.text.startsWith('cx-reb-adl-') || isHedge(intent)) return;
+    if (sending.has(id) || intent.text.startsWith('cx-reb-adl-') || isHedge(intent) || isPendingRollback(id, intent)) return;
     if (lostQuota(id, intent)) throw conflict(error.unknown);
     if (sending.size < config().limits.concurrency) { sending.add(id); return; }
     return new Promise<void>((resolve, reject) => {

@@ -152,7 +152,8 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
   const previousBinding = useRef(state?.bindingVersion);
   useLayoutEffect(() => {
     if (!sessionScope || (sessionScope === previousScope.current && state?.bindingVersion === previousBinding.current)) return;
-    if (previousScope.current && state?.portfolio) {
+    // 账户或会话已切换时，仅保留所选双腿。单组快照也不能沿用旧账户的输入。
+    if (previousScope.current) {
       drafts.current.clear();
       updateDraft(entryDraft(activePair));
     }

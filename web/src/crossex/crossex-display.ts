@@ -6,6 +6,8 @@ import { isMakerMode, isMarketOrder, LEGACY_VENUES, MAKER_MODES, MAKER_TTL_MS, t
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { formatDecimal } from './crossex-form.ts';
 
+export const TASK_STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
+
 const ProgressDecimal = Decimal.clone({ precision: 64 });
 
 // notice 是服务端最后一条通知，旧账本写作“场所”。只收起完整的杠杆回读成功消息。

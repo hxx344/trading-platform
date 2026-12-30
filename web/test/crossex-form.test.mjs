@@ -1375,7 +1375,7 @@ test('资费明细与汇总：正收负付符号、倒计时、过期/结算中/
   assert.equal(same.summary.kind, 'same-window');
   assert.equal(same.summary.tone, 'up');
   assert.equal(formatDecimal(same.summary.netFee, 4, { signed: true }), '+0.4033');
-  assert.match(same.note, /本配对累计资金费与下期年化见组合收益/);
+  assert.match(same.note, /本配对累计资金费与下期年化见「收益明细」/);
 
   const diffBn = legFundingInfo('BINANCE', '-615.8', '6.548303', { ...bnQ, nextFunding: next + 120_000 }, now);
   const diff = summarizeLegFunding([gateLong, diffBn, unsel], posMatched, true);

@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
 import { perpetualPriceIdentity } from '../../src/vendor/perpetual-price-history.ts';
-import { launchBrowser, openPage, viewport } from './fixture.mjs';
-import { layout, tradingSite } from './crossex-fixture.mjs';
+import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
+import { cxView, layout, tradingSite } from './crossex-fixture.mjs';
 
 const history = { base: 'EQUITY:KORU', longKey: 'gate:KORU_USDT', shortKey: 'binance:KORUUSDT' };
 
@@ -110,4 +110,51 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
   assert.equal(await panel.locator('.svg-plot').count(), 0);
   assert.equal(calls.length, 5);
   assert.equal(orders.length, 0);
+});
+
+test('CrossEx 满额直达新组合仍可从盘口按需查历史净资金费差，不开放委托或发单', async t => {
+  const { site, service, orders } = await tradingSite(t);
+  await service.command('setup', {
+    confirm: true, requestId: 'full-carry-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  const page = await openPage(t, browser, site, mobile);
+  const calls = [], writes = [];
+  const pair = legacyKoruPair('BINANCE');
+  const items = [pair.legA, pair.legB].map(({ venue, symbol }) => ({ venue, symbol, base: 'KORU', quote: 'USDT' }));
+  page.on('request', req => { if (req.method() !== 'GET' && req.url().includes('/crossex/')) writes.push(req.url()); });
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items } }));
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    s.portfolio.full = true;
+    await route.fulfill({ json: s });
+  });
+  await page.route('**/api/monitor/perpetual/funding-history', route => {
+    calls.push(route.request().postDataJSON());
+    return route.fulfill({ json: fundingReport(false) });
+  });
+  await page.goto(site.origin + '/#/crossex/' + items.map(item => item.symbol).join('/'));
+  const board = page.locator('.cx-workbench');
+  const panel = board.locator('.cxw-trade .cx-carry');
+  await page.getByText(/在线组合已满 32 组/).waitFor();
+  for (const size of [mobile, viewport]) {
+    await page.setViewportSize(size);
+    await cxView(page, '盘口');
+    await panel.waitFor();
+    assert.equal(await board.locator('.cx-ticket').count(), 0);
+    assert.equal(await board.getByRole('button', { name: '委托', exact: true }).count(), 0);
+    assert.equal(calls.length, size === mobile ? 0 : 1);
+    await panel.locator('summary').click();
+    await panel.locator('.cx-carry-stats').getByText('+1.8%', { exact: true }).waitFor();
+    await panel.getByLabel('A 腿数量 · KORU').fill('10');
+    await panel.getByText('往返回本试算').waitFor();
+    await layout(page, 'carry-full-' + size.width);
+    await panel.locator('summary').click();
+    await panel.locator('.cx-carry-body').waitFor({ state: 'detached' });
+  }
+  assert.deepEqual(calls, [{ pairs: [history] }, { pairs: [history] }]);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
 });

@@ -14,7 +14,7 @@ import { WorkbenchTrend } from './WorkbenchTrend.tsx';
 import { WorkbenchRecords, type RecordTab } from './WorkbenchRecords.tsx';
 import './workbench.css';
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { currentTaskAccount } from './crossex-display.ts';
+import { currentTaskAccount, TASK_STATUS } from './crossex-display.ts';
 import { formatDecimal, positionRiskThermometer, VENUE } from './crossex-form.ts';
 import { DeskJump } from './desk-navigation.ts';
 import { portfolioItem, portfolioTitle, type PortfolioItem } from './portfolio-form.ts';
@@ -125,8 +125,7 @@ export function CrossExWorkbench(props: Props) {
   const [ticketKey, setTicketKey] = useState<string>();
   const [sheet, setSheet] = useState<Sheet | null>(null);
   const [past, setPast] = useState(false);
-  const [{ tab }, remember] = useListFilters('crossex.history', { tab: ['positions', 'open', 'orders', 'trades', 'funding', 'all'] });
-  const select = (tab: RecordTab) => remember({ tab });
+  const [tab, select] = useState<RecordTab>('positions');
   const [income, setIncome] = useState(false);
   const [screen, setScreen] = useState<Screen>(props.direct ? 'trade' : 'overview');
   const [panel, setPanel] = useState<Tool | undefined>(props.direct ? 'trade' : undefined);
@@ -164,7 +163,10 @@ export function CrossExWorkbench(props: Props) {
   const position = item && workbenchPosition(state, item, vm.now, !account);
   const entry = row && entryBasisView(row, !!position?.confirmed);
   const pair = vm.activePair;
-  const showChart = overview && !income && (!sheet || sheet === 'list') && !props.retired && ready && !vm.mainBlocked;
+  const single = state.configured && !portfolio
+    ? (state.job && vm.busyJob ? '单组 · ' + TASK_STATUS[state.job.status] : '单组模式') : undefined;
+  const showIncome = income && !vm.marketOnly;
+  const showChart = overview && !showIncome && (!sheet || sheet === 'list') && !props.retired && ready && !vm.mainBlocked;
   const groups = {
     all: current, held: current.filter(item => item.held), running: current.filter(item => item.job?.status === 'running'),
     attention: current.filter(item => item.attention),
@@ -328,7 +330,7 @@ export function CrossExWorkbench(props: Props) {
             <small>{pair.ratioMode === 'qty' ? '' : '名义 '}1:{pair.ratio}</small>}
           {!compact && <button className={position?.status === '两腿已配平' ? 'cx-up' : item?.attention ? 'cx-warn' : ''}
             type="button" onClick={showRisk}>{position?.status === '两腿已配平' && <CheckCircle2 size={15} aria-hidden="true" />}
-            {position?.status ?? (ready ? '新组合' : '切换中')}</button>}
+            {position?.status ?? (ready ? single ?? '新组合' : '切换中')}</button>}
         </div>
         <div className="cxw-market">
           <div className="cxw-prices" ref={props.setLiveHost} />
@@ -339,11 +341,11 @@ export function CrossExWorkbench(props: Props) {
         {ready && needsReview && <button type="button" className="cxw-attention cx-warn" onClick={() => navigate(active ? 'task' : 'risk')}>
           <TriangleAlert size={15} aria-hidden="true" />{item?.issue || '需核对'} · {item?.row.notice || '查看委托与持仓'} <ChevronRight size={14} aria-hidden="true" />
         </button>}
-        {income ? <div className="cxw-income" hidden={!overview}>
+        {showIncome ? <div className="cxw-income" hidden={!overview}>
           <div className="cxw-line"><button type="button" className="cxw-link" onClick={() => setIncome(false)}>
             <ChartLine size={16} aria-hidden="true" />返回价格与价差</button><h3>收益明细</h3>
             {portfolio && <button className="cxw-link" type="button" onClick={() => open('manage')}>多组对比</button>}</div>
-          {ready && !vm.marketOnly && <>
+          {ready && <>
             {row && (row.revision > 0 || row.job || row.realizedByCoin !== undefined || row.entryBasis)
               ? <PairEarnings key={row.key} row={row} vm={vm} state={state} onExpired={onExpired} />
               : <PairFundingSummary row={row} vm={vm} state={state} />}
@@ -366,7 +368,11 @@ export function CrossExWorkbench(props: Props) {
       <aside className="cxw-inspector" aria-label="组合操作" hidden={compact && overview}>
         {!compact && nav(false)}
         <div className="cxw-scroll" ref={inspector}>
-          <div hidden={tool !== 'trade'} className="cxw-trade" tabIndex={-1}>{props.quotes}</div>
+          <div hidden={tool !== 'trade'} className="cxw-trade" tabIndex={-1}>
+            {props.quotes}
+            {vm.marketOnly && ready && tool === 'trade' && (!compact || !overview) &&
+              <div key={vm.activeKey} ref={props.setCarryHost} />}
+          </div>
           <div hidden={tool !== 'task'} className="cxw-task">
             {!ready ? <small>核对本组任务…</small> : !state.job ? <div className="cxw-empty">暂无进行中任务</div> : <>
               {active && <div className="cxw-active" ref={props.setTaskHost} />}
@@ -386,7 +392,7 @@ export function CrossExWorkbench(props: Props) {
         </div>
       </aside>
       {overview && state.configured && <WorkbenchRecords tab={tab} select={select} state={state} vm={vm} item={item} position={position}
-        onExpired={onExpired} onRisk={showRisk} />}
+        onExpired={onExpired} onRisk={showRisk} single={single} />}
     </div>
     {compact && nav(true)}
     {sheet && <Drawer key={sheet} name={sheet} close={() => open(null)}>

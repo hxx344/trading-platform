@@ -1440,8 +1440,12 @@ test('CrossEx 挂单仅展示当前组合的账户投影，过期时同步隐藏
   const history = page.locator('.cx-history');
   await history.getByText('挂单快照待刷新').waitFor();
   assert.doesNotMatch(await history.innerText(), /known-gate|暂无委托记录/);
+  await cxRecord(page, '历史委托');
+  await history.getByText(/本组视图当前挂单 — · 账户近期委托/).waitFor();
   old = false;
   await button('刷新').click();
+  await history.getByText(/本组视图当前挂单 0 · 账户近期委托/).waitFor();
+  await cxRecord(page, '当前挂单');
   await history.getByText('暂无委托记录').waitFor();
 });
 
@@ -1468,6 +1472,7 @@ test('CrossEx 本组合约保留省略代码的旧 KORU 委托与成交，排除
     await rows.getByText(/legacy-row-0/).first().waitFor();
     assert.match(await rows.innerText(), /legacy-row-1/);
     assert.doesNotMatch(await rows.innerText(), /legacy-row-[23]/);
+    await records.getByText('本组视图当前挂单 0 · 账户近期委托 4 · 成交 4').waitFor();
   }
 });
 test('CrossEx 抽屉内杠杆请求被拒后露出拒绝原因，手机风险页收到新任务仍展示风险', { timeout: 35000 }, async t => {
@@ -1528,4 +1533,94 @@ test('CrossEx 手机组合抽屉内暂停全部开仓时版本变化，露出拒
   await page.locator('dialog.cxw-drawer[open]').waitFor({ state: 'detached' });
   assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);
+});
+
+test('CrossEx 单组账户换绑或重登后撤下旧金额和数量，保留当前双腿且不发单', async t => {
+  const { page, openWorkbench, button, orders } = await desk(t);
+  let binding = 'old', session;
+  const writes = [];
+  page.on('request', req => { if (req.url().includes('/crossex/') && req.method() !== 'GET') writes.push(req.url()); });
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    delete s.portfolio;
+    s.bindingVersion += binding;
+    if (session) s.sessionScope = session;
+    await route.fulfill({ json: s });
+  });
+  await openWorkbench();
+  const ticket = page.locator('.cx-ticket');
+  const amount = ticket.locator('input[placeholder="输入金额"]').first();
+  await amount.fill('7341');
+  binding = 'new';
+  await button('刷新').click();
+  await ticket.locator('input[placeholder="输入金额"]:placeholder-shown').first().waitFor();
+  assert.equal(await amount.inputValue(), '');
+  await button('按股数').click();
+  await ticket.getByLabel('每腿总股数').fill('42');
+  session = 'a'.repeat(64);
+  await button('刷新').click();
+  await amount.waitFor();
+  assert.equal(await amount.inputValue(), '');
+  await button('按股数').click();
+  assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '');
+  assert.equal(await ticket.getByRole('button', { name: 'Binance', pressed: true }).count(), 1);
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
+test('CrossEx 单组在途持仓不标为空仓或新组合，桌面和手机均能进入风险核对实仓', async t => {
+  const { page, service, openWorkbench, button, orders } = await desk(t);
+  const { previewId } = await service.preview({ action: 'open', short: 'BINANCE', pair: binance, qty: '20', slice: '10',
+    intervalSec: 17, spreadBps: '-31', slippageBps: '14', capital: '100000', gateLeverage: '25',
+    shortLeverage: '20', feeBps: '3.5', dividend: '0' }, 'fixture');
+  await service.command('start', { confirm: true, requestId: 'single-held', previewId, portfolioKey: pairKey(binance) }, 'fixture');
+  await service.tick();
+  assert.equal(orders.length, 2);
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    delete s.portfolio;
+    await route.fulfill({ json: s });
+  });
+  await openWorkbench();
+  const board = page.locator('.cx-workbench');
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await cxView(page, '总览');
+    const rows = board.locator('.cxw-positions');
+    await rows.waitFor();
+    assert.doesNotMatch(await board.innerText(), /新组合|暂无本组持仓记录|已空仓/);
+    await rows.getByText(/单组 · 执行中.*风险/).waitFor();
+    await button('收益明细').click();
+    await board.locator('.cxw-income').getByText(/单组持仓和资金费请在/).waitFor();
+    assert.doesNotMatch(await board.innerText(), /空仓仅按配比/);
+    await button('返回价格与价差').click();
+    await button('持仓详情').click();
+    await board.locator('.cx-positions-panel').getByText('10 / 10', { exact: true }).first().waitFor();
+    await layout(page, 'single-held-' + size.width);
+  }
+  assert.equal(orders.length, 2);
+});
+
+test('CrossEx 旧书签或上次查看成交后重进工作台仍先显示持仓，不提前拉取账户历史', async t => {
+  const { page, openWorkbench, button } = await desk(t);
+  const reads = [];
+  page.on('request', req => {
+    const { pathname, searchParams } = new URL(req.url());
+    if (pathname === '/api/crossex/history' || (pathname === '/api/crossex/state' && searchParams.get('history') !== '0')) {
+      reads.push(pathname);
+    }
+  });
+  await openWorkbench();
+  for (const tab of ['all', 'trades']) {
+    await page.evaluate(value => localStorage.setItem('tp.filters.crossex.history.v1', JSON.stringify({ tab: value })), tab);
+    await page.reload();
+    await page.locator('.cxw-records').waitFor();
+    assert.equal(await button('双腿持仓').getAttribute('aria-pressed'), 'true');
+    await Promise.all([page.waitForResponse(r => r.url().includes('/api/crossex/state?')), button('刷新').click()]);
+    assert.deepEqual(reads, []);
+  }
+  const loaded = page.waitForRequest(req => new URL(req.url()).pathname === '/api/crossex/state' && !req.url().includes('history=0'));
+  await button('成交记录').click();
+  await loaded;
+  assert.deepEqual(reads, ['/api/crossex/state']);
 });

@@ -322,7 +322,7 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
     await page.locator('.cx-history').getByText('正在加载最近 100 条委托与成交…').waitFor();
     assert.equal(await page.locator('.cx-history').getByText('暂无成交记录').count(), 0);
   } finally { expandGate.resolve(); }
-  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
+  await page.locator('.cx-history').getByText('当前挂单 0 · 账户近期委托 0 · 成交 0').waitFor();
   assert.equal(await page.locator('.cx-preview').count(), 1);
   assert.ok(await button('确认实盘计划').isEnabled());
 
@@ -340,7 +340,7 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   historyFail = true;
   await refresh();
   await page.locator('.cx-history .callout.error').getByText(/历史接口超时/).waitFor();
-  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 — · 成交 — · 历史读取失败').waitFor();
+  await page.locator('.cx-history').getByText('当前挂单 0 · 账户近期委托 — · 成交 — · 历史读取失败').waitFor();
   assert.doesNotMatch(await page.locator('.cxw-counts').innerText(), /委托 0|成交 0/);
   await page.locator('.cx-history').getByText('历史记录读取失败，请刷新重试').waitFor();
   assert.equal(await page.locator('.cx-history').getByText('暂无成交记录').count(), 0);
@@ -359,12 +359,12 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   await page.locator('.cx-history').waitFor({ state: 'detached' });
   assert.doesNotMatch(await page.locator('.cxw-records').innerText(), /委托 0|成交 0/);
   await cxRecord(page, '历史委托');
-  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 — · 成交 — · 历史读取失败').waitFor();
+  await page.locator('.cx-history').getByText('当前挂单 0 · 账户近期委托 — · 成交 — · 历史读取失败').waitFor();
   assert.doesNotMatch(await page.locator('.cxw-counts').innerText(), /委托 0|成交 0/);
   await page.unroute(errorStatePath, injectHistoryError);
   historyFail = false;
   await refresh();
-  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
+  await page.locator('.cx-history').getByText('当前挂单 0 · 账户近期委托 0 · 成交 0').waitFor();
   await cxRecord(page, '双腿持仓');
   await page.locator('.cx-history').waitFor({ state: 'detached' });
 

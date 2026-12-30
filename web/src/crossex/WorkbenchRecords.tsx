@@ -20,15 +20,15 @@ const History = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ defa
 const tabs = { positions: '双腿持仓', open: '当前挂单', orders: '历史委托', trades: '成交记录', funding: '资金费账单' };
 export type RecordTab = keyof typeof tabs | 'all';
 type Props = {
-  state: State; vm: CrossExVM; item?: PortfolioItem; position?: ReturnType<typeof workbenchPosition>;
+  state: State; vm: CrossExVM; single?: string; item?: PortfolioItem; position?: ReturnType<typeof workbenchPosition>;
   tab: RecordTab; select: (tab: RecordTab) => void; onExpired: () => void; onRisk: () => void;
 };
 
-function Legs({ position, item, state, vm, onRisk }: Props) {
+function Legs({ position, item, state, vm, onRisk, single }: Props) {
   const entry = item && entryBasisView(item.row, !!position?.confirmed);
   const legs = [vm.activePair.legA, vm.activePair.legB];
   return <div className="cxw-positions">
-    <table aria-label="双腿持仓">
+    {!single && <table aria-label="双腿持仓">
       <thead><tr><th>交易所</th><th>方向</th><th>本组数量</th><th>开仓均价</th><th>标记价</th><th>名义 (USD)</th><th>浮盈 (USD)</th></tr></thead>
       <tbody>{legs.map((leg, i) => {
         const line = position?.legs[i], quote = i ? state.market.short : state.market.gate;
@@ -46,8 +46,8 @@ function Legs({ position, item, state, vm, onRisk }: Props) {
             {formatDecimal(line?.pnl, 2, { signed: true })}{line?.pnlNote && <small>{line.pnlNote}</small>}</td>
         </tr>;
       })}</tbody>
-    </table>
-    <div className="cxw-line"><small>{position?.status ?? '暂无本组持仓记录'}{entry?.note && ' · ' + entry.note}</small>
+    </table>}
+    <div className="cxw-line"><small>{single ? single + '，请在「风险」中核对持仓' : position?.status ?? '暂无本组持仓记录'}{entry?.note && ' · ' + entry.note}</small>
       <button type="button" className="cxw-link" onClick={onRisk}>持仓详情 <ChevronRight size={14} aria-hidden="true" /></button>
     </div>
   </div>;
@@ -90,8 +90,8 @@ export function WorkbenchRecords(props: Props) {
         : <TableEmpty>暂无可核实归属的本组账单，请先核对账户和持仓。</TableEmpty>
       : <div className="cx-history">
         {(tab === 'orders' || tab === 'trades') && <small className="cxw-counts">
-          当前挂单 {account?.openOrders.length ?? '—'} · {state.historyError ? '委托 — · 成交 — · 历史读取失败'
-            : state.historyLoaded === false ? '正在加载近期记录…' : `委托 ${state.orders.length} · 成交 ${state.trades.length}`}
+          {state.portfolio ? '本组视图' : '账户'}当前挂单 {account?.openOrders.length ?? '—'} · {state.historyError ? '账户近期委托 — · 成交 — · 历史读取失败'
+            : state.historyLoaded === false ? '正在加载近期记录…' : `账户近期委托 ${state.orders.length} · 成交 ${state.trades.length}`}
         </small>}
         <div className="cxw-line"><div className="cxw-scope">
           {tab !== 'all' && tab !== 'open' && <div className="cx-seg" role="group" aria-label="记录范围">

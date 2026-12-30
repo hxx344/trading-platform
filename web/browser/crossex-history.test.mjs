@@ -264,7 +264,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.getByText('Gate CrossEx · UID 8899').waitFor();
   await cxDismiss(page);
   await cxRecord(page, '历史委托');
-  await page.locator('.cxw-counts').getByText('当前挂单 1 · 委托 9 · 成交 11').waitFor();
+  await page.locator('.cxw-counts').getByText('当前挂单 1 · 账户近期委托 9 · 成交 11').waitFor();
 
   // Open orders tab renders fee column on PARTIALLY_FILLED open order
   await cxRecord(page, '当前挂单');
@@ -351,7 +351,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   await page.setViewportSize(viewport);
   mode = 'unmatched-order-only';
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
-  await page.locator('.cxw-counts').getByText('当前挂单 0 · 委托 1 · 成交 0').waitFor();
+  await page.locator('.cxw-counts').getByText('当前挂单 0 · 账户近期委托 1 · 成交 0').waitFor();
   const orderOnlyText = await page.locator('.cx-history').innerText();
   assert.match(orderOnlyText, /1 组成交记录未计入配对成本/);
   assert.doesNotMatch(orderOnlyText, /未配对|历史记录可能不完整|残腿/);
@@ -364,7 +364,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   // Both batches are complete. Different quote currencies preclude a combined spread and cost.
   mode = 'mixed-quotes';
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
-  await page.locator('.cxw-counts').getByText('当前挂单 0 · 委托 4 · 成交 0').waitFor();
+  await page.locator('.cxw-counts').getByText('当前挂单 0 · 账户近期委托 4 · 成交 0').waitFor();
   const mixedText = await page.locator('.cx-history-metrics').innerText();
   assert.match(mixedText, /2 批 · 多标的/);
   assert.match(mixedText, /计价币不同，未汇总加权价差/);
@@ -375,7 +375,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
 
   mode = 'split-no-fee';
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
-  await page.locator('.cxw-counts').getByText('当前挂单 0 · 委托 0 · 成交 3').waitFor();
+  await page.locator('.cxw-counts').getByText('当前挂单 0 · 账户近期委托 0 · 成交 3').waitFor();
   const splitText = await page.locator('.cx-history').innerText();
   assert.match(splitText, /近期委托最多显示 100 条/);
   assert.match(splitText, /1 组成交记录未计入配对成本。这些记录缺少手续费信息/);
@@ -383,7 +383,7 @@ test('CrossEx 成交历史展示双腿配对差价损失、分币种手续费、
   // Switch to empty-truncated mode (0 KORU rows after 100-row truncation): both tabs show truncation warning
   mode = 'empty-truncated';
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
-  await page.locator('.cxw-counts').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
+  await page.locator('.cxw-counts').getByText('当前挂单 0 · 账户近期委托 0 · 成交 0').waitFor();
   const emptyTradeText = await page.locator('.cx-history').innerText();
   assert.match(emptyTradeText, /历史记录可能不完整。近期委托和成交各最多显示 100 条/);
   assert.match(emptyTradeText, /暂无成交记录/);

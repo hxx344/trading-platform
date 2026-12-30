@@ -1565,7 +1565,7 @@ export function summarizeLegFunding(
   });
   const suffix = [
     hasMismatch ? '当前实仓与本模块有差异，资费按实仓估算' : null,
-    '本配对累计资金费与下期年化见组合收益',
+    '本配对累计资金费与下期年化见「收益明细」',
   ].filter(Boolean).join(' · ');
   if (activeLegs.length === 0) {
     return {

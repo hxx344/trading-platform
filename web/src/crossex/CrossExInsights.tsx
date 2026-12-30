@@ -114,6 +114,9 @@ export function PairNetSummary({ row, vm }: { row: PortfolioRow; vm: CrossExVM }
 }
 
 export function PairFundingSummary({ row, vm, state }: { row?: PortfolioRow; vm: CrossExVM; state: State }) {
+  if (state.configured && !state.portfolio && !row) {
+    return <div className="cx-pair-funding">单组持仓和资金费请在「风险」中核对。</div>;
+  }
   const { view, flat, annual } = fundingValues(row, vm, state);
   return <div className="cx-pair-funding" aria-label="配对资金费">
     {!flat && <>

@@ -21,11 +21,10 @@ import {
 import { OrderRows, rejectionNote } from './CrossExOrderRows.tsx';
 import { CrossExOpeningHistory } from './CrossExOpeningHistory.tsx';
 import { CrossExTaskOverview } from './CrossExTaskOverview.tsx';
-import { routineMaker, taskMessage, taskPercent, taskQuantity } from './crossex-display.ts';
+import { routineMaker, TASK_STATUS, taskMessage, taskPercent, taskQuantity } from './crossex-display.ts';
 import { handoffReady, heldRows } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 
-const STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
 const side = { BUY: '买', SELL: '卖' };
 const hasOwned = (state: State) => Object.values(ownedSymbolMap(state.owned, state.ownedBySymbol)).some(q => !new Decimal(q).isZero());
 
@@ -155,7 +154,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
   }
   const title = plan.action === 'open' ? plan.qty === plan.slice ? '开仓' : '分批开仓'
     : recovery === 'restore' || job.autoResume?.restoreClose ? '分批平仓' : '只减平仓';
-  const statusText = recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : STATUS[status];
+  const statusText = recovering ? '自动恢复中' : waitingHedge ? '待补对冲' : TASK_STATUS[status];
   const mode = modeLabel(plan.mode, plan.short, undefined, plan.makerLeg, pair, plan.hedgeOrderType);
   const progress = taskPercent(job.done, plan.qty);
   const editPlan = () => setEditing({ key: editKey, values: pausedDraft(job) });
@@ -281,9 +280,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
       </Callout>}
       {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对账户、委托和持仓，未核实前不能继续执行。</Callout>}
       {paused && canResumeHedge && <Callout tone="warning">自动补对冲已暂停，仍有未对冲残腿 {canResumeHedge.residualQty} 股。可继续等价差补对冲，或到持仓区一键平衡。</Callout>}
-      {review && !unsettled && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在组合工作台交接整户。</Callout>}
+      {review && !unsettled && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在「设置 → 组合管理」交接整户。</Callout>}
       {review && !unsettled && !multiHeld && !isLegacyPair && <Callout tone="error">请核对两腿配比。确认无未决委托后，选择「核实归属并停止」再修复持仓。若已在 CrossEx 平掉全部归属合约，选择「已在外部全平」。</Callout>}
-      {review && !unsettled && !multiHeld && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在下方「当前持仓情况」使用「双腿一键平衡」立即拉平；如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
+      {review && !unsettled && !multiHeld && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在「风险 → 当前持仓情况」中使用「双腿一键平衡」。如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
       {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={(conflict && !recovering) || review ? 'error' : 'warning'}>
         {pending && !conflict && !review && !recovering && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}
         <MakerProgress job={job} state={state} />

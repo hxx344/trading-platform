@@ -44,7 +44,7 @@ test('CrossEx ADL 重启复核、停用和恢复提示，1280 / 390', { timeout:
 });
 
 test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时禁用，1280 / 390', { timeout: 30000 }, async t => {
-  const { page, service, flags, orders, panel, button } = await adlSite(t, '2000', {});
+  const { page, service, flags, orders, panel, button } = await adlSite(t, '2000');
   const enable = button('开启 ADL 自动只减');
   let writes = 0;
   page.on('request', request => {

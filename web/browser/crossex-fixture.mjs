@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { createClient, OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
+import { adlPositions, createClient, OrderRejected, ReadFailure } from '../../src/crossex/client.ts';
 import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts';
-import { intentSymbol } from '../../src/crossex/pair.ts';
+import { intentSymbol, legacyKoruSymbol, ownedSymbolMap } from '../../src/crossex/pair.ts';
 import { priceStepMs } from '../../src/crossex/price-window.ts';
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
-import { withPositionEvidence } from '../../test/crossex-positions-fixture.ts';
+import { koruPositionHistory, withPositionEvidence } from '../../test/crossex-positions-fixture.ts';
 import { launchBrowser, openPage, serve, viewport } from './fixture.mjs';
 
 function quote(venue, at) {
@@ -90,8 +90,15 @@ function readOrderHistory(orders, watch) {
 async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' }, security) {
   const books = mockBooks();
   const positions = { GATE: '0', BINANCE: '0', OKX: '0' };
+  const koru = koruPositionHistory();
   const orders = [], changes = [];
   const flags = { stale: false, skipHedge: false, accountOffline: false, available: '100000', initialMargin: '0', historyReads: 0 };
+  flags.reopenKoru = venue => {
+    assert.ok(koru.rows[venue], '换仓前应有已成交持仓');
+    const at = Date.now();
+    koru.fill(venue, positions[venue], '0', at);
+    koru.fill(venue, '0', positions[venue], at);
+  };
   let service;
   const site = await serve(t, h => {
     service = openCrossEx({
@@ -147,11 +154,18 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
         },
         async adlOrders() { return flags.adlEvents ?? []; },
         async adlDetail(id) { return (flags.adlEvents ?? []).find(e => e.id === id) ?? null; },
-        async adlAccount() {
+        async adlAccount(opts) {
           if (flags.beforeAdlAccount) await flags.beforeAdlAccount();
-          if (flags.adlPositions) return { account: await this.account(), positions: flags.adlPositions };
-          return { account: await this.account(), positions: Object.fromEntries(['GATE', 'BINANCE'].map(v =>
-            [v + '_FUTURE_KORU_USDT', { identity: v, updated: Date.now() }])) };
+          const account = await this.account();
+          if (flags.adlPositions) return { account, positions: flags.adlPositions };
+          account.positionsBySymbol ??= ownedSymbolMap(account.positions);
+          const rows = adlPositions(account, account.uid, Object.keys(account.positionsBySymbol), opts?.allowStaleOpen);
+          // 外部 ADL 成交由场景单独注入，不能用轮询时间代替其发生时间。
+          for (const event of flags.adlEvents ?? []) {
+            const row = rows[event.symbol];
+            if (row && event.at > row.updated) row.updated = event.at;
+          }
+          return { account, positions: rows };
         },
         async account() {
           if (flags.readAccount) return flags.readAccount();
@@ -163,14 +177,19 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
             maintenanceMarginRate: flags.maintenanceMarginRate ?? '0', equity: flags.equity ?? '100000',
             assetPrices: flags.assetPrices, positionVersion: flags.positionVersion, positionDetails: flags.positionDetails, positionsBySymbol: flags.positionsBySymbol,
             leverage: { ...leverage }, leverageBySymbol, positions: { ...positions }, risks: {}, openOrders: flags.openOrders ?? [], openBlocked: flags.openBlocked ?? null };
-          // 只有显式提供持仓明细的场景走真实解析，保留其他用例设置的缺失或异常版本。
-          if (!flags.positionIdentities) return account;
-          if (account.positionsBySymbol) account.positionsBySymbol = { ...account.positionsBySymbol };
-          return withPositionEvidence(account, flags.positionIdentities);
+          // 显式版本和分腿异常由用例控制。正常 KORU 只从实际成交恢复仓号和时间。
+          if (Object.hasOwn(flags, 'positionVersion') ||
+              (Object.hasOwn(flags, 'positionIdentities') && !flags.positionIdentities)) return account;
+          if (flags.positionIdentities && (account.positionsBySymbol || Object.keys(flags.positionIdentities).length)) {
+            if (account.positionsBySymbol) account.positionsBySymbol = { ...account.positionsBySymbol };
+            return withPositionEvidence(account, flags.positionIdentities);
+          }
+          return !account.positionsBySymbol && (orders.length || flags.adlSymbols || flags.positionIdentities)
+            ? koru.read(account) : account;
         },
         async history(watch) {
           flags.historyReads++;
-          if (flags.rawHistory) return readOrderHistory(orders, watch);
+          if (flags.rawHistory || flags.skipHedge) return readOrderHistory(orders, watch);
           return { orders, trades: orders.filter(o => o.filled !== '0').map(o => ({ ...o, qty: o.filled, price: o.average ?? o.price })) };
         },
         ...(flags.historyPage ? { historyPage: flags.historyPage } : {}),
@@ -194,10 +213,15 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
             intent.tif === 'IOC' && flags.iocFill ? flags.iocFill : intent.qty;
           const execPrice = intent.price || (intent.side === 'SELL' ? '10.01' : '10.02');
           const delta = Number(filled) * (intent.side === 'BUY' ? 1 : -1);
+          const at = Date.now();
           if (flags.positionsBySymbol && intent.symbol && Object.hasOwn(flags.positionsBySymbol, intent.symbol)) {
             flags.positionsBySymbol[intent.symbol] = String(Number(flags.positionsBySymbol[intent.symbol]) + delta);
-          } else positions[intent.venue] = String(Number(positions[intent.venue]) + delta);
-          orders.push({ ...intent, id, filled, average: filled === '0' ? null : execPrice, at: Date.now(),
+          } else {
+            const before = positions[intent.venue];
+            positions[intent.venue] = String(Number(before) + delta);
+            if (intentSymbol(intent) === legacyKoruSymbol(intent.venue)) koru.fill(intent.venue, before, positions[intent.venue], at);
+          }
+          orders.push({ ...intent, id, filled, average: filled === '0' ? null : execPrice, at,
             status: filled !== intent.qty ? 'CANCELLED' : 'FILLED', terminal: true });
           return id;
         },
@@ -235,9 +259,8 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
   return { site, service, positions, orders, changes, flags, books };
 }
 
-async function adlSite(t, qty = '1000', positionIdentities) {
+async function adlSite(t, qty = '1000') {
   const { site, service, orders, flags, positions } = await tradingSite(t);
-  flags.positionIdentities = positionIdentities;
   flags.adlSymbols = true;
   const send = (op, data, id) => service.command(op, { requestId: id, confirm: true, ...data }, 'adl');
   await send('setup', {
@@ -250,7 +273,7 @@ async function adlSite(t, qty = '1000', positionIdentities) {
   }, 'adl');
   await send('start', { previewId }, 'adl-start');
   await service.tick();
-  if (!positionIdentities) flags.positionVersion = 'test-identity';
+  assert.equal(orders.length, 2, service.readonlyState().job?.message);
   await service.pollAdl();
   const browser = await launchBrowser();
   t.after(async () => browser.close());

@@ -645,7 +645,7 @@ test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板
   await service.command('control', { action: 'stop', jobId: job.id, portfolioKey: pairKey(okx), confirm: true, requestId: 'row-stop-1' }, 'fixture');
   await start('row-open-2');
   await service.tick();
-  flags.positionVersion = 'row-original';
+  assert.match((await service.state('OKX', 'fixture', { pair: okx })).account.positionVersion, /^[a-f0-9]{64}$/);
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await page.setViewportSize(mobile);
   await cxCompare(page);
@@ -667,7 +667,7 @@ test('CrossEx 行内暂停核验目标任务，跨组平仓只填草稿，模板
   assert.equal(await ticket.locator('.cx-preview').count(), 0);
   await button('预览实盘平仓').click();
   await button('确认实盘计划').waitFor();
-  flags.positionVersion = 'row-reopened';
+  flags.reopenKoru('OKX');
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await page.getByText(/请重新选择平仓比例或手填数量/).first().waitFor();
   assert.equal(await ticket.locator('.cx-preview').count(), 0);
@@ -687,7 +687,7 @@ test('CrossEx 切到已有配对加仓，回填原参数、拒绝旧底仓并只
     assert.equal((await service.state('OKX', 'fixture', { pair: okx })).job.status, 'completed');
   };
   await submit('open', '20', '-31', '14');
-  flags.positionVersion = 'okx-position';
+  assert.match((await service.state('OKX', 'fixture', { pair: okx })).account.positionVersion, /^[a-f0-9]{64}$/);
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
     if (s.account && s.activePair?.legB.venue === 'BINANCE') s.account.positionVersion = 'other-group';
@@ -747,7 +747,7 @@ test('CrossEx 切到已有配对加仓，回填原参数、拒绝旧底仓并只
   await preview.click();
   await button('确认实盘计划').click();
   await page.getByRole('dialog').getByText(/本次加仓 5 股/).waitFor();
-  flags.positionVersion = 'same-size-new-position';
+  flags.reopenKoru('OKX');
   await ticket.getByText(/加仓前的持仓或任务已变化/).waitFor();
   await confirm('确认发送实盘委托');
   await page.getByText(/预览已失效或行情条件变化/).waitFor();

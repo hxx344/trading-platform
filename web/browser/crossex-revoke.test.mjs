@@ -232,11 +232,17 @@ test('CrossEx 分批开仓替身缺少持仓身份时仅保留首腿，不自动
   }, 'fixture');
   await send('start', { previewId });
   await service.tick();
+  assert.equal(orders.length, 1);
   await service.tick();
+  const nextAt = service.readonlyState().job.autoResume?.nextAt;
+  if (nextAt) {
+    await new Promise(resolve => setTimeout(resolve, Math.max(0, nextAt - Date.now()) + 1));
+    await service.tick();
+  }
   const { job, owned } = await service.state('BINANCE');
   assert.deepEqual(orders.map(o => [o.venue, o.side, o.filled]), [['GATE', 'BUY', '2']]);
   assert.equal(job.status, 'review');
-  assert.match(job.message, /持仓身份缺失或已变化/);
+  assert.match(job.message, /^GATE 持仓编号或创建时间缺失或变化，请人工核对/);
   assert.equal(owned.GATE, '2');
   assert.equal(owned.BINANCE, '0');
 });

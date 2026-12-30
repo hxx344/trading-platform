@@ -61,8 +61,10 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   await button('预览实盘开仓').click();
   await page.locator('.cx-preview').getByText('当前持仓 2000 股，本次开仓 1000 股，完成后每腿合计 3000 股。').waitFor();
   const beforeBump = await service.state('BINANCE');
+  assert.match(beforeBump.account.positionVersion, /^[a-f0-9]{64}$/);
   await send('leverage', {
     uid: '31415', venue: 'OKX', leverage: '10', expectedLeverage: '12', expectedPosition: '0', revision: beforeBump.revision,
+    positionVersion: beforeBump.account.positionVersion,
   }, 'add-open-cross-tab-rev');
   await refresh();
   await page.locator('.cx-preview').waitFor({ state: 'hidden' });

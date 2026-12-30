@@ -250,6 +250,8 @@ test('CrossEx 真实开仓加仓后工作台与收益卡展示加权开仓均价
   }, 'entry-browser');
   await send('start', { previewId: p1.previewId }, 'entry-open-1');
   await service.tick();
+  const original = (await service.state('BINANCE')).account.positionVersion;
+  assert.match(original, /^[a-f0-9]{64}$/);
 
   // Batch 2: add 10 @ slippageBps 20 (Gate 10.02, Binance 9.989)
   const p2 = await service.preview({
@@ -262,6 +264,7 @@ test('CrossEx 真实开仓加仓后工作台与收益卡展示加权开仓均价
   assert.equal(orders.length, 4);
   const pair = legacyKoruPair('BINANCE'), key = pairKey(pair);
   const live = await service.state('BINANCE');
+  assert.equal(live.account.positionVersion, original, '加仓保留两腿原仓号和创建时间');
   const liveRow = live.portfolio?.pairs.find(p => p.key === key);
   assert.ok(liveRow?.entryBasis?.spreadBps, 'real multi-batch open should populate entryBasis');
   const expected = entryBasisView(liveRow, true);

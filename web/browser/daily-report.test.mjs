@@ -256,6 +256,7 @@ for (const size of [viewport, mobile]) {
     await root.getByText('Bybit 期权').waitFor({ state: 'visible' });
     await assertCleanLayout(page, `legacy-v1-${size.width}`);
 
+    await root.getByText(/生成后归档.*开启飞书推送时手动生成也会发送/).waitFor();
     // 2) Run #1 -> v2 event day (actions first, execution review, abnormal system, notable strategy, pnl attribution, strategy overview, opportunities-only heading, tracked memory)
     await root.getByRole('button', { name: '立即生成' }).click();
     await headline.filter({ hasText: '总净值 +1,850 USD，DEX 价差出现 1 笔待处理单腿' }).waitFor();

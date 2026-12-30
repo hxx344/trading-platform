@@ -729,6 +729,7 @@ describe('funding-arb browser acceptance', { concurrency: 2 }, () => {
     await page.locator('.funding-arb-plot-box svg.svg-plot-surface').waitFor();
     await page.getByRole('heading', { name: /小时净收益测算/ }).waitFor();
     const comparison = page.getByRole('table', { name: '平仓基差情景对照' });
+    await page.getByText(/基差（bp）=.*两腿平均中价 × 10,000。价差收益 .*÷ 10,000/).waitFor();
     const spreads = comparison.getByRole('row', { name: /^价差收益/ }).locator('td');
     assert.deepEqual(await spreads.allTextContents(), ['0.00 U', '+1.46 U', '+0.72 U']);
     assert.equal(await comparison.evaluate(n => n.scrollWidth - n.clientWidth), 0);

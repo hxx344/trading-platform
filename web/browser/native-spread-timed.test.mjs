@@ -574,6 +574,7 @@ test('原生按金额开仓仅预览绝对数量，挂单和费用假设不改�
   assert.deepEqual(previews, [{ symbol, longVenue: 'binance', shortVenue: 'bybit', action: 'open', quantity: '0.01', slippageBps: 10 }]);
   const net = panel.locator('div').filter({ has: page.getByText('预计净收益', { exact: true }) }).locator('dd');
   assert.equal(await net.innerText(), '—');
+  await panel.getByText(/正费率时空收多付，负费率相反/).waitFor();
   await panel.getByLabel('多腿吃单费').fill('5');
   await panel.getByLabel('空腿吃单费').fill('5.5');
   assert.match(await net.innerText(), /^-.*USDT$/);

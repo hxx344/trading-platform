@@ -516,7 +516,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
       <div className="section-head">
         <div>
           <h2>AI 每日汇报</h2>
-          <p className="muted">汇总全平台只读快照和资产净值日变化，推送到专用飞书机器人。</p>
+          <p className="muted">汇总平台只读快照和资产净值日变化。生成后归档，开启飞书推送时手动生成也会发送。</p>
         </div>
         <div className="dr-actions-row">
           <button
@@ -605,7 +605,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
               {selectedId ? ' · 正在查看历史归档' : ''}
             </p>
           ) : (
-            <p className="muted">尚未生成过日报，可点击上方「立即生成」测试首份汇报。</p>
+            <p className="muted">点「立即生成」创建首份日报。</p>
           )}
         </div>
         {activeReport ? (
@@ -951,7 +951,7 @@ export function DailyReportPage({ onExpired }: { onExpired: () => void }) {
           </details>
         </div>
       ) : (
-        <p className="muted">暂无日报。配置专用机器人后，点「立即生成」预览，再按需开启每日 12:00（UTC+8）自动汇报。</p>
+        <p className="muted">暂无日报。可在「定时计划与模型设置」中开启自动汇报。</p>
       )}
     </section>
 

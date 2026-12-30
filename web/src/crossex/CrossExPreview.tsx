@@ -3,7 +3,7 @@ import { baseCoinOf, formatLegShort, isLegacyExecution, isLegacyKoruPair, koreaP
   resolvePair, usesAnyMarketHedge } from '../../../src/crossex/pair.ts';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, type Preview, type State } from '../../../src/crossex/types.ts';
 import { taskQuantity } from './crossex-display.ts';
-import { num, sizeLabel } from './crossex-format.ts';
+import { num, quantityLabel, shareUnit, sizeLabel } from './crossex-format.ts';
 import { planSections, previewLegs } from './crossex-summary.ts';
 
 export function CrossExPreview({ preview, adding, existingQty, portfolio }: {
@@ -15,7 +15,9 @@ export function CrossExPreview({ preview, adding, existingQty, portfolio }: {
   const maker = isMakerMode(plan.mode);
   const market = usesAnyMarketHedge(plan);
   const opening = plan.action === 'open';
-  const unit = sizeLabel(baseCoinOf(pair.legA.symbol) ?? pair.legA.symbol);
+  const base = baseCoinOf(pair.legA.symbol) ?? pair.legA.symbol;
+  const separateShares = shareUnit(base) && base !== baseCoinOf(pair.legB.symbol);
+  const unit = separateShares ? quantityLabel(base) : sizeLabel(base);
   const currency = legacy ? 'USDT' : 'USD';
   const { title, terms, hint, conditions, resume, resumeBrief, tracking, reprice } =
     planSections(plan, false, { portfolio, exitUntil: preview.exitUntil, adding });
@@ -28,8 +30,8 @@ export function CrossExPreview({ preview, adding, existingQty, portfolio }: {
       <strong>{legacy ? 'KORU · ' : adding && makerOnB ? '主腿 ' : ''}{title}</strong>
       {opening && existingQty
         ? <div>{isLegacyKoruPair(pair) ? '每腿' : '主腿'}持仓 {taskQuantity(existingQty)} + <b>{taskQuantity(plan.qty)}</b> = <b>{taskQuantity(new D(existingQty).plus(plan.qty).toFixed())} {unit}</b></div>
-        : <div>{legacy ? '每腿' : makerOnB ? '主腿 ' + formatLegShort(pair.legA) : '主腿'} <b>{taskQuantity(plan.qty)} {unit}</b></div>}
-      <div>每批最多 {batch}，间隔 {plan.intervalSec} 秒</div>
+        : <div>{legacy ? '每腿' : makerOnB && !separateShares ? '主腿 ' + formatLegShort(pair.legA) : '主腿'} <b>{taskQuantity(plan.qty)} {unit}</b></div>}
+      <div>{separateShares && '主腿'}每批最多 {batch}，间隔 {plan.intervalSec} 秒</div>
       <div>{terms}</div>
       <div>{!maker && '双腿限价 FOK · '}{first}<br />{second}</div>
     </div>
@@ -40,7 +42,7 @@ export function CrossExPreview({ preview, adding, existingQty, portfolio }: {
     </dl>
     {conditions.length > 0 && <div className="cx-pre">{conditions.join('\n')}</div>}
     {maker && <div className="cx-preview-plan">
-      <div><b className="cx-warn">单批最多 {batch} 未对冲。</b>
+      <div><b className="cx-warn">{separateShares && '按主腿计，'}单批最多 {batch} 未对冲。</b>
         {market ? '市价可能大幅偏离预估。深度不足、对冲未足额或零头不足起订可能留下残腿。'
           : 'IOC 未足额成交或零头不足起订可能留下残腿。'}
         {hint && (market ? '价差与滑点仅限挂单，成交价差可能低于门槛。' : hint)}

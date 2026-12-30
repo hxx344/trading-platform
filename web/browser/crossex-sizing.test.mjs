@@ -95,6 +95,11 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await ticket.getByText(/预览锁定总计主腿 307\.6 股 KORU（挂单腿按 1:3 名义逐批配算）。实际金额随成交价变化。/).waitFor();
   await ticket.getByText(/预览锁定每批上限主腿 16 股 KORU，首批挂单腿 2\.4 股 EWY。/).waitFor();
 
+  const reverse = ticket.locator('.cx-preview');
+  assert.match(await reverse.innerText(), /主腿每批最多 16 股 KORU，间隔/);
+  assert.match(await reverse.innerText(), /首批 Gate EWY 多 2\.4 股（普通 Maker 挂单价/);
+  assert.match(await reverse.innerText(), /按主腿计，单批最多 16 股 KORU 未对冲/);
+
   // 预览打开期间后台标记价剧烈变动（2 秒例行轮询带回新标记价），页面锁定总量/单批提示保持不变（零漂移）
   flags.readPair = async pair => {
     const at = Date.now();

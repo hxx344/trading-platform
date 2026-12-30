@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { layout, quote, tradingSite } from './crossex-fixture.mjs';
+import { cxDepth, cxPick, layout, quote, tradingSite } from './crossex-fixture.mjs';
 
 test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转均不替用户改委托', { timeout: 30000 }, async t => {
   const { site, service, flags, books, orders } = await tradingSite(t);
@@ -91,6 +91,7 @@ test('CrossEx FIGHT 挂单建议跟随普通盘与首批，切档、建议反转
     }, { legASymbol: a, legBSymbol: b });
   };
   await bybit.click();
+  await cxDepth(page);
   await page.getByRole('group', { name: '显示档位' }).getByText('1 档').click();
   push('5000');
   await advice.getByText('7.30 bp').waitFor();
@@ -174,8 +175,8 @@ test('CrossEx 同所 BTC 双多区分 USDT 与 USDC，缺汇率时保留对冲�
     };
     return { gate: book(pair.legA, '10.03'), short: book(pair.legB, '10.02') };
   };
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.getByRole('button', { name: '自定义' }).click();
+  await page.goto(site.origin + '/#/crossex');
+  await cxPick(page);
   for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
     await page.getByLabel(title + ' 交易所').selectOption('BYBIT');
     await page.getByLabel(title + ' 合约').selectOption(items[i].symbol);

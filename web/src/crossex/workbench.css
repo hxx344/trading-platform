@@ -122,6 +122,7 @@
 .cxw-estimate .cx-exit-estimate>details{font-size:.95em}
 .cxw-estimate .cx-exit-line:first-child strong{font-size:1.28em}
 .cxw-income>.cxw-line,.cxw-positions,.cxw-records>.cx-history>.cxw-line,.cxw-records>.cx-funding-history{padding:var(--space-sm) var(--pad)}
+.cxw-income,.cxw-records{container:cx-earnings / inline-size}
 .cxw-income{max-height:max(460px,57dvh);overflow:auto}
 .cxw-income .cx-earning-values{grid-template-columns:repeat(2,minmax(0,1fr))}
 .cxw-positions table{width:100%;border-spacing:0;table-layout:auto}
@@ -191,7 +192,7 @@
 body:has(.cxw-drawer[open]){overflow:hidden}
 
 .app-shell>.workspace>.app-content>.app-content-inner:has(.cx-workbench){max-width:none;padding-inline:0;padding-top:0}
-.cx-desk[data-pane=board]>.callout{margin-inline:var(--desk-pad)}
+.cx-desk>.callout{margin-inline:var(--desk-pad)}
 .cx-workbench[data-compact=true]{--pad:var(--space-sm);--head:1.02rem;--key:1.16rem;--body:.875rem;--row:2.65rem;--offset:calc(var(--status-height) + var(--ticker-height));padding-bottom:66px}
 .cx-workbench[data-compact=true] .cxw-grid{display:block}
 .cx-workbench[data-compact=true] .cxw-inspector{border:0}
@@ -225,6 +226,9 @@ body:has(.cxw-drawer[open]){overflow:hidden}
   .cx-workbench[data-compact=true]{--offset:calc(var(--mobile-nav-height) + var(--ticker-height) + var(--ticker-mobile-gap,0px))}
   html:has(.cx-workbench){scroll-padding-bottom:calc(var(--mobile-nav-height) + var(--ticker-height) + 68px)}
   .cxw-scroll,.cxw-records{scroll-margin-bottom:calc(var(--offset) + 66px)}
+}
+@container (max-width:1150px){
+  .cxw-top .cxw-margin{display:none}
 }
 @container (max-width:680px){
   .cxw-top{gap:var(--space-sm);height:42px}
@@ -281,3 +285,11 @@ body:has(.cxw-drawer[open]){overflow:hidden}
 .cx-workbench[data-compact=true] .cxw-trade .cx-ticket-form>button[type=submit]{bottom:calc(var(--offset) + 66px)}
 .cxw-scope{display:flex;align-items:center;flex-wrap:wrap;gap:var(--space-sm)}
 .cxw-records>.cx-history>.cxw-line{flex-wrap:wrap}
+
+.cxw-list-title h2{margin-right:auto}
+.cxw-drawer[data-sheet=manage]{width:min(96vw,1360px);max-height:90dvh}
+.cxw-drawer .cx-portfolio{margin-top:var(--space-sm);display:block}
+.cxw-drawer .cx-portfolio .cx-portfolio-list{min-width:0}
+.cxw-drawer .cx-portfolio :is(.cx-portfolio-actions,.cx-portfolio-note,.toolbar){flex-wrap:wrap}
+.cxw-counts{display:block;padding:var(--space-xs) var(--pad)}
+.cxw-trade .cx-pair-funding{margin:var(--space-sm);display:flex;flex-wrap:wrap;gap:var(--space-sm);padding:var(--space-sm)}

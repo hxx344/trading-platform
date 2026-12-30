@@ -40,14 +40,14 @@
       "severity": "P1",
       "cause": "crossex-book-subscription-remount",
       "file": "web/browser/crossex-portfolio.test.mjs",
-      "title": "CrossEx 切换详细面板保留撤盘证据，较旧的单腿回退不能恢复同步价差"
+      "title": "CrossEx 切换工作台区域保留撤盘证据，较旧的单腿回退不能恢复同步价差"
     },
     {
       "id": "CX-CLOCK",
       "severity": "P1",
       "cause": "crossex-book-leg-time-regression",
       "file": "web/browser/crossex-portfolio.test.mjs",
-      "title": "CrossEx 切换详细面板保留撤盘证据，较旧的单腿回退不能恢复同步价差"
+      "title": "CrossEx 切换工作台区域保留撤盘证据，较旧的单腿回退不能恢复同步价差"
     },
     {
       "id": "CX-ORDERS",

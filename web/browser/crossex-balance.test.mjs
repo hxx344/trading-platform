@@ -1,3 +1,4 @@
+import { cxTask, cxView, cxDepth, cxCompare, cxDismiss } from './crossex-fixture.mjs';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -28,22 +29,25 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const button = name => page.getByRole('button', { name, exact: true });
   const refresh = async () => {
     const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await next;
   };
 
   // 统一展示「开仓」与含已有持仓的合并档位提示
+  await cxTask(page);
   await page.locator('.cx-progress h2').filter({ hasText: /开仓.*Gate \/ Binance · 双 FOK/ }).waitFor();
   assert.equal(await page.locator('.cx-progress').getByText(/建仓/).count(), 0);
+  await cxView(page, '风险');
   await page.locator('.cx-risk').getByText(/含已有 2,000 股 · 两腿相加 · USDT/).waitFor();
   await page.locator('.cx-rules summary').click();
   await page.locator('.cx-risk').getByText(/按已有持仓与本次开仓合并计算/).waitFor();
 
   // 已有配对持仓且价差低于最低价差时，仍允许进入等待价差预览
+  await cxView(page, '委托');
   await button('按股数').click();
   await page.getByLabel('每腿总股数', { exact: false }).fill('1000');
   await button('单次').click();
@@ -66,18 +70,24 @@ test('CrossEx 已有归属配对持仓继续开仓、等待价差、切异空腿
   await button('确认实盘计划').click();
   await page.getByRole('dialog').getByText(/当前持仓 2000 股，完成后每腿合计 3000 股。/).waitFor();
   await page.getByRole('dialog').getByRole('button', { name: '确认发送实盘委托', exact: true }).click();
+  await cxTask(page);
   await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor();
   await service.tick();
   await refresh();
   await page.locator('.cx-progress').getByText(/已配对 1,000 \/ 1,000 股（起仓 2,000 股）/).waitFor();
   assert.deepEqual(positions, { GATE: '3000', BINANCE: '-3000', OKX: '0' });
+  await cxView(page, '风险');
   await page.locator('.cx-risk').getByText(/含已有 3,000 股 · 两腿相加 · USDT/).waitFor();
 
   // 多组合接口仅能平掉当前组合已确认的数量，旧版仍须阻止换腿后开仓。
+  await cxView(page, '委托');
   await button('OKX').click();
+  await cxDepth(page);
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
   if (beforeBump.portfolio) {
+    await cxCompare(page);
     await page.locator('.cx-portfolio tbody tr').filter({ hasText: 'Binance' }).getByText('+3,000 / -3,000').waitFor();
+    await cxDismiss(page);
     assert.equal(await page.locator('.cx-progress').count(), 0);
     assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
     await button('只减平仓').click();
@@ -121,41 +131,47 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const button = name => page.getByRole('button', { name, exact: true });
-  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
+  const confirm = name => page.locator('dialog.tp-dialog[open]').getByRole('button', { name, exact: true }).click();
   const refresh = async () => {
     const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await next;
   };
 
   // 1. 不展开「账户与杠杆」，页面直接展示常驻「当前持仓情况 · 跨所全仓统一账户」及残腿一键平衡面板
   assert.equal(await page.locator('.cx-setup').count(), 0);
+  await cxView(page, '风险');
   const posPanel = page.locator('.cx-positions-panel');
   await posPanel.getByText('当前持仓情况 · 跨所全仓统一账户').waitFor();
   await posPanel.getByText('残腿 100 股').waitFor();
   await posPanel.getByText('+2 USDT').first().waitFor();
   await posPanel.getByText('7.5').waitFor();
+  await cxTask(page);
   await page.locator('.cx-progress').getByText('待补对冲', { exact: true }).waitFor();
   // 运行中时一键平衡禁用并提示先暂停
+  await cxView(page, '风险');
   assert.ok(await button('预览一键平衡').isDisabled());
   await posPanel.getByText(/请先暂停或停止当前任务后再一键平衡/).waitFor();
   await layout(page, '1280-positions-balance');
 
   // 2. 暂停后实际点击「继续等价差补对冲」走完整确认与恢复链路，然后再暂停
+  await cxTask(page);
   await button('暂停').click();
   await confirm('确认暂停');
   await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   assert.ok(await button('继续等价差补对冲').isEnabled());
   assert.ok(await button('去一键平衡').isEnabled());
   await button('去一键平衡').click();
+  await cxTask(page);
   await button('继续等价差补对冲').click();
   await confirm('确认继续等价差补对冲');
   await page.locator('.cx-progress').getByText('待补对冲', { exact: true }).waitFor();
   await button('暂停').click();
   await confirm('确认暂停');
   await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
+  await cxView(page, '风险');
   assert.ok(await button('预览一键平衡').isEnabled());
 
   // 2b. 实仓与本模块不符（hasMismatch）时，KPI 卡片必须明确告警「实仓与本模块不符」而非绿色已配对
@@ -172,13 +188,14 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await page.getByLabel('平衡滑点上限').fill('37');
   await button('预览一键平衡').click();
   await posPanel.locator('.cx-preview').getByText(/补齐缺失腿：Binance 卖 100 股/).waitFor();
-  // 切换工作台不能让旧的补开确认挂到默认只减表单。
-  await button('组合工作台').click();
+  // 切换工作区时补齐策略和滑点必须与已核对的预览一致。
+  await cxView(page, '委托');
   await button('风险').click();
   await button('确认一键平衡').waitFor();
   assert.equal(await button('补齐缺失腿（新开仓）').getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByLabel('平衡滑点上限').inputValue(), '37');
-  await button('详细面板').click();
+  await cxCompare(page);
+  await cxDismiss(page);
   await posPanel.locator('.cx-preview').getByText(/滑点上限 37 bp/).waitFor();
   assert.equal(await button('补齐缺失腿（新开仓）').getAttribute('aria-pressed'), 'true');
   assert.equal(await page.getByLabel('平衡滑点上限').inputValue(), '37');
@@ -233,7 +250,7 @@ test('CrossEx 分批任务单腿时显示自动恢复中，可暂停退出，放
   const badge = name => progress.getByText(name, { exact: true }).waitFor();
   const refresh = async () => {
     const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await next;
   };
   const singleLeg = async id => {
@@ -246,7 +263,8 @@ test('CrossEx 分批任务单腿时显示自动恢复中，可暂停退出，放
   };
 
   await singleLeg('auto-start');
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
+  await cxTask(page);
   await badge('自动恢复中');
   await progress.getByText(/当前有多头单腿 100 股，先按任务滑点上限补齐，连续 3 次补不上再只减仓平掉/).waitFor();
   for (const name of ['继续执行', '修改参数', '去一键平衡', '核对订单与持仓', '已在外部全平', '继续等价差补对冲']) {
@@ -389,16 +407,17 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   seedConflict('e3db1e95-8382-4297-9519-21559c5d9ef5', now, { GATE: '185.8', BINANCE: '-175.8', OKX: '0' });
 
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const button = name => page.getByRole('button', { name, exact: true });
-  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
+  const confirm = name => page.locator('dialog.tp-dialog[open]').getByRole('button', { name, exact: true }).click();
   const refresh = async () => {
     const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await next;
   };
 
   // 1. Conflicted ioc hides normal "核对订单与持仓", renders conflict guidance + resolve button + disabled handoff button
+  await cxTask(page);
   await page.locator('.cx-progress').getByText(/系统不会自动解除冲突或撤单/).waitFor();
   assert.equal(await button('核对订单与持仓').count(), 0);
   await button('核实并结清冲突委托').waitFor();
@@ -417,6 +436,7 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   await button('核实并结清冲突委托').click();
   await page.getByRole('dialog').getByRole('heading', { name: '核实并结清冲突委托' }).waitFor();
   await confirm('确认核实并结清');
+  await cxTask(page);
   await page.locator('.cx-progress').getByText('已暂停', { exact: true }).waitFor();
   await page.locator('.callout-body').getByText(/已人工核实并结清冲突委托/).waitFor();
   assert.equal(await button('核实并结清冲突委托').count(), 0);
@@ -430,6 +450,7 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   seedConflict('conflict-handoff-job', now, { GATE: '185.8', BINANCE: '-175.8', OKX: '0' });
   await page.setViewportSize(mobile);
   await refresh();
+  await cxTask(page);
   await button('冲突已在外部全平交接').waitFor();
   assert.ok(await button('冲突已在外部全平交接').isDisabled());
   now += 120_001;
@@ -441,6 +462,7 @@ test('CrossEx 冲突死循环解困：实盘升级态隐藏普通核对、409 �
   await confirm('确认已全平并交接');
   await page.locator('.cx-progress').getByText('已停止', { exact: true }).waitFor();
   await page.locator('.callout-body').getByText(/已人工确认冲突委托/).waitFor();
+  await cxView(page, '风险');
   await page.locator('.cx-positions-panel').getByText('当前没有持仓').waitFor();
   assert.equal(await page.locator('.cx-pos-table, .cx-funding-strip').count(), 0);
   await layout(page, '390-conflict-stopped');
@@ -563,6 +585,7 @@ test('CrossEx 通用双腿 MAGMA 1:1 残腿一键平衡（默认只减预览/确
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   await page.goto(site.origin + '/#/crossex/' + bybit + '/' + binance);
+  await cxView(page, '风险');
   const posPanel = page.locator('.cx-positions-panel');
   const button = name => page.getByRole('button', { name, exact: true });
   await posPanel.locator('.cx-balance').getByText(/Bybit 多头多余 10 MAGMA/).waitFor();
@@ -578,7 +601,7 @@ test('CrossEx 通用双腿 MAGMA 1:1 残腿一键平衡（默认只减预览/确
   await page.getByRole('dialog').getByText(/Bybit 卖出 10 MAGMA（只减） · 限价 FOK/).waitFor();
   await page.getByRole('dialog').getByRole('button', { name: '确认发送一键平衡委托', exact: true }).click();
   const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await next;
   assert.deepEqual(positions, { [bybit]: '110', [binance]: '-110' });
   await posPanel.locator('.cx-balance').waitFor({ state: 'hidden' });

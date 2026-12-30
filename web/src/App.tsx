@@ -397,7 +397,7 @@ export function App() {
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'varlighter': return <VarLighterPage tab={route.tab} enabled={state ? state.modules.varlighter : null} onExpired={onExpired} />;
       case 'crossex': return !state ? <StatePanel kind="loading" title="正在核对 CrossEx 模块状态…" />
-        : state.modules.crossExKoru && !expired ? <CrossExPage key={route.contracts ?? 'default'} contracts={route.contracts} detail={route.detail} onExpired={onExpired} retired={state.retired} />
+        : state.modules.crossExKoru && !expired ? <CrossExPage key={route.contracts ?? 'default'} contracts={route.contracts} onExpired={onExpired} retired={state.retired} />
           : expired ? <StatePanel kind="empty" title="请重新登录" /> : <DisabledModulePanel label="CrossEx" />;
       case 'exdiv-arb': return state?.modules.exdivArb === false
         ? <DisabledModulePanel label="除息套利" />

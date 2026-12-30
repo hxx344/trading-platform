@@ -436,7 +436,7 @@ test('Hyperliquid 主盘带仓调杠杆按目标 USDC 估值，缺价不可退�
 });
 
 test('工作台区分当前持仓与已完成任务，过期、共享或切组不套用整腿盈亏', () => {
-  assert.deepEqual(parseRoute('#/crossex/detail'), { page: 'crossex', detail: true });
+  assert.deepEqual(parseRoute('#/crossex/detail'), { page: 'crossex' });
   assert.deepEqual(parseRoute('#/crossex'), { page: 'crossex' });
   const pair = PAIR_PRESETS[0];
   const a = pair.legA.symbol, b = pair.legB.symbol;

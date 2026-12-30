@@ -46,6 +46,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
   const [version] = useState(state.bindingVersion);
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
   const levOptions = useMemo(() => {
+    if (vm.switchingShort) return [];
     const syms = new Set<string>([
       ...VENUES.map(legacyKoruSymbol),
       ...[vm.activePair.legA, vm.activePair.legB].filter(leg => isTradingVenue(leg.venue)).map(leg => leg.symbol),
@@ -53,7 +54,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
       ...Object.entries(account?.positionsBySymbol ?? {}).filter(([, q]) => !new Decimal(q).isZero()).map(([s]) => s),
     ]);
     return [...syms].filter(s => parseSymbolInfo(s) !== null);
-  }, [vm.activePair, ownedMap, account?.positionsBySymbol]);
+  }, [vm.switchingShort, vm.activePair, ownedMap, account?.positionsBySymbol]);
   const effectiveSym = levOptions.includes(selectedSymbol) ? selectedSymbol : levOptions[0] ?? 'GATE_FUTURE_KORU_USDT';
   const venue: Venue = parseSymbolInfo(effectiveSym)?.venue ?? 'GATE';
   const removeLocked = vm.anyOccupied || vm.busy || vm.unavailable || hasOwned(state) || !!state.pendingLeverage;
@@ -62,7 +63,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
     Object.values(account.positionsBySymbol ?? {}).some(q => !new Decimal(q).isZero()));
   const change = leverageDraft(state, venue, value, vm.now, effectiveSym);
   const blocked = vm.unavailable ? '等待服务刷新' : vm.busy ? '正在处理操作，请稍候' : change.error;
-  const unavailableConflicts = !account && !vm.marketOnly && !vm.switchingPair && state.leverageConflicts
+  const unavailableConflicts = !account && !vm.marketOnly && !vm.switchingShort && state.leverageConflicts
     ? [...new Set(['*', effectiveSym, vm.activePair.legA.symbol, vm.activePair.legB.symbol])]
       .flatMap(sym => state.leverageConflicts?.[sym] ?? []) : [];
   if (!state.configured) return <section className="panel cx-setup">
@@ -73,19 +74,19 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
     </div>
   </section>;
   return <section className="panel cx-setup">
-    <div className="panel-heading"><h2>Gate CrossEx · UID {account?.uid ?? '待核实'}</h2>
+    <div className="panel-heading"><h2>Gate CrossEx · UID {vm.switchingShort ? '待核实' : account?.uid ?? '待核实'}</h2>
       <button type="button" className="button secondary" disabled={removeLocked || !!exposure} onClick={() => void vm.setup(null, version)}>移除连接</button>
     </div>
     <div className="panel-body">
       {unavailableConflicts.length > 0 && <div className="cx-line cx-warn" role="status">{unavailableConflicts.join('；')}</div>}
       {account && <>
-        {!vm.switchingPair && <div className="cx-line">
+        {!vm.switchingShort && <div className="cx-line">
           <span>账户净值 <b>{num(account.equity, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>初始保证金 <b>{num(account.initialMargin, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>可用保证金 <b>{num(account.available, 2)} {vm.isLegacyPair ? 'USDT' : 'USD'}</b></span>
           <span>读取于 {stamp(account.at)}</span>
         </div>}
-        {!vm.switchingPair && <div className="cx-positions">
+        {!vm.switchingShort && <div className="cx-positions">
           {levOptions.slice(0, 6).map(sym => {
             const p = parseSymbolInfo(sym);
             const pos = accountPosFor(account, sym);
@@ -96,19 +97,19 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
             return <Metric key={sym} name={label} value={`${pos} / ${own}`} />;
           })}
         </div>}
-        <PairLeverage vm={vm} state={state} />
+        {!vm.switchingShort && <PairLeverage vm={vm} state={state} />}
         {!vm.marketOnly && <><form className="cx-config" onSubmit={async event => {
           event.preventDefault();
           if (blocked || !change.request) return;
           const submittedValue = value;
           if (await vm.leverage(venue, submittedValue, effectiveSym)) setValue(cur => cur === submittedValue ? '' : cur);
         }}>
-          <label>调整实盘杠杆<select disabled={vm.busy} value={isLegacyVenue(venue) && effectiveSym === legacyKoruSymbol(venue) ? venue : effectiveSym} onChange={e => {
+          <label>调整实盘杠杆<select disabled={vm.busy || vm.switchingShort} value={isLegacyVenue(venue) && effectiveSym === legacyKoruSymbol(venue) ? venue : effectiveSym} onChange={e => {
             const raw = e.target.value;
             setSelectedSymbol(isLegacyVenue(raw) ? legacyKoruSymbol(raw) : raw);
             setValue('');
           }}>
-            {levOptions.map(sym => {
+            {vm.switchingShort ? <option>核对组合中…</option> : levOptions.map(sym => {
               const p = parseSymbolInfo(sym);
               const optVal = p && isLegacyVenue(p.venue) && sym === legacyKoruSymbol(p.venue) ? p.venue : sym;
               return <option key={sym} value={optVal} disabled={!isTradingVenue(p?.venue)}>{p ? `${VENUE[p.venue]} ${p.base}/${p.quote}` : sym}</option>;
@@ -118,7 +119,7 @@ export function CrossExAccountPanel({ vm, state }: { vm: CrossExVM; state: State
           <button type="submit" className="button secondary" disabled={!!blocked || !change.request}>修改杠杆</button>
         </form>
         <div className="cx-line" role="status">
-          {!vm.switchingPair && change.detail && <span>{change.detail}</span>}
+          {!vm.switchingShort && change.detail && <span>{change.detail}</span>}
           <span className={blocked && value ? 'cx-warn' : 'muted'}>{blocked || '只调整所选合约，不改变持仓股数。'}</span>
         </div></>}
       </>}

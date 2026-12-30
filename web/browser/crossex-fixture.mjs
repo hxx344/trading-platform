@@ -48,7 +48,17 @@ function mockBooks() {
   };
 }
 
+async function waitForWorkbenchWidth(page) {
+  // 等工作台的容器断点切换完成后，再核对文档和内部滚动区域的宽度。
+  if (await page.locator('.cx-workbench').count()) {
+    await page.waitForFunction(() => {
+      const root = document.querySelector('.cx-workbench');
+      return !root || (root.dataset.compact === 'true') === (root.clientWidth < 960);
+    });
+  }
+}
 async function layout(page, label) {
+  await waitForWorkbenchWidth(page);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0, label);
   assert.equal(await page.locator('.cx-desk [style]').count(), 0);
   if (process.env.TP_CROSSEX_SCREENSHOTS) {
@@ -219,10 +229,61 @@ async function adlSite(t, qty = '1000') {
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   page.setDefaultTimeout(6500);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const panel = page.locator('.cx-adl');
   const button = name => page.getByRole('button', { name, exact: true });
   return { page, service, flags, orders, positions, panel, button };
 }
 
 export { quote, mockBooks, layout, tradingSite, adlSite };
+
+
+// 只走实际可见的工作台入口，兼容桌面的右侧工具栏和手机底栏。
+export async function cxView(page, name) {
+  await waitForWorkbenchWidth(page);
+  const workbench = page.locator('.cx-workbench');
+  if (name === '总览' && await workbench.getAttribute('data-compact') === 'false') return;
+  await workbench.getByRole('navigation', { name: /所选组合|工作台快捷入口/ })
+    .getByRole('button', { name, exact: true }).click();
+}
+export async function cxDepth(page, readOnly = false) {
+  await cxView(page, readOnly ? '盘口' : '委托');
+  const depth = page.locator('.cxw-depth');
+  await depth.waitFor();
+  if (await depth.getAttribute('open') == null) await depth.locator(':scope > summary').click();
+}
+export async function cxTask(page) {
+  await cxView(page, '任务');
+  const task = page.locator('.cxw-task-details');
+  await task.waitFor();
+  if (await task.getAttribute('open') == null) await task.locator(':scope > summary').click();
+}
+export async function cxCompare(page) {
+  await waitForWorkbenchWidth(page);
+  const board = page.locator('.cx-workbench');
+  if (await board.locator('.cx-portfolio').isVisible()) return;
+  if (await board.getAttribute('data-compact') === 'true' && !await board.locator('.cxw-list').isVisible()) {
+    await board.getByRole('button', { name: '切换组合', exact: true }).click();
+  }
+  await board.getByRole('button', { name: '组合对比', exact: true }).click();
+  await board.locator('.cx-portfolio').waitFor();
+}
+export async function cxPick(page) {
+  await waitForWorkbenchWidth(page);
+  const board = page.locator('.cx-workbench');
+  if (await board.getAttribute('data-compact') === 'true') await board.getByRole('button', { name: '切换组合', exact: true }).click();
+  await board.getByRole('button', { name: '新建组合', exact: true }).first().click();
+}
+export async function cxDismiss(page) {
+  await page.locator('.cxw-drawer').getByRole('button', { name: '关闭面板', exact: true }).click();
+}
+export async function cxRecord(page, label) {
+  await cxView(page, '总览');
+  await page.getByRole('navigation', { name: '持仓与账单' }).getByRole('button', { name: label }).click();
+}
+
+export async function cxDefaultPair(page) {
+  await cxPick(page);
+  await page.locator('.cx-preset-row').getByRole('button', { name: /^Gate KORU 多 \+ BN KORU 空/ }).click();
+  await page.locator('.cxw-title').getByText('Binance', { exact: true }).waitFor();
+}

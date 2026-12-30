@@ -4,7 +4,7 @@ import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
 import { DEFAULT_REBALANCE_CONFIG, pairKey } from '../../src/crossex/pair.ts';
 import { magma, magmaFeed } from '../../test/crossex-aster-fixture.ts';
 import { filterCatalogRows } from '../../src/crossex/catalog.ts';
-import { quote, layout, tradingSite } from './crossex-fixture.mjs';
+import { cxDepth, cxDismiss, cxPick, cxTask, cxView, quote, layout, tradingSite } from './crossex-fixture.mjs';
 
 test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费明细（同窗/错窗/负费率/未选中腿），1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, positions, flags } = await tradingSite(t);
@@ -33,12 +33,13 @@ test('CrossEx 持仓风险温度计（安全/注意/高危/禁开仓）与资费
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
+  await cxView(page, '风险');
   const posPanel = page.locator('.cx-positions-panel');
   const thermo = posPanel.locator('.cx-risk-thermo');
   const refresh = async () => {
     const next = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await next;
   };
 
@@ -161,13 +162,14 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
       }),
     });
   });
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
 
-  await page.getByLabel('双腿组合切换').waitFor();
-  await page.getByRole('button', { name: '切换组合' }).click();
+  await cxPick(page);
   assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).count(), 1);
   assert.equal(await page.getByRole('button', { name: 'BN KORU 空 + Deribit EWY 多 (1:3)' }).count(), 0);
   assert.equal(await page.getByRole('button', { name: /HL EWY/ }).count(), 0);
+  await cxDismiss(page);
+  await cxView(page, '风险');
   // 空仓静默态默认收敛为单行紧凑状态条，点击「展开详情」再懒加载自动调仓卡片
   await page.locator('.cx-positions-panel[data-positions-compact="true"]').waitFor();
   await page.getByRole('button', { name: '展开详情' }).click();
@@ -181,6 +183,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
 
   // 切换到 BN KORU 空 + Gate EWY 多 (1:3)，验证真实档数(20/100)、右列 Gate 含 RPI、折算股数均价、实时杠杆与 Maker 文案
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
+  await cxPick(page);
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
   await ewyBooksSub;
   const now = Date.now();
@@ -190,6 +193,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
     rpi: { at: now, bids: [['129.95', '200']], asks: [['129.98', '200']] },
     withdrawn: { gate: 0, rpi: 0, hedge: 0 },
   }, { legASymbol: 'BINANCE_FUTURE_KORU_USDT', legBSymbol: 'GATE_FUTURE_EWY_USDT' });
+  await cxDepth(page);
   const quotePanel = page.locator('.cx-quotes');
   const headCols = quotePanel.locator('.cx-depth thead th');
   await headCols.nth(1).getByText('WS · 20 档').waitFor();
@@ -204,7 +208,9 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   // 切换 Maker + IOC，明确显示 BN KORU 空挂单、Gate EWY 多 IOC 对冲
   await page.getByRole('button', { name: /普通 Maker 挂单 \+ IOC 对冲/ }).click();
   await page.locator('.cx-ticket').getByText(/在 BN KORU 空 挂普通限价单（POC）.*立即在 Gate EWY 多 限价 IOC 对冲/).waitFor();
+  await cxView(page, '风险');
   await page.locator('.cx-korea').getByText('KORU / EWY · 组合风险').waitFor();
+  await cxView(page, '委托');
   await page.locator('.cx-korea-conditions summary').click();
   await page.getByLabel('KORU 最大贴水 bp').fill('120');
   await page.getByLabel('未对冲时限 秒').fill('4');
@@ -215,7 +221,7 @@ test('CrossEx 通用双腿预设栏、自定义目录（含仅逐仓提示）与
   await page.locator('.cx-korea-conditions summary').click();
 
   // 打开自定义选择器并选择仅逐仓 Hyperliquid 合约，验证清晰提示
-  await page.getByRole('button', { name: /自定义/ }).click();
+  await cxPick(page);
   await page.getByLabel('对冲腿 B（自动配平腿） 交易所').selectOption('HYPERLIQUID');
   const legBSelect = page.getByLabel('对冲腿 B（自动配平腿） 合约');
   await legBSelect.locator('option[value="HYPERLIQUID_FUTURE_EWY_USDC"]').waitFor({ state: 'attached' });
@@ -259,6 +265,7 @@ test('CrossEx Aster 连续拒单后任务卡和委托详情显示拒因，重查
   const items = [other, contract].flatMap(row => filterCatalogRows([row]));
   await page.route('**/api/crossex/catalog*', route => route.fulfill({ json: { items, stale: false, updatedAt: Date.now() } }));
   await page.goto(site.origin + '/#/crossex/' + magma.legA.symbol + '/' + magma.legB.symbol);
+  await cxTask(page);
   const progress = page.locator('.cx-progress');
   await progress.getByText(/连续 3 笔 REJECT.*暂停自动重试/).first().waitFor();
   assert.match(await progress.locator('.cx-last-rejection').innerText(), /Aster REJECT.*-5022.*Post Only/);
@@ -353,8 +360,8 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     return { gate: get(pair.legA), short: get(pair.legB) };
   };
   const btn = name => page.getByRole('button', { name, exact: true });
-  await page.goto(site.origin + '/#/crossex/detail');
-  await btn('自定义').click();
+  await page.goto(site.origin + '/#/crossex');
+  await cxPick(page);
   for (const [i, title] of ['主腿 A（先发/挂单腿）', '对冲腿 B（自动配平腿）'].entries()) {
     await page.getByLabel(title + ' 交易所').selectOption(items[i].venue);
     await page.getByLabel(title + ' 搜索合约').fill(items[i].base);
@@ -385,7 +392,7 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
   await page.setViewportSize(mobile);
   await layout(page, isAster ? '390-bybit-aster' : '390-lighter-bybit');
   await btn('确认实盘计划').click();
-  const confirm = await page.getByRole('dialog').innerText();
+  const confirm = await page.locator('dialog.tp-dialog[open]').innerText();
   assert.match(confirm, isAster ? /Aster/ : /Lighter/);
   assert.match(confirm, /Bybit/);
   if (isAster) {
@@ -399,7 +406,7 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     };
     await push('OTHERUSDT');
     await page.getByText(/Aster 交易规格待确认/).waitFor({ timeout: 5000 });
-    await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 3000 });
+    await page.locator('dialog.tp-dialog[open]').waitFor({ state: 'hidden', timeout: 3000 });
     assert.equal(await ticket.count(), 0);
     await push('MAGMAUSDT');
     await btn('预览实盘开仓').waitFor({ timeout: 5000 });
@@ -409,6 +416,7 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
   }
   assert.equal(orders.length, 0);
   await btn('确认发送实盘委托').click();
+  await cxTask(page);
   await page.locator('.cx-progress').waitFor();
   const progress = page.locator('.cx-progress');
   await service.tick();
@@ -433,6 +441,7 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     await service.command('rebalance-config', { ...authorize, requestId: 'aster-arm-auto' }, 'fixture');
     contract.max_limit_size = null;
     await btn('刷新').click();
+    await cxView(page, '风险');
     if (await btn('展开详情').isVisible()) await btn('展开详情').click();
     await btn('关闭自动调仓').click({ timeout: 5000 });
     await btn('关闭自动调仓').waitFor({ state: 'hidden', timeout: 5000 });
@@ -465,6 +474,7 @@ for (const isAster of [false, true]) test('CrossEx ' + (isAster ? 'Bybit 多与 
     await btn('刷新').click();
     await page.locator('.cx-adl').getByText(/开启 ADL 自动只减需要两腿均支持全仓/).waitFor({ timeout: 5000 });
     assert.equal(await btn('开启 ADL 自动只减').isDisabled(), true);
+    await cxView(page, '委托');
     assert.equal(await ticket.isVisible(), true);
     await assert.rejects(arm('aster-no-cross-adl', true), /全仓/);
     assert.equal((await service.state('BINANCE', 'fixture', { pair: magma })).adl.enabled, false);
@@ -537,15 +547,15 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     else if (item.venue !== 'GATE') assert.match(await legs.locator('option:checked').innerText(), /仅供查看行情/);
   }
   const btn = name => page.getByRole('button', { name, exact: true });
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   await page.locator('.cx-ticket').waitFor();
   const posts = [];
   page.on('request', request => {
-    if (request.method() === 'POST' && request.url().includes('/api/crossex/')) posts.push(request.url());
+    if (request.method() === 'POST' && request.url().includes('/crossex/')) posts.push(request.url());
   });
   for (const [i, j] of [[0, 1], [1, 0], [2, 3], [3, 2], [0, 4]]) {
     const a = items[i], b = items[j];
-    await btn('自定义').click();
+    await cxPick(page);
     if (i % 2) await btn('互换两条腿').click();
     else {
       await select('主腿 A（先发/挂单腿）', a);
@@ -558,12 +568,16 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     });
     await Promise.all([nextBooks, btn('应用组合').click()]);
     await page.getByText(/当前组合仅供查看行情，未开放下单/).waitFor();
+    await cxDepth(page, true);
     await panel.getByText('REST 回退').first().waitFor();
-    assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend, .cx-summary').count(), 0);
+    assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend, .cx-preview').count(), 0);
+    assert.equal(await btn('委托').count(), 0);
+    assert.equal(await btn('盘口').getAttribute('aria-pressed'), 'true');
     if (i === 0 && j === 1) {
       await panel.getByText('连续结算').waitFor();
       await panel.getByText(/8 小时 资金费率 0\.02%/).waitFor();
       await panel.getByText(/请求 \d\d:/).waitFor();
+      await cxView(page, '风险');
       await btn('展开详情').click();
       await page.getByText(/未查询只读腿仓位/).waitFor();
       await page.locator('.cx-rebalance').getByText(/当前组合只读/).waitFor();
@@ -575,7 +589,8 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       await btn('账户与杠杆').click();
       await page.locator('.cx-setup').waitFor();
       assert.equal(await btn('修改杠杆').count(), 0);
-      await btn('账户与杠杆').click();
+      await cxDismiss(page);
+      await cxView(page, '盘口');
     }
     if (i === 2) {
       await panel.getByText(/两腿计价币不同/).waitFor();
@@ -594,14 +609,17 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
     await row('买一', 0).getByText('0.00000001 ' + a.base).waitFor();
     await row('卖五', 1).getByText('5 ' + b.base).waitFor();
     if (j === 4) {
+      await cxView(page, '风险');
       await btn('展开详情').click();
       await page.locator('.cx-positions-panel').getByText('已跟踪合约暂无持仓').waitFor();
       assert.equal(await page.locator('.cx-pos-table, .cx-scroll-hint').count(), 0);
       await btn('收起详情').click();
+      await cxView(page, '盘口');
       await row('卖五', 2).getByText('5 BTC').waitFor();
       books.push('BINANCE', { ...snapshot, rpi: null, withdrawn: { gate: 0, hedge: 0, rpi: at } }, pair);
       await row('卖五', 2).filter({ hasText: '—' }).waitFor();
       await row('卖五', 1).getByText('5 BTC').waitFor();
+      await cxView(page, '风险');
       flags.accountOffline = true;
       await btn('刷新').click();
       await page.locator('.cx-positions-panel').getByText('等待账户快照').waitFor();
@@ -609,6 +627,7 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
       flags.accountOffline = false;
       await btn('刷新').click();
       await btn('展开详情').waitFor();
+      await cxView(page, '盘口');
     }
     if (i === 0 || i === 2) await layout(page, i === 0 ? '1280-market-usdc' : '390-market-mixed');
     books.push('BINANCE', { ...snapshot, gate: null, withdrawn: { gate: at, hedge: 0, rpi: 0 } }, pair);
@@ -628,8 +647,9 @@ test('CrossEx 新增四所双向选择、精确深度、资金费与撤盘恢复
   assert.deepEqual(posts, []);
   assert.deepEqual(orders, []);
   assert.deepEqual(changes, []);
-  await btn('切换组合').click();
+  await cxPick(page);
   await btn('Gate KORU 多 + BN KORU 空 (1:1)').click();
+  await cxDepth(page);
   await panel.getByText('Binance · 空').waitFor();
   await btn('预览实盘开仓').waitFor();
 });
@@ -643,8 +663,8 @@ test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU �
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.getByLabel('双腿组合切换').waitFor();
+  await page.goto(site.origin + '/#/crossex');
+  await cxView(page, '委托');
 
   // 1. 传统 KORU 组合：默认 Gate Maker + 市价，切到 BN KORU 空做 Maker 后角标变为 + IOC 且确认文案反映反向挂单
   const ticket = page.locator('.cx-ticket');
@@ -658,7 +678,7 @@ test('CrossEx 委托面板双边选 Maker 与 RPI 智能默认（含 Gate KORU �
 
   // 2. 预设 BN KORU 空 + Gate EWY 多 (1:3)：点击 RPI + IOC 自动选用支持 RPI 的 Gate EWY 多，禁用 BN KORU 空
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
-  await page.getByRole('button', { name: '切换组合' }).click();
+  await cxPick(page);
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
   await ewyBooksSub;
   const now = Date.now();

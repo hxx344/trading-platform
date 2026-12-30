@@ -1,5 +1,5 @@
 /* CrossEx 跨所组合，沿用平台分屏交易终端与共用面板，按需加载。 */
-.cx-desk,.cx-grid,.cx-desk fieldset,.cx-preview,.cx-config,.cx-metrics,.cx-positions,.cx-two,.cx-balance,.cx-balance-form{
+.cx-desk,.cx-desk fieldset,.cx-preview,.cx-config,.cx-metrics,.cx-positions,.cx-two,.cx-balance,.cx-balance-form{
   display:grid;gap:var(--space-md);min-width:0
 }
 .cx-desk{
@@ -15,7 +15,7 @@
 }
 .cx-desk :where(b,strong){font-weight:600}
 .cx-desk small{font-size:var(--cx-note);line-height:1.5}
-.cx-desk .panel,.cx-header,.cx-route{background:var(--surface-1);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:none;min-width:0}
+.cx-desk .panel{background:var(--surface-1);border:1px solid var(--border);border-radius:var(--radius-lg);box-shadow:none;min-width:0}
 .cx-desk .panel-heading{padding:var(--space-md) var(--space-lg);min-height:48px}
 .cx-desk .panel-heading h2{font-size:var(--cx-title);font-weight:600}
 .cx-adl{display:grid;gap:var(--space-sm);padding:var(--space-md) var(--space-lg);border-top:1px solid var(--border);font-size:var(--cx-body)}
@@ -50,23 +50,19 @@
 .cx-desk .button.secondary:hover:not(:disabled){background:var(--surface-hover)}
 .cx-desk .button.danger{background:var(--error-soft);color:var(--error);border-color:var(--error-border)}
 .cx-desk .button.danger:hover:not(:disabled){background:var(--error);color:var(--primary-foreground)}
-.cx-desk :is(.cx-progress,.cx-positions-panel,.cx-books-area,.cx-history summary){scroll-margin-top:calc(var(--topbar-height) + var(--space-sm))}
+.cx-desk :is(.cx-progress,.cx-positions-panel,.cxw-trade,.cx-history summary){scroll-margin-top:calc(var(--topbar-height) + var(--space-sm))}
 .cx-desk [tabindex="-1"]:focus-visible{outline:2px solid var(--info);outline-offset:1px}
-.cx-route,.cx-route strong,.cx-route nav,.cx-route button,.cx-receipt summary{display:flex;align-items:center;gap:var(--space-sm)}
-.cx-route{flex-wrap:wrap;padding:0 var(--space-lg);column-gap:var(--space-xl);row-gap:0;background:var(--surface-1);border-radius:var(--radius-lg) var(--radius-lg) 0 0}
-.cx-route strong{font-size:var(--cx-key);min-height:46px}
-.cx-route strong svg{width:26px;stroke:var(--info)}
-.cx-route strong svg path+path{stroke:var(--emerald)}
-.cx-route nav{flex-wrap:wrap;gap:0 var(--space-lg)}
-.cx-route button,.cx-receipt summary{border:0;background:none;padding:0;color:var(--text-secondary);min-height:46px;font-weight:500}
-.cx-route button:hover,.cx-route button:focus-visible,.cx-receipt summary:hover{box-shadow:inset 0 -2px var(--info);color:var(--text-primary)}
+.cx-receipt summary{display:flex;align-items:center;gap:var(--space-sm)}
+
+.cx-receipt summary{border:0;background:none;padding:0;color:var(--text-secondary);min-height:46px;font-weight:500}
+
 .cx-receipt{margin-left:auto}
 .cx-receipt summary svg{color:var(--emerald)}
 .cx-receipt[open] p{color:var(--text-secondary);font-size:var(--cx-note);margin-bottom:var(--space-sm)}
-.cx-header{padding:var(--space-md) var(--space-lg);margin-top:calc(-1 * var(--space-md));border-top:none;border-radius:0 0 var(--radius-lg) var(--radius-lg)}
-.cx-instrument>span,.cx-quote h3{display:inline-flex;align-items:center;gap:var(--space-xs)}
+
+.cx-quote h3{display:inline-flex;align-items:center;gap:var(--space-xs)}
 .cx-mark{width:22px;height:22px;flex:none;fill:currentColor;color:var(--text-primary)}
-.cx-instrument .cx-mark,.cx-quote .cx-mark{width:17px;height:17px}
+.cx-quote .cx-mark{width:17px;height:17px}
 .cx-gate{fill:var(--info)}
 .cx-gate-center{fill:var(--emerald)}
 .cx-binance{fill:var(--warning)}
@@ -103,15 +99,10 @@
 .cx-compact-kpis b{color:var(--text-primary);font-family:var(--font-number)}
 .cx-compact-toggle{flex:none;min-height:28px;padding:3px 10px;font-size:var(--cx-note)}
 .cx-rebalance-sync-note{padding:6px 8px;margin-top:6px;border-radius:var(--radius-sm);border:1px solid var(--warning-border);background:var(--warning-soft)}
-.cx-header,.cx-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);color:var(--text-secondary)}
-.cx-header h1,.cx-line b,.cx-desk small b{color:var(--text-primary)}
+.cx-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--space-sm);color:var(--text-secondary)}
+.cx-line b,.cx-desk small b{color:var(--text-primary)}
 .cx-line,.cx-desk summary,.cx-dividend{font-size:var(--cx-note)}
-.cx-grid{grid-template-columns:minmax(0,1.65fr) minmax(370px,1fr);grid-template-areas:"quotes ticket" "risk ticket" "dividend ticket";align-items:start}
-.cx-grid>.panel{min-width:0}
-.cx-grid>.cx-quotes{grid-area:quotes}
-.cx-grid>.cx-risk{grid-area:risk}
-.cx-grid>.cx-dividend{grid-area:dividend}
-.cx-grid>.cx-ticket{grid-area:ticket;scroll-margin-top:var(--topbar-height)}
+
 .cx-two{grid-template-columns:repeat(2,minmax(0,1fr))}
 .cx-quote{min-width:0;padding:var(--space-md);display:flex;flex-direction:column;gap:var(--space-sm);background:var(--surface-2)}
 .cx-quotes>.cx-two{gap:1px;background:var(--surface-4)}
@@ -179,7 +170,7 @@
 .cx-depth .cx-pair{background:var(--surface-1)}
 .cx-depth .cx-pair th{padding-left:var(--space-xs)}
 .cx-depth .cx-pair b{color:var(--accent)}
-.cx-books-area{min-width:0}
+
 @media(min-width:761px){
   .cx-depth td small{display:inline-block;margin-left:var(--space-sm)}
 }
@@ -297,18 +288,11 @@
 .cx-scroll-hint{display:none;font-size:var(--cx-note)}
 .cx-balance{padding:var(--space-md);border:1px solid var(--warning-border);border-radius:var(--radius-sm);background:var(--surface-1);scroll-margin-top:var(--topbar-height)}
 .cx-balance-form{grid-template-columns:minmax(0,220px) auto;align-items:end;justify-content:start}
-.cx-header{justify-content:flex-start;gap:var(--space-sm) var(--space-md)}
-.cx-header .cx-account-tools{margin-left:auto}
-.cx-header .cx-jump{display:none}
+
 .cx-desk:has([data-positions-compact="false"]) .cx-jump{display:inline-flex}
-.cx-header .cx-jump{color:var(--accent);border-color:var(--accent-border)}
+
 .cx-ticket:focus-visible{outline:2px solid var(--accent)}
-.cx-instrument{display:flex;align-items:center;gap:var(--space-sm) var(--space-md);flex-wrap:wrap;font-weight:600;font-size:var(--cx-body)}
-.cx-instrument h1{font-size:var(--cx-key);line-height:1.4;letter-spacing:0}
-.cx-instrument b{display:inline-block;padding:0 var(--space-xs);border-radius:var(--radius-sm);font-size:var(--cx-note)}
-.cx-instrument .cx-up b{background:var(--emerald-soft)}
-.cx-instrument .cx-down b{background:var(--error-soft)}
-.cx-instrument small,.cx-header .cx-account-tools small:not(.cx-warn){color:var(--text-tertiary);font-weight:400}
+
 .cx-picker,.cx-preset-row{flex-basis:100%}
 .cx-preset-row{display:flex;flex-wrap:wrap;gap:var(--space-sm)}
 .cx-preset-row button{background:var(--surface-2);border:1px solid var(--surface-5);border-radius:var(--radius-sm);padding:var(--space-xs) var(--space-sm);min-height:var(--control-height-lg);font-size:var(--cx-body);color:var(--text-secondary)}
@@ -335,41 +319,34 @@
   .cx-quotes>.cx-two{grid-template-columns:minmax(0,1fr)}
 }
 @media(max-width:960px){
-  .cx-grid{grid-template-columns:minmax(0,1fr);grid-template-areas:"quotes" "ticket" "risk" "dividend"}
+
   .cx-quotes>.cx-two{grid-template-columns:repeat(2,minmax(0,1fr))}
   .cx-custom-legs{grid-template-columns:minmax(0,1fr)}
   .cx-rebalance-cfg{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 @media(max-width:760px){
   .cx-desk{--cx-inset:var(--space-md);--cx-key:1rem}
-  .cx-route,.cx-header{padding-inline:var(--space-md)}
-  .cx-route{column-gap:var(--space-sm)}
-  .cx-route strong,.cx-route button,.cx-receipt summary{min-height:38px}
-  .cx-route nav{order:1;flex:1 1 auto;column-gap:var(--space-sm);justify-content:space-between}
-  .cx-route button{font-size:var(--cx-note)}
-  .cx-route button svg{display:none}
+
   .cx-desk .panel-heading{padding:var(--space-sm) var(--space-md)}
   .cx-desk .cx-depth :is(th,td){padding-inline:2px}
   .cx-desk .cx-depth th:first-child{padding-left:2px}
   .cx-depth:has(thead th:nth-child(3):last-child){min-width:19rem}
   .cx-quote .cx-line{gap:var(--space-xs) var(--space-sm)}
-  .cx-header .cx-jump{display:inline-flex}
-  .cx-header .cx-account-tools .button svg,.cx-pair-tools .button svg{display:none}
+
   .cx-compact-strip{display:grid;grid-template-columns:1fr auto;gap:var(--space-xs)}
   .cx-compact-toggle{grid-column:2;grid-row:1}
   .cx-compact-kpis{grid-column:1/-1}
-  .cx-instrument{flex-basis:100%;gap:var(--space-xs) var(--space-sm)}
+
   .cx-preset-row{display:grid;grid-template-columns:minmax(0,1fr)}
-  .cx-header,.cx-header .toolbar{gap:var(--space-xs)}
-  .cx-header .button{font-size:var(--cx-note);padding-inline:var(--space-sm)}
+
   .cx-notes>summary{padding-block:var(--space-sm)}
   .cx-spreads>div{padding:var(--space-sm)}
-  .cx-header .cx-account-tools small:not([role]){display:none}
+
   .cx-compact-strip{padding:8px 10px}
   .cx-compact-toggle{min-height:34px}
 }
 @media(pointer:coarse){
-  .cx-route button,.cx-receipt summary,.cx-desk .cx-task-footer button,.cx-desk .cx-seg:not(.cx-action) button,.cx-desk .button{min-height:40px}
+  .cx-receipt summary,.cx-desk .cx-task-footer button,.cx-desk .cx-seg:not(.cx-action) button,.cx-desk .button{min-height:40px}
 }
 @media(max-width:700px){
   .cx-scroll-hint{display:block}

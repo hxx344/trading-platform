@@ -1,6 +1,5 @@
 import { clock } from '../labels.ts';
 import { useDeskJump } from './desk-navigation.ts';
-import { useListFilters } from '../shared/use-list-filters.ts';
 import { CrossExHistoryPairs } from './CrossExHistoryPairs.tsx';
 import { lazy, Suspense, useMemo } from 'react';
 import { analyzeCrossExHistory } from '../../../src/crossex/history.ts';
@@ -37,13 +36,10 @@ function HedgeSummary({ quality: q }: { quality: NonNullable<State['hedgeQuality
 }
 
 type HistoryTab = 'open' | 'orders' | 'trades' | 'all';
-export function CrossExHistoryBody({ state, onExpired, selected, onSelect }: {
-  state: State; onExpired: () => void; selected?: HistoryTab; onSelect?: (tab: HistoryTab) => void;
+export function CrossExHistoryBody({ state, onExpired, selected: tab, onSelect }: {
+  state: State; onExpired: () => void; selected: HistoryTab; onSelect: (tab: HistoryTab) => void;
 }) {
   const jump = useDeskJump();
-  const [{ tab: last }, changeHistory] = useListFilters('crossex.history', { tab: ['open', 'orders', 'trades', 'all'] });
-  const tab = selected ?? last;
-  const labels = { open: '当前挂单', orders: '近期委托', trades: '近期成交', all: '全部成交' };
   const unloaded = state.historyLoaded === false;
   const hasCachedHistory = Boolean(state.historyError && (state.orders.length || state.trades.length));
   const canAnalyze = !unloaded || hasCachedHistory;
@@ -63,11 +59,9 @@ export function CrossExHistoryBody({ state, onExpired, selected, onSelect }: {
   const rowsEmpty = tab === 'orders' ? !state.orders.length : !hasTradeView;
   const s = analysis?.summary;
   const limitText = s && recentHistoryLimitText(s);
-  const showAll = () => onSelect ? onSelect('all') : changeHistory({ tab: 'all' });
+  const showAll = () => onSelect('all');
 
   return <div className="panel-body">
-    {!selected && <div className="cx-seg cx-seg-wrap">{(['open', 'orders', 'trades', 'all'] as const).map(key =>
-      <button key={key} type="button" aria-pressed={tab === key} onClick={() => changeHistory({ tab: key })}>{labels[key]}</button>)}</div>}
     {tab === 'trades' && state.configured && state.historyLoaded && !state.historyError &&
       (state.hedgeQuality ? <HedgeSummary quality={state.hedgeQuality} />
         : <small className="muted">账户或本地账本归属待核，暂不统计对冲成功率。</small>)}

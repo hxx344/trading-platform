@@ -4,7 +4,7 @@ import { crossExModule, crossExTradeRequests } from '../../src/crossex/module.ts
 import { openCrossEx } from '../../src/crossex/service.ts';
 import { registerModuleHttp } from '../../src/module-routes.ts';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
-import { quote, mockBooks, layout } from './crossex-fixture.mjs';
+import { cxDepth, cxDismiss, cxPick, cxRecord, cxTask, cxView, quote, mockBooks, layout } from './crossex-fixture.mjs';
 
 test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立确认', async t => {
   const browser = await launchBrowser();
@@ -47,11 +47,11 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   const page = await openPage(t, browser, site, mobile);
   const button = name => page.getByRole('button', { name, exact: true });
   const click = name => button(name).click();
-  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const confirm = name => page.locator('dialog.tp-dialog[open]').getByRole('button', { name, exact: true }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   const key = 'tp:pending-trade:v1:/:crossex';
   const current = () => page.evaluate(key => sessionStorage.getItem(key), key);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   await click('连接账户');
   await page.evaluate(() => sessionStorage.setItem('tp:pending-trade:v1:/:apyx', 'keep'));
   const fill = async () => {
@@ -97,9 +97,11 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
     assert.equal((await route.fetch()).status(), 200);
     await route.abort();
   });
+  await click('连接账户');
   await fill();
   await click('验证并连接');
   await confirm('确认连接');
+  await click('设置');
   await page.getByText('Gate CrossEx · UID 123').waitFor();
   const pending = JSON.parse(await current());
   assert.equal(pending.length, 1);
@@ -113,7 +115,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   page.on('request', r => { if (r.url().includes(pending[0].requestId)) oldReads++; });
   await site.login(page.context());
   await page.reload();
-  await click('账户与杠杆');
+  await click('设置');
   await page.getByText('Gate CrossEx · UID 123').waitFor();
   assert.equal(await page.getByText(pending[0].requestId, { exact: false }).count(), 0);
   await page.getByText(/更换密钥 ·/).click();
@@ -125,6 +127,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   assert.match(update.sessionScope, /^[a-f0-9]{64}$/);
   assert.notEqual(update.sessionScope, original.sessionScope);
   assert.notEqual(update.requestId, pending[0].requestId);
+  await click('设置');
   await page.locator('.cx-setup details:not([open])').waitFor();
   assert.equal(writes, 2);
   assert.equal(oldReads, 0);
@@ -142,8 +145,10 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await page.locator('.cx-setup [role="alert"]').getByText(/可见 ASCII/).waitFor();
   assert.equal(writes, 2);
   await rotate('rotate-1');
-  await refresh();
+  await page.locator('.cxw-drawer').getByRole('button', { name: '刷新' }).click();
+  await click('设置');
   await page.locator('.cx-setup details:not([open])').waitFor();
+  await page.getByText(/更换密钥 ·/).click();
   assert.equal(await page.getByLabel('Gate API Secret').inputValue(), '');
   assert.equal(await page.locator('.cx-setup [role="alert"]').count(), 0);
   await click('移除连接');
@@ -153,13 +158,19 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await page.getByText(/账户状态已变化/).waitFor();
   assert.equal((await service.state('BINANCE')).configured, true);
 
+  await click('设置');
   await page.getByLabel('目标倍数').fill('21');
   await click('修改杠杆');
   await confirm('确认修改杠杆');
   await button('核实未决杠杆').waitFor();
-  for (const name of ['移除连接', '修改杠杆', '预览实盘开仓', '核实未决杠杆']) assert.ok(await button(name).isDisabled());
+  await cxView(page, '委托');
+  for (const name of ['预览实盘开仓', '核实未决杠杆']) assert.ok(await button(name).isDisabled());
+  await click('设置');
+  await page.getByLabel('目标倍数').fill('21');
+  for (const name of ['移除连接', '修改杠杆']) assert.ok(await button(name).isDisabled());
   await page.getByText(/更换密钥 ·/).click();
   assert.ok(await button('验证并更换').isEnabled());
+  await cxDismiss(page);
   now += 120001;
   await refresh();
   await click('核实未决杠杆');
@@ -171,6 +182,7 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   await click('预览实盘开仓');
   await click('确认实盘计划');
   await confirm('确认发送实盘委托');
+  await cxTask(page);
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
   await refresh();
@@ -188,9 +200,11 @@ test('CrossEx 连接换版、原号封存、未决杠杆及查无委托的独立
   assert.equal(sent, 1);
   await layout(page, '390-archive');
   partial = true;
+  await cxView(page, '委托');
   await click('预览实盘开仓');
   await click('确认实盘计划');
   await confirm('确认发送实盘委托');
+  await cxTask(page);
   await page.locator('.cx-progress').getByText('执行中').waitFor();
   await service.tick();
   await refresh();
@@ -253,14 +267,27 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   const page = await openPage(t, browser, site, viewport);
   const button = name => page.getByRole('button', { name, exact: true });
   const click = name => button(name).click();
-  const confirm = name => page.getByRole('dialog').getByRole('button', { name, exact: true }).click();
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
-  let startPosts = 0;
-  page.on('request', r => { if (r.url().includes('/crossex/start')) startPosts++; });
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
-  await click('账户与杠杆');
-  await page.getByText('Gate CrossEx · UID 7788').waitFor();
+  const confirm = name => page.locator('dialog.tp-dialog[open]').getByRole('button', { name, exact: true }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  let startPosts = 0, historyReads = 0;
+  page.on('request', r => {
+    const url = new URL(r.url());
+    if (url.pathname.endsWith('/crossex/start')) startPosts++;
+    if (url.pathname === '/api/crossex/state' && !url.searchParams.has('history')) historyReads++;
+  });
+  const checkAccount = async venue => {
+    await cxDepth(page);
+    await page.locator('.cx-quote').getByText(venue + ' · 空').waitFor();
+    await click('设置');
+    await page.getByText('Gate CrossEx · UID 7788').waitFor();
+    await cxDismiss(page);
+  };
+  const switchVenue = async short => {
+    await cxPick(page);
+    await click('Gate KORU 多 + ' + short + ' KORU 空 (1:1)');
+  };
+  await page.goto(site.origin + '/#/crossex');
+  await checkAccount('Binance');
 
   // Expanding history must keep an active 30s preview intact and display in-flight loading instead of empty copy.
   await click('按股数');
@@ -269,7 +296,8 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   await click('预览实盘开仓');
   await page.locator('.cx-preview').getByText(/实盘预览 · 剩余/).waitFor();
   assert.ok(await button('确认实盘计划').isEnabled());
-  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 展开后加载最近 100 条委托与成交').waitFor();
+  assert.equal(historyReads, 0);
+  assert.equal(await page.locator('.cx-history').count(), 0);
   const expandGate = Promise.withResolvers();
   await page.route(
     url => url.pathname === '/api/crossex/state' && url.searchParams.get('short') === 'BINANCE' && !url.searchParams.has('history'),
@@ -281,21 +309,20 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
     { times: 1 },
   );
   try {
-    await page.locator('.cx-history > summary').click();
-    await page.locator('.cx-header').getByText('读取记录…').waitFor();
-    assert.equal(await page.locator('.cx-header').getByText('切换中…').count(), 0);
+    await cxRecord(page, '历史委托');
+    await page.locator('.cxw-top').getByText('读取记录…').waitFor();
+    assert.equal(await page.locator('.cxw-top').getByText('切换中…').count(), 0);
     assert.equal(await page.locator('.cx-preview').count(), 1);
     await page.locator('.cx-ticket').getByText('正在读取账户记录').waitFor();
     assert.ok(await button('确认实盘计划').isDisabled());
-    await page.locator('.cx-history > summary').getByText('当前挂单 — · 正在加载近期记录…').waitFor();
-    await click('近期委托');
+    await page.locator('.cx-history').getByText('当前挂单 — · 正在加载近期记录…').waitFor();
     await page.locator('.cx-history').getByText('正在加载最近 100 条委托与成交…').waitFor();
     assert.equal(await page.locator('.cx-history').getByText('暂无委托记录').count(), 0);
-    await click('近期成交');
+    await cxRecord(page, '成交记录');
     await page.locator('.cx-history').getByText('正在加载最近 100 条委托与成交…').waitFor();
     assert.equal(await page.locator('.cx-history').getByText('暂无成交记录').count(), 0);
   } finally { expandGate.resolve(); }
-  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
+  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
   assert.equal(await page.locator('.cx-preview').count(), 1);
   assert.ok(await button('确认实盘计划').isEnabled());
 
@@ -313,11 +340,11 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   historyFail = true;
   await refresh();
   await page.locator('.cx-history .callout.error').getByText(/历史接口超时/).waitFor();
-  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 — · 成交 — · 历史读取失败').waitFor();
-  assert.doesNotMatch(await page.locator('.cx-history > summary').innerText(), /委托 0|成交 0/);
+  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 — · 成交 — · 历史读取失败').waitFor();
+  assert.doesNotMatch(await page.locator('.cxw-counts').innerText(), /委托 0|成交 0/);
   await page.locator('.cx-history').getByText('历史记录读取失败，请刷新重试').waitFor();
   assert.equal(await page.locator('.cx-history').getByText('暂无成交记录').count(), 0);
-  await click('近期委托');
+  await cxRecord(page, '历史委托');
   await page.locator('.cx-history').getByText('历史记录读取失败，请刷新重试').waitFor();
   assert.equal(await page.locator('.cx-history').getByText('暂无委托记录').count(), 0);
   const errorStatePath = '**/api/crossex/state?*';
@@ -327,22 +354,26 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   };
   await page.route(errorStatePath, injectHistoryError);
   const collapsedReply = page.waitForResponse(res => res.url().includes('/api/crossex/state?short=BINANCE&history=0') && res.ok());
-  await page.locator('.cx-history > summary').click();
+  await cxRecord(page, '双腿持仓');
   await collapsedReply;
-  await page.locator('.cx-history:not([open])').waitFor();
-  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 委托 — · 成交 — · 历史读取失败').waitFor();
-  assert.doesNotMatch(await page.locator('.cx-history > summary').innerText(), /委托 0|成交 0/);
+  await page.locator('.cx-history').waitFor({ state: 'detached' });
+  assert.doesNotMatch(await page.locator('.cxw-records').innerText(), /委托 0|成交 0/);
+  await cxRecord(page, '历史委托');
+  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 — · 成交 — · 历史读取失败').waitFor();
+  assert.doesNotMatch(await page.locator('.cxw-counts').innerText(), /委托 0|成交 0/);
   await page.unroute(errorStatePath, injectHistoryError);
   historyFail = false;
   await refresh();
-  await page.locator('.cx-history > summary').getByText('当前挂单 0 · 展开后加载最近 100 条委托与成交').waitFor();
+  await page.locator('.cx-history').getByText('当前挂单 0 · 委托 0 · 成交 0').waitFor();
+  await cxRecord(page, '双腿持仓');
+  await page.locator('.cx-history').waitFor({ state: 'detached' });
 
   // Short-venue switch hitting 500, 403, or 401 must immediately clear retained UID & balance.
   const okxMatcher = url => url.pathname === '/api/crossex/state' && url.searchParams.get('short') === 'OKX';
   const binanceMatcher = url => url.pathname === '/api/crossex/state' && url.searchParams.get('short') === 'BINANCE';
   const okx500 = route => route.fulfill({ status: 500, json: { message: '空腿服务异常' } });
   await page.route(okxMatcher, okx500);
-  await click('OKX');
+  await switchVenue('OKX');
   await page.getByText('无法读取 CrossEx').waitFor();
   await page.getByText('空腿服务异常').waitFor();
   assert.equal(await page.getByText('UID 7788').count(), 0);
@@ -361,12 +392,11 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
     assert.equal(await page.getByText('UID 7788').count(), 0);
     assert.equal(await page.getByText('100,000').count(), 0);
   } finally { retryGate.resolve(); }
-  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
-  await page.getByText('Gate CrossEx · UID 7788').waitFor();
+  await checkAccount('OKX');
 
   const binance403 = route => route.fulfill({ status: 403, json: { message: '拒绝访问 CrossEx' } });
   await page.route(binanceMatcher, binance403);
-  await click('Binance');
+  await switchVenue('BN');
   await page.getByText('无法读取 CrossEx').waitFor();
   await page.getByText('拒绝访问 CrossEx').waitFor();
   assert.equal(await page.getByText('UID 7788').count(), 0);
@@ -374,12 +404,11 @@ test('CrossEx 历史失败与在途态、展开保预览、确认窗过期与切
   assert.equal(await page.locator('.cx-desk').count(), 0);
   await page.unroute(binanceMatcher, binance403);
   if (await button('重新连接').isVisible()) await click('重新连接');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
-  await page.getByText('Gate CrossEx · UID 7788').waitFor();
+  await checkAccount('Binance');
 
   const okx401 = route => route.fulfill({ status: 401, json: { message: '会话已过期' } });
   await page.route(okxMatcher, okx401);
-  await click('OKX');
+  await switchVenue('OKX');
   await page.locator('.cx-desk').waitFor({ state: 'hidden' });
   assert.equal(await page.getByText('UID 7788').count(), 0);
   assert.equal(await page.getByText('100,000').count(), 0);

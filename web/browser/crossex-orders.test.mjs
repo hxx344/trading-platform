@@ -1,15 +1,28 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { layout, tradingSite } from './crossex-fixture.mjs';
+import { cxCompare, cxDepth, cxDismiss, cxPick, cxRecord, cxTask, cxView, layout, tradingSite } from './crossex-fixture.mjs';
+
+async function selectShort(page, venue) {
+  await cxPick(page);
+  await page.getByRole('button', { name: 'Gate KORU 多 + ' + (venue === 'Binance' ? 'BN' : venue) + ' KORU 空 (1:1)' }).click();
+}
+
+async function checkShort(page, venue) {
+  await cxDepth(page);
+  await page.locator('.cx-quote').getByText(venue + ' · 空').waitFor();
+}
 
 test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {
   const browser = await launchBrowser();
   const { site, service, positions, orders, flags } = await tradingSite(t);
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  const button = name => page.getByRole('button', { name, exact: true });
+  const progress = page.locator('.cx-progress');
+  const button = name => (['停止任务', '继续执行'].includes(name) ? progress : page).getByRole('button', { name, exact: true });
   const click = name => button(name).click();
+  const confirm = label => page.locator('dialog.tp-dialog').getByRole('button', { name: label, exact: true }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   // 切离在途任务时可能取消含历史的读取，随即改发 history=0。断言期间两种请求都需等待。
   async function checkOkxSwitch(check) {
     const gate = Promise.withResolvers();
@@ -20,21 +33,19 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
       return state;
     });
     try {
-      await Promise.all([page.waitForRequest('**/api/crossex/state?short=OKX*'), click('OKX')]);
-      await page.locator('.cx-header').getByText('切换中…').waitFor();
+      await Promise.all([page.waitForRequest('**/api/crossex/state?short=OKX*'), selectShort(page, 'OKX')]);
+      await page.locator('.cxw-top').getByText('切换中…').waitFor();
       await check();
     } finally {
       heldState.mock.restore();
       gate.resolve();
     }
-    await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
   }
-  const confirm = label => page.getByRole('dialog').getByRole('button', { name: label, exact: true }).click();
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   const start = async action => {
     await click('预览实盘' + action);
     await click('确认实盘计划');
     await confirm('确认发送实盘委托');
+    await cxTask(page);
     await page.locator('.cx-progress').getByText('执行中').waitFor();
   };
   const stateUrls = [];
@@ -43,24 +54,25 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
     if (r.url().includes('/api/crossex/state?')) stateUrls.push(r.url());
     if (r.url().includes('/write/crossex/setup')) setupPosts++;
   });
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
+  await page.goto(site.origin + '/#/crossex');
+  await checkShort(page, 'Binance');
   assert.ok(stateUrls.some(u => u.includes('short=BINANCE') && u.includes('history=0')));
   assert.ok(await button('预览实盘开仓').isDisabled());
   await layout(page, '1280');
   await page.setViewportSize(mobile);
-  await click('OKX');
-  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  await page.locator('.cx-workbench[data-compact="true"]').waitFor();
+  await selectShort(page, 'OKX');
+  await checkShort(page, 'OKX');
   await layout(page, '390');
-  await click('Binance');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
+  await selectShort(page, 'Binance');
+  await checkShort(page, 'Binance');
   await click('连接账户');
   await page.getByLabel('Gate API Key').fill('   ');
   await page.getByLabel('Gate API Secret').fill('   ');
   await click('验证并连接');
   await page.locator('.cx-setup [role="alert"]').getByText(/请填写 Gate API Key 和 Secret/).waitFor();
   assert.equal(setupPosts, 0);
-  assert.equal(await page.getByRole('dialog').count(), 0);
+  assert.equal(await page.locator('dialog.tp-dialog[open]').count(), 0);
   assert.equal(await page.getByLabel('Gate API Key').inputValue(), '   ');
   await page.getByLabel('Gate API Key').fill('bad key');
   await page.getByLabel('Gate API Secret').fill('fixture-secret');
@@ -73,24 +85,39 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.getByLabel('Gate API Secret').fill('fixture-secret');
   await click('验证并连接');
   await confirm('确认连接');
+  await click('设置');
   await page.getByText('Gate CrossEx · UID 31415').waitFor();
   assert.equal(flags.historyReads, 0);
-  // Switching short venue keeps the page & expanded account panel mounted without flashing empty.
+  // 切换组合须关闭设置，核对期间重新打开时禁止写入，同一账户的轮询不覆盖输入。
   await page.getByLabel('目标倍数').fill('18');
   await page.getByText(/更换密钥 ·/).click();
   for (const name of ['移除连接', '修改杠杆', '验证并更换']) assert.ok(await button(name).isEnabled());
-  await page.evaluate(() => { window.__cxSetup = document.querySelector('.cx-setup'); });
+  await cxDismiss(page);
   await checkOkxSwitch(async () => {
-    assert.equal(await page.evaluate(() => document.querySelector('.cx-setup') === window.__cxSetup), true);
-    assert.equal(await page.getByLabel('目标倍数').inputValue(), '18');
-    for (const name of ['预览实盘开仓', '移除连接', '修改杠杆', '验证并更换']) assert.ok(await button(name).isDisabled());
+    assert.ok(await button('预览实盘开仓').isDisabled());
     await page.locator('.cx-ticket').getByText('正在切换空腿盘口').waitFor();
+    await click('设置');
+    await page.locator('.cx-setup h2').filter({ hasText: 'UID 待核实' }).waitFor();
+    const contracts = page.getByLabel('调整实盘杠杆');
+    assert.ok(await contracts.isDisabled());
+    assert.deepEqual(await contracts.locator('option').allTextContents(), ['核对组合中…']);
+    assert.equal(await page.getByLabel('目标倍数').inputValue(), '');
+    await page.getByLabel('目标倍数').fill('18');
+    await page.getByText(/更换密钥 ·/).click();
+    for (const name of ['移除连接', '修改杠杆', '验证并更换']) assert.ok(await button(name).isDisabled());
   });
-  assert.equal(await page.evaluate(() => document.querySelector('.cx-setup') === window.__cxSetup), true);
+  await page.locator('.cx-setup').getByText(/OKX · 12×/).waitFor();
+  await page.locator('.cx-setup details[open]').waitFor();
   assert.equal(await page.getByLabel('目标倍数').inputValue(), '18');
-  await click('Binance');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
-  assert.equal(await page.evaluate(() => document.querySelector('.cx-setup') === window.__cxSetup), true);
+  await cxDismiss(page);
+  await checkShort(page, 'OKX');
+  await selectShort(page, 'Binance');
+  await checkShort(page, 'Binance');
+  await click('设置');
+  await page.getByLabel('目标倍数').fill('18');
+  const accountRefresh = page.waitForResponse(r => r.url().includes('/api/crossex/state?short=BINANCE') && r.ok());
+  await page.locator('.cxw-drawer').getByRole('button', { name: '刷新' }).click();
+  await accountRefresh;
   assert.equal(await page.getByLabel('目标倍数').inputValue(), '18');
   await click('修改杠杆');
   await confirm('取消');
@@ -104,14 +131,18 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await click('修改杠杆');
   await confirm('确认修改杠杆');
   await page.getByText(/已被拒绝.*目标杠杆超过当前风险档位上限/).waitFor();
-  assert.equal(await page.getByLabel('目标倍数').inputValue(), '50');
+  await click('设置');
+  await page.locator('.cx-setup').getByText(/OKX · 12×/).waitFor();
+  assert.equal(await page.getByLabel('目标倍数').inputValue(), '');
   await page.getByLabel('调整实盘杠杆').selectOption('GATE');
   await page.getByLabel('目标倍数').fill('21');
   await click('修改杠杆');
   await confirm('确认修改杠杆');
+  await click('设置');
   await page.getByText(/Gate · 21×/).waitFor();
   assert.equal(await page.getByLabel('目标倍数').inputValue(), '');
-  await click('账户与杠杆');
+  await cxDismiss(page);
+  await cxView(page, '委托');
   await click('按股数');
   await page.getByLabel('每腿总股数', { exact: false }).fill('2000');
   await page.getByLabel('每批上限').fill('1000');
@@ -148,17 +179,20 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await jobMargin.getByText('1,982.38 USDT').waitFor();
   assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次开仓进度不一致/).count(), 0);
   for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isEnabled());
-  const portfolio = await page.locator('.cx-portfolio').isVisible();
   await checkOkxSwitch(async () => {
-    if (portfolio) assert.equal(await page.locator('.cx-progress').count(), 0);
-    else for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isDisabled());
+    await cxView(page, '任务');
+    await page.locator('.cxw-task').getByText('核对本组任务…').waitFor();
+    assert.equal(await progress.count(), 0);
+    assert.equal(await page.locator('.cxw-controls').count(), 0);
   });
-  if (portfolio) {
-    assert.equal(await page.locator('.cx-progress').count(), 0);
-    await page.locator('.cx-portfolio tbody tr').filter({ hasText: 'Binance' }).getByText('开仓 · 已暂停').waitFor();
-  } else await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
-  await click('Binance');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
+  await checkShort(page, 'OKX');
+  await cxCompare(page);
+  assert.equal(await progress.count(), 0);
+  await page.locator('.cx-portfolio tbody tr').filter({ hasText: 'Binance' }).getByText('开仓 · 已暂停').waitFor();
+  await cxDismiss(page);
+  await selectShort(page, 'Binance');
+  await checkShort(page, 'Binance');
+  await cxTask(page);
   flags.accountOffline = true;
   await refresh();
   await page.getByText(/未核实前不能继续执行/).waitFor();
@@ -190,23 +224,25 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await refresh();
   await page.getByText(/已配对 2,000 \/ 2,000 股/).waitFor();
   assert.deepEqual(positions, { GATE: '2000', BINANCE: '-2000', OKX: '0' });
-  await page.locator('.cx-history').getByText('展开后加载最近 100 条委托与成交').waitFor();
+  assert.equal(await page.locator('.cx-history').count(), 0);
+  await page.locator('.cxw-top').getByText('已连接').waitFor();
+  assert.ok(stateUrls.at(-1).includes('history=0'));
   const historyResponse = page.waitForResponse(res =>
     res.url().includes('/api/crossex/state?short=BINANCE') && !res.url().includes('history=0') && res.ok());
   const beforeExpand = flags.historyReads;
-  await page.locator('.cx-history > summary').click();
+  await cxRecord(page, '历史委托');
   const expanded = await (await historyResponse).json();
   assert.equal(expanded.historyLoaded, true);
   assert.ok(expanded.orders.length >= 4);
   assert.ok(flags.historyReads > beforeExpand);
-  await click('近期委托');
   await page.locator('.cx-history tbody tr').first().waitFor();
   assert.ok(await page.locator('.cx-history tbody tr').count() >= 4);
-  await click('近期成交');
+  await cxRecord(page, '成交记录');
   await page.locator('.cx-history tbody tr').first().waitFor();
   assert.ok(await page.locator('.cx-history tbody tr').count() >= 4);
-  await page.locator('.cx-history > summary').click();
-  await page.locator('.cx-history:not([open])').waitFor();
+  await cxRecord(page, '双腿持仓');
+  await page.locator('.cx-history').waitFor({ state: 'detached' });
+  await cxTask(page);
   await click('填入平仓计划');
   await page.getByLabel('最低价差', { exact: false }).fill('-60');
   await start('平仓');
@@ -232,23 +268,29 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await service.tick();
   await refresh();
   await page.locator('.cx-progress').getByText('待补对冲', { exact: true }).waitFor();
-  await page.getByText(/正在自动等待价差补对冲/).waitFor();
+  await progress.getByText(/正在自动等待价差补对冲/).waitFor();
   assert.equal(positions.BINANCE, '-1000');
   await click('停止任务');
   await confirm('确认停止任务');
-  await page.getByText(/空头残腿 1000 股/).waitFor();
+  await progress.getByText(/空头残腿 1000 股/).waitFor();
+  await cxView(page, '委托');
   assert.ok(await button('预览实盘平仓').isDisabled());
+  await cxTask(page);
   for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isEnabled());
   await checkOkxSwitch(async () => {
-    if (portfolio) assert.equal(await page.locator('.cx-progress').count(), 0);
-    else for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isDisabled());
+    await cxView(page, '任务');
+    await page.locator('.cxw-task').getByText('核对本组任务…').waitFor();
+    assert.equal(await progress.count(), 0);
+    assert.equal(await page.locator('.cxw-controls').count(), 0);
   });
-  await click('Binance');
-  await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
+  await checkShort(page, 'OKX');
+  await selectShort(page, 'Binance');
+  await checkShort(page, 'Binance');
+  await cxTask(page);
   await click('已在外部全平');
   await confirm('取消');
-  await page.locator('.cx-history > summary').click();
-  await click('近期成交');
+  await cxRecord(page, '成交记录');
+  await page.locator('.cx-history tbody tr').first().waitFor();
   await layout(page, '390-review');
   assert.equal(await page.evaluate(() => JSON.stringify([sessionStorage, localStorage]).includes('fixture-secret')), false);
 });
@@ -271,10 +313,13 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const button = name => page.getByRole('button', { name, exact: true });
-  await button('账户与杠杆').click();
-  await page.getByLabel('调整实盘杠杆').selectOption('BINANCE');
+  const editBinance = async () => {
+    await button('设置').click();
+    await page.getByLabel('调整实盘杠杆').selectOption('BINANCE');
+  };
+  await editBinance();
   const target = page.getByLabel('目标倍数');
   const change = button('修改杠杆');
   await target.fill('1');
@@ -284,7 +329,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   await target.fill('20');
   await layout(page, '1280-leverage');
   await change.click();
-  const dialog = page.getByRole('dialog');
+  const dialog = page.locator('dialog.tp-dialog');
   await dialog.getByText(/实仓 -151\.8 股.*5× 调至 20×/).waitFor();
   // Reconcile the same job at the same size. The dialog must still expire on a new revision.
   const { job } = await snapshot();
@@ -296,6 +341,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   await page.getByText(/账户、任务、持仓或杠杆已变化/).waitFor();
   assert.deepEqual(changes, []);
   await page.setViewportSize(mobile);
+  await editBinance();
   await target.fill('20');
   await layout(page, '390-leverage');
   await change.click();
@@ -310,6 +356,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   assert.equal(body.revision, revision);
   assert.equal(body.expectedPosition, '-151.8');
   assert.equal(body.positionVersion, flags.positionVersion);
+  await editBinance();
   await page.locator('.cx-setup').getByText(/Binance · 20×/).waitFor();
   await page.locator('.cx-setup').getByText('381.78 USDT').waitFor();
   assert.deepEqual(changes, [['BINANCE', '20']]);
@@ -324,7 +371,7 @@ test('CrossEx 带仓只调 Binance 5× 到 20×，旧确认不派发，低保证
   await button('确认修改杠杆').click();
   await button('核实未决杠杆').waitFor();
   await service.tick();
-  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   const receipt = page.locator('.cx-receipt');
   await receipt.locator('summary').click();
   await receipt.getByText(/BINANCE 杠杆已核实为 5 倍/).waitFor();

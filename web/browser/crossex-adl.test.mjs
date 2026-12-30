@@ -1,3 +1,4 @@
+import { cxTask, cxView } from './crossex-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,6 +23,7 @@ test('CrossEx ADL 重启复核、停用和恢复提示，1280 / 390', { timeout:
         ? '重启复核通过，已恢复自动只减' : '重启后未恢复自动只减，请核对账户、委托、ADL 历史和双腿持仓' });
     await route.fulfill({ json: body });
   });
+  await cxView(page, '风险');
   await panel.getByText(/重启后正在核对/).waitFor();
   await layout(page, 'adl-restoring-1280');
   await page.setViewportSize(mobile);
@@ -50,9 +52,11 @@ test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时�
   });
   for (const [operation, status, size] of [['暂停', 'paused', viewport], ['停止任务', 'stopped', mobile]]) {
     await page.setViewportSize(size);
+    await cxTask(page);
     await button(operation).click();
     await button('确认' + operation).click();
     await page.locator('.cx-progress').getByText(status === 'paused' ? '已暂停' : '已停止', { exact: true }).waitFor();
+    await cxView(page, '风险');
     await enable.waitFor();
     if (status === 'paused') {
       const before = await service.state('BINANCE');
@@ -90,6 +94,7 @@ test('CrossEx ADL 暂停与停止开仓后可重新确认保护，有挂单时�
 test('CrossEx 持仓区按腿显示 ADL 池子容量，核对中、完成与读取失败，1280 / 390', { timeout: 30000 }, async t => {
   const { page, flags, orders } = await adlSite(t);
   const section = page.getByRole('region', { name: 'ADL 池子容量' });
+  await cxView(page, '风险');
   assert.equal(await section.count(), 0);
   const at = Date.now();
   const gate = {
@@ -101,6 +106,7 @@ test('CrossEx 持仓区按腿显示 ADL 池子容量，核对中、完成与读�
     balance: { amount: 315_631_776, currency: 'USDT', at, stale: false }, rating: { level: 'LOW', at } };
   flags.adlPools = symbols => symbols.map(s => s.startsWith('GATE') ? gate : binance);
   await page.reload();
+  await cxView(page, '风险');
   await section.getByText('143.3万 USDT').waitFor();
   await section.getByText(/正在核对同池合约/).waitFor();
   await section.getByText('281 个').waitFor();
@@ -109,6 +115,7 @@ test('CrossEx 持仓区按腿显示 ADL 池子容量，核对中、完成与读�
   gate.group = { count: 54, notional: 119_000_000, unchecked: 0, checkedAt: at };
   gate.contracts.unshift({ contract: 'SOXL_USDT', notional: 88_180_000, change24h: -0.8, liquidated24h: null, depth1pct: { bid: 12_579_384, ask: 13_664_118, capped: true } });
   await page.reload();
+  await cxView(page, '风险');
   await section.getByText('同池持仓（54 个合约）').waitFor();
   await section.getByText('1.20%', { exact: true }).waitFor();
   await section.getByRole('cell', { name: 'SOXL' }).waitFor();
@@ -118,6 +125,7 @@ test('CrossEx 持仓区按腿显示 ADL 池子容量，核对中、完成与读�
   }
   await page.route('**/api/crossex/adl-pools?*', route => route.abort());
   await page.reload();
+  await cxView(page, '风险');
   await section.getByText('读取失败，将自动重试').waitFor();
   await page.locator('.cx-adl').waitFor();
   assert.equal(orders.length, 2);
@@ -232,8 +240,9 @@ test('CrossEx 单腿后一键平衡未实现盈亏精准校准、原值对照与
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site2, viewport);
   page.setDefaultTimeout(6500);
-  await page.goto(site2.origin + '/#/crossex/detail');
+  await page.goto(site2.origin + '/#/crossex');
 
+  await cxView(page, '风险');
   const posPanel = page.locator('.cx-positions-panel');
   // 校验顶部总浮盈卡片已展示精准负浮盈约 -15.777x USDT，并注明已剔除 1 笔单腿平衡偏移及交易所原值 +61.8614 USDT
   await posPanel.getByText('-15.77', { exact: false }).waitFor();

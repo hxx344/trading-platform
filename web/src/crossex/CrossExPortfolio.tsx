@@ -2,7 +2,7 @@ import { useListFilters } from '../shared/use-list-filters.ts';
 import { useEffect, useState } from 'react';
 import { CircleStop, Layers3, Pause, Search, Settings2, Star } from 'lucide-react';
 import { baseCoinOf, isLegacyExecution, quoteCoinOf } from '../../../src/crossex/pair.ts';
-import type { PortfolioLimits, PortfolioView, State } from '../../../src/crossex/types.ts';
+import type { PairConfig, PortfolioLimits, PortfolioView, State } from '../../../src/crossex/types.ts';
 import { clock } from '../labels.ts';
 import { TableEmpty } from '../StateViews.tsx';
 import { currentTaskAccount, taskPercent, taskQuantity } from './crossex-display.ts';
@@ -10,7 +10,7 @@ import { canAddToPair, formatDecimal, sizeLabel, VENUE } from './crossex-form.ts
 import { parsePortfolioLimits, portfolioOccupied, portfolioQuote, portfolioTitle, showAccountHandoff, type LimitsDraft, type PortfolioItem } from './portfolio-form.ts';
 import type { CrossExVM } from './use-crossex.ts';
 import { VenueMark } from './VenueMark.tsx';
-import { PairEarnings, PairNetSummary } from './CrossExInsights.tsx';
+import { PairNetSummary } from './CrossExInsights.tsx';
 import { entryBasisView, tradeResult } from './desk-insights.ts';
 import { useDeskJump } from './desk-navigation.ts';
 import './crossex-portfolio.css';
@@ -65,7 +65,8 @@ function coins(amounts: Record<string, string> | null | undefined) {
   return Object.entries(amounts).map(([coin, value]) => formatDecimal(value, 8, {signed: true}) + ' ' + coin).join('、') || '—';
 }
 
-function PairRow({ item, vm, fresh }: { item: PortfolioItem; vm: CrossExVM; fresh: boolean }) {
+function PairRow({ item, vm, fresh, onSelect }: {
+  onSelect: (pair: PairConfig) => void; item: PortfolioItem; vm: CrossExVM; fresh: boolean }) {
   const jump = useDeskJump();
   const { row, job, held, attention, issue } = item;
   const { pair } = row;
@@ -84,8 +85,8 @@ function PairRow({ item, vm, fresh }: { item: PortfolioItem; vm: CrossExVM; fres
   const tone = attention ? 'warning' : job?.status === 'running' ? 'running' : job?.status === 'paused' ? 'paused' : 'quiet';
   const stale = vm.unavailable || quote === 'stale';
   function inspect() {
-    if (!selected) return vm.selectPair(pair);
-    const selector = job || (row.job && attention) ? '.cx-progress' : held || attention ? '.cx-positions-panel' : '.cx-books-area';
+    if (!selected) return onSelect(pair);
+    const selector = job || (row.job && attention) ? '.cx-progress' : held || attention ? '.cx-positions-panel' : '.cxw-trade';
     jump(selector);
   }
   return <tr data-selected={selected} data-pair={row.key}>
@@ -157,10 +158,9 @@ function PairRow({ item, vm, fresh }: { item: PortfolioItem; vm: CrossExVM; fres
   </tr>;
 }
 
-export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired, carryRef, managementOnly }: {
-  managementOnly?: boolean;
-  state: State; portfolio: PortfolioView; currentPairs: PortfolioItem[]; vm: CrossExVM; onExpired: () => void;
-  carryRef?: (node: HTMLDivElement | null) => void;
+export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onSelect }: {
+  state: State; portfolio: PortfolioView; currentPairs: PortfolioItem[]; vm: CrossExVM;
+  onSelect: (pair: PairConfig) => void;
 }) {
   const [settings, setSettings] = useState(false);
   const [search, setSearch] = useState('');
@@ -179,9 +179,9 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
   const occupied = current && portfolioOccupied(current);
   const remove = current?.saved || (portfolio.full && current && current.revision > 0 && !occupied);
   const locked = vm.busy || vm.unavailable;
-  return <section className="panel cx-portfolio" tabIndex={-1} aria-label="组合工作台">
+  return <section className="panel cx-portfolio" tabIndex={-1} aria-label="组合对比">
     <div className="panel-heading">
-      <h2><Layers3 size={17} aria-hidden="true" />组合工作台
+      <h2><Layers3 size={17} aria-hidden="true" />组合对比
         <small>{pairs.length ? `当前 ${currentPairs.length} 组 · 运行 ${groups.running.length}` : '暂无组合'}</small>
         {groups.attention.length > 0 && <small className="cx-warn">需关注 {groups.attention.length}</small>}
       </h2>
@@ -210,7 +210,7 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
       <div><dt>发单并发上限</dt><dd>{limits.concurrency} 组</dd></div>
     </dl>
     {settings && <PortfolioLimitsForm limits={limits} vm={vm} />}
-    {!managementOnly && pairs.length > 0 && <div className="cx-portfolio-list">
+    {pairs.length > 0 && <div className="cx-portfolio-list">
       {currentPairs.length > 0 && <div className="cx-portfolio-note">
         <div className="cx-seg" role="group" aria-label="筛选组合">
           {([['all', '当前'], ['held', '有仓'], ['running', '运行中'], ['attention', '需关注']] as const).map(([key, label]) =>
@@ -223,12 +223,12 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
           <input type="search" aria-label="搜索组合" placeholder="币种或交易所" value={search} onChange={e => setSearch(e.target.value)} />
         </label>
       </div>}
-      {!currentPairs.length ? <TableEmpty>暂无当前组合，可从顶部「历史组合」切换查看。</TableEmpty>
+      {!currentPairs.length ? <TableEmpty>暂无当前组合，可从组合列表的「历史组合」切换查看。</TableEmpty>
         : items.length > 0 ? <div className="cx-portfolio-scroll">
           <table className="cx-portfolio-table" aria-label="组合持仓与任务">
             <thead><tr><th>组合 · A / B</th><th>状态与进度</th><th className="num">本组持仓 · A / B</th><th className="num">开仓一档</th>
               <th className="num">名义 · USD</th><th className="num">收益 · USD</th><th>操作</th></tr></thead>
-            <tbody>{items.map(item => <PairRow key={item.row.key} vm={vm} item={item} fresh={!!account} />)}</tbody>
+            <tbody>{items.map(item => <PairRow onSelect={onSelect} key={item.row.key} vm={vm} item={item} fresh={!!account} />)}</tbody>
           </table>
         </div> : <TableEmpty>没有符合条件的组合 <button type="button" className="button secondary"
           onClick={() => { setSearch(''); changeFilters({ filter: 'all' }); }}>清除筛选</button></TableEmpty>}
@@ -239,9 +239,5 @@ export function CrossExPortfolio({ state, portfolio, currentPairs, vm, onExpired
         {items.length > 0 && ' · 持仓按本组入账数量列示 · 综合净收益按本轮持仓计 · 累计交易净额不含资金费'}
       </small>
     </div>}
-    {!managementOnly && (current && !vm.marketOnly && (current.revision > 0 || current.job || current.realizedByCoin !== undefined || current.entryBasis !== undefined)
-      ? <PairEarnings key={state.sessionScope + ':' + state.bindingVersion + ':' + current.key} row={current} vm={vm} state={state} onExpired={onExpired} />
-      : <small className="cx-earnings-empty muted">选择有成交的组合查看损益和资金费。</small>)}
-    {carryRef && <div ref={carryRef} />}
   </section>;
 }

@@ -1,3 +1,4 @@
+import { cxDepth, cxTask, cxView } from './crossex-fixture.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { hidden, launchBrowser, mobile, nextRequest, openPage } from './fixture.mjs';
@@ -42,6 +43,7 @@ test('CrossEx AAVE 跨币四小时按同期现货折算，汇率中断保留两�
   assert.equal(await page.locator('.cx-spreads').count(), 0);
   await inspect('aave-fx-1280');
   await page.setViewportSize(mobile);
+  await cxView(page, '总览');
   await button('放大图表').click();
   const spread = chart.locator('.cxh-spread svg');
   await spread.press('ArrowLeft');
@@ -83,7 +85,7 @@ test('CrossEx 首屏按需读取已收盘成交，缺口断线，切腿、断源
     data.b.points.splice(7, 1);
     return route.fulfill({ json: data });
   });
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const legend = chart.locator('.cxh-legend');
   const path = series => chart.locator('[data-series="' + series + '"] path').first().getAttribute('d');
   const difference = chart.locator('.cxh-difference');
@@ -110,11 +112,14 @@ test('CrossEx 首屏按需读取已收盘成交，缺口断线，切腿、断源
   await range('1小时').click();
   await chart.getByText('未能核实成交行情').waitFor();
   assert.equal(await legend.count(), 0);
-  await page.locator('.cx-depth').waitFor();
+  await page.locator('.cxw-tape').waitFor();
   unavailable = false;
   await range('重试').click();
   await difference.getByText('有效 59/60').waitFor();
+  await cxDepth(page);
+  await page.locator('.cx-depth').waitFor();
   await page.getByRole('button', { name: 'OKX', exact: true }).click();
+  await cxView(page, '总览');
   await legend.getByText(/OKX 空/).waitFor();
   assert.equal(JSON.parse(history.at(-1).searchParams.get('pair')).legB.venue, 'OKX');
   assert.ok(history.every(url => url.pathname === '/api/crossex/price-history'));
@@ -140,7 +145,8 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
     gate: { ...book('9.98', '10'), asks: [['10', '75.9'], ['10.02', '75.9']] },
     rpi: book('9.995', '10'), hedge: book('10.03', '10.04'),
   });
-  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex/detail')]);
+  await Promise.all([subscribed('BINANCE'), page.goto(site.origin + '/#/crossex')]);
+  await cxDepth(page);
   await page.getByLabel('每批上限').fill('1518');
   const hold = Promise.withResolvers();
   // 只阻塞替身的 REST 读取。浏览器可以自行取消过期轮询，不会在解锁时二次处理已取消的 route。
@@ -188,15 +194,18 @@ test('CrossEx 双盘口独立推送、同批深度、断源回退与切腿，实
   }
 
   flags.stale = true;
-  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await page.locator('.cx-ticket').getByText(/盘口缺失或过期/).first().waitFor();
-  await panel.locator('.cxh-legend').waitFor();
+  await cxView(page, '总览');
+  await page.locator('.cxh-legend').waitFor();
+  await cxDepth(page);
   assert.equal(await spread('open').innerText(), '—', '实时盘口过期时不以历史收盘填补');
   books.push('BINANCE', snapshot());
   await cell('买一', 1).filter({ hasText: '9.995' }).waitFor();
   assert.ok(await button('预览实盘开仓').isDisabled());
   flags.stale = false;
   await Promise.all([subscribed('OKX'), books.closed('BINANCE'), button('OKX').click()]);
+  await cxDepth(page);
   await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
   assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
   await page.getByLabel('每腿参考金额').fill('500000');
@@ -288,11 +297,13 @@ test('#253 Gate / OKX 规格切换后，跳帧、重连和时间更新的旧规�
     }
     await route.fulfill({ json: body });
   });
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
+  await cxDepth(page);
   await Promise.all([subscribed(), page.getByRole('button', { name: 'OKX', exact: true }).click()]);
+  await cxDepth(page);
   await page.getByLabel('每批上限').fill('100');
   await panel.getByText('本批开仓价差').waitFor();
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   const empty = { gate: null, hedge: null, rpi: null };
   for (const [leg, side, column, other, otherColumn] of [['gate', 'gate', 0, 'short', 2], ['short', 'hedge', 2, 'gate', 0]]) {
     await cell(column).filter({ hasText: String(quantities[leg]) }).waitFor();
@@ -376,13 +387,14 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
     }
     await route.fulfill({ json: body });
   });
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
+  await cxTask(page);
   const progress = page.locator('.cx-progress'), ticket = page.locator('.cx-ticket');
   const jobMargin = progress.getByRole('group', { name: '预计占用保证金' });
   const draftMargin = ticket.getByRole('group', { name: '预计占用保证金' });
   await progress.getByText(/Gate 普通 Maker 买 200 股/).waitFor();
   await progress.locator('.callout.warning').getByText(/订单号 待核实/).waitFor();
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   mode = 'confirmed';
   await refresh();
   await progress.getByText('挂单在途').waitFor();
@@ -393,16 +405,18 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   await progress.getByRole('button', { name: '委托详情' }).click();
   await progress.getByText(/原号 pending-maker，订单号 confirmed-id/).waitFor();
   await progress.getByRole('button', { name: '委托详情' }).click();
-  await page.getByRole('button', { name: '盘口与委托' }).click();
-  assert.equal(await page.locator('.cx-books-area').evaluate(el => el === document.activeElement), true);
-  await page.getByRole('button', { name: '任务监控' }).click();
-  assert.equal(await progress.evaluate(el => el === document.activeElement), true);
+  await cxView(page, '委托');
+  assert.ok(await ticket.isVisible());
+  await cxTask(page);
+  assert.ok(await progress.isVisible());
   await jobMargin.getByText('915 USDT').waitFor();
   assert.deepEqual(await jobMargin.locator('b').allTextContents(), ['915 USDT', '407.5', '507.5']);
   assert.equal(await progress.getByText(/本任务剩余/).count(), 0);
+  await cxView(page, '委托');
   await ticket.getByLabel('每腿参考金额').fill('5000');
   await draftMargin.getByText('457.5 USDT').waitFor();
   assert.deepEqual(await draftMargin.locator('b').allTextContents(), ['457.5 USDT', '203.75', '253.75']);
+  await cxTask(page);
   assert.equal(await jobMargin.getByText('915 USDT').count(), 1);
   await progress.getByRole('button', { name: '任务记录' }).click();
   const checks = progress.getByRole('region', { name: '委托与私有推送复查记录' });
@@ -438,11 +452,13 @@ test('CrossEx 开仓挂单在途时，任务和草稿独立显示整笔双腿预
   mode = 'confirmed';
   await refresh();
   await progress.getByText('0%', { exact: true }).waitFor();
+  await cxView(page, '委托');
   await ticket.getByRole('button', { name: '只减平仓' }).click();
   assert.equal(await draftMargin.count(), 0);
+  await cxTask(page);
   assert.equal(await jobMargin.getByText('915 USDT').count(), 1);
   flags.funding = { GATE: { markAt: Date.now() - 13000 } };
-  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await jobMargin.locator('.cx-task-stat b').filter({ hasText: '—' }).waitFor();
   assert.deepEqual(await jobMargin.locator('b').allTextContents(), ['—', '—', '—']);
   mode = 'cancel';

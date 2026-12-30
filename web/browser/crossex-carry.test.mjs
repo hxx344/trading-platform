@@ -62,10 +62,10 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
     return route.fulfill({ json: fundingReport(calls.length === 4) });
   });
 
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.getByRole('button', { name: '组合收益', exact: true }).click();
+  await page.goto(site.origin + '/#/crossex');
+  await page.getByRole('button', { name: '收益明细', exact: true }).click();
   await page.locator('.cx-earnings').getByText('已空仓', { exact: true }).waitFor();
-  const panel = page.locator('.cx-portfolio details.cx-carry');
+  const panel = page.locator('.cxw-income details.cx-carry');
   await panel.waitFor();
   assert.equal(calls.length, 0);
   await panel.locator('summary').click();
@@ -77,7 +77,7 @@ test('CrossEx 空仓展开才读市场结算，按双腿吃单成本试算，深
   await qty.fill('10');
   await days.filter({ hasText: '约 2.00 天' }).waitFor();
   // 同一盘口与历史，合约零费率和场所 1 bp 将四笔手续费从 0.8 降至 0.2 USD。
-  const reloadState = page.locator('.cx-header').getByRole('button', { name: '刷新', exact: true });
+  const reloadState = page.locator('.cxw-top').getByRole('button', { name: '刷新', exact: true });
   feeMode = 'bound';
   await reloadState.click();
   await days.filter({ hasText: '约 1.00 天' }).waitFor();

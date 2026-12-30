@@ -1,37 +1,32 @@
 import './crossex.css';
-import { createPortal, flushSync } from 'react-dom';
-import { DeskJump } from './desk-navigation.ts';
+import { createPortal } from 'react-dom';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { EXIT_FUNDING_UNAVAILABLE, supportsExit, supportsExitFunding, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
 import { lazy, memo, Suspense, useLayoutEffect, useRef, useState } from 'react';
-import { Activity, CheckCheck, History, KeyRound, RefreshCw, Rows3, Wallet } from 'lucide-react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, genericMarketHedgeIssue, limitOnlyVenue, VENUE_NAME, isLegacyExecution, koreaPair, legacyKoruPair, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { PendingLeverage, Positions } from './CrossExAccount.tsx';
 import { Dividend, Quotes, QuoteSource, Risk } from './CrossExMarket.tsx';
 import { MakerAdvice } from './CrossExMakerAdvice.tsx';
-import { CrossExPairBar } from './CrossExPairBar.tsx';
 import { CrossExWorkbench } from './CrossExWorkbench.tsx';
-import { CrossExPortfolio } from './CrossExPortfolio.tsx';
 import { CrossExCarry } from './CrossExCarry.tsx';
-import { portfolioLists, settledTask } from './portfolio-form.ts';
+import { portfolioLists } from './portfolio-form.ts';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
-import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, positionRiskThermometer, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, previewLimits, shareUnit, spreadTerms, summary, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { useCrossExEntry } from './use-crossex-entry.ts';
-import { currentTaskAccount, verifiedLeverageNotice } from './crossex-display.ts';
+import { verifiedLeverageNotice } from './crossex-display.ts';
 import { clock } from '../labels.ts';
 import { LazyBoundary } from '../LazyBoundary.tsx';
-import { Callout, StatePanel, TableEmpty } from '../StateViews.tsx';
+import { Callout, StatePanel } from '../StateViews.tsx';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 
 const CrossExAccountPanel = lazy(() => import('./CrossExAccountPanel.tsx').then(m => ({ default: m.CrossExAccountPanel })));
 const CrossExProgressPanel = lazy(() => import('./CrossExProgressPanel.tsx').then(m => ({ default: m.CrossExProgressPanel })));
-const CrossExHistoryBody = lazy(() => import('./CrossExHistoryPanel.tsx').then(m => ({ default: m.CrossExHistoryBody })));
 
 type TextField = Exclude<keyof Draft, 'closeBasis' | 'addition' | 'conditions' | 'exit' | 'timed' | 'unit' | 'action' | 'short' | 'mode' | 'pair' | 'makerLeg' | 'hedgeOrderType'>;
 
@@ -160,7 +155,8 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
         </div>}
         {isLegacyPair && <div className="cx-line"><b>空腿交易所</b>
           <div className="cx-seg">{(['BINANCE', 'OKX'] as const).map(v =>
-            <button key={v} type="button" aria-pressed={draft.short === v} onClick={() => setShort(v)}>{VENUE[v]}</button>)}</div>
+            <button key={v} type="button" aria-pressed={draft.short === v}
+              disabled={!state.portfolio && vm.busyJob && state.job?.plan.short !== v} onClick={() => setShort(v)}>{VENUE[v]}</button>)}</div>
         </div>}
         {isolatedLeg && <Callout tone="warning">含逐仓合约，保证金不与全仓互抵。</Callout>}
         <div className="cx-seg cx-modes" role="group" aria-label="执行模式">
@@ -352,33 +348,7 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
   </section>;
 }
 
-function HistorySection({
-  state, open, onToggle, onExpired,
-}: {
-  state: State; open: boolean; onToggle: (open: boolean) => void; onExpired: () => void;
-}) {
-  const openCount = state.account ? String(state.account.openOrders.length) : '—';
-  const unloaded = state.historyLoaded === false;
-  return <details className="panel cx-history" open={open} onToggle={e => onToggle(e.currentTarget.open)}>
-    <summary className="panel-heading">
-      <h2>账户记录</h2>
-      <small className={state.historyError ? 'err' : 'muted'}>
-        {state.historyError ? `当前挂单 ${openCount} · 委托 — · 成交 — · 历史读取失败`
-          : unloaded ? `当前挂单 ${openCount} · ${open ? '正在加载近期记录…' : '展开后加载最近 100 条委托与成交'}`
-            : `当前挂单 ${openCount} · 委托 ${state.orders.length} · 成交 ${state.trades.length}`}
-      </small>
-    </summary>
-    {open ? (
-      <LazyBoundary what="CrossEx 账户记录" className="panel-note err">
-        <Suspense fallback={<div className="panel-body"><TableEmpty>正在载入账户记录模块…</TableEmpty></div>}>
-          <CrossExHistoryBody state={state} onExpired={onExpired} />
-        </Suspense>
-      </LazyBoundary>
-    ) : null}
-  </details>;
-}
-
-type PageProps = { onExpired: () => void; retired: boolean; detail?: boolean };
+type PageProps = { onExpired: () => void; retired: boolean };
 
 export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
   const { pair, detail, offline, loading, canRetry, retryNow, retryStep, maxRetries, retryBusy } = useCrossExEntry(contracts, props.onExpired, 'desk');
@@ -424,45 +394,23 @@ export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: Pa
   </StatePanel>;
 });
 
-function jumpTo(selector: string) {
-  const target = document.querySelector<HTMLElement>('.cx-desk ' + selector);
-  target?.focus({ preventScroll: true });
-  target?.scrollIntoView({ block: selector === '.cx-balance' ? 'center' : 'start' });
-}
-
-type Pane = 'board' | 'all' | 'earnings' | 'trade' | 'risk' | 'history';
-
-function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { initialPair?: PairConfig }) {
-  const [historyOpen, setHistoryOpen] = useState(false);
-  // 合约价差页的带参直达保留完整核对路径，包括原号恢复和残腿修复。
-  const startPane = detail || initialPair ? 'all' : 'board';
+function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialPair?: PairConfig }) {
   const [records, setRecords] = useState(false);
-  const [search, setSearch] = useState('');
-  const [selected, setSelected] = useState<Pane>(startPane);
   const [liveHost, setLiveHost] = useState<HTMLDivElement | null>(null);
   const [carryHost, setCarryHost] = useState<HTMLDivElement | null>(null);
   const [taskHost, setTaskHost] = useState<HTMLDivElement | null>(null);
-  useLayoutEffect(() => { setSelected(startPane); }, [startPane]);
-  const showHistory = selected === 'board' ? records : historyOpen && (selected === 'all' || selected === 'history');
-  const vm = useCrossEx(onExpired, retired, showHistory, initialPair);
+  const vm = useCrossEx(onExpired, retired, records, initialPair);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, banner, now } = vm;
-  const [pendingTicket, setPendingTicket] = useState<string>();
-  const initialBoard = useRef(startPane === 'board');
+  // 带参直达只展示核过的两腿。默认首页才可选择第一组。
+  const initialBoard = useRef(!initialPair);
   useLayoutEffect(() => {
     if (!initialBoard.current || !state?.configured || !state.portfolio || vm.unavailable) return;
     initialBoard.current = false;
-    if (selected !== 'board' || vm.busy || vm.draft !== DEFAULT_DRAFT) return;
+    if (vm.busy || vm.draft !== DEFAULT_DRAFT) return;
     const { current } = portfolioLists(state.portfolio.pairs);
     if (current.length && !current.some(item => item.row.key === vm.activeKey)) vm.selectPair(current[0].row.pair);
-  }, [state, selected, vm]);
-  useLayoutEffect(() => {
-    if (!pendingTicket || vm.switchingPair) return;
-    setPendingTicket(undefined);
-    if (vm.activeKey === pendingTicket && vm.draft.addition?.key === pendingTicket) {
-      jumpTo(vm.marketOnly ? '.cx-header' : '.cx-ticket');
-    }
-  }, [pendingTicket, vm.switchingPair, vm.activeKey, vm.draft.addition, vm.marketOnly]);
+  }, [state, vm]);
   if (!state) {
     if (status === 'loading') return <StatePanel kind="loading" title={vm.isLegacyPair ? '正在读取 CrossEx 规则与 KORU 盘口…' : '正在读取 CrossEx 规则与双腿盘口…'} />;
     return <StatePanel kind="error" title="无法读取 CrossEx" detail={error?.message ?? '检查服务连接'}>
@@ -472,29 +420,11 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
   const pricing = vm.estimate?.pricing ?? null;
   const verified = !vm.switchingPair && verifiedLeverageNotice(state);
   const bindingKey = state.sessionScope + ':' + state.bindingVersion;
-  const detailKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
+  const positionKey = state.portfolio ? bindingKey + ':' + vm.activeKey : bindingKey;
   const ticket = !vm.marketOnly && <Ticket vm={vm} state={state} settings={settings} />;
-  const pane = !state.configured || (!state.portfolio && (selected === 'earnings' || selected === 'board')) ? 'all' : selected;
-  const board = pane === 'board';
-  const showCarry = (pane === 'all' || pane === 'earnings') && !vm.switchingShort && !vm.mainBlocked && !retired;
-  const account = vm.unavailable ? null : currentTaskAccount(state, now);
-  const risk = account && positionRiskThermometer(account);
-  const row = state.portfolio?.pairs.find(item => item.key === vm.activeKey);
-  const { current, history } = portfolioLists(state.portfolio?.pairs ?? []);
-  const attention = row?.residual || row?.pending || row?.pendingLeverage || state.job?.status === 'review' || state.accountError;
-  const settled = settledTask(state.job) && !attention && !state.autoRecovering && !state.pendingConflict && !state.iocConflict;
-  function show(next: Pane, selector: string, ticketKey?: string) {
-    flushSync(() => {
-      setSelected(next);
-      setPendingTicket(ticketKey);
-      if (next === 'history') setHistoryOpen(true);
-      if (next === 'board') setSettings(false);
-    });
-    if (!ticketKey) jumpTo(selector);
-  }
-  const jump = (selector: string, ticketKey?: string) => show('all', selector, ticketKey);
+  const { current, history } = portfolioLists(state.configured ? state.portfolio?.pairs ?? [] : []);
   const accountSettings = settings && (
-    <LazyBoundary what="CrossEx 账户与杠杆设置" className="panel-note err" onDismiss={() => setSettings(false)} dismissLabel="关闭">
+    <LazyBoundary what="CrossEx 账户与杠杆设置" className="panel-note err">
       <Suspense fallback={<StatePanel kind="loading" title="正在加载账户与杠杆设置…" />}>
         <CrossExAccountPanel key={bindingKey} vm={vm} state={state} />
       </Suspense>
@@ -503,22 +433,24 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
   const progress = !vm.switchingPair && state.job && (
     <LazyBoundary what="CrossEx 执行进度" className="panel-note err">
       <Suspense fallback={<StatePanel kind="loading" title="正在加载任务进度…" />}>
-        <CrossExProgressPanel taskHost={board ? taskHost : null} key={state.job.id} vm={vm} job={state.job} state={state} onExpired={onExpired} />
+        <CrossExProgressPanel taskHost={taskHost} key={state.job.id} vm={vm} job={state.job} state={state} onExpired={onExpired} />
       </Suspense>
     </LazyBoundary>
   );
   const korea = koreaPair(vm.activePair) && !vm.switchingShort && <KoreaPanel key={state.bindingVersion} vm={vm} state={state} onExpired={onExpired} />;
-  const positions = !vm.switchingPair && state.configured && <Positions key={detailKey} vm={vm} state={state} onExpired={onExpired} />;
+  const positions = !vm.switchingPair && state.configured && <Positions key={positionKey} vm={vm} state={state} onExpired={onExpired} />;
   const quotes = vm.switchingPair
     ? <><div className="panel cx-quotes panel-body muted" role="status">等待所选组合的行情与持仓…</div>{ticket}</>
-    : <Quotes key={state.sessionScope} terminal={board} liveHost={board && !vm.switchingShort ? liveHost : null}
-        showTrend={pane === 'all' || pane === 'trade'} mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict}
+    : <Quotes key={state.sessionScope} liveHost={!vm.switchingShort ? liveHost : null}
+        mainSymbol={vm.mainSymbol} onMainConflict={vm.onMainConflict}
         marketOnly={vm.marketOnly} emptyAmount={vm.draft.action === 'open' && vm.draft.unit === 'amount' && !vm.draft.amount.trim()}
         market={state.market} pricing={pricing} preview={vm.preview} short={vm.draft.short}
-        feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair} onExpired={onExpired}>
+        feeBps={vm.estimate?.plan?.feeBps} retired={retired} pair={vm.activePair}>
         {ticket}
+        {!vm.marketOnly && !vm.switchingShort && <PairFundingSummary vm={vm} state={state}
+          row={state.portfolio?.pairs.find(row => row.key === vm.activeKey)} />}
         {/* 与委托区共享已校验的普通盘，在组合收益区展示，不另开盘口连接。 */}
-        {(showCarry || board) && !vm.switchingShort && !vm.mainBlocked && !retired && carryHost &&
+        {!vm.switchingShort && !vm.mainBlocked && !retired && carryHost &&
           createPortal(<CrossExCarry vm={vm} state={state} onExpired={onExpired} />, carryHost)}
       </Quotes>;
   const riskPanel = !vm.marketOnly && <>
@@ -526,48 +458,7 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
       busyJob={vm.busyJob} existingQty={vm.existingQty} pair={vm.activePair} marginUnit={vm.isLegacyExec ? 'USDT' : 'USD'} />}
     {!vm.switchingPair && vm.isLegacyExec && <Dividend pricing={pricing} />}
   </>;
-  return <DeskJump.Provider value={jump}><div className="cx-desk" data-pane={pane} data-attention={!!attention} data-settled={settled}>
-    <div className="cx-route" hidden={board}>
-      <strong><svg viewBox="0 0 32 28" fill="none" strokeWidth="3.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d="M2 6h5c8 0 9 16 17 16h6l-4-5" /><path d="M2 22h5C15 22 16 6 24 6h6l-4 5" />
-      </svg>CrossEx</strong>
-      <nav aria-label="CrossEx 区域定位">
-        {state.configured && state.portfolio && <button type="button" onClick={() => show('board', '.cx-workbench')}>组合工作台</button>}
-        {state.configured && <button type="button" aria-pressed={pane === 'all'} onClick={() => jump('.cx-header')}>全部</button>}
-        {state.configured && state.portfolio && <button type="button" aria-pressed={pane === 'earnings'} onClick={() => show('earnings', '.cx-portfolio')}>组合收益</button>}
-        <button type="button" aria-pressed={pane === 'trade'} onClick={() => show('trade', '.cx-books-area')}><Rows3 size={15} aria-hidden="true" />{vm.marketOnly ? '双腿盘口' : '盘口与委托'}</button>
-        {!vm.switchingPair && state.job && <button type="button" onClick={() => jump('.cx-progress')}><Activity size={15} aria-hidden="true" />任务监控</button>}
-        {state.configured && <>
-          <button type="button" aria-pressed={pane === 'risk'} onClick={() => show('risk', '.cx-positions-panel')}><Wallet size={15} aria-hidden="true" />持仓风险</button>
-          <button type="button" aria-pressed={pane === 'history'} onClick={() => show('history', '.cx-history summary')}><History size={15} aria-hidden="true" />账户记录</button>
-        </>}
-      </nav>
-      {state.configured && <div className="cx-desk-status">
-        {risk ? <><span>初始占用 <b>{risk.imr.pct == null ? '—' : risk.imr.pct.toFixed(1) + '%'}</b></span>
-          <span className={risk.mmr.level !== 'normal' ? 'cx-warn' : ''}>维持占用 <b>{risk.mmr.pct == null ? '—' : risk.mmr.pct.toFixed(1) + '%'}</b></span></>
-          : <span className="cx-warn">账户待刷新</span>}
-        {attention && <b className="cx-warn">需核对</b>}
-      </div>}
-      {verified && <details className="cx-receipt" key={state.sessionScope + state.notice}>
-        <summary><CheckCheck size={15} aria-hidden="true" />操作记录</summary>
-        <p>{state.notice}</p>
-      </details>}
-    </div>
-    {!board && <CrossExPairBar pair={vm.activePair} history={history} disabled={busy || (vm.busyJob && !state.portfolio)} onSelect={vm.selectPair}>
-      <div className="toolbar cx-account-tools">
-        {vm.switchingShort ? <small role="status">切换中…</small>
-          : vm.loadingHistory ? <small role="status">读取记录…</small> : null}
-        <small>快照 {clock(state.now)}</small>
-        {!vm.marketOnly && <button type="button" className="button secondary cx-jump" onClick={() => jump('.cx-ticket')}>去委托</button>}
-        <button type="button" className="button secondary" disabled={busy} onClick={() => void refresh()}><RefreshCw size={14} aria-hidden="true" />刷新</button>
-        <button type="button" className="button secondary" aria-expanded={settings} onClick={() => setSettings(!settings)}>
-          <KeyRound size={14} aria-hidden="true" />{state.configured ? '账户与杠杆' : '连接账户'}
-        </button>
-      </div>
-    </CrossExPairBar>}
-    {!board && !vm.marketOnly && !vm.switchingShort && pane !== 'history' &&
-      (pane === 'trade' || pane === 'risk' || !row || !(row.revision > 0 || row.job || row.realizedByCoin !== undefined)) &&
-      <PairFundingSummary row={row} vm={vm} state={state} />}
+  return <div className="cx-desk">
     {vm.portfolioFull ? <Callout tone="warning">在线组合已满 32 组，当前新组合仅供查看行情。请先切换并移除空闲组合，已有组合和全部急停仍可使用。</Callout>
       : vm.hyperliquidUnavailable ? <Callout tone="warning">当前组合仅供查看行情。请确认 Hyperliquid 主盘合约及交易规格，刷新后再试。</Callout>
       : vm.asterUnavailable ? <Callout tone="warning">Aster 交易规格待确认，当前仅供查看行情。请刷新后重新预览。已有调仓设置不变。</Callout>
@@ -575,7 +466,7 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
     <DomainTradeRecovery key={state.sessionScope} domain="crossex" sessionScope={state.sessionScope}
       onAcknowledged={() => void refresh()} onSeal={busy || vm.unavailable ? undefined : vm.seal} />
     {vm.unavailable && !vm.reviewing && (!vm.switching || !!error || vm.stale) && <Callout tone={vm.stale && !error ? 'warning' : 'error'}>{error?.message ?? '连接中断或数据过期'}。以下为上次读数（{clock(state.now)}），暂不能启动新任务。</Callout>}
-    {board && verified && <details className="cx-receipt"><summary>操作记录</summary><p>{state.notice}</p></details>}
+    {verified && <details className="cx-receipt" key={bindingKey + state.notice}><summary>操作记录</summary><p>{state.notice}</p></details>}
     {banner && !(verified && banner.tone === 'info' && banner.text === state.notice) && <Callout tone={banner.tone}>{banner.text}</Callout>}
     {!vm.switchingPair && state.notice && !verified && <Callout tone={state.notice.startsWith('执行账本暂不可写') ? 'error' :
       state.notice.startsWith('两腿杠杆已核实，') ? 'info' : 'warning'}>{state.notice}</Callout>}
@@ -583,28 +474,10 @@ function CrossExDesk({ onExpired, retired, initialPair, detail }: PageProps & { 
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
     <QuoteSource key={bindingKey} short={vm.draft.short} now={now} enabled={!retired && !vm.switchingPair}
       market={state.market} pair={vm.activePair}>
-    {board && state.portfolio ? <CrossExWorkbench key={bindingKey} state={state} vm={vm} portfolio={state.portfolio}
-      current={current} history={history} setLiveHost={setLiveHost} setTaskHost={setTaskHost} setCarryHost={setCarryHost}
-      onDetails={() => show('all', '.cx-header')} onExpired={onExpired} onRecords={setRecords}
-      search={search} onSearch={setSearch} onSettings={setSettings} settings={accountSettings}
-      retired={retired} quotes={quotes} progress={progress} risk={<>{positions}{riskPanel}{korea}</>}
-      management={<CrossExPortfolio vm={vm} state={state} portfolio={state.portfolio} currentPairs={current}
-        onExpired={onExpired} managementOnly />} />
-    : <div className="cx-detail-panels">
-      {state.portfolio && state.configured
-        ? <CrossExPortfolio key={bindingKey} vm={vm} state={state} portfolio={state.portfolio} currentPairs={current} onExpired={onExpired}
-          carryRef={showCarry ? setCarryHost : undefined} />
-        : showCarry && <div className="panel cx-carry-host" ref={setCarryHost} />}
-      {accountSettings}
-      {progress}
-      {korea}
-      <div className={vm.marketOnly ? 'cx-books-area cx-market-only' : 'cx-books-area cx-grid'} tabIndex={-1}>
-        {quotes}
-        {riskPanel}
-      </div>
-      {positions}
-      {!vm.switchingPair && state.configured && <HistorySection state={{ ...state, account: vm.switchingShort ? null : account }} open={historyOpen} onToggle={setHistoryOpen} onExpired={onExpired} />}
-    </div>}
+      <CrossExWorkbench state={state} vm={vm} direct={!!initialPair}
+        current={current} history={history} setLiveHost={setLiveHost} setTaskHost={setTaskHost} setCarryHost={setCarryHost}
+        onExpired={onExpired} onRecords={setRecords} onSettings={setSettings} settings={accountSettings}
+        retired={retired} quotes={quotes} progress={progress} risk={<>{positions}{riskPanel}{korea}</>} />
     </QuoteSource>
-  </div></DeskJump.Provider>;
+  </div>;
 }

@@ -11,7 +11,7 @@ import { createKillSwitchController } from '../../src/service/kill-switch.ts';
 import { createSecurityRuntime } from '../../src/service/security-wiring.ts';
 import { generateTotp } from '../../src/security/totp.ts';
 import { TOTP_FILE } from '../../src/security/types.ts';
-import { tradingSite } from './crossex-fixture.mjs';
+import { cxDismiss, cxTask, cxView, tradingSite } from './crossex-fixture.mjs';
 import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 const PASSWORD = 'browser-sec-audit-pass-99';
@@ -50,8 +50,8 @@ for (const size of [viewport, mobile]) {
         writes.push({ op: body.action ?? path.split('/').at(-1), id: body.requestId, token: request.headers()['x-pa-stepup-token'] });
       }
     });
-    await page.goto(site.origin + '/#/crossex/detail');
-    await click('账户与杠杆');
+    await page.goto(site.origin + '/#/crossex');
+    await click('设置');
     await page.getByText('Gate CrossEx · UID 31415').waitFor();
     await page.getByLabel('调整实盘杠杆').selectOption('GATE');
     await page.getByLabel('目标倍数').fill('21');
@@ -75,15 +75,18 @@ for (const size of [viewport, mobile]) {
     assert.deepEqual(changes, []);
     await modal.locator('[data-stepup-modal-input]').fill(PASSWORD);
     await click('验证三项并继续');
+    await click('设置');
     await page.getByText(/Gate · 21×/).waitFor();
     assert.deepEqual(changes, [['GATE', '21']]);
-    await click('账户与杠杆');
+    await cxDismiss(page);
+    await cxView(page, '委托');
     await click('预览实盘开仓');
     await click('确认实盘计划');
     await click('确认发送实盘委托');
+    await cxTask(page);
     await click('暂停');
     await click('确认暂停');
-    await click('修改参数');
+    await page.locator('.cx-progress').getByRole('button', { name: '修改参数' }).click();
     const editor = page.getByRole('form', { name: '修改暂停任务' });
     await editor.getByLabel('批次间隔').fill('8');
     await click('保存参数');
@@ -101,7 +104,8 @@ for (const size of [viewport, mobile]) {
     assert.equal(new Set(writes.slice(1).map(w => w.token)).size, 3);
     assert.equal(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage, document.cookie]).includes('tps_')), false);
     await page.reload();
-    await click('修改参数');
+    await cxTask(page);
+    await page.locator('.cx-progress').getByRole('button', { name: '修改参数' }).click();
     await editor.getByLabel('批次间隔').fill('9');
     await click('保存参数');
     await click('确认保存');

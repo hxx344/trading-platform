@@ -222,29 +222,6 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 }
 
 /* CrossEx 专用区，延续工作台分区与项目交易面板的尺寸、颜色。 */
-.cx-desk .cx-route {
-  position:sticky;top:var(--topbar-height);z-index:8;gap:0 var(--space-lg);
-  border-radius:var(--radius-lg);box-shadow:var(--panel-highlight)
-}
-.cx-route nav button[aria-pressed=true] { color:var(--text-primary);box-shadow:inset 0 -2px var(--info);font-weight:600 }
-.cx-route nav button { white-space:nowrap }
-.cx-earnings-empty {display:none}
-.cx-desk[data-pane=earnings] .cx-earnings-empty {display:block;padding:var(--space-md) var(--space-lg)}
-.cx-desk-status { display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-md);margin-left:auto;font-size:.75rem;color:var(--text-secondary) }
-.cx-desk-status b { font-variant-numeric:tabular-nums }
-.cx-desk :is(.cx-header,.cx-portfolio,.cx-progress,.cx-positions-panel,.cx-books-area,.cx-history summary,.cx-ticket) {
-  scroll-margin-top:calc(var(--topbar-height) + 5rem)
-}
-.cx-desk[data-pane=earnings][data-settled=true] .cx-progress,
-.cx-desk[data-pane=trade]:not([data-attention=true]) .cx-positions-panel,
-.cx-desk:is([data-pane=history],[data-pane=earnings]):not([data-attention=true]) .cx-positions-panel,
-.cx-desk:is([data-pane=history],[data-pane=earnings],[data-pane=risk]) :is(.cx-books-area,.cx-korea),
-.cx-desk:is([data-pane=trade],[data-pane=earnings],[data-pane=risk]) .cx-history,
-.cx-desk:is([data-pane=trade],[data-pane=history],[data-pane=risk]) .cx-portfolio :is(.cx-portfolio-list,.cx-earnings,.cx-portfolio-totals) {
-  display:none
-}
-.cx-past-pairs {max-height:16rem;overflow:auto}
-.cx-past-pairs button {max-width:100%;overflow-wrap:anywhere;text-align:left}
 .cx-desk .cx-earnings {
   min-width:0;padding:var(--space-md) var(--space-lg);display:grid;gap:var(--space-md);
   background:var(--surface-2);border-bottom:1px solid var(--border);font-size:.8125rem
@@ -302,10 +279,10 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 .cx-costs .cx-compare small {display:block}
 .cx-cost-rates {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-sm);margin-block:var(--space-sm)}
 .cx-cost-rates input {width:100%;min-width:0}
-@container cx-portfolio (max-width:850px) {
+@container cx-earnings (max-width:850px) {
   .cx-earning-values {grid-template-columns:repeat(3,minmax(0,1fr))}
 }
-@container cx-portfolio (max-width:680px) {
+@container cx-earnings (max-width:680px) {
   .cx-funding-history .table-wrap {max-height:none}
   .cx-funding-history :is(table.data,caption,tbody) {display:block;min-width:0;width:100%}
   .cx-funding-history thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
@@ -319,15 +296,11 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
   .cx-funding-history td[data-label] {display:flex;justify-content:space-between;gap:var(--space-md)}
   .cx-funding-history td[data-label]::before {content:attr(data-label);color:var(--text-secondary);text-align:left}
 }
-@container cx-portfolio (max-width:560px) {
+@container cx-earnings (max-width:560px) {
   .cx-earning-values {grid-template-columns:repeat(2,minmax(0,1fr))}
   .cx-desk .cx-earnings {padding-inline:var(--space-md)}
 }
 @media(max-width:860px) {
-  .cx-desk .cx-route {padding:0 var(--space-md);gap:0 var(--space-sm)}
-  .cx-desk .cx-route nav {order:1;min-width:0;width:100%;flex-wrap:nowrap;overflow-x:auto;justify-content:space-between;gap:var(--space-md)}
-  .cx-desk-status {gap:var(--space-sm)}
-  .cx-desk :is(.cx-header,.cx-portfolio,.cx-progress,.cx-positions-panel,.cx-books-area,.cx-history summary,.cx-ticket) {scroll-margin-top:calc(var(--topbar-height) + 7rem)}
   .cx-desk :is(.cx-earnings,.cx-costs) summary {padding-block:var(--space-sm)}
 }
 @media(max-width:520px) {
@@ -349,6 +322,3 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 @media(max-width:540px) {
   .impact-services {grid-template-columns:minmax(0,1fr)}
 }
-
-.cx-desk .cx-route[hidden]{display:none}
-.cx-detail-panels{display:contents}

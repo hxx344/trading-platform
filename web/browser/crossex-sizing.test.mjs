@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pairKey } from '../../src/crossex/pair.ts';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { quote, layout, tradingSite } from './crossex-fixture.mjs';
+import { cxDepth, cxPick, cxView, quote, layout, tradingSite } from './crossex-fixture.mjs';
 
 test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定与金额股数切换，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, books, flags } = await tradingSite(t);
@@ -13,8 +13,8 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.getByLabel('双腿组合切换').waitFor();
+  await page.goto(site.origin + '/#/crossex');
+  await cxView(page, '委托');
 
   const ticket = page.locator('.cx-ticket');
   const sliceLabel = ticket.locator('label', { hasText: '每批上限' });
@@ -25,8 +25,10 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   await ticket.getByText(/当前总计每腿 50000 股 KORU。实际金额随成交价变化。/).waitFor();
   await ticket.getByText(/当前每批上限折算每腿 500 股 KORU。/).waitFor();
   const risk = page.locator('.cx-risk');
+  await cxView(page, '风险');
   await risk.getByText('草稿总量 · 两腿相加 · USDT', { exact: true }).waitFor();
   assert.match(await risk.locator('.cx-line b').innerText(), / USDT$/);
+  await cxView(page, '委托');
   await sliceInput.fill('0.5');
   await ticket.getByText(/每批上限金额过小/).waitFor();
   assert.equal(await ticket.getByRole('button', { name: '预览实盘开仓' }).isDisabled(), true);
@@ -38,8 +40,10 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   assert.equal(await sliceLabel.locator('.cx-control span').innerText(), 'USD');
   await ticket.getByText(/当前总计主腿 50000 股 KORU（挂单腿总计 50000 股 KORU，按 1:1 等股）。实际金额随成交价变化。/).waitFor();
   await ticket.getByRole('group', { name: '预计占用保证金' }).getByText('45,750 USD').waitFor();
+  await cxView(page, '风险');
   await risk.getByText('草稿总量 · 两腿相加 · USD', { exact: true }).waitFor();
   assert.match(await risk.locator('.cx-line b').innerText(), / USD$/);
+  await cxView(page, '委托');
   await ticket.getByRole('button', { name: '预览实盘开仓' }).click();
   await ticket.locator('.cx-preview').getByText(/挂单 IM .* USD。/).waitFor();
   await ticket.locator('.cx-preview').getByText(/含缓冲所需保证金 .* USD。/).waitFor();
@@ -48,7 +52,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
 
   // 2. 切到 BN KORU 空 + Gate EWY 多 (1:3) + Maker + IOC（挂单腿 Gate EWY 多）
   const ewyBooksSub = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
-  await page.getByRole('button', { name: '切换组合' }).click();
+  await cxPick(page);
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
   await ewyBooksSub;
   const now = Date.now();
@@ -114,6 +118,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
     return body?.market?.gate?.mark === '25' && body?.market?.short?.mark === '60';
   });
   assert.ok(mutatedStateResp.ok());
+  await cxDepth(page);
   await page.locator('.cx-quotes').getByText('25').first().waitFor();
   // 锁定 307.6 股，以新标记价估计整笔持仓保证金，不按原金额重新折股。
   await margin.getByText('1,330.37 USD').waitFor();
@@ -150,7 +155,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
 
   // 4. 持仓面板「填入平仓计划」同步金额模式折算的每批上限，不被小额开仓封顶污染
   const legacySub = page.waitForResponse(r => r.url().includes('/api/crossex/books?short=BINANCE') && !r.url().includes('GATE_FUTURE_EWY_USDT') && r.ok());
-  await page.getByRole('button', { name: '切换组合' }).click();
+  await cxPick(page);
   await page.getByRole('button', { name: 'Gate KORU 多 + BN KORU 空 (1:1)' }).click();
   await legacySub;
   await ticket.getByRole('button', { name: '双 FOK' }).click();
@@ -175,8 +180,9 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
   });
   try {
     const posStateResp = page.waitForResponse(r => r.url().includes('/api/crossex/state?') && r.ok());
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await posStateResp;
+    await cxView(page, '风险');
     const fillCloseBtn = page.locator('.cx-positions-panel').getByRole('button', { name: '填入平仓计划' });
     await fillCloseBtn.waitFor();
     await fillCloseBtn.click();
@@ -200,7 +206,7 @@ test('CrossEx 按金额分批折算、总量/单批提示分离、预览锁定�
     assert.deepEqual(writes, []);
     await layout(page, '390-close-percent');
     otherTerminal = true;
-    await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+    await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
     await page.getByText(/请重新选择平仓比例或手填数量/).first().waitFor();
     assert.equal(await ticket.getByLabel('每腿总股数').inputValue(), '');
     assert.deepEqual(writes, []);
@@ -223,8 +229,9 @@ test('#85 P2-5：CrossEx 空仓收起/展开持仓详情保留未保存调仓草
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
 
+  await cxView(page, '风险');
   const compactPanel = page.locator('[data-positions-compact="true"]');
   await compactPanel.waitFor();
   await compactPanel.getByRole('button', { name: '展开详情' }).click();
@@ -257,8 +264,9 @@ test('#103 P2-1：CrossEx 自动调仓规则折叠态下开启弹窗期间漂移
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
 
+  await cxView(page, '风险');
   const compactPanel = page.locator('[data-positions-compact="true"]');
   await compactPanel.waitFor();
   await compactPanel.getByRole('button', { name: '展开详情' }).click();
@@ -271,7 +279,7 @@ test('#103 P2-1：CrossEx 自动调仓规则折叠态下开启弹窗期间漂移
   // 点击顶部总开关弹出确认框（不展开 <details>）
   const toggleCheckbox = fullPanel.locator('.cx-rebalance-actions input[type="checkbox"]');
   await toggleCheckbox.click();
-  const dialog = page.getByRole('dialog');
+  const dialog = page.locator('dialog.tp-dialog[open]');
   await dialog.getByText('确认开启自动调仓').first().waitFor();
 
   // 确认弹窗停留期间服务端规则发生变更，等待前端轮询同步到最新服务端配置形成 L091 漂移

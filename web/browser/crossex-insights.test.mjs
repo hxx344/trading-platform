@@ -1,3 +1,4 @@
+import { cxCompare, cxDismiss, cxRecord, cxView } from './crossex-fixture.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
@@ -69,19 +70,22 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     await layout(page, size.width + '-margin-annual');
   }
   await page.setViewportSize(viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await button('返回价格与价差').click();
   const stateRead = withHistory => page.waitForResponse(r => r.url().includes('/api/crossex/state?') &&
     r.url().includes('history=0') !== withHistory && r.ok());
-  await Promise.all([stateRead(true), button('账户记录').click()]);
-  await page.locator('.cx-history[open]').waitFor();
-  await Promise.all([stateRead(false), button('组合收益').click()]);
+  await Promise.all([stateRead(true), cxRecord(page, '历史委托')]);
+  await page.locator('.cx-history').waitFor();
+  await Promise.all([stateRead(false), cxRecord(page, '双腿持仓')]);
+  await button('收益明细').click();
   assert.equal(await page.locator('.cx-history').isVisible(), false);
   await card.getByText('+24', { exact: true }).waitFor();
   await card.getByText('+5.42', { exact: true }).waitFor();
+  await cxCompare(page);
   const list = page.getByRole('table', { name: '组合持仓与任务' });
   await list.getByText('+5.42', { exact: true }).waitFor();
   await list.getByText('+0.1', { exact: true }).waitFor();
   await list.getByText('实收手续费 -0.02').waitFor();
+  await cxDismiss(page);
   await card.getByText('+0.1', { exact: true }).waitFor();
   await card.getByText('+32.85%', { exact: true }).waitFor();
   await marginRate.getByText('+365%', { exact: true }).waitFor();
@@ -91,7 +95,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await table.getByText('+0.76 USDT').waitFor();
   assert.equal(calls[0].days, '30');
   assert.equal(calls[0].pairKey, key);
-  assert.equal(await page.locator('.cx-ticket').isVisible(), false);
+  assert.ok(await page.locator('.cx-ticket').isVisible(), '桌面端收益与委托同时可见');
   await table.getByText('未归属').waitFor();
   const warning = card.getByText(/历史持仓未能完整核实/);
   await warning.waitFor();
@@ -113,7 +117,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await page.evaluate(() => window.scrollTo(0, 0));
   await layout(page, '390-earnings');
   assert.equal(await table.evaluate(node => node.scrollWidth <= node.parentElement.clientWidth), true);
-  await button('盘口与委托').click();
+  await cxView(page, '委托');
   await page.locator('.cx-pair-funding').getByText('+32.85%', { exact: true }).waitFor();
   await page.locator('.cx-pair-funding').getByText('+365%', { exact: true }).waitFor();
   await page.locator('.cx-pair-funding').getByText('+0.1 USD', { exact: true }).waitFor();
@@ -128,17 +132,20 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await costs.getByLabel('Maker (bp)').fill('-1');
   await costs.getByLabel('Maker (bp)').press('Enter');
   await page.getByRole('region', { name: '下单前后对照' }).waitFor();
-  await button('持仓风险').click();
+  await cxView(page, '风险');
   assert.equal(await costs.isVisible(), false);
-  await button('盘口与委托').click();
+  await cxView(page, '委托');
   assert.equal(await qty.inputValue(), '50');
   assert.equal(await costs.getByLabel('Maker (bp)').inputValue(), '-1');
   await layout(page, '390-insights');
-  await button('组合收益').click();
+  await cxView(page, '总览');
   await table.getByText('+0.76 USDT').waitFor();
   rotated = true;
   await table.waitFor({ state: 'hidden' });
+  await cxCompare(page);
   await list.getByText(/综合净收益.*待核/).waitFor();
+  await cxDismiss(page);
+  await button('收益明细').click();
   await card.getByText(/本轮综合净收益.*待核/).waitFor();
   await marginRate.getByText('—', { exact: true }).waitFor();
   await marginRate.getByText('保证金待核').waitFor();
@@ -195,14 +202,15 @@ test('CrossEx 真实开仓加仓后工作台与收益卡展示加权开仓均价
     await route.fulfill({ json: s });
   });
 
-  await page.goto(site.origin + '/#/crossex/detail');
-  await button('组合收益').click();
+  await page.goto(site.origin + '/#/crossex');
+  await button('收益明细').click();
   const card = page.getByRole('region', { name: '当前组合收益' });
   const basis = card.locator('.cx-entry-basis');
   await basis.getByText(expected.spreadText, { exact: true }).waitFor();
   await basis.getByText(expected.avgPriceA, { exact: true }).waitFor();
   await basis.getByText(expected.avgPriceB, { exact: true }).waitFor();
 
+  await cxCompare(page);
   const row = page.locator(`.cx-portfolio-table tbody tr[data-pair="${key}"]`);
   await row.getByText('均价 ' + expected.avgPairText, { exact: true }).waitFor();
   await row.getByText('实成 ' + expected.spreadCompact, { exact: true }).waitFor();
@@ -213,8 +221,10 @@ test('CrossEx 真实开仓加仓后工作台与收益卡展示加权开仓均价
   assert.ok(await row.evaluate(el => el.clientHeight < 340), 'mobile portfolio row height must stay < 340px');
 
   // Degraded state: PairEarnings shows precise short reason, table hides compact avg/spread lines
+  await cxDismiss(page);
   degraded = true;
   await basis.getByText('含单腿修复或调仓调整', { exact: true }).waitFor();
+  await cxCompare(page);
   assert.equal(await row.locator('.cx-entry-avg').count(), 0);
   assert.equal(await row.getByText(/^实成 /).count(), 0);
   await layout(page, '390-entry-degraded');

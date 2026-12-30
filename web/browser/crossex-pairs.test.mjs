@@ -3,7 +3,13 @@ import { test } from 'node:test';
 import { pairKey } from '../../src/crossex/pair.ts';
 import { hidden, launchBrowser, mobile, nextRequest, openPage, viewport } from './fixture.mjs';
 import { pumpFeed, gate, hl } from '../../test/crossex-hyperliquid-fixture.ts';
-import { layout, quote, tradingSite } from './crossex-fixture.mjs';
+import { cxDepth, cxPick, cxTask, cxView, layout, quote, tradingSite } from './crossex-fixture.mjs';
+
+async function expectVenues(page, long, short) {
+  const legs = page.locator('.cxw-title .cxw-venues > span');
+  await legs.nth(0).filter({ hasText: long }).getByText('多', { exact: true }).waitFor();
+  await legs.nth(1).filter({ hasText: short }).getByText('空', { exact: true }).waitFor();
+}
 
 async function pepeSite(t) {
   const { site, service, flags, orders } = await tradingSite(t);
@@ -60,6 +66,7 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
     await route.fulfill({ json: body });
   });
   await page.goto(site.origin + '/#/crossex/' + a + '/' + b);
+  await cxTask(page);
   const task = page.locator('.cx-progress');
   const toggle = name => task.getByRole('button', { name, exact: true }).click();
   await task.getByText('挂单在途').waitFor();
@@ -75,8 +82,11 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
     await task.getByText('+40,000 1000PEPE').waitFor();
     await task.getByText('-40,000,000 PEPE').waitFor();
     assert.ok(await task.evaluate(el => el.scrollWidth <= el.clientWidth));
-    assert.ok(await page.locator('.cx-depth').evaluate(el => el.scrollWidth <= el.parentElement.clientWidth));
     await layout(page, size.width + '-pepe-active');
+    await cxDepth(page);
+    await page.locator('.cx-depth').waitFor();
+    assert.ok(await page.locator('.cx-depth').evaluate(el => el.scrollWidth <= el.parentElement.clientWidth));
+    await cxTask(page);
   }
   await toggle('执行参数');
   await task.getByText(/优先补差.*至少 3 次.*至少 3 秒.*证据不全转人工/).waitFor();
@@ -85,7 +95,7 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
   await toggle('委托详情');
   await task.getByText(/原号 pepe-making，订单号 pepe-1/).waitFor();
   await toggle('委托详情');
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   mode = 'mismatch';
   await refresh();
   await task.getByText('与本模块不一致').waitFor();
@@ -102,8 +112,8 @@ test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及�
 test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始盘口和空金额', async t => {
   const { site, page, items, orders, nextFunding } = await pepeSite(t);
   await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).join('/'));
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
-  await page.locator('.cx-instrument').getByText('空 OKX').waitFor();
+  await expectVenues(page, 'Binance', 'OKX');
+  await cxDepth(page);
   await page.getByText(/价差按每 PEPE 计算/).waitFor();
   const okx = page.locator('.cx-quote').filter({ hasText: 'OKX PEPE' });
   await okx.getByText('0.00346%', { exact: true }).waitFor();
@@ -119,16 +129,17 @@ test('CrossEx 导入 PEPE 后按每币单价显示价差，保留交易所原始
   await page.setViewportSize(mobile);
   await layout(page, '390-pepe');
   assert.equal(await okx.getByText('0.00346%', { exact: true }).isVisible(), true);
+  await cxView(page, '风险');
   await page.locator('.cx-rules summary').click();
   await page.locator('.cx-rules').getByText('5 / 0.0000000001', { exact: true }).waitFor();
   await page.setViewportSize(viewport);
   await page.goto(site.origin + '/#/crossex/' + items.map(x => x.symbol).reverse().join('/'));
-  await page.locator('.cx-instrument').getByText('多 OKX').waitFor();
-  await page.locator('.cx-instrument').getByText('空 Binance').waitFor();
+  await expectVenues(page, 'OKX', 'Binance');
   assert.equal(await amount.inputValue(), '');
+  await cxView(page, '风险');
   await page.getByText('展开详情', { exact: true }).click();
   await page.locator('.cx-rebalance-grid').getByText('1:0.001 数量', { exact: true }).waitFor();
-  await page.getByRole('button', { name: '自定义' }).click();
+  await cxPick(page);
   const ratio = page.getByLabel('腿B / 腿A 倍数');
   assert.equal(await ratio.inputValue(), '0.001');
   await page.getByRole('button', { name: '互换两条腿' }).click();
@@ -169,7 +180,7 @@ test('CrossEx 只列本组实仓，PEPE 双腿按原合约展示，归零和快�
     await route.fulfill({ json: body });
   });
   await page.goto(site.origin + '/#/crossex/' + bn + '/' + ok);
-  await page.getByRole('button', { name: '持仓风险' }).click();
+  await cxView(page, '风险');
   const panel = page.locator('.cx-positions-panel');
   const rows = panel.locator('.cx-pos-table tbody tr');
   await panel.getByText('实仓 / 本模块（标的数量）').waitFor();
@@ -213,7 +224,7 @@ test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录
   const writes = [], pairs = [];
   page.on('request', request => {
     const url = new URL(request.url());
-    if (url.pathname.startsWith('/api/crossex/') && request.method() !== 'GET') writes.push(url.pathname);
+    if (url.pathname.includes('/crossex/') && request.method() !== 'GET') writes.push(url.pathname);
     if (url.pathname === '/api/crossex/state') pairs.push(url.searchParams.get('pair'));
   });
   const refreshes = [];
@@ -233,14 +244,16 @@ test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录
   await missing.waitFor();
   assert.deepEqual(pairs, []);
   await page.getByRole('button', { name: '重试', exact: true }).click();
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await expectVenues(page, 'Binance', 'Bybit');
+  assert.equal(await page.getByRole('navigation', { name: 'CrossEx 区域定位', includeHidden: true }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '详细面板', includeHidden: true }).count(), 0);
   assert.deepEqual(refreshes, [null, '1', '1']);
-  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
   assert.deepEqual(JSON.parse(pairs[0]).legA, { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_ETH_USDT', side: 'LONG' });
   assert.deepEqual(JSON.parse(pairs[0]).legB, { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_ETH_USDT', side: 'SHORT' });
   const amount = page.getByLabel('主腿参考金额');
   assert.equal(await amount.inputValue(), '');
   assert.equal(await page.getByRole('button', { name: '预览实盘开仓' }).isDisabled(), true);
+  await cxDepth(page);
   await page.getByText('一档参考开仓价差').waitFor();
   assert.equal(await page.locator('[data-spread=open] strong').innerText(), '0 bp');
   assert.equal(await page.locator('.cx-rules').getAttribute('open'), null);
@@ -252,17 +265,28 @@ test('CrossEx 从价差打开只选合约，切换方向抛弃旧金额，目录
   await page.setViewportSize(mobile);
   await layout(page, '390-entry');
   assert.doesNotMatch(await page.locator('.cx-ticket').innerText(), /股 ETH/);
-  await page.getByRole('button', { name: '去委托' }).click();
-  assert.equal(await page.locator('.cx-ticket').evaluate(el => el === document.activeElement && el.getBoundingClientRect().top < innerHeight / 2), true);
+  await page.locator('.cxw-depth > summary').click();
+  await cxView(page, '总览');
+  assert.equal(await page.locator('.cx-ticket').isVisible(), false);
+  await cxView(page, '委托');
+  const tradeTab = page.getByRole('navigation', { name: '工作台快捷入口' }).getByRole('button', { name: '委托', pressed: true });
+  assert.ok(await tradeTab.evaluate(el => el === document.activeElement));
+  assert.equal(await amount.inputValue(), '1000');
+  assert.ok(await page.locator('.cx-ticket').evaluate(el => el.getBoundingClientRect().top < innerHeight / 2));
   flags.positionsBySymbol = { BINANCE_FUTURE_ETH_USDT: '2' };
   await page.goto(site.origin + '/#/crossex/BYBIT_FUTURE_ETH_USDT/BINANCE_FUTURE_ETH_USDT');
-  await page.locator('.cx-instrument').getByText('多 Bybit').waitFor();
+  await expectVenues(page, 'Bybit', 'Binance');
+  await cxView(page, '风险');
   await page.locator('.cx-pos-table').getByText(/2 \/ 0 ETH/).waitFor();
   const positions = page.locator('.cx-positions-panel');
   await positions.getByText('与本模块不一致').waitFor();
   assert.equal(await positions.locator('.cx-pos-table tbody tr').count(), 1);
-  assert.doesNotMatch(await positions.innerText(), /KORU|三腿|Bybit ETH/);
+  assert.doesNotMatch(await positions.innerText(), /KORU|三腿/);
+  // 调仓标题包含两腿名称，实仓表只能列出有持仓的 Binance。
+  assert.deepEqual(await positions.locator('.cx-pos-table tbody td:first-child small').allTextContents(), ['BINANCE_FUTURE_ETH_USDT']);
+  assert.doesNotMatch(await positions.locator('.cx-pos-table').innerText(), /Bybit ETH/);
   assert.equal(await positions.locator('.cx-funding-strip').count(), 0);
+  await cxView(page, '委托');
   assert.equal(await amount.inputValue(), '');
   assert.deepEqual(writes, []);
 });
@@ -328,7 +352,7 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     await fees.getByText(/Maker 假设 7.5 bp/).waitFor({ timeout: 5000 });
     await fees.getByText(/Taker 假设 7.5 bp/).waitFor({ timeout: 5000 });
     await btn('确认实盘计划').click();
-    const confirm = await page.getByRole('dialog').innerText();
+    const confirm = await page.locator('dialog.tp-dialog[open]').innerText();
     assert.match(confirm, /HL PUMP.*USDC/);
     assert.match(confirm, /Gate PUMP.*USDT/);
     const writes = [];
@@ -345,10 +369,12 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
         specs: { hedge: { at, native, value: '1', step: '1', tick: '0.000001' } },
       }, { legASymbol: gate, legBSymbol: hl });
     };
-    const conflict = async () => {
+    const conflict = async (previous = '委托') => {
       push('xyz:PUMP');
+      await page.locator('dialog.tp-dialog[open]').waitFor({ state: 'hidden', timeout: 3000 });
+      if (previous !== '委托') await cxView(page, '盘口');
       await page.getByText(/暂时无法确认 Hyperliquid 主盘/).waitFor({ timeout: 5000 });
-      await page.getByRole('dialog').waitFor({ state: 'hidden', timeout: 3000 });
+      if (previous !== '委托') await cxView(page, previous);
     };
     if (!reverse) {
       await conflict();
@@ -363,19 +389,23 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     }
     assert.equal(orders.length, 0);
     await btn('确认发送实盘委托').click();
+    await cxTask(page);
     await page.locator('.cx-progress').waitFor({ timeout: 5000 });
     if (!reverse) {
       const progress = page.locator('.cx-progress');
+      const resume = progress.getByRole('button', { name: '继续执行', exact: true });
       await progress.getByRole('button', { name: '暂停', exact: true }).click({ timeout: 5000 });
       await btn('确认暂停').click();
-      await btn('继续执行').click({ timeout: 5000 });
+      await resume.click({ timeout: 5000 });
       await btn('确认继续实盘').waitFor({ timeout: 3000 });
-      await conflict();
-      assert.equal(await btn('继续执行').isDisabled(), true);
+      await conflict('任务');
+      assert.equal(await resume.isDisabled(), true);
       push('PUMP');
+      await cxView(page, '委托');
       await ticket.waitFor({ timeout: 5000 });
+      await cxTask(page);
       assert.equal(writes.includes('resume'), false);
-      await btn('继续执行').click({ timeout: 5000 });
+      await resume.click({ timeout: 5000 });
       await btn('确认继续实盘').click();
       await progress.getByRole('button', { name: '暂停', exact: true }).waitFor({ timeout: 5000 });
       assert.equal(writes.filter(action => action === 'resume').length, 1);
@@ -387,11 +417,12 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
     ], service.readonlyState().job?.message);
     await page.locator('.cx-progress').getByText('已完成', { exact: true }).waitFor({ timeout: 5000 });
     if (!reverse) {
+      await cxView(page, '风险');
       if (await btn('展开详情').isVisible()) await btn('展开详情').click();
       const toggle = page.locator('.cx-rebalance-actions input[type="checkbox"]');
       await toggle.click({ timeout: 5000 });
       await btn('确认开启自动调仓').waitFor({ timeout: 3000 });
-      await conflict();
+      await conflict('风险');
       push('PUMP');
       await toggle.waitFor({ timeout: 5000 });
       assert.equal(await toggle.isChecked(), false);
@@ -410,22 +441,24 @@ test('Gate × Hyperliquid PUMP 主盘直链可双向预览和确认，成交后�
       await page.getByLabel('最小偏离 (%)').fill('4.25');
       await btn('保存规则').click();
       await btn('确认保存规则').waitFor({ timeout: 3000 });
-      await conflict();
+      await conflict('风险');
       await page.unroute(stateUrl, enabled);
       push('PUMP');
       await btn('刷新').click();
       await page.locator('.cx-rebalance-actions input:not(:checked)').waitFor({ timeout: 5000 });
       assert.equal(writes.includes('rebalance-config'), false);
     }
+    await cxView(page, '委托');
     await btn('只减平仓').click();
     assert.equal(await ticket.getByLabel('主腿总数量').inputValue(), '10000');
     await btn('预览实盘平仓').click();
     await ticket.locator('.cx-preview').waitFor({ timeout: 5000 });
     await btn('确认实盘计划').click();
-    assert.match(await page.getByRole('dialog').innerText(), /只减/);
+    assert.match(await page.locator('dialog.tp-dialog[open]').innerText(), /只减/);
     assert.equal(orders.length, 2);
     await btn('确认发送实盘委托').click();
-    await page.locator('.cx-progress').getByText('已完成', { exact: true }).waitFor({ state: 'hidden', timeout: 5000 });
+    await cxTask(page);
+    await page.locator('.cx-progress').getByText('执行中', { exact: true }).waitFor({ timeout: 5000 });
     await service.tick();
     assert.deepEqual(orders.slice(2).map(o => [o.symbol, o.side, o.tif, o.qty, o.reduceOnly]), [
       [symbols[0], 'SELL', 'POC', '10000', true], [symbols[1], 'BUY', 'IOC', '10000', true],
@@ -453,7 +486,7 @@ test('CrossEx 导入 Hyperliquid 主盘，现盘分市场冲突或无规格时�
   } }));
   const writes = [];
   page.on('request', req => {
-    if (req.url().includes('/api/crossex/') && req.method() !== 'GET') writes.push(req.url());
+    if (req.url().includes('/crossex/') && req.method() !== 'GET') writes.push(req.url());
   });
   await page.goto(site.origin + '/#/crossex/HYPERLIQUID_FUTURE_BTC_USDC/BYBIT_FUTURE_BTC_USDC');
   await page.getByText(/当前组合仅供查看行情/).waitFor();
@@ -463,8 +496,10 @@ test('CrossEx 导入 Hyperliquid 主盘，现盘分市场冲突或无规格时�
   for (const next of ['BTC', null]) {
     native = next;
     await page.getByRole('button', { name: '刷新', exact: true }).click();
-    if (next) await page.locator('.cx-depth').getByText('买五').waitFor();
-    else await warning.waitFor();
+    if (next) {
+      await cxDepth(page, true);
+      await page.locator('.cx-depth').getByText('买五').waitFor();
+    } else await warning.waitFor();
     assert.equal(await page.locator('.cx-ticket, .cx-risk, .cx-dividend').count(), 0);
   }
   assert.deepEqual(writes, []);
@@ -480,7 +515,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   let kind = 'other', revision = 0, changedBinding = false, writes = 0;
-  await page.route('**/api/crossex/rebalance', route => {
+  await page.route('**/crossex/rebalance', route => {
     writes++;
     return route.fulfill({ status: 409, json: { message: '不得发送旧确认' } });
   });
@@ -507,19 +542,24 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
       metrics: { pair, repair, ready: true, needsRebalance: true, orderQty: '15', targetSymbol: pair.legB.symbol,
         orderSide: 'BUY', action: 'add', reduceOnly: false, limitPrice: '130', estimatedNotionalUsd: '1950', driftPct: '100' } } });
   });
-  await page.goto(site.origin + '/#/crossex/detail');
-  await page.getByRole('button', { name: '切换组合' }).click();
+  await page.goto(site.origin + '/#/crossex');
+  await cxPick(page);
   await page.getByRole('button', { name: 'BN KORU 空 + Gate EWY 多 (1:3)' }).click();
+  await cxView(page, '风险');
   const repair = page.getByRole('button', { name: '补齐缺腿' });
-  for (const k of ['other','reverse']) {
-    kind = k;
-    await page.getByRole('button', { name: '刷新', exact: true }).first().click();
+  const rows = page.locator('.cx-pos-table tbody tr');
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  for (const [state, qty] of [['other', '-100'], ['reverse', '100']]) {
+    kind = state;
+    await refresh();
+    // 两种异常提示相同，先等实仓方向切换，避免重复核对上一份快照。
+    await rows.getByText(qty + ' / ' + qty + ' KORU', { exact: true }).waitFor();
     await page.getByText(/持仓属于其他组合或方向不符/).waitFor();
     assert.equal(await repair.count(), 0);
   }
   kind = 'single';
+  await refresh();
   await repair.click();
-  const rows = page.locator('.cx-pos-table tbody tr');
   await rows.getByText('Binance KORU').waitFor();
   assert.equal(await rows.count(), 1);
   assert.equal(await page.locator('.cx-funding-strip').count(), 0);
@@ -528,19 +568,22 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   await page.getByRole('button', { name: '只减风险' }).click();
   await page.locator('.cx-rebalance .cx-preview').waitFor({ state: 'detached' });
   kind = 'both';
-  await page.getByRole('button', { name: '平仓 25%' }).click();
+  await refresh();
   await rows.getByText('Gate EWY').waitFor();
   assert.equal(await rows.count(), 2);
+  await page.getByRole('button', { name: '平仓 25%' }).click();
   await page.locator('.cx-korea-conditions summary').click();
   const profit = page.getByLabel('组合净浮盈止盈 USD');
   await profit.fill('120');
   await page.getByLabel('单批首腿风险上限 USD').fill('5000');
   for (const [name, qty] of [['平仓 50%', '50'], ['全部退出', '100'], ['平仓 25%', '25']]) {
+    await cxView(page, '风险');
     await page.getByRole('button', { name }).click();
     assert.equal(await page.getByLabel('主腿总股数').inputValue(), qty);
     assert.equal(await profit.inputValue(), '120');
     assert.equal(await page.getByLabel('单批首腿风险上限 USD').inputValue(), '5000');
   }
+  await cxView(page, '风险');
   await layout(page, '1280-ewy-positions');
   await page.setViewportSize(mobile);
   await layout(page, '390-ewy-positions');
@@ -558,7 +601,7 @@ test('KORU/EWY 隔离其他组合的持仓、比例预填保留止盈、切换�
   await page.locator('.cx-korea details[open]').waitFor();
   await repair.click();
   await page.getByRole('button', { name: '确认立即调仓' }).click();
-  const oldConfirm = page.getByRole('dialog').getByRole('button', { name: '确认发送调仓委托' });
+  const oldConfirm = page.locator('dialog.tp-dialog[open]').getByRole('button', { name: '确认发送调仓委托' });
   await oldConfirm.waitFor();
   await hidden(page, true);
   const originalRevision = revision;
@@ -583,7 +626,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   const writes = [];
   page.on('request', req => {
     const url = new URL(req.url());
-    if (url.pathname.startsWith('/api/crossex/') && req.method() !== 'GET') writes.push(url.pathname);
+    if (url.pathname.includes('/crossex/') && req.method() !== 'GET') writes.push(url.pathname);
   });
 
   const pepeA = 'BINANCE_FUTURE_1000PEPE_USDT', pepeB = 'OKX_FUTURE_PEPE_USDT';
@@ -696,16 +739,14 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   assert.equal(await page.getByText('无法带入 CrossEx 组合').count(), 0);
   releasePepeRetry();
   await hidden(page, false);
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
-  await page.locator('.cx-instrument').getByText('空 OKX').waitFor();
+  await expectVenues(page, 'Binance', 'OKX');
   assert.equal(pepeCalls, 3); // 首包 503 + 后台打断的重试 #1 + 回前台续跑的重试 #1
 
   // 2) 等待重试期间点击「立即重试」立刻恢复并取消原定时器（无多余请求）
   await page.goto(`${site.origin}/#/crossex/${dogeA}/${dogeB}`);
   await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
   await page.getByRole('button', { name: '立即重试', exact: true }).click();
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
-  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  await expectVenues(page, 'Binance', 'Bybit');
   await page.waitForTimeout(1_700);
   assert.equal(dogeCalls, 2);
 
@@ -716,8 +757,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   assert.equal(xrpCalls, 1);
   await page.getByRole('button', { name: '重试', exact: true }).click();
   await page.getByText('合约目录暂时不可用，正在第 1/3 次自动重试…').waitFor();
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
-  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  await expectVenues(page, 'Binance', 'Bybit');
   assert.equal(xrpCalls, 3);
 
   // 4) 连续 4 次 503（初始 + 3 次自动重试）落错误页且不显示“执行器内部错误”，手动重试恢复
@@ -732,8 +772,7 @@ test('CrossEx 更新重启后目录瞬态 503 自动重试恢复，连续失败�
   }
   await page.setViewportSize(viewport);
   await page.getByRole('button', { name: '重试', exact: true }).click();
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
-  await page.locator('.cx-instrument').getByText('空 Bybit').waitFor();
+  await expectVenues(page, 'Binance', 'Bybit');
   assert.equal(ethCalls, 5);
 
   // 5) 400 非瞬态错误立即落错误页且不自动重试
@@ -774,8 +813,7 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
   flags.positionsBySymbol = { [bybitSym]: '0', [bnSym]: '0' };
 
   await page.goto(`${site.origin}/#/crossex/${bybitSym}/${bnSym}`);
-  await page.locator('.cx-instrument').getByText('多 Bybit').waitFor();
-  await page.locator('.cx-instrument').getByText('空 Binance').waitFor();
+  await expectVenues(page, 'Bybit', 'Binance');
   await page.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲', exact: true }).click();
   const hedgeGroup = page.getByRole('group', { name: '对冲方式' });
   const iocBtn = hedgeGroup.getByRole('button', { name: '限价 IOC', exact: true });
@@ -818,11 +856,12 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
 
   const startReq = page.waitForRequest(req => req.url().endsWith('/crossex/start') && req.method() === 'POST');
   await page.locator('.cx-preview').getByRole('button', { name: /确认发送|确认实盘/ }).click();
-  const dialog = page.getByRole('dialog');
+  const dialog = page.locator('dialog.tp-dialog[open]');
   await dialog.getByText(/立即发送市价单（无保护限价）/).waitFor();
   await dialog.getByRole('button', { name: '确认发送实盘委托', exact: true }).click();
   const startBody = (await startReq).postDataJSON();
   assert.equal(startBody.hedgeOrderType, 'market');
+  await cxTask(page);
   await page.locator('.cx-progress').getByText('普通 Maker + 市价', { exact: true }).waitFor();
   await page.locator('.cx-progress').getByText('市价对冲', { exact: true }).waitFor();
   const activePair = {
@@ -845,7 +884,7 @@ test('CrossEx 通用双腿可选市价对冲切换、风险提示、预览确认
     { venue: 'OKX', symbol: pepeB, base: 'PEPE', quote: 'USDT', supportCross: true },
   );
   await page.goto(`${site.origin}/#/crossex/${pepeA}/${pepeB}`);
-  await page.locator('.cx-instrument').getByText('多 Binance').waitFor();
+  await expectVenues(page, 'Binance', 'OKX');
   await page.getByRole('button', { name: '普通 Maker 挂单 + IOC 对冲', exact: true }).click();
   const disabledMarket = page.getByRole('group', { name: '对冲方式' }).getByRole('button', { name: '市价（无保护限价）', exact: true });
   assert.equal(await disabledMarket.isDisabled(), true);

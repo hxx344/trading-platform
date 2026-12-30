@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mobile, viewport } from './fixture.mjs';
-import { layout, adlSite } from './crossex-fixture.mjs';
+import { layout, adlSite, cxView } from './crossex-fixture.mjs';
 
 test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 390', { timeout: 60000 }, async t => {
   const { page, service, flags, orders, positions, panel, button } = await adlSite(t);
+  await cxView(page, '风险');
   await panel.getByText('上游 1/5（1最高·最高档） · CrossEx 5/5').waitFor();
   assert.equal(await panel.getByText('极高危', { exact: true }).count(), 1);
   assert.equal(await panel.getByText('上游 1/4（4最高·偏低） · CrossEx 5/5').count(), 1);

@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { pairKey } from '../../src/crossex/pair.ts';
 import { launchBrowser, mobile, openPage, viewport } from './fixture.mjs';
-import { layout, tradingSite } from './crossex-fixture.mjs';
+import { cxDepth, cxPick, cxRecord, cxTask, cxView, layout, tradingSite } from './crossex-fixture.mjs';
+
+async function chooseShort(page, venue) {
+  await cxPick(page);
+  await page.getByRole('button', { name: 'Gate KORU 多 + ' + (venue === 'Binance' ? 'BN' : venue) + ' KORU 空 (1:1)' }).click();
+  await cxDepth(page);
+  await page.locator('.cx-quote').getByText(venue + ' · 空').waitFor();
+}
+
+const taskButton = (page, name) => page.locator('.cx-progress').getByRole('button', { name, exact: true });
 
 test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务，1280 / 390', { timeout: 30000 }, async t => {
   const { site, service, orders } = await tradingSite(t);
@@ -15,7 +24,7 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   const page = await openPage(t, browser, site, viewport);
   const ticket = page.locator('.cx-ticket'), dialog = page.getByRole('dialog');
   const click = name => page.getByRole('button', { name, exact: true }).click();
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   await click('普通 Maker 挂单 + 市价 对冲');
   assert.equal(await ticket.getByLabel('最低价差').count(), 1);
   await ticket.getByRole('group', { name: '挂单腿' }).getByRole('button', { name: 'BN KORU 空' }).click();
@@ -34,19 +43,21 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   assert.match(await preview.innerText(), /无需 RPI 权限，拒单不换模式。单笔挂单最长 45 秒/);
   assert.doesNotMatch(await preview.innerText(), /最多追价 8 次|零头最多累计/);
   await page.setViewportSize(mobile);
+  await cxView(page, '委托');
   await layout(page, '390-generic-maker-preview');
   await click('确认实盘计划');
   assert.match(await dialog.innerText(), continuous);
   assert.match(await dialog.innerText(), /挂单准入价差 5 bp[\s\S]*实际成交价差可能低于门槛/);
   assert.match(await dialog.innerText(), /按原号核清本批实际成交.*至少 3 次.*至少 3 秒.*只减本批.*证据不全转人工/);
   await click('确认发送实盘委托');
+  await cxTask(page);
   await page.locator('.cx-progress').getByText(/挂单准入价差 5 bp/).waitFor();
   await page.locator('.cx-progress').getByText(/优先补差/).waitFor();
   const active = (await service.state('BINANCE')).job;
   assert.equal(active.autoResume.continuousRepriceUntil, active.validUntil);
   await click('暂停');
   await click('确认暂停');
-  await click('继续执行');
+  await taskButton(page, '继续执行').click();
   assert.match(await dialog.innerText(), /持续追价[\s\S]*优先补差/);
   await click('确认继续实盘');
   await page.locator('.cx-progress').getByRole('button', { name: '暂停', exact: true }).waitFor();
@@ -54,15 +65,15 @@ test('#281 CrossEx 通用 Maker 挂单准入价差、IOC 试算与暂停任务�
   assert.equal(resumed.autoResume.continuousRepriceUntil, resumed.validUntil);
   await click('暂停');
   await click('确认暂停');
-  await click('继续执行');
+  await taskButton(page, '继续执行').click();
   await click('取消');
-  await click('修改参数');
+  await taskButton(page, '修改参数').click();
   const editor = page.getByRole('form', { name: '修改暂停任务' });
   await editor.getByLabel('挂单准入价差').fill('8');
   await editor.getByText(/实际成交价差可能低于门槛/).waitFor();
-  await click('OKX');
-  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
-  await click('Binance');
+  await chooseShort(page, 'OKX');
+  await chooseShort(page, 'Binance');
+  await cxTask(page);
   await editor.waitFor();
   assert.equal(await editor.getByLabel('挂单准入价差').inputValue(), '8');
   await click('保存参数');
@@ -83,15 +94,16 @@ test('CrossEx 旧版普通 Maker 执行参数保留 8 次，手动继续确认�
   const browser = await launchBrowser();
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const progress = page.locator('.cx-progress');
+  await cxTask(page);
   await click('执行参数');
   await progress.getByText(/核实零成交后最多追价 8 次/).waitFor();
   assert.doesNotMatch(await progress.innerText(), /持续追价/);
   await click('暂停');
   await click('确认暂停');
-  await click('继续执行');
+  await taskButton(page, '继续执行').click();
   assert.match(await page.getByRole('dialog').innerText(), /在 24 小时授权内持续追价/);
   await click('确认继续实盘');
   await progress.getByRole('button', { name: '暂停', exact: true }).waitFor();
@@ -132,7 +144,8 @@ test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已
   await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false,
     items: [pair.legA, pair.legB].map(({ venue, symbol }) => ({ venue, symbol, base: 'POWER', quote: 'USDT', supportCross: true })) } }));
   await page.goto(site.origin + '/#/crossex/' + pair.legA.symbol + '/' + pair.legB.symbol);
-  await click('继续执行');
+  await cxTask(page);
+  await taskButton(page, '继续执行').click();
   assert.match(await dialog.innerText(), /主腿剩余 12180 POWER[\s\S]*只减平仓[\s\S]*持续追价[\s\S]*平仓补差只减仓/);
   assert.doesNotMatch(await dialog.innerText(), /最多追价 8 次|重新开多/);
   await layout(page, '1280-power-reprice');
@@ -146,7 +159,7 @@ test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已
   assert.equal(resumed.id, old.id);
   assert.equal(resumed.done, '7820');
   assert.equal(resumed.autoResume.continuousRepriceUntil, resumed.validUntil);
-  await click('停止任务');
+  await taskButton(page, '停止任务').click();
   await click('确认停止任务');
   await progress.getByRole('button', { name: '填入平仓计划' }).click();
   await click('单次');
@@ -156,6 +169,7 @@ test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已
   assert.match(await dialog.innerText(), /只减平仓[\s\S]*持续追价[\s\S]*主腿 12180 POWER/);
   assert.doesNotMatch(await dialog.innerText(), /最多追价 8 次|自动继续|平仓补差/);
   await click('确认发送实盘委托');
+  await cxTask(page);
   await progress.getByRole('button', { name: '暂停', exact: true }).waitFor();
   const single = (await state()).job;
   assert.equal(single.singleCloseRepriceUntil, single.validUntil);
@@ -175,6 +189,7 @@ test('CrossEx POWER 只减平仓继续前说明持续追价，确认后保留已
     await route.fulfill({ json: { message: '已确认替身操作' } });
   });
   await page.reload();
+  await cxTask(page);
   await progress.getByText(/迟到推送与核零记录冲突/).waitFor();
   await click('已在外部全平');
   await click('确认已全平并交接');
@@ -204,10 +219,10 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   const page = await openPage(t, browser, site);
   const button = name => page.getByRole('button', { name, exact: true });
   const click = name => button(name).click();
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   const preview = page.locator('.cx-preview'), progress = page.locator('.cx-progress');
   const dialog = page.getByRole('dialog'), maker = '普通 Maker 挂单 + 市价 对冲';
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   await click('按股数');
   await page.getByLabel('每腿总股数').fill('5');
   await page.getByLabel('每批上限').fill('3');
@@ -222,10 +237,10 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await preview.getByText(/普通 Maker 挂单价.*Binance 市价立即对冲（当前吃单末档 .*无保护限价）/).waitFor();
   assert.match(await preview.innerText(), /无需 RPI 权限，拒单不换模式。挂单最长 45 秒，零头最多累计 2 秒/);
   // Switching Binance <-> OKX clears active preview and updates mode label (+ 市价 <-> + IOC)
-  await click('OKX');
+  await chooseShort(page, 'OKX');
   assert.equal(await preview.count(), 0);
   assert.equal(await button('普通 Maker 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
-  await click('Binance');
+  await chooseShort(page, 'Binance');
   assert.equal(await button(maker).getAttribute('aria-pressed'), 'true');
   // slice > maxMarket (40000) shows error and blocks preview
   await page.getByLabel('每腿总股数').fill('50000');
@@ -241,7 +256,9 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
   await click(maker);
   for (const closing of [false, true]) {
     if (closing) {
+      await cxView(page, '委托');
       await click('双 FOK');
+      await cxTask(page);
       await click('填入平仓计划');
       // 填入平仓计划沿用刚保存的分批设置。重设为相同的两批，独立检查平仓编辑。
       assert.equal(await page.getByLabel('每批上限').inputValue(), '2');
@@ -257,6 +274,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     if (!closing) {
       await layout(page, '1280-maker');
       await page.setViewportSize(mobile);
+      await cxView(page, '委托');
       await layout(page, '390-maker');
     }
     await click('确认实盘计划');
@@ -269,6 +287,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
       await layout(page, '1280-close-restore');
     }
     await click('确认发送实盘委托');
+    await cxTask(page);
     await progress.getByText('执行中', { exact: true }).waitFor();
     if (closing) assert.equal(service.readonlyState().job.autoResume.restoreClose.base, '5');
     assert.match(await progress.locator('h2').innerText(), /Gate \/ Binance · 普通 Maker \+ 市价/);
@@ -284,7 +303,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
       assert.match(await dialog.innerText(), /撤销 Gate 普通 Maker 余单.*触发市价对冲/);
       await click('确认暂停');
       const before = orders.length;
-      await click('修改参数');
+      await taskButton(page, '修改参数').click();
       const editor = page.getByRole('form', { name: '修改暂停任务' });
       assert.equal(await editor.getByLabel('每腿总量').inputValue(), '5');
       await editor.getByLabel('每批上限').fill('2');
@@ -302,7 +321,7 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
       assert.equal(orders.length, before);
       assert.equal(service.readonlyState().job.status, 'paused');
       await page.setViewportSize(mobile);
-      await click('继续执行');
+      await taskButton(page, '继续执行').click();
       assert.match(await dialog.innerText(), /每腿剩余 2 股.*[\s\S]*Gate 普通 Maker 挂单，Binance/);
       assert.match(await dialog.innerText(), /最低价差 1.5 bp/);
       if (closing) assert.match(await dialog.innerText(), /Gate 按差额重新开多/);
@@ -321,14 +340,14 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     ]));
   }
   assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
-  await page.locator('.cx-history > summary').click();
-  await click('近期委托');
+  await cxRecord(page, '历史委托');
+  await page.locator('.cx-history tbody tr').first().waitFor();
   const orderText = await page.locator('.cx-history').innerText();
   assert.match(orderText, /委托价 \/ 均价/);
   assert.match(orderText, /卖 · 市价/);
   assert.match(orderText, /市价 \/ 10\.01/);
   assert.doesNotMatch(orderText, /保护价 0/);
-  await click('近期成交');
+  await cxRecord(page, '成交记录');
   const pairs = page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + 市价' });
   await pairs.nth(3).waitFor();
   assert.equal(await pairs.count(), 4);
@@ -354,12 +373,13 @@ test('CrossEx 普通 Maker 无 RPI 权限，模式切换、Binance 分时开平�
     } });
   });
   await refresh();
-  await progress.getByText(/Binance 市价 卖 1\.5 股，市价单（无保护限价）/).waitFor();
-  const progressText = await progress.innerText();
-  assert.doesNotMatch(progressText, /保护价/);
+  await page.locator('.cx-pairs').getByText('普通 Maker + FOK 补对冲').waitFor();
   assert.equal(await page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + 市价' }).count(), 4);
   assert.equal(await page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + IOC' }).count(), 1);
   assert.equal(await page.locator('.cx-pairs tbody tr').filter({ hasText: '普通 Maker + FOK 补对冲' }).count(), 1);
+  await cxTask(page);
+  await progress.getByText(/Binance 市价 卖 1\.5 股，市价单（无保护限价）/).waitFor();
+  assert.doesNotMatch(await progress.innerText(), /保护价/);
   await layout(page, '390-maker-pending');
   await page.setViewportSize(viewport);
   await layout(page, '1280-maker-pending');
@@ -382,7 +402,8 @@ test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate
   const page = await openPage(t, browser, site, mobile);
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const progress = page.locator('.cx-progress');
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
+  await cxTask(page);
   await click('继续等价差补对冲');
   await click('确认继续等价差补对冲');
   await progress.getByText('待补对冲', { exact: true }).waitFor();
@@ -393,10 +414,9 @@ test('CrossEx 普通 Maker 部成后手工授权补对冲，待补目标与 Gate
   assert.deepEqual(orders.map(o => [o.orderType ?? 'LIMIT', o.tif, o.filled]), [
     ['LIMIT', 'POC', '10'], ['MARKET', 'IOC', '4'], ['LIMIT', 'FOK', '6'],
   ]);
-  await page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await progress.getByText('已完成', { exact: true }).waitFor();
-  await page.locator('.cx-history > summary').click();
-  await click('近期成交');
+  await cxRecord(page, '成交记录');
   await page.locator('.cx-pairs').getByText('普通 Maker + 市价 · 含 FOK 补对冲').waitFor();
   await layout(page, '390-maker-repair');
 });
@@ -415,15 +435,16 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   const progress = page.locator('.cx-progress');
   const preview = page.locator('.cx-preview');
   const dialog = page.getByRole('dialog');
-  const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
+  const refresh = () => page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   const start = async () => {
     await click('确认实盘计划');
     assert.match(await dialog.innerText(), /Gate RPI 挂单，OKX.*限价 IOC 对冲/);
     await click('确认发送实盘委托');
+    await cxTask(page);
     await progress.getByText('执行中', { exact: true }).waitFor();
     assert.match(await progress.locator('h2').innerText(), /Gate \/ OKX · RPI \+ IOC/);
   };
-  await page.goto(site.origin + '/#/crossex/detail');
+  await page.goto(site.origin + '/#/crossex');
   assert.equal(await button('双 FOK').getAttribute('aria-pressed'), 'true');
   await click('按股数');
   await page.getByLabel('每腿总股数').fill('5');
@@ -434,14 +455,12 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   assert.equal(await preview.count(), 0);
   assert.ok(await button('预览实盘开仓').isDisabled());
   flags.supportRpi = true;
-  await click('OKX');
+  await chooseShort(page, 'OKX');
   assert.equal(await button('RPI 挂单 + IOC 对冲').getAttribute('aria-pressed'), 'true');
-  if (await page.locator('.cx-portfolio').isVisible()) {
-    assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
-    await click('按股数');
-    await page.getByLabel('每腿总股数').fill('5');
-    await click('单次');
-  }
+  assert.equal(await page.getByLabel('每腿参考金额').inputValue(), '');
+  await click('按股数');
+  await page.getByLabel('每腿总股数').fill('5');
+  await click('单次');
   await page.locator('.cx-ticket').getByText(/OKX KORU 空 IOC 保护价/).waitFor();
   await page.route('**/api/crossex/preview', async route => {
     const body = await (await route.fetch()).json();
@@ -458,12 +477,13 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   if (process.env.TP_CROSSEX_SCREENSHOTS) await page.evaluate(() => window.scrollTo(0, 0));
   await layout(page, '1280-rpi');
   await page.setViewportSize(mobile);
+  await cxView(page, '委托');
   await layout(page, '390-rpi');
   await start();
   await click('暂停');
   assert.match(await dialog.innerText(), /撤销 Gate RPI 余单/);
   await click('确认暂停');
-  await click('继续执行');
+  await taskButton(page, '继续执行').click();
   assert.match(await dialog.innerText(), /Gate RPI 挂单，OKX/);
   await click('确认继续实盘');
   await progress.getByText('执行中', { exact: true }).waitFor();
@@ -483,12 +503,12 @@ test('CrossEx 明确选择 RPI，预览防串、暂停恢复、OKX 等股开平�
   assert.deepEqual(orders.slice(2).map(o => [o.venue, o.side, o.tif, o.reduceOnly]), [
     ['GATE', 'SELL', 'RPI', true], ['OKX', 'BUY', 'IOC', true],
   ]);
-  await page.locator('.cx-history > summary').click();
-  await click('近期成交');
+  await cxRecord(page, '成交记录');
   const pairs = page.locator('.cx-pairs tbody tr');
   await pairs.first().waitFor();
   assert.equal(await pairs.filter({ hasText: 'RPI + IOC' }).count(), 2);
-  await page.locator('.cx-history > summary').click();
+  await cxRecord(page, '双腿持仓');
+  await cxTask(page);
 
   // Replay a disconnected, partially filled pair. Never offer FOK absence proof or external handoff.
   await page.route('**/api/crossex/state?*', async route => {

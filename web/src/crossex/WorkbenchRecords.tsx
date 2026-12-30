@@ -89,6 +89,10 @@ export function WorkbenchRecords(props: Props) {
         ? <FundingLedger key={row.key} row={row} state={state} onExpired={onExpired} />
         : <TableEmpty>暂无可核实归属的本组账单，请先核对账户和持仓。</TableEmpty>
       : <div className="cx-history">
+        {(tab === 'orders' || tab === 'trades') && <small className="cxw-counts">
+          当前挂单 {account?.openOrders.length ?? '—'} · {state.historyError ? '委托 — · 成交 — · 历史读取失败'
+            : state.historyLoaded === false ? '正在加载近期记录…' : `委托 ${state.orders.length} · 成交 ${state.trades.length}`}
+        </small>}
         <div className="cxw-line"><div className="cxw-scope">
           {tab !== 'all' && tab !== 'open' && <div className="cx-seg" role="group" aria-label="记录范围">
             <button type="button" aria-pressed={byContract} onClick={() => setByContract(true)}>本组合约</button>

@@ -357,7 +357,7 @@ export function useCrossEx(onExpired: () => void, retired: boolean, showHistory 
             : !account || state.accountError ? '等待有效的账户快照'
               : draft.closeBasis && (draft.closeBasis.positionVersion === undefined || draft.closeBasis.positionVersion !== (account.positionVersion ?? null))
                 ? '等待核对本组平仓持仓身份'
-              : busyJob ? '已有任务，请在上方查看进度'
+              : busyJob ? '已有任务，请在「任务」中查看进度'
                 : draft.exit && activeRow?.adl ? '条件退出与 ADL 保护冲突，请先核实并手动处理 ADL'
                 : draft.exit && activeRow?.rebalance ? '条件退出前请先停用本组自动调仓'
                 : draft.exit && !account.positionVersion ? '等待核实条件退出的双腿持仓身份'

@@ -4,7 +4,12 @@ import { canCheckMakerConflict, checkMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck } from './entry-rejects.ts';
 import { classify, completeOpenOrderList, fokZeroKey, makerBase, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
 import { executeAcceptedBalance, transition, verifyReconcile, type Runtime } from './execution.ts';
-import { isPairCleanlyMatched, MAX_GENERIC_REPRICES, MAX_ROUTER_FAILURES, reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
+import { reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
+import { eligibleResumeJob, isPairCleanlyMatched } from './batch-rules.ts';
+import {
+  afterRepairDelay, beginRecoveredFill, beginRecoveryCheck, genericReopenWait, HEDGE_MIN_MS,
+  MAX_ATTEMPTS, MAX_REDUCES, REOPEN_WAIT_MS, repairStrategy, retryDelayMs, TRIES_PER_STRATEGY,
+} from './batch-budget.ts';
 import { D, matched, requireBalanceReady, requireJobWindow, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { conflict, emptyEvidence, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { checkAssetFeed, closePositionId, limitIdleBalance, validIdentity, watchCloseEcho } from './maker-state.ts';
@@ -13,24 +18,10 @@ import { canAutoResume, closeRestoreGrant, intentSymbol, isLegacyExecution, lega
 import { belowHedgeMinimum, priceBalance } from './pricing.ts';
 import { isMakerMode, makerBatch, MAKER_MODES, usesKoruOpenRecovery, type Account, type BalancePreview, type BalanceStrategy, type Intent, type Job, type Order, type PairConfig, type ShortVenue } from './types.ts';
 
-const DELAYS = [2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
-// 单腿和未核清的原单每多等一刻都是敞口。首次立即处理，随后快速重试，再逐步退避。
-const URGENT_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 4, 8, 15, 30, 30, 30, 60] as const;
 const CLOSE_RULE_RETRY_MAX_MS = 600;
-// 原单未核清时前几次同样快查，随后退到长间隔，保持数小时的核对时长。
-const PENDING_DELAYS = [0, 0.1, 0.25, 0.5, 1, 2, 5, 10, 20, 30, 60, 60, 120, 120, 300] as const;
-const MAX_ATTEMPTS = 40;
-const TRIES_PER_STRATEGY = 3;
-const MAX_REDUCES = 3;
 const MAX_CLOSE_RESTORES = 3;
-// 短时拒单或读取故障往往几秒内恢复。单腿持续不足这段时间时继续补齐，不改为减仓。
-const HEDGE_MIN_MS = 3000;
-// 补齐连续失败后已减到配平，没有敞口。隔开再开仓，避免短时故障几秒内用完减仓次数。
-const REOPEN_WAIT_MS = 15_000;
-const genericReopenWait = (reduces?: number) => REOPEN_WAIT_MS * Math.max(1, reduces ?? 0);
 const NOTICE_AT = 6;
 const URGENT_NOTICE_AT = 10;
-const STABLE_MS = 600_000;
 export const HEDGE_WAIT_MS = 60_000;
 
 export function grantAutoResume(job: Job, enabled = true) {
@@ -45,18 +36,8 @@ export function grantAutoResume(job: Job, enabled = true) {
   else delete job.autoResume;
 }
 
-/**
- * 系统停下且仍持有自动续跑授权的任务。冲突仅允许全量入账且配平的分批开仓挂单复核。
- * 旧版会原样保留授权字段。有效期对不上，说明用户在旧版里重新继续过，其后的暂停不得被唤醒。
- */
 export function autoResumeJob(s: Ledger): Job | undefined {
-  const job = s.job, io = s.iocEvidence, adl = s.adl?.incident?.status;
-  if (!job?.autoResume || job.plan.exit || job.conditionalExit || job.autoResume.until !== job.validUntil ||
-      ((job.chaseCount ?? 0) > MAX_GENERIC_REPRICES && !job.pending && !job.ioc) ||
-      !['paused', 'review'].includes(job.status) || job.stopRequested ||
-      (s.pendingConflict && !canCheckMakerConflict(s)) || s.pendingIdentityConflict || io?.pendingConflict || io?.pendingIdentityConflict ||
-      s.rebalance?.pending || adl === 'checking' || adl === 'pending') return;
-  return job;
+  return eligibleResumeJob(s, canCheckMakerConflict);
 }
 
 const hasResidual = (s: Ledger) => Boolean(s.job && !s.job.pending && !s.job.ioc && (isLegacyExecution(s.job.plan)
@@ -75,15 +56,7 @@ const used = (s: Ledger) => {
   return auto.done !== s.job!.done || (key !== undefined && auto.residual !== key) ? 0 : auto.attempts;
 };
 
-const delayMs = (s: Ledger, attempts: number) => {
-  const delays = hasResidual(s) ? URGENT_DELAYS
-    : (s.job?.pending || s.job?.ioc || s.job?.autoResume?.generic) ? PENDING_DELAYS : DELAYS;
-  // 换原号立即查，未知结果按该原号退避。任务累计次数仍按 attempts 熔断。
-  const repair = s.job?.autoResume?.generic ? s.job.genericRepair : undefined;
-  const checks = repair && s.job?.pending ? repair.pendingChecks ?? 0
-    : repair && hasResidual(s) ? repair.residualChecks ?? 0 : attempts;
-  return delays[Math.min(checks, delays.length - 1)]! * 1000;
-};
+const delayMs = (s: Ledger, attempts: number) => retryDelayMs(s.job, hasResidual(s), attempts);
 
 export function autoResumeAt(s: Ledger) {
   const job = autoResumeJob(s);
@@ -622,27 +595,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
       a.checkingConflict = true;
       j.message = '正在按原号核对满成挂单、同批对冲和两腿实仓';
     }
-    if (a.done !== j.done) Object.assign(a, { done: j.done, attempts: 0, tries: 0, reduces: 0 });
-    else if (key !== undefined && a.residual !== key) Object.assign(a, { attempts: 0, tries: 0 });
-    else if (a.at !== undefined && at - a.at > STABLE_MS + plan.intervalSec * 1000) a.attempts = 0;
-    // 原单未核清时保留标记，核清后仍是同一处单腿就继续累计，避免反复清零绕过次数上限。
-    if (key !== undefined) {
-      if (a.residual !== key) {
-        a.residualAt = at;
-        if (j.genericRepair) j.genericRepair.residualChecks = 0;
-      }
-      if (j.genericRepair) j.genericRepair.residualChecks = (j.genericRepair.residualChecks ?? 0) + 1;
-      a.residual = key;
-    } else if (!j.pending && !j.ioc) {
-      delete a.residual;
-      delete a.residualAt;
-    }
-    if (j.pending && a.generic && j.genericRepair) {
-      j.genericRepair.pendingChecks = (j.genericRepair.pendingChecks ?? 0) + 1;
-    }
-    a.attempts++;
-    a.at = at;
-    delete a.nextAt;
+    beginRecoveryCheck(j, at, key, plan.intervalSec);
   });
   try { requireJobWindow(job, now()); }
   catch { return giveUp('本次确认已满 24 小时或时钟异常'); }
@@ -707,21 +660,11 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         // 本轮查原单才发现首腿成交时，进入本批补差前就建立时间窗。
         // 包括升级前留下的原单，不能沿用上一批 tries，也不能反复重置同一笔未决。
         if (resolvingFirst && book.state.job?.genericRepair?.first) {
-          book.update(s => {
-            const a = s.job!.autoResume!;
-            // A 腿入账已推进进度。同步计次基准，避免下一次复查抹掉本轮失败。
-            if (a.done !== s.job!.done) Object.assign(a, { done: s.job!.done, attempts: 1, reduces: 0 });
-            a.tries = 0;
-            a.residual = residualKey(s);
-            a.residualAt = now();
-            s.job!.genericRepair!.residualChecks = 1;
-          });
+          book.update(s => beginRecoveredFill(s, residualKey, now));
         }
-        const repairState = book.state.job!.genericRepair;
-        const inRollback = Boolean(repairState?.first && new D(repairState.reduced).gt(0));
-        const auto = book.state.job!.autoResume!;
-        const exhausted = (repairState?.routerRejects?.length ?? 0) >= MAX_ROUTER_FAILURES;
-        if (exhausted && plan.action === 'open' && !inRollback) {
+        const { reduce, waitForRollback } = repairStrategy(book.state.job!, plan.action);
+        if (waitForRollback) {
+          const auto = book.state.job!.autoResume!;
           // Exact refusals can arrive faster than countTry's minimum exposure
           // window. Wait out the same window without sending another hedge.
           const key = residualKey(book.state), at = now();
@@ -737,16 +680,13 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
             return;
           }
         }
-        const reduce = plan.action === 'close' || inRollback || (auto.tries ?? 0) >= TRIES_PER_STRATEGY || exhausted;
         try {
           const result = await repairGenericResidual(runtime, allow, reduce, MAX_REDUCES);
           if (!result) return giveUp('当前组合存在单腿，合约归属、原批次或剩余修复额度无法确认');
           if (!alive()) return;
           book.update(s => {
             const a = s.job!.autoResume!;
-            const isPartial = result === 'partial_hedged' || result === 'partial_reduced';
-            const isReduced = result === 'reduced' || result === 'partial_reduced';
-            a.nextAt = now() + (isPartial ? 250 : isReduced ? genericReopenWait(a.reduces) : 0);
+            a.nextAt = now() + afterRepairDelay(result, a.reduces);
             s.job!.message = result === 'partial_reduced'
               ? '已部分只减本批多出的一腿，继续减仓对齐'
               : result === 'partial_hedged'

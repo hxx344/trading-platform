@@ -1,5 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
-import { isPairCleanlyMatched } from './generic-exec.ts';
+import { isPairCleanlyMatched } from './batch-rules.ts';
 import type { Ledger, RecentExecutions } from './ledger.ts';
 import { accountPosFor, intentSymbol, parseSymbolInfo, signedFactor, supportsMinSpread } from './pair.ts';
 import { pepeHedge } from './pepe.ts';

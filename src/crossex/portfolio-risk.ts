@@ -1,16 +1,15 @@
 import { pepeHedge } from './pepe.ts';
-import { autoResumeJob } from './auto-resume.ts';
+import { batchBelongsTo, eligibleResumeJob, isPairCleanlyMatched, matchesBatchLead } from './batch-rules.ts';
 import { active, D, isFlat, requireJobWindow } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
 import { leverageConflictMessage, leverageReserveConflict, leverageSymbol } from './leverage-conflicts.ts';
 import { accountDetailFor, accountPosFor, canAutoResume, closeOrderSide, fxRateForCoin, intentSymbol, isLegacyExecution,
-  isLegacyKoruPair, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey, quoteCoinOf, resolveMakerLeg, resolvePair,
+  isLegacyKoruPair, ownedQtyFor, ownedSymbolMap, pairKey, quoteCoinOf, resolveMakerLeg, resolvePair,
   resolveRoleSpecs, signedFactor, supportsMinSpread } from './pair.ts';
 import { defaultLimits, portfolioErrors as error } from './portfolio-policy.ts';
 import { isGenericChildOrder, type Account, type Intent, type PairConfig, type PortfolioRow, type PortfolioView } from './types.ts';
 import type { Market } from './market.ts';
 import type { Pricing } from './pricing.ts';
-import { isPairCleanlyMatched } from './generic-exec.ts';
 import { groupPnlUsd } from './portfolio-cost.ts';
 import { computePortfolioEntryBasis } from './portfolio-entry.ts';
 
@@ -132,18 +131,15 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
   }
   // 原号已结清的残腿仍需及时处理。只用于调度，不扩大未决、预留或交接的范围。
   function currentRepair(s: Ledger) {
-    const job = autoResumeJob(s), batch = job?.genericRepair, first = batch?.first, pair = s.activePair;
+    const job = eligibleResumeJob(s), batch = job?.genericRepair, first = batch?.first, pair = s.activePair;
     if (!job?.autoResume?.generic || !batch || !first?.terminal || !first.id || !pair || !s.binding ||
         job.ioc || job.pendingHedge || job.hedgeCheck || s.pendingConflict || s.dividendPosition ||
         s.bindingVersion !== primary().bindingVersion || s.binding.uid !== primary().binding?.uid ||
-        batch.binding !== s.bindingVersion || batch.until !== job.validUntil || batch.pair !== pairKey(pair) ||
-        batch.pair !== pairKey(resolvePair(job.plan)) || isLegacyExecution(job.plan) || !canAutoResume(job.plan)) return;
+        !batchBelongsTo(s, job, batch) || batch.pair !== pairKey(resolvePair(job.plan)) ||
+        isLegacyExecution(job.plan) || !canAutoResume(job.plan)) return;
     try { requireJobWindow(job, now()); } catch { return; }
     const { makerSpec: lead } = resolveRoleSpecs(pair, resolveMakerLeg(job.plan));
-    const prefix = job.plan.mode === 'maker' ? 'cx-m-' : job.plan.mode === 'rpi' ? 'cx-r-' : 'cx-f-';
-    const opening = job.plan.action === 'open';
-    if (first.text !== prefix + batch.batch || first.venue !== lead.venue || intentSymbol(first) !== lead.symbol ||
-        first.reduceOnly === opening || first.side !== (opening ? openOrderSide(lead.side) : closeOrderSide(lead.side)) ||
+    if (!matchesBatchLead(job.plan, batch, first, lead) ||
         !new D(first.filled).gt(batch.reduced) || isPairCleanlyMatched(s, pair)) return;
     return { batch, first, lead };
   }

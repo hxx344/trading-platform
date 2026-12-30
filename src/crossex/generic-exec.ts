@@ -1,5 +1,14 @@
 // 通用双腿跨所全仓定价与执行模块（覆盖非 legacy KORU 1:1 组合，如 BN KORU 空 + HL/Gate/BN/OKX EWY 多 1:3 等已开放交易的永续）。
 // 严格保留资金安全底线：发单前落盘意图、按原号核对、平仓强制 reduceOnly、FX 折算缺失 fail-closed、未知结果禁盲重发。
+import {
+  batchBelongsTo, isGenericHedgeText, isPairCleanlyMatched, MAX_GENERIC_REPRICES, netProgress, repairExposure,
+} from './batch-rules.ts';
+import {
+  hasRepairBudget, MAX_GENERIC_REPAIR_SLICES, MAX_ROUTER_FAILURES, recordRollback, rejectBatchIntent,
+  reserveBatchIntent, settleBatchOrder, type BatchCharge,
+} from './batch-budget.ts';
+export { isPairCleanlyMatched, MAX_GENERIC_REPRICES, type GenericRepair } from './batch-rules.ts';
+export { MAX_GENERIC_REPAIR_SLICES, MAX_ROUTER_FAILURES } from './batch-budget.ts';
 import { evaluateExit, negativeFunding, requireExitOwnership, requireExitWindow, requireRemainingIdentity } from './conditional-exit.ts';
 import { EXIT_DAY } from './exit-conditions.ts';
 import { pepeHedge, pepeOpeningIssue } from './pepe.ts';
@@ -31,7 +40,6 @@ import {
   makerSpreadNeedsFx,
   intentSymbol,
   hasLimitOnlyLeg,
-  limitOnlyVenue,
   pairModeIssue,
   koreaPair,
   isLegacyKoruPair,
@@ -77,12 +85,8 @@ function pepeSecondLimit(sizes: NonNullable<ReturnType<typeof pepeHedge>>, aFirs
   if (ratio.isZero()) return limit;
   return buy ? D.min(limit, down(anchor.div(ratio), tick)) : D.max(limit, up(anchor.times(ratio), tick));
 }
-const isGenericHedgeText = (text: string) => /^cx-[ih]-/.test(text);
 const MAX_CANCEL_ATTEMPTS = 3;
 const GENERIC_REPOST_MS = 500;
-export const MAX_GENERIC_REPRICES = 8;
-export const MAX_GENERIC_REPAIR_SLICES = 6;
-export const MAX_ROUTER_FAILURES = 3;
 const STRICT_DECIMAL = /^-?\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_NONNEG = /^\d{1,30}(?:\.\d{1,36})?$/;
 const STRICT_STAMP = /^\d{13}$/;
@@ -414,36 +418,6 @@ export class RepairDepthError extends ContractError {
   }
 }
 
-// Written with the first intent. The starting positions and confirmed fills
-// are independent of the display tail and survive lost replies and restarts.
-export interface GenericRepair {
-  batch: string;
-  binding: string;
-  until: number;
-  pair: string;
-  beforeA: string;
-  beforeB: string;
-  beforeDone: string;
-  maxA: string;
-  maxB: string;
-  first?: Order;
-  target?: string;
-  hedged: string;
-  reduced: string;
-  reductions: number;
-  priorReductions: number;
-  /** 首轮对冲与平仓修复同用 cx-i-。只有随意图落盘的本单预扣可以退回。 */
-  pendingReduction?: string;
-  reductionRefusals?: number;
-  /** 仅用于本张未决单的查单间隔，不能给任务的恢复/只减额度退款。 */
-  pendingChecks?: number;
-  residualChecks?: number;
-  slices?: number;
-  /** 核零拒单按本批累计，进度变化和重启均不退款。每笔只允许下一张对冲消耗一次。 */
-  routerRejects?: { text: string; id: string; qty: string; hedged: string }[];
-  shrinkNext?: true;
-}
-
 function sameSymbolPositions(
   account: Account,
   expectedMap: Readonly<Record<string, string>>,
@@ -526,29 +500,6 @@ export async function readAccountAfterGenericSettled(
   return account;
 }
 
-export function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?: Order): boolean {
-  const ownedMap = ownedSymbolMap(s.owned, s.ownedBySymbol);
-  if (pair.ratioMode === 'qty') {
-    return matchedPairPositions(ownedMap, pair, { allowRatioDrift: false });
-  }
-  if (!matchedPairPositions(ownedMap, pair, { allowRatioDrift: true })) return false;
-  if (new D(ownedMap[pair.legA.symbol] ?? '0').isZero() && new D(ownedMap[pair.legB.symbol] ?? '0').isZero()) {
-    return true;
-  }
-  if (s.job?.hedgeCheck && koreaPair(pair)) return false;
-  const batch = s.job?.genericRepair;
-  if (batch?.first) {
-    const first = new D(batch.first.filled), remaining = first.minus(batch.reduced);
-    if (!remaining.isZero() && (!batch.target || !remaining.times(batch.target).eq(first.times(batch.hedged)))) return false;
-  }
-  const ref = settledOrder ?? s.job?.lastOrders[0];
-  if (ref) {
-    if (isGenericHedgeText(ref.text)) return new D(ref.filled).eq(ref.qty);
-    if (isGenericFirstText(ref.text) && new D(ref.filled).gt(0)) return false;
-  }
-  return true;
-}
-
 function pauseLighterLimit(job: Job, code?: string) {
   if (code !== LIGHTER_ORDER_LIMIT) return;
   delete job.autoResume;
@@ -591,80 +542,14 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
       job.message = '连续追价已达上限，请复核';
     }
   }
-  const repair = job.genericRepair;
-  const first = isGenericFirstText(order.text) && (!repair || order.text.slice(5) === repair.batch);
-  const child = !!repair && isGenericChildOrder(order.text, repair.batch);
-  const rollback = child && order.text.startsWith('cx-br-');
-  const charged = child && repair?.pendingReduction === order.text;
-  const partialRepair = child && filled.gt(0) && filled.lt(order.qty);
-  if ((child || first) && filled.gt(0)) {
-    // 单批也用本次已结首腿的批号核对迟到逐笔，不建立任何恢复授权。
-    if (first) s.hedgeVeto = { batch: order.text.slice(5) };
-    const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
-      filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
-    if (trades.length) {
-      const veto = s.hedgeVeto ??= { batch: repair!.batch };
-      (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
-    }
-  }
-  if (repair) {
-    if (charged) {
-      delete repair.pendingReduction;
-      delete repair.reductionRefusals;
-    }
-    if (first) {
-      if (filled.gt(0)) repair.first = order;
-      else delete job.genericRepair;
-    } else if (rollback) {
-      repair.reduced = new D(repair.reduced).plus(filled).toFixed();
-      if (partialRepair) {
-        repair.slices = (repair.slices ?? 0) + 1;
-        repair.reductions = Math.max(0, repair.reductions - 1);
-      }
-    } else if (child) {
-      repair.hedged = new D(repair.hedged).plus(filled).toFixed();
-      if (confirmedRouterFailure(order) && s.pendingRouterOutcome === 'busy' &&
-          job.autoResume?.generic && job.autoResume.until === repair.until && job.validUntil === repair.until &&
-          now < repair.until && !job.stopRequested && !job.conditionalExit && canAutoResume(job.plan) &&
-          !isLegacyExecution(job.plan) && repair.binding === s.bindingVersion && new D(repair.reduced).isZero()) {
-        (repair.routerRejects ??= []).push({ text: order.text, id: order.id, qty: order.qty, hedged: repair.hedged });
-        repair.shrinkNext = true;
-      }
-      // A fully filled child can still leave this batch short. Charge it
-      // exactly once, including on a restart that only resolves the old ID.
-      if (partialRepair || (filled.gt(0) && repair.target && new D(repair.hedged).lt(repair.target))) {
-        repair.slices = (repair.slices ?? 0) + 1;
-        if (charged && order.reduceOnly && job.plan.action === 'close' && order.text.startsWith('cx-i-')) {
-          repair.reductions = Math.max(0, repair.reductions - 1);
-        }
-      }
-    } else if (/^cx-b[rh]-/.test(order.text) && filled.isZero()) {
-      // Zero-fill manual balance keeps existing genericRepair batch context intact.
-    } else {
-      // Another workflow settled this position. It cannot grant a new repair.
-      delete job.genericRepair;
-    }
-  }
+  const { repair, rollback } = settleBatchOrder(s, order, now, filled, confirmedRouterFailure(order));
   if (filled.gt(0)) {
     const prev = new D(ownedQtyFor(s, sym));
     const delta = order.side === 'BUY' ? filled : filled.neg();
     setOwnedSymbol(s, sym, prev.plus(delta).toFixed());
     if (job.hedgeCheck && isGenericFirstText(order.text)) job.hedgeCheck.firstAt ??= Math.min(now, order.at);
-    if (sym === pair.legA.symbol) {
-      const manualBalanceReduce = /^cx-br-/.test(order.text) && !rollback;
-      const manualBalanceHedge = /^cx-bh-/.test(order.text);
-      const subFromDone = rollback
-        || (manualBalanceReduce && job.plan.action === 'open')
-        || (manualBalanceHedge && job.plan.action === 'close');
-      job.done = D.max(0, new D(job.done).plus(subFromDone ? filled.neg() : filled)).toFixed();
-    }
-    if (rollback && job.autoResume) {
-      job.autoResume.done = job.done;
-      // 只按回减后已配平的净进度重置。分片暂时多出的首腿不能解除原地回退熔断。
-      const advanced = new D(job.done).gt(repair!.beforeDone) && isPairCleanlyMatched(s, pair, order);
-      job.autoResume.reduces = advanced ? 0 : repair!.priorReductions + 1;
-      job.autoResume.lastReductionAt = now;
-    }
+    if (sym === pair.legA.symbol) job.done = netProgress(job, order, filled, rollback);
+    if (rollback && job.autoResume) recordRollback(s, pair, order, repair!, now);
     if (isGenericHedgeText(order.text) && (!repair || new D(repair.hedged).eq(filled))) {
       job.batches += 1;
     }
@@ -995,9 +880,9 @@ async function submitAndWait(
   runtime: Runtime,
   intent: Intent,
   guard: () => void,
-  opts?: { waitMs?: number; cancelBy?: number; refreshCancelBy?: (deadline: number, canWake: () => boolean) => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
-    firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents; start?: GenericRepair; secondTarget?: string;
-    reduction?: boolean; repricing?: () => boolean; hedgeQuote?: Quote;
+  opts?: BatchCharge & { waitMs?: number; cancelBy?: number; refreshCancelBy?: (deadline: number, canWake: () => boolean) => Promise<number | null>; shouldStop?: () => boolean; sleep?: (ms: number) => Promise<void>;
+    firstCheck?: Job['hedgeCheck']; receipts?: MakerReceipts; events?: OrderEvents;
+    repricing?: () => boolean; hedgeQuote?: Quote;
     onBeforeSettle?: (pendingTrades: Record<string, { tradeId?: string; orderId?: string; filled?: string; tradePrice?: string; at?: number }>, terminal: Order) => void },
 ): Promise<Order> {
   const { book, now, client } = runtime;
@@ -1019,25 +904,7 @@ async function submitAndWait(
     Object.assign(s, emptyEvidence());
     s.pendingAt = now();
     if (opts?.hedgeQuote) s.hedgeReference = hedgeReference(intent, opts.hedgeQuote, s.pendingAt);
-    if (opts?.start) {
-      s.job!.genericRepair = opts.start;
-      // 新挂单与前一批可能同量、主腿进度也可能不变。只清本批补差计数。
-      const auto = s.job!.autoResume;
-      if (auto?.generic && isMakerTif(intent.tif)) {
-        auto.tries = 0;
-        delete auto.residual;
-        delete auto.residualAt;
-      }
-    } else if (isGenericFirstText(intent.text)) delete s.job!.genericRepair;
-    if (s.job!.genericRepair) {
-      s.job!.genericRepair.pendingChecks = 0;
-      delete s.job!.genericRepair.shrinkNext;
-      if (opts?.secondTarget) s.job!.genericRepair.target = opts.secondTarget;
-      if (opts?.reduction) {
-        s.job!.genericRepair.reductions++;
-        s.job!.genericRepair.pendingReduction = intent.text;
-      }
-    }
+    reserveBatchIntent(s.job!, intent, opts);
     if (opts?.firstCheck) s.job!.hedgeCheck = { ...opts.firstCheck, firstAt: s.pendingAt };
   });
   const watch = watchEvidence(book)!;
@@ -1073,17 +940,7 @@ async function submitAndWait(
         book.update(s => {
           s.job!.pending = null;
           if (opts?.firstCheck) delete s.job!.hedgeCheck;
-          if (opts?.start) delete s.job!.genericRepair;
-          const repair = s.job!.genericRepair;
-          if (repair?.first && isGenericChildOrder(intent.text, repair.batch)) {
-            const veto = s.hedgeVeto ??= { batch: repair.batch };
-            (veto.refused ??= []).push(intent.text);
-            if (repair.pendingReduction === intent.text) {
-              delete repair.pendingReduction;
-              repair.reductions = Math.max(0, repair.reductions - 1);
-              repair.reductionRefusals = (repair.reductionRefusals ?? 0) + 1;
-            }
-          }
+          rejectBatchIntent(s, intent, opts?.start);
           if (shrinking) {
             // No verified new exchange order exists to derive another size.
             // Never silently re-expand to the original amount on the next tick.
@@ -2472,8 +2329,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const s = book.state, job = s.job, batch = job?.genericRepair, first = batch?.first;
   if (job?.autoResume?.generic !== true || !batch || !first?.terminal || !s.activePair || !s.binding ||
       job.stopRequested || job.conditionalExit || isLegacyExecution(job.plan) || runtime.stopping() ||
-      !canAutoResume(job.plan) || batch.binding !== s.bindingVersion || batch.until !== job.validUntil ||
-      job.autoResume.until !== batch.until || batch.pair !== pairKey(s.activePair) || s.inBatch ||
+      !canAutoResume(job.plan) || !batchBelongsTo(s, job, batch) || s.inBatch ||
       job.pending || job.ioc || job.pendingHedge || job.hedgeCheck || s.rebalance?.pending || s.dividendPosition ||
       s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict || s.iocEvidence?.pendingIdentityConflict ||
       s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending') return;
@@ -2481,43 +2337,16 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   if (book.hedgeDisputed(first.text)) return;
   requireTradingPair(pair);
   if (pairModeIssue(pair, plan.mode, plan.makerLeg)) return;
-  const opening = plan.action === 'open', maker = resolveMakerLeg(plan), aFirst = maker === 'A';
-  const { makerSpec: lead, hedgeSpec: other } = resolveRoleSpecs(pair, maker);
+  const exposure = repairExposure(s, job, batch, first, pair);
+  if (!exposure) return;
+  const { opening, aFirst, lead, other, filled, remaining, hedged, maxOther, target } = exposure;
   const { legA, legB } = pair;
-  const base = ownedSymbolMap(s.owned, s.ownedBySymbol);
-  base[legA.symbol] = batch.beforeA;
-  base[legB.symbol] = batch.beforeB;
-  const filled = new D(first.filled), remaining = filled.minus(batch.reduced), hedged = new D(batch.hedged);
-  const firstMax = new D(aFirst ? batch.maxA : batch.maxB);
-  const maxOther = new D(aFirst ? batch.maxB : batch.maxA);
-  const prefix = plan.mode === 'maker' ? 'cx-m-' : plan.mode === 'rpi' ? 'cx-r-' : 'cx-f-';
-  if (!matchedPairPositions(base, pair) || pairKey(pair) !== batch.pair || intentSymbol(first) !== lead.symbol ||
-      first.text !== prefix + batch.batch || first.venue !== lead.venue || !first.id ||
-      first.side !== (opening ? openOrderSide(lead.side) : closeOrderSide(lead.side)) || first.reduceOnly === opening ||
-      !filled.gt(0) || filled.gt(firstMax) || !firstMax.eq(first.qty) || hedged.lt(0) || !remaining.gt(0) ||
-      remaining.gt(filled) || (!opening && !remaining.eq(filled)) || new D(batch.beforeDone).plus(batch.maxA).gt(plan.qty) ||
-      new D(batch.maxA).gt(plan.slice) || (opening && !new D(batch.beforeA).abs().eq(new D(job.startOwned ?? '0').plus(batch.beforeDone)))) return;
-  const deltaA = aFirst ? remaining : hedged, deltaB = aFirst ? hedged : remaining;
-  const expectedA = new D(batch.beforeA).abs().plus(opening ? deltaA : deltaA.neg());
-  const expectedB = new D(batch.beforeB).abs().plus(opening ? deltaB : deltaB.neg());
-  if (expectedA.lt(0) || expectedB.lt(0) || !expectedA.times(signedFactor(legA.side)).eq(ownedQtyFor(s, legA.symbol)) ||
-      !expectedB.times(signedFactor(legB.side)).eq(ownedQtyFor(s, legB.symbol)) ||
-      !new D(batch.beforeDone).plus(deltaA).eq(job.done)) return;
-
-  // For notional pairs never invent a missing partial-fill ratio after restart.
-  const target = pair.ratioMode === 'qty'
-    ? (aFirst ? filled.times(pair.ratio) : filled.div(pair.ratio))
-    : batch.target ? new D(batch.target) : filled.eq(firstMax) ? maxOther : null;
   const rollback = opening && (reduce || !remaining.eq(filled));
   const add = opening && !rollback;
   const rejects = batch.routerRejects;
   if (!rollback && (rejects?.length ?? 0) >= MAX_ROUTER_FAILURES) return;
   if (add && pepeOpeningIssue(pair)) return;
-  if ((!add && (batch.reductions >= maxReductions || (batch.reductionRefusals ?? 0) >= maxReductions)) ||
-      (opening && batch.priorReductions >= maxReductions)) return;
-  if ((batch.slices ?? 0) >= MAX_GENERIC_REPAIR_SLICES) {
-    throw new ContractError(409, 'repair_slices_exhausted', '自动修复分片次数已达上限，请复核持仓');
-  }
+  if (!hasRepairBudget(batch, opening, add, maxReductions)) return;
   if (!target?.gt(0) && !(rollback && hedged.isZero())) {
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
     return;
@@ -2539,8 +2368,8 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
         !hedged.eq(prev.hedged) || (batch.slices ?? 0) + 1 >= MAX_GENERIC_REPAIR_SLICES ||
         (!opening && batch.reductions + 1 >= maxReductions)) return;
     rejected = book.currentMakerExecution('text', prev.text);
-    if (!rejected || rejected.id !== prev.id || rejected.text !== prev.text || !isGenericHedgeText(prev.text) ||
-        !prev.text.slice(5).startsWith(batch.batch + '-') || rejected.status !== 'FAIL' || !rejected.terminal ||
+    if (!rejected || rejected.id !== prev.id || rejected.text !== prev.text || !isGenericHedgeText(prev.text, batch.batch) ||
+        rejected.status !== 'FAIL' || !rejected.terminal ||
         rejected.filled !== '0' || rejected.average !== null || rejected.qty !== prev.qty || gap.lt(prev.qty) ||
         rejected.side !== side || rejected.venue !== leg.venue || intentSymbol(rejected) !== leg.symbol ||
         rejected.reduceOnly !== !add || (rejected.orderType ?? 'LIMIT') !== 'LIMIT' ||

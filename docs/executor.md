@@ -250,6 +250,8 @@ ASTER 配对已在 v0.244.0 下线（[pair-removal.md](pair-removal.md)）。迁
 
 ## 2026-12 实盘连接器、请求回执与账户归属加固（R3，回滚版本 `v0.392.2`）
 
+2026-12-31 更正。下文 Bitget UTA 的翻页保护适用于返回分页对象的情形。[当前策略单](native-spread.md#bitget-统一账户当前策略单2026-12-31r3)首查只传合约类别，按官方格式一次读完数组。普通挂单仍按游标翻页。
+
 - **用户可见行为**：
   - **过载/限流错误统一归 `uncertain` 严禁换号重发**：Binance（移除 `-1008/-1003/-1015`）、Bybit（移除 `10006/10028`）、OKX（移除 `50011`）将服务端繁忙/限流码及 HTTP `403/408/418/429` 前置判定为 `'unknown'`（写操作转 `VenueError('uncertain')`），强制走原 `clientOrderId` L039 查单恢复，杜绝拥塞行情下换新号双倍下单。
   - **Gate 小数张合约、Bitget UTA V3 策略单翻页与 Hyperliquid 减险撤单**：`gate` 与 `gate-market` 全路径附加 `'X-Gate-Size-Decimal': '1'` 并按有符号十进制张数乘 `quanto_multiplier` 解析持仓与盘口（L208）；Bitget UTA V3 `unfilled-strategy-orders` 按 `{ list, cursor }` 循环翻页并拦截满页缺游标截断（L093）；Hyperliquid `cancel()` 仅解析 `asset` 序号直发撤单，不因主盘 `BTC l2Book` 失败、合约 `isDelisted` 或缺 `markPx` 阻断撤单（L084）；OKX 显式拒绝 `timeInForce: 'fok'`（抛 `not-sent`），Variational `beforeSend` 保留 `VenueError.reasonCode`，各连接器 `account()` 的 `receivedAt` 统一取请求入口保守时刻（L049/L091）。

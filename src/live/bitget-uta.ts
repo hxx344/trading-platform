@@ -100,8 +100,9 @@ export function utaOrder(raw: unknown, pending = false): Row {
     posMode: row.holdMode, posSide: 'net', uTime: row.updatedTime, cTime: row.createdTime };
 }
 
-export function utaPlans(data: unknown): Row[] {
-  return utaPage(data, 'plans').rows;
+function utaPlan(item: unknown): Row {
+  const row = futuresRow(item);
+  return { ...row, orderId: identifier(row.orderId, '策略委托编号'), size: row.qty };
 }
 
 export function utaPageParams(cursor?: string): Params {
@@ -113,8 +114,8 @@ export function utaPage(data: unknown, kind: 'orders' | 'plans' | 'fills' | 'bil
   const page = record(data, '统一账户分页');
   const rows: Row[] = list(page.list, '统一账户分页', 100).map(item => {
     if (kind === 'orders') return utaOrder(item, true);
+    if (kind === 'plans') return utaPlan(item);
     const row = futuresRow(item);
-    if (kind === 'plans') return { ...row, size: row.qty };
     if (kind === 'fills') {
       if (row.side !== 'buy' && row.side !== 'sell') throw new ShapeError('Bitget 统一账户成交方向无法确认');
       return { ...row, tradeId: row.execId, baseVolume: row.execQty, price: row.execPrice, cTime: row.createdTime };
@@ -137,7 +138,11 @@ async function readUtaPages(
   const guard = createPageCursorGuard(`Bitget 统一账户${label}分页重复`);
   let cursor: string | undefined;
   for (let page = 0; page < 20; page++) {
-    const { rows, next } = utaPage(await get(path, utaPageParams(cursor)), kind);
+    // V3 当前策略单按类别一次返回数组。若收到分页对象则必须按游标读完，续页不能切换为数组。
+    const firstPlans = kind === 'plans' && page === 0;
+    const data = await get(path, firstPlans ? { category } : utaPageParams(cursor));
+    if (firstPlans && Array.isArray(data)) return list(data, '统一账户策略委托', 2_000).map(utaPlan);
+    const { rows, next } = utaPage(data, kind);
     items.push(...rows);
     if (!next) return items;
     guard(next, rows.length);

@@ -440,7 +440,7 @@ export function createFakeBitgetKoruHarness(initialNow = Date.parse('2026-12-24T
           return ok({ list: [...foreign, ...active.map(utaFields)] });
         }
         if (p === '/api/v3/trade/unfilled-strategy-orders') {
-          return ok({ list: (cfg.pendingOrders ?? []).filter(x => x.isAlgo).map(x => ({ ...x, category, orderId: x.ordId })) });
+          return ok((cfg.pendingOrders ?? []).filter(x => x.isAlgo).map(x => ({ ...x, category, orderId: x.ordId })));
         }
         if (p === '/api/v3/trade/place-order' && method === 'POST') {
           const body = JSON.parse(bodyText);

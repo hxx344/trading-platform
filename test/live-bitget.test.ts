@@ -12,6 +12,7 @@ import { BITGET_ACCOUNT_FILE, BitgetAccountDenied, createBitgetAccount, verifyBi
 import { bitgetInstrument, bitgetSymbolOf, createBitgetMarket } from '../src/live/bitget-market.ts';
 import { bitgetHeaders, bitgetQuery, bitgetSign } from '../src/live/bitget-signing.ts';
 import { PreflightError } from '../src/live/permissions.ts';
+import { createNativeSpreadDetails } from '../src/native-spread/details.ts';
 
 type Row = Record<string, unknown>;
 const SECRET = 'test-secret', API_KEY = 'bg_0123456789abcdef', PASSPHRASE = 'Passphrase01';
@@ -695,6 +696,7 @@ test('Bitget 经典两处 40085 转统一账户，核对权限、IP、双 UID �
 
 const utaPositionPath = '/api/v3/position/current-position';
 const utaAssetPath = '/api/v3/account/assets';
+const utaPlansPath = '/api/v3/trade/unfilled-strategy-orders';
 const flatAssets = {
   usdtEquity: '104.99', assets: [{ coin: 'USDT', equity: '104.99' }],
   positionValue: '0.00000000', imr: '0', mmr: '0', unrealisedPnl: '0', usdtUnrealisedPnl: '0',
@@ -845,7 +847,7 @@ test('Bitget UTA 执行快照、指定标的和 V2 经典账户仍拒绝缺失�
   const { venue, connector } = utaSetup();
   venue.queue('/api/v3/account/settings', () => venue.ok(utaSettings));
   venue.queue('/api/v3/trade/unfilled-orders', () => venue.ok({ list: [] }));
-  venue.queue('/api/v3/trade/unfilled-strategy-orders', () => venue.ok({ list: [] }));
+  venue.queue(utaPlansPath, () => venue.ok([]));
   venue.queue(utaPositionPath, () => venue.ok({ list: null }));
   await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /持仓列表/));
   venue.queue(utaPositionPath, () => venue.ok({}));
@@ -906,6 +908,69 @@ test('Bitget UTA 原生持仓异常保留实仓与时间，复核空仓后总览
   } finally { portfolio.close(); }
 });
 
+test('Bitget UTA 原生套利 MAGMAUSDT 空策略单数组仍显示实仓，异常回包不报空仓', async () => {
+  const { venue, connector } = utaSetup();
+  const symbol = 'MAGMAUSDT', now = () => venue.clock;
+  venue.contracts.push(contractRow({ symbol, baseCoin: 'MAGMA', pricePlace: '4', volumePlace: '0', sizeMultiplier: '1', minTradeNum: '1' }));
+  venue.books[symbol] = { bids: [['6.0704', '100']], asks: [['6.0769', '100']] };
+  const market = createBitgetMarket({ fetchImpl: venue.fetch, now });
+  const details = createNativeSpreadDetails({
+    connectors: [connector], accounts: () => [binding()], now, fetchImpl: venue.fetch,
+    variationalFetch: async () => { throw new Error('不应请求 Variational'); }, variationalSession: { tradingCredentials: () => null },
+    venueMarkets: { bitget: { book: market.book, contract: async () => ({
+      markPrice: '6.0578', indexPrice: null, fundingRate: '0.000338', fundingIntervalHours: 4, nextFundingAt: null,
+    }) } },
+  });
+  const read = async (plans: unknown) => {
+    venue.queue('/api/v3/account/settings', () => venue.ok(utaSettings));
+    venue.queue('/api/v3/trade/unfilled-orders', () => venue.ok({ list: [] }));
+    venue.queue(utaPlansPath, () => venue.ok(plans));
+    return (await details({ symbol, longVenue: 'bitget', shortVenue: 'gate' })).long;
+  };
+  venue.queue(utaPositionPath, () => venue.ok({ list: [{ ...utaContract, symbol, total: '7', posSide: 'long',
+    holdMode: 'one_way_mode', marginMode: 'crossed', marginCoin: 'USDT' }] }));
+  const leg = await read([]);
+  assert.equal(leg.positionStatus, 'ok', leg.warnings.join());
+  assert.deepEqual(leg.position, { side: 'long', quantity: '7' });
+  assert.deepEqual([leg.bid, leg.ask], ['6.0704', '6.0769']);
+  const first = venue.last(utaPlansPath);
+  assert.equal(first.query.toString(), 'category=USDT-FUTURES');
+  assert.equal(first.headers['ACCESS-SIGN'], bitgetSign(SECRET, first.headers['ACCESS-TIMESTAMP']!, 'GET', first.path, first.query.toString(), ''));
+  venue.clock += 6_000;
+  const failed = await read(null);
+  assert.equal(failed.positionStatus, 'error');
+  assert.match(failed.warnings.join(), /持仓读取失败/);
+  assert.equal(venue.count(utaPositionPath), 1);
+  assert.ok(venue.calls.every(call => call.method === 'GET'));
+});
+
+test('Bitget UTA 仅策略首查接受数组，读取完整列表并拒绝坏行、重复单与分页混型', async () => {
+  const { venue, connector } = utaSetup();
+  const noOrders = { list: [] };
+  const account = (orders: unknown, ...strategyReplies: unknown[]) => {
+    venue.queue('/api/v3/account/settings', () => venue.ok(utaSettings));
+    venue.queue('/api/v3/trade/unfilled-orders', () => venue.ok(orders));
+    for (const data of strategyReplies) venue.queue(utaPlansPath, () => venue.ok(data));
+    return connector.account(binding(), ['ETHUSDT'], send());
+  };
+  const plan = { ...utaContract, orderId: '3001', qty: '1', side: 'sell', status: 'pending' };
+  const others = Array.from({ length: 100 }, (_, i) => ({ ...plan, symbol: 'BTCUSDT', orderId: String(4000 + i) }));
+  venue.queue(utaPositionPath, () => venue.ok({ list: [] }));
+  assert.deepEqual((await account(noOrders, [...others, plan])).openOrders, [{ symbol: 'ETHUSDT', remoteId: 'plan-3001', clientOrderId: null }]);
+  assert.equal(venue.count(utaPlansPath), 1);
+  for (const bad of [{}, { list: null }, [null], [{ ...plan, category: 'SPOT' }], [{ ...plan, symbol: '' }],
+    [{ ...plan, orderId: '' }], [plan, plan]]) {
+    await assert.rejects(account(noOrders, bad), kind('read-failed'));
+  }
+  await assert.rejects(account(noOrders, Array(2_001).fill(plan)), kind('read-failed', /不是有效列表/));
+  await assert.rejects(account(noOrders, { list: [plan], cursor: 'next' }, []), kind('read-failed', /分页不是对象/));
+  assert.equal(venue.last(utaPlansPath).query.get('cursor'), 'next');
+  const planCalls = venue.count(utaPlansPath);
+  await assert.rejects(account([]), kind('read-failed', /分页不是对象/));
+  assert.equal(venue.count(utaPlansPath), planCalls);
+  assert.equal(venue.count(utaPositionPath), 1);
+});
+
 test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资产，逐仓、缺页与持仓错配不放行', async () => {
   const { venue, connector } = utaSetup();
   const pending = { ...utaDetail, orderStatus: 'new', cumExecQty: '0' };
@@ -917,7 +982,7 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   settings({ symbolConfigList: [{ category: 'USDT-FUTURES', symbol: other, marginMode: 'isolated' }] });
   orders({ list: [pending, { ...pending, symbol: other, orderId: '1002' }], cursor: 'next' });
   orders({ list: [] });
-  const plans = (data: unknown) => venue.queue('/api/v3/trade/unfilled-strategy-orders', () => venue.ok(data));
+  const plans = (data: unknown) => venue.queue(utaPlansPath, () => venue.ok(data));
   plans({ list: [{ ...utaContract, orderId: '2001' }, { ...utaContract, symbol: other, orderId: '2002' }], cursor: 'p-next' });
   plans({ list: [{ ...utaContract, orderId: '2003' }] });
   const positions = (row: Row) => venue.queue('/api/v3/position/current-position', () => venue.ok({ list: [row] }));
@@ -926,7 +991,7 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   const page = venue.last('/api/v3/trade/unfilled-orders');
   assert.equal(page.query.toString(), 'category=USDT-FUTURES&cursor=next&limit=100');
   assert.equal(page.headers['ACCESS-SIGN'], bitgetSign(SECRET, page.headers['ACCESS-TIMESTAMP']!, 'GET', page.path, page.query.toString(), ''));
-  const planPage = venue.last('/api/v3/trade/unfilled-strategy-orders');
+  const planPage = venue.last(utaPlansPath);
   assert.equal(planPage.query.toString(), 'category=USDT-FUTURES&cursor=p-next&limit=100');
   assert.equal(planPage.headers['ACCESS-SIGN'], bitgetSign(SECRET, planPage.headers['ACCESS-TIMESTAMP']!, 'GET', planPage.path, planPage.query.toString(), ''));
   assert.deepEqual(snap.positions, [{ symbol: 'ETHUSDT', side: 'short', quantity: '0.2' }]);
@@ -948,7 +1013,7 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   settings();
   orders({ list: Array(100).fill(pending) });
   await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /游标/));
-  // P1-7: unfilled-strategy-orders 满页缺游标、重复游标或旧顶层数组均报 read-failed（L093）
+  // 兼容分页对象时，满页缺游标、重复游标均报 read-failed（L093）。
   settings();
   orders({ list: [] });
   plans({ list: Array.from({ length: 100 }, (_, i) => ({ ...utaContract, orderId: String(3000 + i) })) });
@@ -958,10 +1023,6 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   plans({ list: [{ ...utaContract, orderId: '3100' }], cursor: 'dup-p' });
   plans({ list: [{ ...utaContract, orderId: '3101' }], cursor: 'dup-p' });
   await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed', /重复/));
-  settings();
-  orders({ list: [] });
-  plans([]);
-  await assert.rejects(connector.account(binding(), ['ETHUSDT'], send()), kind('read-failed'));
 });
 
 test('Bitget UTA 异单先于模式、品种和状态核对，逐笔续页不可信时不结算', async () => {

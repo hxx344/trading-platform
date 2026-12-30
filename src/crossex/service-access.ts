@@ -1,6 +1,7 @@
 import type { Runtime } from './execution.ts';
 import { historyRepairBatches } from './history-repairs.ts';
 import { digest, type ExecutionRecord, type Book } from './ledger.ts';
+import { parseSymbolInfo } from './pair.ts';
 import type { Credentials, Order, PairConfig, CrossExClient } from './types.ts';
 
 export const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
@@ -29,3 +30,8 @@ export function repairs(groups: Map<string, ExecutionRecord[]>, orders: readonly
   for (const rows of groups.values()) Object.assign(links, historyRepairBatches(rows, orders));
   return links;
 }
+
+export const normL205Sym = (sym: string) => {
+  const p = parseSymbolInfo(sym);
+  return p ? `${p.base}${p.quote}` : 'KORUUSDT';
+};

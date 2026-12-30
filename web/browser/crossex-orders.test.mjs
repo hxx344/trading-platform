@@ -10,6 +10,25 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   const page = await openPage(t, browser, site, viewport);
   const button = name => page.getByRole('button', { name, exact: true });
   const click = name => button(name).click();
+  // 切离在途任务时可能取消含历史的读取，随即改发 history=0。断言期间两种请求都需等待。
+  async function checkOkxSwitch(check) {
+    const gate = Promise.withResolvers();
+    const readState = service.state.bind(service);
+    const heldState = t.mock.method(service, 'state', async (short, ...args) => {
+      const state = await readState(short, ...args);
+      if (short === 'OKX') await gate.promise;
+      return state;
+    });
+    try {
+      await Promise.all([page.waitForRequest('**/api/crossex/state?short=OKX*'), click('OKX')]);
+      await page.locator('.cx-header').getByText('切换中…').waitFor();
+      await check();
+    } finally {
+      heldState.mock.restore();
+      gate.resolve();
+    }
+    await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  }
   const confirm = label => page.getByRole('dialog').getByRole('button', { name: label, exact: true }).click();
   const refresh = () => page.locator('.cx-header').getByRole('button', { name: '刷新' }).click();
   const start = async action => {
@@ -61,21 +80,12 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.getByText(/更换密钥 ·/).click();
   for (const name of ['移除连接', '修改杠杆', '验证并更换']) assert.ok(await button(name).isEnabled());
   await page.evaluate(() => { window.__cxSetup = document.querySelector('.cx-setup'); });
-  const okxGate = Promise.withResolvers();
-  await page.route('**/api/crossex/state?short=OKX*', async route => {
-    const reply = await route.fetch();
-    await okxGate.promise;
-    await route.fulfill({ response: reply });
-  }, { times: 1 });
-  try {
-    await click('OKX');
-    await page.locator('.cx-header').getByText('切换中…').waitFor();
+  await checkOkxSwitch(async () => {
     assert.equal(await page.evaluate(() => document.querySelector('.cx-setup') === window.__cxSetup), true);
     assert.equal(await page.getByLabel('目标倍数').inputValue(), '18');
     for (const name of ['预览实盘开仓', '移除连接', '修改杠杆', '验证并更换']) assert.ok(await button(name).isDisabled());
     await page.locator('.cx-ticket').getByText('正在切换空腿盘口').waitFor();
-  } finally { okxGate.resolve(); }
-  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  });
   assert.equal(await page.evaluate(() => document.querySelector('.cx-setup') === window.__cxSetup), true);
   assert.equal(await page.getByLabel('目标倍数').inputValue(), '18');
   await click('Binance');
@@ -138,20 +148,11 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await jobMargin.getByText('1,982.38 USDT').waitFor();
   assert.equal(await page.getByText(/草稿开仓估算|实际持仓与本次开仓进度不一致/).count(), 0);
   for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isEnabled());
-  const pausedOkxGate = Promise.withResolvers();
   const portfolio = await page.locator('.cx-portfolio').isVisible();
-  await page.route('**/api/crossex/state?short=OKX*', async route => {
-    const reply = await route.fetch();
-    await pausedOkxGate.promise;
-    await route.fulfill({ response: reply });
-  }, { times: 1 });
-  try {
-    await click('OKX');
-    await page.locator('.cx-header').getByText('切换中…').waitFor();
+  await checkOkxSwitch(async () => {
     if (portfolio) assert.equal(await page.locator('.cx-progress').count(), 0);
     else for (const name of ['继续执行', '已在外部全平']) assert.ok(await button(name).isDisabled());
-  } finally { pausedOkxGate.resolve(); }
-  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  });
   if (portfolio) {
     assert.equal(await page.locator('.cx-progress').count(), 0);
     await page.locator('.cx-portfolio tbody tr').filter({ hasText: 'Binance' }).getByText('开仓 · 已暂停').waitFor();
@@ -238,19 +239,10 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.getByText(/空头残腿 1000 股/).waitFor();
   assert.ok(await button('预览实盘平仓').isDisabled());
   for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isEnabled());
-  const reviewOkxGate = Promise.withResolvers();
-  await page.route('**/api/crossex/state?short=OKX*', async route => {
-    const reply = await route.fetch();
-    await reviewOkxGate.promise;
-    await route.fulfill({ response: reply });
-  }, { times: 1 });
-  try {
-    await click('OKX');
-    await page.locator('.cx-header').getByText('切换中…').waitFor();
+  await checkOkxSwitch(async () => {
     if (portfolio) assert.equal(await page.locator('.cx-progress').count(), 0);
     else for (const name of ['核对订单与持仓', '已在外部全平']) assert.ok(await button(name).isDisabled());
-  } finally { reviewOkxGate.resolve(); }
-  await page.locator('.cx-quote').getByText('OKX · 空').waitFor();
+  });
   await click('Binance');
   await page.locator('.cx-quote').getByText('Binance · 空').waitFor();
   await click('已在外部全平');

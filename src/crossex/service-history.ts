@@ -1,13 +1,14 @@
 import type { EngineHooks } from './portfolio.ts';
 import { ContractError } from '../contracts.ts';
-import { AccountDataError, ReadFailure } from './client.ts';
+import { AccountDataError, makerBase, ReadFailure } from './client.ts';
 import { readCredentials } from './credentials.ts';
 import { analyzeCrossExHistory, type HistoryAnalysis } from './history.ts';
 import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { readFundingHistory } from './funding-history.ts';
 import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, venues, type Ledger } from './ledger.ts';
-import { activeOwnedSymbols, canReadOpeningHistory, intentSymbol, legacyKoruSymbol, pairKey, isTradingPair, resolvePair } from './pair.ts';
+import { accountPosFor, activeOwnedSymbols, canReadOpeningHistory, intentSymbol, legacyKoruSymbol, ownedQtyFor,
+  pairKey, isTradingPair, resolvePair } from './pair.ts';
 import {
   ALL_VENUES, isMakerMode, type Account, type CrossExHistoryPage, type HistoryQuery, type HistoryStreamStatus,
   type HistoryVenueFilter, type HistoryView, type Order, type Trade,
@@ -18,6 +19,8 @@ import { historyWorkers, mergeHistoryStreams, type HistoryStreamCache } from './
 const HISTORY_STALE_MS = 60_000;
 const HISTORY_EVICT_MS = 10 * 60_000;
 const ACCOUNT_OPEN_ORDERS_MAX_AGE_MS = 6_000;
+const FUNDING_TIMEOUT_MS = 17_000;
+const FUNDING_PAGE_MS = 4_000; // client.fundingPage 单页请求上限
 const HISTORY_VIEWS = new Set<HistoryView>(['trades', 'pairs', 'unmatched']);
 const HISTORY_VENUE_FILTERS = new Set<HistoryVenueFilter>(['ALL', ...ALL_VENUES]);
 const HISTORY_PAGE_SIZES = new Set<number>([20, 50, 100]);
@@ -63,7 +66,7 @@ export function createServiceHistory(options: HistoryOptions) {
   const { book, ready, dir, client, connected, currentActivePair, now, blocked,
     hooks, assertActive, stopped, latestAccount } = options;
   function readRecentExecutions() { return book.recentExecutions(10_000); }
-  let historyEpoch = 0;
+  let historyEpoch = 0, fundingEpoch = 0;
   let openingCache: {
     revision: number; lastAccess: number; scan: ReturnType<typeof createOpeningScan>;
     flight?: Promise<void>;
@@ -76,6 +79,7 @@ export function createServiceHistory(options: HistoryOptions) {
     historyInflight = null;
   }
   function clearHistoryCache() {
+    fundingEpoch++;
     openingCache = null;
     clearAccountHistory();
   }
@@ -83,30 +87,49 @@ export function createServiceHistory(options: HistoryOptions) {
   let fundingBusy = false;
   async function fundingHistory(key: string, bindingVersion: string, days: number, before?: number) {
     await ready;
-    const ledger = book.state, pair = currentPair(ledger), sequence = hooks.store.sequence;
+    const ledger = book.state, pair = currentPair(ledger);
     const start = now(), to = before ?? start, from = to - days * 86400000 + 1;
-    const epoch = historyEpoch;
+    const epoch = fundingEpoch;
     if (!pair || !isTradingPair(pair) || key !== pairKey(pair) || !ledger.binding ||
         ![7, 30, 90].includes(days) || !Number.isSafeInteger(to) || to > start || from <= 0) {
       throw new ContractError(409, 'funding_scope_changed', '配对或查询范围已变化，请刷新');
     }
+    const snapshot = hooks.latest();
+    const account = snapshot?.uid === ledger.binding.uid && snapshot.at <= start && start - snapshot.at < 6000 ? snapshot : null;
+    const symbols = [pair.legA.symbol, pair.legB.symbol];
+    const holdings = (state: Ledger, live: Account | null) => JSON.stringify(symbols.map(symbol => [
+      ownedQtyFor(state, symbol), !!state.sharedSymbols?.includes(symbol),
+      live && accountPosFor(live, symbol), live && makerBase(live)?.positionsBySymbol[symbol],
+    ]));
+    const initial = holdings(ledger, account);
+    let pending = false;
     function check() {
       assertActive();
-      if (book.blocked || ledger.bindingVersion !== bindingVersion || epoch !== historyEpoch ||
-          hooks.store.sequence !== sequence || unsettled(ledger) || ledger.job?.status === 'review' || now() - start > 17000) {
-        throw new ContractError(409, 'funding_read_changed', '配对正在核对或账户已变化，请稍后刷新资金费');
+      const current = book.state, selected = currentPair(current);
+      if (book.blocked || hooks.store.rows.get(hooks.id)?.state !== current || epoch !== fundingEpoch ||
+          current.bindingVersion !== bindingVersion || current.binding?.uid !== ledger.binding?.uid ||
+          current.bindingExecFloor !== ledger.bindingExecFloor || current.job?.id !== ledger.job?.id ||
+          !selected || pairKey(selected) !== key) {
+        throw new ContractError(409, 'funding_read_changed', '配对、任务或账户已变化，请刷新资金费');
       }
       connected();
+      if (now() - start > FUNDING_TIMEOUT_MS) throw new ContractError(504, 'funding_timeout', '资金费账单查询超时，请稍后刷新或缩短查询区间');
+      // 同户其他组的进度与本组账单无关。待核或同量换仓时只显示流水，本次读取不再恢复归属。
+      const live = account ? hooks.latest() : null;
+      pending ||= unsettled(current) || !!current.leverage || current.job?.status === 'review' ||
+        (!!account && live?.uid !== account.uid) || holdings(current, live ?? null) !== initial;
     }
     check();
     if (fundingBusy) throw new ContractError(409, 'funding_busy', '正在核对配对资金费，请稍后再试');
     fundingBusy = true;
     try {
-      const snapshot = hooks.latest();
-      const account = snapshot?.uid === ledger.binding.uid && snapshot.at <= start && start - snapshot.at < 6000 ? snapshot : null;
       const result = await readFundingHistory({ api: client(), pair, ledger, scope: hooks.id, account,
-        executions: readRecentExecutions().groups, from, to, observedAt: start, check }, 'display');
+        // 最后一页返回后再取全部组的成交，包含查账期间同合约的新证据。
+        get executions() { return readRecentExecutions().groups; },
+        ownershipPending: () => pending, canReadMore: () => now() - start < FUNDING_TIMEOUT_MS - FUNDING_PAGE_MS,
+        from, to, observedAt: start, check }, 'display');
       check();
+      if (pending && !result.ownershipPending) throw new ContractError(409, 'funding_read_changed', '持仓已变化，请刷新资金费');
       return result;
     } catch (error) {
       if (error instanceof ReadFailure && error.auth) {

@@ -18,7 +18,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   const button = name => page.getByRole('button', { name, exact: true });
   const calls = [], writes = [];
   const pair = legacyKoruPair('BINANCE'), key = pairKey(pair);
-  let rotated = false;
+  let rotated = false, pending = false;
   page.on('request', r => { if (r.method() === 'POST' && r.url().includes('crossex')) writes.push(r.url()); });
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
@@ -29,7 +29,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     ] };
     if (rotated) s.bindingVersion += 'v2';
     s.portfolio = { ...s.portfolio, activeKey: key, pairs: [{ pair, key, revision: 2, saved: true,
-      ownedA: '10', ownedB: '-10', pending: false, job: null, residual: false, adl: false, rebalance: false,
+      ownedA: '10', ownedB: '-10', pending, job: null, residual: false, adl: false, rebalance: false,
       pnlUsd: '5', realizedByCoin: { USDT: '20' }, feesByCoin: { USDT: '1' },
       holding: { at: s.account.at, fundingUsd: '0.1',
         ...(!rotated && { cycle: { from: s.now - 70000, grossUsd: '5.3', feesUsd: '-0.02' } }) },
@@ -49,9 +49,10 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     calls.push(q);
     const to = Number(q.before || Date.now()), from = to - Number(q.days) * 86400000 + 1;
     await route.fulfill({ json: { key: q.pairKey, bindingVersion: q.bindingVersion, from, to,
-      total: { USDT: '0.76' }, complete: calls.length > 1, positionsIncomplete: calls.length === 1,
-      unassigned: 1, unmapped: 0, periods: [
-        { at: to - 60000, recordedAt: to - 50000, settlement: true, verified: true,
+      total: pending ? {} : { USDT: '0.76' }, complete: calls.length > 1, positionsIncomplete: calls.length === 1,
+      conflicts: calls.length === 1 ? 2 : undefined, ownershipPending: pending,
+      unassigned: pending ? 3 : 1, unmapped: 0, periods: [
+        { at: to - 60000, recordedAt: to - 50000, settlement: true, verified: !pending,
           a: { USDT: '-0.24' }, b: { USDT: '1' }, net: { USDT: '0.76' } },
         { at: to - 3600000, recordedAt: to - 3500000, settlement: true, verified: false,
           a: {}, b: { USDT: '-0.07' }, net: { USDT: '-0.07' } },
@@ -100,7 +101,10 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   const warning = card.getByText(/历史持仓未能完整核实/);
   await warning.waitFor();
   assert.match(await warning.innerText(), /仅展示已读部分/);
+  assert.match(await warning.innerText(), /合约或场所冲突，已排除 2 笔关联流水/);
   await card.getByText(/本组已实现资金费 · 已核小计/).waitFor();
+  await table.scrollIntoViewIfNeeded();
+  await layout(page, '1280-funding-partial');
   await button('刷新账单').click();
   await warning.waitFor({ state: 'hidden' });
   assert.equal(calls.length, 2);
@@ -140,6 +144,22 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await layout(page, '390-insights');
   await cxView(page, '总览');
   await table.getByText('+0.76 USDT').waitFor();
+  pending = true;
+  await card.getByText(/本次仅列已入账流水/).waitFor();
+  await button('历史已实现资金费').click();
+  await button('历史已实现资金费').click();
+  await table.getByText('+0.76 USDT').waitFor();
+  assert.equal(await table.getByText('未归属').count(), 2);
+  assert.equal(await card.locator('.cx-funding-total b').innerText(), '—');
+  await table.scrollIntoViewIfNeeded();
+  await layout(page, '390-funding-pending');
+  await cxRecord(page, '资金费账单');
+  const records = page.getByRole('region', { name: '持仓与记录' });
+  await records.getByText(/本次仅列已入账流水/).waitFor();
+  await records.getByText('+0.76 USDT').waitFor();
+  assert.equal(await records.locator('.cx-funding-total b').innerText(), '—');
+  await cxRecord(page, '双腿持仓');
+  pending = false;
   rotated = true;
   await table.waitFor({ state: 'hidden' });
   await cxCompare(page);

@@ -200,6 +200,61 @@ async function exitFixture(t: TestContext, onAdlRead?: () => Promise<void>, seco
   return { f, position, preview, start, job, portfolioKey };
 }
 
+test('历史资金费读取期间其他配对成交仍可核账，同量换仓不沿用先前的归属', async t => {
+  const { f, position, portfolioKey } = await exitFixture(t);
+  f.a.at += 1000;
+  const at = f.a.at - 100, { bindingVersion } = await f.state(btc);
+  let replace = false;
+  f.flags.fundingPage = async (_from, _to, _page, symbol, mode) => {
+    assert.equal(mode, 'display');
+    assert.equal(symbol, undefined);
+    if (replace) {
+      position.id = '711';
+      f.a.at += 1000;
+      await f.state(btc);
+    } else {
+      await f.launch(eth);
+      await f.svc.tick();
+    }
+    const rows = [{ id: '1', user_id: f.a.uid, statement_type: 'FUNDING_FEE', change: '0.12', coin: 'USDT',
+      symbol: btc.legA.symbol, exchange_type: 'CROSSEX', business_id: '701_' + at, create_time: String(at + 10) }];
+    return {rows, headers: { total: 1, offset: 0, limit: 1000, headerInvalid: false, hasContentRange: false }};
+  };
+  const read = () => f.svc.fundingHistory(portfolioKey, bindingVersion, 7);
+  const first = await read();
+  assert.deepEqual(first.total, { USDT: '0.12' });
+  assert.equal(first.complete, true);
+  assert.equal(f.orders.length, 4);
+  replace = true;
+  const changed = await read();
+  assert.deepEqual(changed.total, {});
+  assert.equal(changed.ownershipPending, true);
+  assert.deepEqual(changed.periods[0]?.a, { USDT: '0.12' });
+  assert.equal(changed.periods[0]?.verified, false);
+  assert.equal(f.orders.length, 4);
+});
+
+test('历史资金费核对期间新增共享腿，即使本组执行版本没变也不再认领', async t => {
+  const { f, portfolioKey } = await exitFixture(t);
+  const sibling = pair('BTC', 'OKX');
+  f.a.leverageBySymbol![sibling.legB.symbol] = '5';
+  f.a.at += 1000;
+  const before = await f.state(btc), at = f.a.at - 100;
+  f.flags.fundingPage = async () => {
+    await f.launch(sibling);
+    await f.svc.tick();
+    const rows = [{ id: '1', user_id: f.a.uid, statement_type: 'FUNDING_FEE', change: '-0.07', coin: 'USDT',
+      symbol: btc.legA.symbol, exchange_type: 'GATE', business_id: '701_' + at, create_time: String(at + 10) }];
+    return {rows, headers: { total: 1, offset: 0, limit: 1000, headerInvalid: false, hasContentRange: false }};
+  };
+  const result = await f.svc.fundingHistory(portfolioKey, before.bindingVersion, 7);
+  assert.equal((await f.state(btc)).revision, before.revision);
+  assert.equal(f.a.positionsBySymbol![btc.legA.symbol], '20');
+  assert.deepEqual(result.total, {});
+  assert.equal(result.ownershipPending, true);
+  assert.equal(result.periods[0]?.verified, false);
+});
+
 test('条件退出要确认绝对期限，1/3/7 天仅限等待，撤权和暂停禁止续期或修改', async t => {
   const { f, preview, job, portfolioKey } = await exitFixture(t);
   const {previewId, exitUntil} = await preview({ days: 3, closeSpreadBps: '10' });
@@ -392,6 +447,7 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
     if (mode === 'opaque') rows[0]!.id = 'ledger-101';
     if (mode === 'exponent') rows[0]!.change = '-2E0';
     if (mode === 'colon') rows[0]!.business_id = '701:' + last;
+    if (mode === 'account-venue') Object.assign(rows[0]!, { exchange_type: 'CROSSEX' });
     if (mode === 'other-coin') rows.push({ ...rows[0]!, id: '91', coin: 'KRAKEN_USD', exchange_type: 'KRAKEN',
       symbol: 'KRAKEN_FUTURE_ETH_USD', business_id: '1234' });
     if (mode === 'duplicate') rows.push({...rows[0]!, id: '99'});
@@ -407,7 +463,7 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
   };
   await start({ days: 1, negativePeriods: 2 });
   for (const sample of ['single','gap','duplicate','repeat','booking','positive','page','interval',
-    'opaque','exponent','colon','other-coin','offline']) {
+    'opaque','exponent','colon','account-venue','other-coin','offline']) {
     mode = sample;
     await f.svc.tick();
     const j = await job();
@@ -416,7 +472,7 @@ for (const replaced of ['', '同量换仓', '出现挂单']) test(replaced ? '�
     assert.equal(f.orders.length, 2);
     f.a.at += 61000;
   }
-  assert.equal(reads, 12, '条件退出每个可核对周期仅查一次，网络故障不补读');
+  assert.equal(reads, 13, '条件退出每个可核对周期仅查一次，网络故障不补读');
   mode = 'both';
   await f.svc.tick();
   const j = await job();

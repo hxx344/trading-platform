@@ -3,6 +3,7 @@ import test from 'node:test';
 import { ReadFailure } from '../src/crossex/client.ts';
 import { readFundingHistory } from '../src/crossex/funding-history.ts';
 import { legacyKoruPair, pairKey } from '../src/crossex/pair.ts';
+import type { PairConfig } from '../src/crossex/types.ts';
 
 const pair = legacyKoruPair('BINANCE'), uid = '7878787878';
 const start = 1780000000000, period = start + 100000;
@@ -11,7 +12,8 @@ const bill = (id: string, i: number, change: string, at = period) => ({
   id, user_id: uid, coin: 'USDT', statement_type: 'FUNDING_FEE', change, symbol: legs[i]!.symbol,
   exchange_type: legs[i]!.venue, business_id: (101 + i) + '_' + at, create_time: String(at + i + 1234),
 });
-function example(bills: Record<string, unknown>[]) {
+function example(bills: Record<string, unknown>[], pair: PairConfig = legacyKoruPair('BINANCE')) {
+  const legs = [pair.legA, pair.legB];
   const records = [false, true].flatMap((close, n) => legs.map(({ venue, symbol }, i) => ({
     jobId: 'job' + n, rowid: 1 + n * 2 + i,
     order: { venue, symbol, terminal: true, reduceOnly: close, filled: '10', side: close === !!i ? 'BUY' : 'SELL',
@@ -36,6 +38,65 @@ function example(bills: Record<string, unknown>[]) {
       check() { if (ledger.binding.uid !== uid) throw new Error('账户变化'); } } as unknown as Parameters<typeof readFundingHistory>[0], 'display');
   return { records, closed, executions, ledger, headers, calls, read, api };
 }
+
+test('历史资金费按完整合约补查账户级流水，1000PEPE 与 PEPE 逐腿核对且原币不乘倍率', async () => {
+  const pepe: PairConfig = { id: 'custom', ratioMode: 'qty', ratio: '1000',
+    legA: { symbol: 'BINANCE_FUTURE_1000PEPE_USDT', venue: 'BINANCE', side: 'LONG' },
+    legB: { symbol: 'OKX_FUTURE_PEPE_USDT', venue: 'OKX', side: 'SHORT' } };
+  const rows = [pepe.legA, pepe.legB].map((l, i) => ({
+    ...bill(String(10 + i), i, i ? '0.1453' : '0.5158'), symbol: l.symbol, exchange_type: 'CROSSEX',
+  }));
+  const f = example(rows, pepe);
+  f.closed[1]!.closed_qty = '10000';
+  for (const r of f.records) if (r.order.symbol === pepe.legB.symbol) r.order.filled = '10000';
+  const history = await f.read();
+  assert.deepEqual(f.calls.map(c => c[2]), [undefined, pepe.legA.symbol, pepe.legB.symbol]);
+  assert.equal(history.complete, true);
+  assert.deepEqual(history.total, { USDT: '0.6611' });
+  assert.deepEqual(history.periods, [{ at: period, settlement: true, recordedAt: period + 1235, verified: true,
+    a: { USDT: '0.5158' }, b: { USDT: '0.1453' }, net: { USDT: '0.6611' } }]);
+  await assert.rejects(f.read(undefined, undefined, true), /资金费合约冲突/);
+  f.closed.length = 0;
+  const missing = await f.read();
+  assert.deepEqual(missing.total, {});
+  assert.equal(missing.unassigned, 2);
+});
+
+test('历史资金费隔离冲突持仓号的全部流水，保留独立可核的另一腿且不受返回顺序影响', async () => {
+  const a = bill('1', 0, '1.2'), b = bill('2', 1, '-0.02');
+  for (const bad of [{ ...a, id: '3', symbol: 'GATE_FUTURE_ETH_USDT' },
+    { ...a, id: '3', exchange_type: 'OKX' }]) {
+    for (const rows of [[a, b, bad], [bad, b, a]]) {
+      const f = example(rows);
+      const result = await f.read();
+      assert.equal(result.complete, false);
+      assert.equal(result.conflicts, 2);
+      assert.deepEqual(result.total, { USDT: '-0.02' });
+      assert.equal(result.periods.length, 1);
+      assert.deepEqual(result.periods[0]!.a, {});
+      assert.deepEqual(result.periods[0]!.b, { USDT: '-0.02' });
+      assert.doesNotMatch(JSON.stringify(result), /GATE_FUTURE_ETH|1\.2"|position_id|business_id/);
+    }
+  }
+});
+
+test('账户级资金费缺完整合约不认领，补查场所矛盾时只保留独立持仓的金额', async () => {
+  const account = { ...bill('1', 0, '0.4'), exchange_type: 'CROSSEX' };
+  const b = bill('2', 1, '0.07');
+  const missing = await example([{ ...account, symbol: undefined }, b]).read();
+  assert.equal(missing.unassigned, 1);
+  assert.deepEqual(missing.total, { USDT: '0.07' });
+  assert.deepEqual(missing.periods.find(p => !p.verified)?.a, { USDT: '0.4' });
+  const f = example([account, b]);
+  Object.assign(f.closed[0]!, { exchange_type: 'OKX' });
+  const result = await f.read();
+  assert.equal(result.complete, false);
+  assert.equal(result.conflicts, 1);
+  assert.deepEqual(result.total, { USDT: '0.07' });
+  assert.deepEqual(result.periods[0]!.a, {});
+  assert.equal(result.periods.length, 1);
+  await assert.rejects(example([account, { ...account, exchange_type: 'GATE' }]).read(), /流水编号冲突/);
+});
 
 test('混合账单兼容带场所前缀的原币、字符串流水号、微小金额和秒或毫秒结算时间', async () => {
   const a = bill('cx_100-1', 0, '7.61E-2');

@@ -8,8 +8,8 @@ import { priceLabel } from './trade-trend.ts';
 import { clock } from '../labels.ts';
 import { formatDecimal, quoteView, VENUE } from './crossex-form.ts';
 import { currentTaskAccount } from './crossex-display.ts';
-import { entryBasisView, holdingView, tradeResult } from './desk-insights.ts';
-import { FundingLedger } from './CrossExInsights.tsx';
+import { entryBasisView } from './desk-insights.ts';
+import { canReadFundingLedger, FundingLedger } from './CrossExInsights.tsx';
 import { OrderRows, TradeRows } from './CrossExOrderRows.tsx';
 import { VenueMark } from './VenueMark.tsx';
 import type { PortfolioItem } from './portfolio-form.ts';
@@ -74,8 +74,6 @@ export function WorkbenchRecords(props: Props) {
   const ready = !vm.switchingPair && !vm.switchingShort;
   const account = !ready || vm.unavailable ? null : currentTaskAccount(state, vm.now);
   const row = item?.row;
-  const ledger = ready && !vm.marketOnly && row && account && tradeResult(row, account)
-    && (!item.held || holdingView(state, row, vm.now));
   return <section className="cxw-records" aria-label="持仓与记录">
     <nav className="cxw-nav" aria-label="持仓与账单">
       {(Object.keys(tabs) as (keyof typeof tabs)[]).map(key =>
@@ -85,7 +83,7 @@ export function WorkbenchRecords(props: Props) {
     </nav>
     {!ready ? <TableEmpty>核对组合中…</TableEmpty>
       : tab === 'positions' ? <Legs {...props} />
-      : tab === 'funding' ? ledger && row
+      : tab === 'funding' ? row && canReadFundingLedger(row, state, vm)
         ? <FundingLedger key={row.key} row={row} state={state} onExpired={onExpired} />
         : <TableEmpty>暂无可核实归属的本组账单，请先核对账户和持仓。</TableEmpty>
       : <div className="cx-history">

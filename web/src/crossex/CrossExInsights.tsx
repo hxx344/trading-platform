@@ -4,6 +4,7 @@ import { createPortal } from 'react-dom';
 import { ChevronDown, Scale, WalletCards } from 'lucide-react';
 import type Decimal from '../../../src/vendor/decimal.mjs';
 import type { FundingHistory } from '../../../src/crossex/funding-history.ts';
+import { pairKey } from '../../../src/crossex/pair.ts';
 import { onlyMarketIssues } from '../../../src/crossex/pricing.ts';
 import type { PortfolioRow, State } from '../../../src/crossex/types.ts';
 import { api } from '../api.ts';
@@ -25,6 +26,14 @@ const amounts = (values: Record<string, string>) => Object.entries(values)
   .map(([coin, value]) => formatDecimal(value, 8, { signed: true }) + ' ' + coin).join(' · ') || '—';
 const discard = () => true;
 
+// 历史账单独立于实时盈亏。仍要求当前会话的账户快照和所选组合一致。
+export function canReadFundingLedger(row: PortfolioRow, state: State, vm: CrossExVM) {
+  return !vm.marketOnly && !vm.unavailable && !vm.switchingPair && !vm.switchingShort &&
+    !!currentTaskAccount(state, vm.now) && row.key === vm.activeKey && row.key === pairKey(row.pair) &&
+    (!state.activePair || pairKey(state.activePair) === row.key) &&
+    (row.revision > 0 || !!row.job || row.realizedByCoin !== undefined || !!row.entryBasis);
+}
+
 export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; state: State; onExpired: () => void }) {
   const [{ days }, changeWindow] = useListFilters('crossex.funding', { days: [30, 7, 90] });
   const [ends, setEnds] = useState<number[]>([]);
@@ -37,9 +46,10 @@ export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; st
     if (data.key !== row.key || data.bindingVersion !== bindingVersion) throw new Error('账户或配对已变化');
     return data;
   }, [path, bindingVersion, row.key]);
-  const { data, error, refresh, status } = useLiveResource(path + '#' + state.sessionScope, {
+  const { data, error, refresh, status } = useLiveResource(path + '#' + state.sessionScope + '/' + (row.job?.id ?? ''), {
     intervalMs: null, read, onExpired, clearOnError: discard,
   });
+  const pending = row.pending || row.pendingLeverage || row.job?.status === 'review' || data?.ownershipPending;
   const [a, b] = marginLegLabels(row.pair);
   const offset = page * 12;
   return <div className="cx-funding-history">
@@ -60,14 +70,16 @@ export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; st
     </div>
     {error ? <Callout tone="error">{error.message}</Callout> : !data ? <small role="status">正在核对交易所资金费账单…</small> : <>
       <div className="cx-line cx-funding-total">
-        <span>本组已实现资金费{data.complete && !data.unmapped && !data.unassigned ? '合计' : ' · 已核小计'}
-          <b>{amounts(data.total)}</b></span>
+        <span>本组已实现资金费{pending ? ' · 归属待核' : data.complete && !data.unmapped && !data.unassigned ? '合计' : ' · 已核小计'}
+          <b>{pending ? '—' : amounts(data.total)}</b></span>
         <small>入账范围 {stamp(data.from)} 至 {stamp(data.to)}</small>
       </div>
-      {(!data.complete || data.unassigned > 0 || data.unmapped > 0) && <small className="cx-warn">
+      {(pending || !data.complete || data.unassigned > 0 || data.unmapped > 0) && <small className="cx-warn">
+        {pending && '本次仅列已入账流水，持仓核对完成后请刷新账单。'}
+        {!!data.conflicts && `合约或场所冲突，已排除 ${data.conflicts} 笔关联流水。`}
         {data.positionsIncomplete && '历史持仓未能完整核实。'}
-        {!data.complete && '仅展示已读部分，按已确认归属的流水汇总。'}
-        {data.unassigned > 0 && `两合约有 ${data.unassigned} 笔归属待核，未计入本组。`}
+        {!data.complete && '仅展示已读部分。'}
+        {!pending && data.unassigned > 0 && `两合约有 ${data.unassigned} 笔归属待核，未计入本组。`}
         {data.unmapped > 0 && `同场所另有 ${data.unmapped} 笔缺少合约映射。`}
       </small>}
       {data.periods.length ? <div className="table-wrap"><table className="data">
@@ -77,7 +89,7 @@ export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; st
           <td>{p.settlement ? stamp(p.at) : '结算期待核'}<small>入账 {stamp(p.recordedAt)}</small></td>
           <td data-label={a}>{amounts(p.a)}</td><td data-label={b}>{amounts(p.b)}</td>
           <td data-label="当期净额"><b>{amounts(p.net)}</b></td>
-          <td className={p.verified ? 'muted' : 'cx-warn'}>{p.verified ? '本组' : '未归属'}</td>
+          <td className={p.verified && !pending ? 'muted' : 'cx-warn'}>{p.verified && !pending ? '本组' : '未归属'}</td>
         </tr>)}</tbody>
       </table></div> : <small>该范围未查到可展示的两腿资金费流水。</small>}
       {data.periods.length > 12 && <div className="toolbar">
@@ -137,6 +149,7 @@ export function PairEarnings({ row, vm, state, onExpired }: {
   const account = vm.unavailable || vm.switchingShort ? null : currentTaskAccount(state, vm.now);
   const { view, annual, flat } = fundingValues(row, vm, state);
   const trading = tradeResult(row, account);
+  const canReadLedger = canReadFundingLedger(row, state, vm);
   const [a, b] = marginLegLabels(row.pair);
   const active = Number(row.ownedA) !== 0 || Number(row.ownedB) !== 0;
   const waiting = !trading || (active && !view);
@@ -202,10 +215,10 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         <p>综合净收益 = 本轮已实现毛利 + 浮盈 − 本轮实收手续费 + 在仓资金费净额。按当前标记价和账户汇率估值，不含预计平仓成本、下期预估及以往轮次。负手续费为返佣。</p>
         <p>开仓均价按本组当前持仓周期的已核实成交移动加权计算（减仓保持剩余均价），并与成本账本及实时账户交叉核对；仅等量同标的且同计价币组合折算实际开仓价差（按多空单位价差折算 bp），跨计价币或非价差配比只列两腿均价。未决委托、单腿修复、实仓不符或本地成交记录截断时降级为 —。</p>
       </details>
-      <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && waiting}
+      <button type="button" className="button secondary" aria-expanded={expanded} disabled={!expanded && !canReadLedger}
         onClick={() => setExpanded(!expanded)}>历史已实现资金费 <ChevronDown size={14} aria-hidden="true" /></button>
     </div>
-    {expanded && (waiting ? <small className="cx-warn">账户或归属待核，暂停展示账单。</small>
+    {expanded && (!canReadLedger ? <small className="cx-warn">账户或组合待核，暂停展示账单。</small>
       : <FundingLedger row={row} state={state} onExpired={onExpired} />)}
   </section>;
 }

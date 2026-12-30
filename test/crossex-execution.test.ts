@@ -665,6 +665,62 @@ test('资金费按组只读查询，拒绝错误绑定、只读令牌和查询�
   await assert.rejects(async () => get(), /变化/);
 });
 
+test('历史资金费在原单待核时仍可看已入账金额，不认领、不写账或重发', async t => {
+  const f = await fixture(t);
+  await f.start();
+  f.flags.unknown = f.flags.hideHistory = f.flags.missing = true;
+  await f.tick();
+  const before = await f.read(), pair = legacyKoruPair('BINANCE');
+  assert.ok(before.job?.pending);
+  const at = f.flags.now - 100;
+  f.flags.reads.fundingPage = async (_from, _to, _page, symbol) => {
+    const rows = symbol ? [] : [{ user_id: '42', id: '11', statement_type: 'FUNDING_FEE', change: '0.25', coin: 'USDT',
+      symbol: pair.legA.symbol, exchange_type: 'GATE', business_id: '11_' + at, create_time: String(at + 10) }];
+    return { rows, headers: { total: rows.length, limit: 1000, offset: 0, headerInvalid: false, hasContentRange: false } };
+  };
+  const result = await f.service.fundingHistory(pairKey(pair), before.bindingVersion, 7);
+  assert.equal(result.ownershipPending, true);
+  assert.deepEqual(result.total, {});
+  assert.equal(result.unassigned, 1);
+  assert.equal(result.periods[0]?.verified, false);
+  assert.deepEqual(result.periods[0]?.a, { USDT: '0.25' });
+  assert.equal(f.orders.length, 1);
+  const after = await f.read();
+  assert.equal(after.job?.pending?.text, before.job.pending.text);
+  assert.equal(after.revision, before.revision);
+});
+
+test('历史资金费补查受总时限约束，主账单超时和同 UID 换绑均不返回旧结果', async t => {
+  const f = await fixture(t);
+  await f.start({ qty: '15', slice: '15' });
+  await f.tick();
+  const { bindingVersion } = await f.read(), pair = legacyKoruPair('BINANCE');
+  const read = () => f.service.fundingHistory(pairKey(pair), bindingVersion, 7);
+  let mode = 'partial', calls = 0;
+  f.flags.reads.fundingPage = async (_, to, page, symbol) => {
+    assert.equal(symbol, undefined);
+    calls++;
+    if (mode === 'rotate') await f.setup({ key: 'new-fixture-key', secret: 'new-fixture-secret' });
+    else f.flags.now += mode === 'partial' ? 3400 : 18000;
+    const rows = [{ user_id: '42', id: String(page), statement_type: 'FUNDING_FEE', change: '0.25', coin: 'USDT',
+      symbol: pair.legA.symbol, exchange_type: 'GATE', business_id: '11_' + (to - 100), create_time: String(to - 1) }];
+    return { rows, headers: { total: 5, limit: 1, offset: page - 1, headerInvalid: false, hasContentRange: false } };
+  };
+  const partial = await read();
+  assert.equal(partial.complete, false);
+  assert.equal(partial.positionsIncomplete, true);
+  assert.deepEqual(partial.total, {});
+  assert.equal(partial.unassigned, 4);
+  assert.equal(calls, 4);
+  assert.deepEqual(partial.periods[0]?.net, { USDT: '1' });
+  mode = 'timeout';
+  await assert.rejects(read(), /账单查询超时/);
+  mode = 'rotate';
+  await assert.rejects(read(), /变化/);
+  assert.notEqual((await f.read()).bindingVersion, bindingVersion);
+  assert.equal(calls, 6);
+});
+
 test('资金费查询区分账单异常、网络和鉴权，错误信息不带上游内容', async t => {
   const f = await fixture(t);
   await f.start({ qty: '15', slice: '15' });

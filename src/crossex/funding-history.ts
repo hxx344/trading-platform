@@ -14,10 +14,12 @@ export interface FundingPeriod {
 export interface FundingHistory {
   key: string; bindingVersion: string; from: number; to: number; complete: boolean;
   periods: FundingPeriod[]; total: Money; unassigned: number; unmapped: number;
-  positionsIncomplete?: boolean;
+  positionsIncomplete?: boolean; ownershipPending?: boolean; conflicts?: number;
 }
 interface Source {
   currentSettlementsOnly?: boolean;
+  ownershipPending?: () => boolean;
+  canReadMore?: () => boolean;
   api: CrossExClient; pair: PairConfig; ledger: Ledger; scope: string; account: Account | null;
   executions: Map<string, ExecutionRecord[]>; from: number; to: number; observedAt: number; check: () => void;
 }
@@ -114,7 +116,7 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
     complete: true, periods: [], total: {}, unassigned: 0, unmapped: 0 };
   const positions = new Map<string, Position>();
   const legs = [pair.legA, pair.legB];
-  const owns = ownership(s);
+  const strictOwns = display ? undefined : ownership(s);
   const known = new Map<string, boolean>();
   function remember(id: string, position: Position) {
     const prior = positions.get(id);
@@ -137,6 +139,7 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
     if (!api.fundingPage) throw invalid('当前连接不支持资金费账单查询');
     for (;;) {
       s.check();
+      if ((symbol || page > 1) && s.canReadMore?.() === false) return null;
       if (api.readBackoff?.()) {
         if (symbol) return null;
         throw limited();
@@ -161,9 +164,9 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
       s.check();
       if (!reply) {
         if (!display) throw new Error('读取受限');
-        // 已核实同户流水，补查暂不可用时缺少持仓证据的记录只能列为未归属。
+        // 剩余时间不足一页时停止翻页或补查，只列已读部分。
         result.complete = false;
-        result.positionsIncomplete = true;
+        if (symbol) result.positionsIncomplete = true;
         return;
       }
       const { rows, headers: h } = reply;
@@ -215,13 +218,21 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
     return !prior;
   });
 
+  // 账户级标识没有指定交易场所。仅页面可按完整合约补查，不能用币名或合约倍率猜测。
+  const matchesVenue = (venue: string, exchange: string) => venue === exchange || (display && exchange === 'CROSSEX');
+  const conflicts = new Set<string>();
   for (const { symbol, venue } of legs) {
     if (s.currentSettlementsOnly) break;
-    const missing = [...bills.values()].filter(b => b.pid && b.venue === venue && (!b.symbol || b.symbol === symbol) && !positions.has(b.pid));
+    const missing = [...bills.values()].filter(b => b.pid && matchesVenue(venue, b.venue) &&
+      (!b.symbol || b.symbol === symbol) && !positions.has(b.pid));
     if (!missing.length) continue;
     const positionFrom = missing.reduce((earliest, b) => Math.min(earliest, b.settled || b.created), from);
     await scan(row => {
       if (row.symbol !== symbol || !valid(row.position_id)) throw invalid('历史持仓合约或编号不符，请核对交易所持仓记录');
+      if (display && row.exchange_type != null && row.exchange_type !== venue && row.exchange_type !== 'CROSSEX') {
+        conflicts.add(row.position_id);
+        return true;
+      }
       if (row.closed_type === 'PARTIAL_CLOSED') return true;
       const start = ms(row.create_time), end = ms(row.update_time);
       // 单向模式若只回 NONE，仍须由同任务两腿开平终态、方向、完整平仓量共同证明。
@@ -238,24 +249,39 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
       return !seen;
     }, symbol, positionFrom);
   }
-  const groups = new Map<string, FundingPeriod>();
-  const settled = new Set<string>();
+  // 先隔离整个相冲的持仓号，避免先到的同号流水进入小计。空编号不能把无关流水串起来。
+  const contractError = () => invalid('资金费合约冲突，请核对持仓与流水');
+  const matched = [];
   for (const bill of bills.values()) {
     const position = positions.get(bill.pid);
-    // 已知持仓号必须先核对合约，不能把矛盾的流水当成其他组合的无关记录跳过。
-    if (position && bill.symbol && position.symbol !== bill.symbol) throw invalid('资金费合约冲突，请核对持仓与流水');
     const symbol = bill.symbol ?? position?.symbol;
-    if (!symbol) {
-      if (legs.some(l => l.venue === bill.venue)) result.unmapped++;
+    const leg = legs.find(l => l.symbol === symbol);
+    if ((position && position.symbol !== symbol) || (leg && !matchesVenue(leg.venue, bill.venue))) {
+      if (!display) throw contractError();
+      if (bill.pid) conflicts.add(bill.pid);
+      result.conflicts = (result.conflicts ?? 0) + 1;
       continue;
     }
-    const leg = legs.find(l => l.symbol === symbol);
-    if (!leg) continue;
-    if (leg.venue !== bill.venue) throw invalid('资金费合约冲突，请核对持仓与流水');
+    if (!symbol) {
+      if (legs.some(l => matchesVenue(l.venue, bill.venue))) result.unmapped++;
+      continue;
+    }
+    if (leg) matched.push({ bill, leg, position });
+  }
+  const groups = new Map<string, FundingPeriod>();
+  const settled = new Set<string>();
+  if (display && s.ownershipPending?.()) result.ownershipPending = true;
+  const owns = strictOwns ?? (result.ownershipPending ? () => false : ownership(s));
+  for (const { bill, leg, position } of matched) {
+    if (conflicts.has(bill.pid)) {
+      result.conflicts = (result.conflicts ?? 0) + 1;
+      continue;
+    }
     if (position && !known.has(bill.pid)) known.set(bill.pid, owns(position));
     const at = bill.settled || bill.created;
     // 旧流水可能只返回持仓号。精确命中独占的持仓周期时可以计入实收，但不能推断结算时点。
-    const verified = !!position && at >= position.from && at <= (position.end ?? to) && !!known.get(bill.pid);
+    const verified = !!position && (bill.venue === leg.venue || !!bill.symbol) &&
+      at >= position.from && at <= (position.end ?? to) && !!known.get(bill.pid);
     if (s.currentSettlementsOnly) {
       const key = bill.pid + '/' + at;
       if (!verified || !bill.settled || settled.has(key)) result.complete = false;
@@ -270,6 +296,10 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
     add(entry.net, bill.coin, bill.value);
     if (verified) add(result.total, bill.coin, bill.value);
     groups.set(key, entry);
+  }
+  if (result.conflicts) {
+    if (!groups.size) throw contractError();
+    result.complete = false;
   }
   result.periods = [...groups.values()].sort((a, b) => b.at - a.at);
   return result;

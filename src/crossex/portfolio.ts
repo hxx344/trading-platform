@@ -2,6 +2,7 @@ import { ContractError, exactSecretKeys } from '../contracts.ts';
 import type { RunContext } from '../executor-module.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { disarmAdl } from './adl-outcome.ts';
+import { observeMakerConflict } from './auto-conflict.ts';
 import { makerBase, OrderRejected, type PositionVeto } from './client.ts';
 import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
@@ -164,6 +165,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
             risk.observe(id, a);
             // 全户回报先于分仓和数量断言；同户其他组合的读取也可能先见到反证。
             const at = now();
+            for (const owner of engines.values()) observeMakerConflict(owner.book, a, at);
             for (const owner of engines.values()) observeKoruShort(owner.book, a, at);
           },
           watchBalance() {

@@ -1,15 +1,15 @@
-import { cleanMakerReport, completeOpenOrderList, makerBase, verifiedAssets } from './client.ts';
+import { cleanMakerReport, completeAccountLists, completeOpenOrderList, makerBase, verifiedAssets } from './client.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
 import { transition, type Runtime } from './execution.ts';
 import { D, matched, requireJobWindow, requirePlan } from './guards.ts';
-import { koruDispatchGuard } from './koru-basis.ts';
-import { conflict, digest, type Ledger } from './ledger.ts';
+import { koruDispatchGuard, stopKoruPlan } from './koru-basis.ts';
+import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { closePositionId, coveredByOrder, validIdentity, verifySettledReports } from './maker-state.ts';
 import { logCheck } from './open-retry.ts';
 import { OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { intentSymbol, legacyKoruSymbol, pairKey, resolvePair, splitKoruOpen } from './pair.ts';
 import { applyMakerTerminalDraft, requireIntent } from './rpi.ts';
-import { iocBatch, makerBatch, usesKoruOpenRecovery, type Order } from './types.ts';
+import { iocBatch, makerBatch, usesKoruOpenRecovery, type Account, type Job, type Order } from './types.ts';
 
 // A fully credited, paired maker needs verification only. Never let ordinary
 // maker recovery issue a DELETE for it while checking or after a failed check.
@@ -28,6 +28,31 @@ export function canCheckMakerConflict(s: Ledger) {
     Number.isSafeInteger(s.pendingMakerRecheck.firstGateFillAt) &&
     s.pendingOrderRegressed === false && s.pendingReads === 0 && !s.pendingAliases?.length && s.pendingPositive &&
     new D(s.pendingFill).eq(s.job!.pending!.qty) && !s.iocEvidence && !s.leverage;
+}
+
+// 此标记只延长原仓核验至下一批首腿替换依据，不授予任何发单权限。
+type ConflictBasis = NonNullable<Job['koruPlanBasis']> & { makerConflictCleared?: true };
+
+// 冲突核清会清掉 pendingMakerRecheck。下一批替换依据前，任何组合的全户反证都须立刻落盘撤权。
+export function observeMakerConflict(book: Book, raw: Account, now: number) {
+  const s = book.state, job = s.job;
+  const basis: ConflictBasis | undefined = job?.autoResume?.koruBasis;
+  if (!job || !basis || basis.job !== job.id || basis.binding !== s.bindingVersion || raw.uid !== s.binding?.uid ||
+      basis.action !== 'open' || job.plan.short !== 'BINANCE' || basis.until !== job.validUntil ||
+      !Number.isSafeInteger(raw.at) || raw.at > now || now - raw.at >= 6000) return;
+  const pending = job.pending?.text === basis.text && fullMakerConflict(s);
+  const cleared = basis.makerConflictCleared && !s.inBatch && !job.pending && !job.ioc && !job.pendingHedge;
+  if ((!pending && !cleared) || !s.activePair || basis.pair !== pairKey(s.activePair) ||
+      basis.pair !== pairKey(resolvePair(job.plan)) || !completeAccountLists(raw)) return;
+  for (const venue of ['GATE', 'BINANCE'] as const) {
+    const original = pending && s.pendingMakerRecheck?.positions?.[venue];
+    const expected = venue === 'GATE' ? basis.gate : basis.short;
+    const actual = closePositionId(raw, venue);
+    if ((expected && actual !== expected) || (original && actual !== digest(JSON.stringify([raw.uid, venue, original])))) {
+      stopKoruPlan(book, venue + ' 满成挂单原仓身份缺失或变化', now);
+      return;
+    }
+  }
 }
 
 // 异常收尾可能只在冲突记录中保留了首次空腿推送。续批只沿用本批落盘的身份，
@@ -145,7 +170,9 @@ export async function checkMakerConflict(rt: Runtime, guard: () => void, checkOp
     const message = '已自动核清挂单冲突，同批对冲与两次实仓复核一致，' + (complete ? '计划已完成' : '按原间隔继续开仓');
     book.update(draft => {
       applyMakerTerminalDraft(draft, 'pending', order, at);
-      draft.job!.autoResume!.koruBasis!.short ??= basis.short;
+      const saved: ConflictBasis = draft.job!.autoResume!.koruBasis!;
+      saved.short ??= basis.short;
+      if (!complete) saved.makerConflictCleared = true;
       draft.inBatch = false;
       delete draft.job!.autoResume!.checkingConflict;
       delete draft.job!.openRetry;

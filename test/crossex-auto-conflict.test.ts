@@ -153,6 +153,62 @@ test('CX-KORU-CONFLICT-BASIS 满成冲突重启双读后只沿用本批原空腿
   }
 });
 
+test('CX-KORU-CONFLICT-RESTART 满成冲突核清前后见到换仓立即撤权，重启读回原号也不得续批', async t => {
+  for (const stage of ['核清前', '核清后', '核清后先重启']) for (const scene of ['BINANCE', 'GATE', '同仓'] as const) {
+    await t.test(stage + ' ' + scene, async t => {
+      t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+      const { f, waits } = await paired(t, 'split');
+      const checked = stage !== '核清前';
+      if (checked) {
+        await f.service.tick();
+        if (stage === '核清后先重启') {
+          f.restart();
+          await f.service.tick();
+        }
+        assert.equal(f.ledger().job!.status, 'running');
+        assert.deepEqual(waits, [3000]);
+      }
+      t.mock.timers.tick(50);
+      let observed = false;
+      f.hooks.restPosition = p => {
+        if (!p.symbol.startsWith((scene === '同仓' ? 'BINANCE' : scene) + '_')) return p;
+        observed = true;
+        if (scene === '同仓') return p;
+        if (stage === '核清后先重启') return scene === 'GATE' ? { ...p, create_time: String(Date.now()) } : { ...p, position_id: '799' };
+        return { ...p, position_id: '799', create_time: String(Date.now()) };
+      };
+      await f.state();
+      assert.ok(observed);
+      const seen = f.ledger();
+      f.restart();
+      f.hooks.restPosition = p => p;
+      f.flags.onMaker = o => f.fill(o, o.qty);
+      await f.service.tick();
+      t.mock.timers.tick(2000);
+      await f.service.tick();
+      const after = f.ledger();
+      assert.deepEqual(f.orders.map(o => [o.time_in_force, o.qty]), [
+        ['POC', '200'], ['IOC', '100'], ['IOC', '100'], ...(scene === '同仓' ? [['POC', '200'], ['IOC', '200']] : []),
+      ], after.job!.message);
+      assert.equal(after.job!.done, scene === '同仓' ? '400' : '200');
+      assert.deepEqual(after.owned, f.qty);
+      if (scene === '同仓') {
+        assert.ok(seen.job!.autoResume);
+        assert.equal(after.job!.status, 'completed');
+        assert.deepEqual(waits, [3000]);
+        return;
+      }
+      for (const s of [seen, after]) {
+        assert.equal(s.job!.autoResume, undefined);
+        assert.equal(s.job!.status, 'review');
+        assert.equal(s.pendingConflict, !checked);
+        assert.equal(s.job!.pending?.text, checked ? undefined : f.orders[0].text);
+        assert.equal(s.job!.batches, checked ? 1 : 0);
+      }
+    });
+  }
+});
+
 test('满成冲突在重启后仍能核实。已达目标只结束，不多发一批', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const { f } = await paired(t, 'last');

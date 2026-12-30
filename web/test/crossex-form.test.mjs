@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { magmaFeed, magma, aster } from '../../test/crossex-aster-fixture.ts';
 import { parsePlan } from '../../src/crossex/guards.ts';
 import { DEFAULT_REBALANCE_CONFIG, pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
-import { routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
+import { canDismissReceipt, routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
@@ -41,6 +41,29 @@ test('双腿杠杆成功必须完整匹配当前两腿与有效倍数，旧成�
     notice.replace(activePair.legB.symbol, activePair.legA.symbol)]) {
     assert.equal(verifiedLeverageNotice({ notice: invalid }), false);
   }
+});
+
+test('CX-RECEIPT-RISK 仅同操作明确成功回执可关闭，一键平衡受理号不符、持仓未能核实与未知结果保留警示', () => {
+  const pair = PAIR_PRESETS[0];
+  const done = '双腿已一键平衡并核实持仓（只减平仓 10）';
+  for (const text of [done, '双腿已一键平衡并核实持仓（补齐缺失腿 0.000001 股）']) {
+    assert.ok(canDismissReceipt('balance', text, pair));
+    assert.equal(canDismissReceipt('rebalance', text, pair), false);
+  }
+  for (const text of ['一键平衡受理号与已见委托不符，保留原号', '一键平衡受理回执无法匹配，保留原号',
+    '一键平衡成交后持仓暂未能核实', '一键平衡拒绝与已见证据不符，保留原号', '一键平衡委托状态待核对，已保留原号',
+    '已执行一键平衡（补齐缺失腿 10），仍有剩余残腿，可继续一键平衡', '两次读取结果不同', '已保存配对',
+    done + '，保留原号', done.replace('10', '0'), done.replace('10', '1e2'), done.replace('10', '-1')]) {
+    assert.equal(canDismissReceipt('balance', text, pair), false, text);
+  }
+  for (const [operation, text] of [['portfolio', '已保存配对'], ['leverage', '已核实当前杠杆，无需调整'],
+    ['start', '已受理，将在每批发送前重新核对'], ['control', '已核对持仓与委托'], ['rebalance-config', '已关闭自动调仓']]) {
+    assert.ok(canDismissReceipt(operation, text, pair));
+    assert.equal(canDismissReceipt(operation, text + '，保留原号', pair), false);
+  }
+  assert.equal(canDismissReceipt('portfolio', '已停止全部计划，仍须按原号核对在途委托', pair), false);
+  assert.equal(canDismissReceipt('control', '已暂停，在途批次仍须核对', pair), false);
+  assert.equal(canDismissReceipt('rebalance', '调仓部分成交：GATE_FUTURE_KORU_USDT 买入 10 股', pair), false);
 });
 
 test('CrossEx 仅正常已回号且时限内账实一致的 Maker 收起长编号', () => {

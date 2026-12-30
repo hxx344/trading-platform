@@ -406,13 +406,13 @@ function MarketOnlyNotice() {
 function DeskNotices({ state, vm }: { state: State; vm: CrossExVM }) {
   const { banner, verified, pairReceipt } = vm;
   const localInfo = banner?.tone === 'info' || banner?.tone === 'success';
-  const needsCheck = localInfo && /待核|未核|未决|冲突|异常|失败|拒绝|未确认|未知|未派发|残腿|请核查/.test(banner.text);
   const notice = !vm.switchingShort && state.notice;
   // 交易风险和错误没有关闭按钮。杠杆成功以当前账本为准，避免先关本地回执又被下一轮轮询打开。
-  const coalesced = localInfo && (banner.text === notice || pairLeverageReceipt(banner.text, vm.activePair));
+  const coalesced = (localInfo && (banner.text === notice || pairLeverageReceipt(banner.text, vm.activePair))) ||
+    (banner?.tone === 'warning' && !verified && banner.text === notice);
   return <>
-    {banner && !coalesced && <Callout tone={needsCheck ? 'warning' : banner.tone}
-      action={localInfo && !needsCheck ? { label: '关闭提示', onClick: vm.dismissBanner } : undefined}>{banner.text}</Callout>}
+    {banner && !coalesced && <Callout tone={banner.tone}
+      action={localInfo ? { label: '关闭提示', onClick: vm.dismissBanner } : undefined}>{banner.text}</Callout>}
     {pairReceipt && <Callout tone="info" action={{ label: '关闭提示', onClick: vm.dismissReceipt }}>{pairReceipt}</Callout>}
     {verified && !pairReceipt && <details className="cx-receipt" key={vm.activeKey + notice}><summary>操作记录</summary><p>{notice}</p></details>}
     {notice && !verified && <Callout tone={notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{notice}</Callout>}

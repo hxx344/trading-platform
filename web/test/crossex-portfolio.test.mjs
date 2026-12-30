@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { currentSpread, workbenchPosition, pairName, itemStatus } from '../src/crossex/workbench-view.ts';
-import { routineMaker } from '../src/crossex/crossex-display.ts';
+import { routineMaker, taskMessage } from '../src/crossex/crossex-display.ts';
 import { parseRoute } from '../src/route-parse.ts';
 import { pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
 import { pairLeverageDraft } from '../src/crossex/crossex-form.ts';
@@ -513,24 +513,31 @@ test('工作台列表与行情图统一排除异标的及非等量比率，保�
   assert.equal(currentSpread(row(pepe), 11000, false), null);
 });
 
-test('组合挂单仅将本组同号、账实相符的正常 Maker 显示为在途，不能推断配平或放开占用', () => {
+function pepeMaker(makerLeg = 'B') {
   const pair = {
     legA: { venue: 'BINANCE', side: 'LONG', symbol: 'BINANCE_FUTURE_1000PEPE_USDT' },
     legB: { venue: 'OKX', side: 'SHORT', symbol: 'OKX_FUTURE_PEPE_USDT' },
     ratioMode: 'qty', ratio: '1000',
   };
   const now = 100000, owned = { GATE: '0', BINANCE: '0', OKX: '0' };
-  const pending = { text: 'cx-m-one', venue: 'OKX', symbol: pair.legB.symbol, side: 'SELL', tif: 'POC',
-    price: '0.000003852', qty: '50000000', reduceOnly: false };
-  const job = { id: 'one', plan: { pair, mode: 'maker', makerLeg: 'B', action: 'open', short: 'OKX' }, status: 'running',
-    updatedAt: now, validUntil: now + 60000, pending, message: '盘口变化，已核清撤单，等待重挂' };
+  const a = { venue: 'BINANCE', symbol: pair.legA.symbol, side: 'BUY', price: '0.0038512', qty: '50000' };
+  const b = { venue: 'OKX', symbol: pair.legB.symbol, side: 'SELL', price: '0.000003852', qty: '50000000' };
+  const pending = { text: 'cx-m-11111111-1111-4111-8111-111111111111', ...(makerLeg === 'A' ? a : b),
+    orderType: 'LIMIT', tif: 'POC', reduceOnly: false };
+  const job = { id: 'one', plan: { pair, mode: 'maker', makerLeg, action: 'open', short: 'OKX' }, status: 'running',
+    updatedAt: now, validUntil: now + 60000, pending, message: '盘口变化，已核清撤单，等待重挂', lastOrders: [] };
   const row = { key: pairKey(pair), pair, ownedA: '2', ownedB: '-2000', job, pending: true, revision: 4, reservedUsd: '8' };
   const other = { ...row, pair: PAIR_PRESETS[0], key: pairKey(PAIR_PRESETS[0]) };
   const ownedBySymbol = { [pair.legA.symbol]: '2', [pair.legB.symbol]: '-2000' };
-  const order = { ...pending, id: '123', filled: '0', terminal: false, status: 'OPEN' };
+  const order = { ...pending, id: '123', filled: '0', terminal: false, status: 'OPEN', average: null, at: now };
   const account = { at: now, uid: '42', positions: owned, positionsBySymbol: ownedBySymbol, openOrders: [order] };
   const state = { activePair: pair, ownedPair: pair, job, owned, ownedBySymbol, revision: 4, account, market: { gate: {}, short: {} },
     portfolio: { pairs: [row, other] }, pendingId: '123', pendingFill: '0', pendingConflict: false, pendingPositive: false };
+  return { pair, job, row, other, state, now, pending, account, order, ownedBySymbol, a, b };
+}
+
+test('组合挂单仅将本组同号、账实相符的正常 Maker 显示为在途，不能推断配平或放开占用', () => {
+  const { pair, job, row, other, state, now, pending, account, order, ownedBySymbol } = pepeMaker();
   assert.ok(routineMaker(job, state, false, now));
   const [current, peer] = portfolioLists(state.portfolio.pairs, row).current;
   assert.equal(current.attention, false);
@@ -569,4 +576,86 @@ test('组合挂单仅将本组同号、账实相符的正常 Maker 显示为在�
     const changed = { ...job, ...patch };
     assert.equal(routineMaker(changed, { ...state, job: changed, portfolio: { pairs: [{ ...row, job: changed }] } }, false, now), false);
   }
+});
+
+test('CX-NEXT-MAKER PEPE 双向挂单在上批完成或核清撤余后进入下一批，拒绝、未知、冲突和过期仍警示', () => {
+  for (const leg of ['A', 'B']) {
+    const { job, row, state, now, pending, a, b } = pepeMaker(leg);
+    const batch = '22222222-2222-4222-8222-222222222222';
+    const maker = { ...pending, text: 'cx-m-' + batch, id: '121', at: now - 32000,
+      filled: pending.qty, terminal: true, status: 'FILLED', average: pending.price };
+    const other = leg === 'A' ? b : a;
+    const hedge = { ...other, id: '122', at: now - 31000, text: 'cx-i-' + batch + '-0123456789abcdef', tif: 'IOC',
+      filled: other.qty, reduceOnly: false, terminal: true, status: 'FILLED', average: other.price };
+    const cancelled = { ...maker, status: 'CANCELLED', makerZero: 'cancel', filled: '0', average: null };
+    const done = leg === 'A' ? '本批已完成（BN 1000PEPE 多 50000 / OKX PEPE 空 50000000），等待下一批'
+      : '本批已完成（OKX PEPE 空 50000000 / BN 1000PEPE 多 50000），等待下一批';
+    const cancel = (leg === 'A' ? 'BN 1000PEPE 多' : 'OKX PEPE 空') + ' 未成交（CANCELLED），等待下一批';
+    job.batches = 1;
+    job.done = row.ownedA = state.ownedBySymbol[a.symbol] = '50000';
+    row.ownedB = state.ownedBySymbol[b.symbol] = '-50000000';
+    job.nextAt = now - 120;
+    job.genericRepair = { batch: pending.text.slice(5), hedged: '0', reduced: '0', beforeDone: job.done };
+    const check = (message, lastOrders, expected, patch = {}) => {
+      Object.assign(job, { message, lastOrders });
+      const routine = routineMaker(job, { ...state, ...patch }, false, now);
+      assert.equal(routine, expected, leg + ' ' + message + ' ' + JSON.stringify(patch));
+      assert.equal(taskMessage(job, routine), expected ? null : message);
+      assert.equal(portfolioLists([row], routine ? row : undefined).current[0].attention, !expected);
+      assert.ok(row.pending && portfolioOccupied(row));
+    };
+    check(done, [hedge, maker], true);
+    check(done, [{ ...hedge, orderType: 'MARKET', price: '' }, maker], true);
+    check(cancel, [cancelled], true);
+    check(done, [hedge, { ...maker, qty: String(Number(maker.qty) * 2), status: 'CANCELLED' }], true);
+    check(done, [hedge, maker], false, { pendingId: null });
+    check(done, [hedge, maker], false, { pendingId: maker.id });
+    check(done, [hedge, maker], false, { pendingConflict: true });
+    check(done, [hedge, maker], false, { pendingFill: '0.1' });
+    check(done, [hedge, maker], false, { account: { ...state.account, at: now - 6000 } });
+    check(cancel, [cancelled], false, { revision: row.revision + 1 });
+    check(cancel, [{ ...cancelled, makerZero: undefined }], false);
+    check(cancel, [{ ...cancelled, text: pending.text }], false);
+    check(cancel, [{ ...cancelled, filled: '0.1' }], false);
+    check(cancel.replace('CANCELLED', 'REJECT'), [{ ...cancelled, status: 'REJECT' }], false);
+    check(cancel.replace('CANCELLED', 'UNKNOWN'), [cancelled], false);
+    for (const message of [done + '，请核对', done.replace('多', '空'), done.replace('50000', '5e4'),
+      done.replace('50000', '60000'), done.replace('50000', '0'), done.replace('BN ', 'Binance '), '上一批结果未知，等待下一批']) {
+      check(message, [hedge, maker], false);
+    }
+    check(done, [], false);
+    check(done, [{ ...hedge, status: 'REJECT' }, maker], false);
+    check(done, [{ ...hedge, terminal: false }, maker], false);
+    check(done, [{ ...hedge, text: hedge.text.replace(batch, pending.text.slice(5)) }, maker], false);
+    job.genericRepair.batch = batch;
+    check(done, [hedge, maker], false);
+  }
+});
+
+test('CX-LEGACY-HISTORY 已解析旧 KORU 与 PEPE 同受理号不串单，客户号命中、身份缺失和活动单矛盾仍警示', () => {
+  for (const leg of ['A', 'B']) {
+    const { state, job, now, order } = pepeMaker(leg);
+    const past = { venue: order.venue, id: order.id, text: 'koru-f-previous', status: 'FILLED', terminal: true,
+      at: now - 10000, qty: '3', filled: '3', price: '10', average: '10', reduceOnly: false, side: 'BUY' };
+    const trade = { id: '777', venue: past.venue, text: past.text, orderId: past.id, at: past.at, qty: '3', price: '10', side: 'BUY' };
+    const routine = patch => routineMaker(job, { ...state, ...patch }, false, now);
+    assert.equal(routine({ trades: [trade], orders: [past] }), true);
+    for (const patch of [{ text: order.text }, { text: undefined }, { text: ' ' }, { venue: undefined }, { symbol: order.symbol }, { symbol: '' }]) {
+      assert.equal(routine({ trades: [{ ...trade, ...patch }] }), false);
+      assert.equal(routine({ orders: [{ ...past, ...patch }] }), false);
+    }
+    assert.equal(routine({ account: { ...state.account, openOrders: [past] } }), false);
+    assert.equal(routine({ orders: [{ ...past, text: order.text, symbol: 'GATE_FUTURE_KORU_USDT' }] }), false);
+  }
+  const { state, job, now } = pepeMaker();
+  const other = { ...job, plan: { ...job.plan, pair: PAIR_PRESETS[0] },
+    pending: { ...job.pending, venue: 'BINANCE', symbol: 'BINANCE_FUTURE_KORU_USDT' } };
+  const old = { orderId: state.pendingId, venue: 'BINANCE', text: 'koru-f-previous' };
+  const single = { ...state, portfolio: undefined, account: { ...state.account, openOrders: [] }, trades: [old] };
+  assert.equal(routineMaker(other, { ...single, trades: [] }, false, now), true);
+  assert.equal(routineMaker(other, single, false, now), false);
+  const pair = { ...job.plan.pair, legB: { ...job.plan.pair.legB, venue: 'BYBIT', symbol: 'BYBIT_FUTURE_PEPE_USDT' } };
+  const nonLegacy = { ...job, plan: { ...job.plan, pair }, pending: { ...job.pending, venue: 'BYBIT', symbol: pair.legB.symbol } };
+  assert.equal(routineMaker(nonLegacy, { ...single, trades: [] }, false, now), true);
+  assert.equal(routineMaker(nonLegacy, { ...single, trades: [{ ...old, venue: 'BYBIT' }] }, false, now), false);
 });

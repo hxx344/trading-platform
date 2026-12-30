@@ -1726,6 +1726,16 @@ test('CrossEx 旧书签或上次查看成交后重进工作台仍先显示持仓
   assert.deepEqual(reads, ['/api/crossex/state']);
 });
 
+async function noticeHost(page) {
+  await page.route('**/api/host', route => route.fulfill({ json: {
+    generatedAt: Date.now(), cpu: { usagePercent: 12, cores: 4, loadAverage: [0.2, 0.2, 0.2] },
+    memory: { totalBytes: 8e9, availableBytes: 5e9, usedBytes: 3e9, usedPercent: 37.5, swap: null },
+    disks: [{ id: 'data', label: '数据盘', totalBytes: 100e9, availableBytes: 70e9, usedBytes: 30e9, usedPercent: 30 }],
+    uptimeSeconds: 3600, process: { rssBytes: 1e8, heapUsedBytes: 5e7, uptimeSeconds: 3600, loopDelayMs: null },
+    connections: [],
+  } }));
+}
+
 async function noticeShot(page, label) {
   const name = 'notice-' + label + '-' + page.viewportSize().width;
   await layout(page, name);
@@ -1736,6 +1746,7 @@ async function noticeShot(page, label) {
 
 test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交和同账户其他组，1280 / 390', { timeout: 45000 }, async t => {
   const { page, open, button, orders, flags } = await desk(t);
+  await noticeHost(page);
   const pepe = {
     legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
     legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
@@ -1751,18 +1762,37 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
     })) });
     return { at, intervalMs, minutes, from, to, a: leg(pair.legA.symbol, 0.0038512), b: leg(pair.legB.symbol, 0.000003852) };
   };
-  let phase = 'routine', binding = 'fixture-one', revision = 5;
+  let phase = 'routine', binding = 'fixture-one', revision = 5, nextLeg;
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
     const now = s.now;
-    const pending = { text: 'cx-m-fixture-pepe', venue: 'OKX', symbol: pepe.legB.symbol, side: 'SELL',
-      qty: '50000000', price: '0.000003852', tif: 'POC', reduceOnly: false };
+    const a = { venue: 'BINANCE', symbol: pepe.legA.symbol, side: 'BUY', qty: '50000', price: '0.0038512' };
+    const b = { venue: 'OKX', symbol: pepe.legB.symbol, side: 'SELL', qty: '50000000', price: '0.000003852' };
+    const pending = { text: nextLeg ? 'cx-m-11111111-1111-4111-8111-111111111111' : 'cx-m-fixture-pepe',
+      ...(nextLeg === 'A' ? a : b), tif: 'POC', orderType: 'LIMIT', reduceOnly: false };
     const job = { id: 'pepe-1', status: 'running', message: '盘口变化，已核清撤单，等待重挂',
-      plan: { pair: pepe, short: 'OKX', action: 'open', qty: '340000000', slice: '50000', mode: 'maker', makerLeg: 'B',
+      plan: { pair: pepe, short: 'OKX', action: 'open', qty: '340000000', slice: '50000', mode: 'maker', makerLeg: nextLeg ?? 'B',
         intervalSec: 30, capital: '50000', gateLeverage: '25', shortLeverage: '18', spreadBps: '1', slippageBps: '10',
         feeBps: '7.5', dividend: '0' },
-      done: '2102000', batches: 42, updatedAt: now, createdAt: now - 20000, validUntil: now + 60000,
+      done: '2102000', batches: 43, updatedAt: now, createdAt: now - 1800000, validUntil: now + 60000,
       lastOrders: [], pending, nextAt: null };
+    if (nextLeg) {
+      const batch = '22222222-2222-4222-8222-222222222222', other = nextLeg === 'A' ? b : a;
+      const first = nextLeg === 'A' ? 'BN 1000PEPE 多' : 'OKX PEPE 空', second = nextLeg === 'A' ? 'OKX PEPE 空' : 'BN 1000PEPE 多';
+      const maker = { ...pending, text: 'cx-m-' + batch, id: '191', average: pending.price, filled: pending.qty,
+        terminal: true, status: 'FILLED', at: now - 32000 };
+      const hedge = { ...other, text: 'cx-i-' + batch + '-0123456789abcdef', id: '192', average: other.price, filled: other.qty,
+        tif: 'IOC', reduceOnly: false, terminal: true, status: 'FILLED', at: now - 31000 };
+      job.nextAt = now - 100;
+      if (phase === 'complete') {
+        job.message = '本批已完成（' + first + ' ' + maker.filled + ' / ' + second + ' ' + hedge.filled + '），等待下一批';
+        job.lastOrders = [hedge, maker];
+      } else {
+        const status = phase === 'cancel' ? 'CANCELLED' : 'REJECT';
+        job.message = first + ' 未成交（' + status + '），等待下一批';
+        job.lastOrders = [{ ...maker, status, makerZero: phase === 'cancel' ? 'cancel' : 'touch', filled: '0', average: null }];
+      }
+    }
     const row = { pair: pepe, key: pairKey(pepe), revision: ++revision, ownedA: '2102000', ownedB: '-2102000000',
       saved: true, reservedUsd: '100', exposureUsd: '16200', pnlUsd: '12', at: now, spreadBps: '2.08',
       pending: true, residual: phase === 'residual', adl: false, rebalance: false, job, notice };
@@ -1780,7 +1810,14 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
       s.pendingFill = phase === 'partial' ? '2000' : '0';
       s.pendingConflict = phase === 'conflict';
       s.ownedBySymbol = s.account.positionsBySymbol = { [pepe.legA.symbol]: row.ownedA, [pepe.legB.symbol]: row.ownedB };
-      s.account.openOrders = [{ ...pending, id: s.pendingId, filled: s.pendingFill, status: 'OPEN', terminal: false, at: now }];
+      s.account.leverageBySymbol = { [a.symbol]: '25', [b.symbol]: '18' };
+      s.account.openOrders = [{ ...pending, id: s.pendingId, filled: s.pendingFill, average: s.pendingPositive ? pending.price : null,
+        status: s.pendingPositive ? 'PARTIALLY_FILLED' : 'OPEN', terminal: false, at: now }];
+      if (nextLeg) {
+        s.trades = [{ venue: pending.venue, text: 'koru-f-previous', id: '777', orderId: s.pendingId, qty: '3',
+          price: '10', side: 'BUY', at: now - 120000 }];
+        s.orders = [...job.lastOrders];
+      }
       for (const [quote, leg, price] of [[s.market.gate, pepe.legA, '0.0038512'], [s.market.short, pepe.legB, '0.000003852']]) {
         Object.assign(quote, { symbol: leg.symbol, venue: leg.venue, mark: price, ask: price, bid: price,
           bids: [[price, '50000000']], asks: [[price, '50000000']] });
@@ -1828,6 +1865,33 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
     await page.locator('.cx-receipt p').getByText(notice).waitFor();
     await noticeShot(page, 'record');
     await page.locator('.cx-receipt summary').click();
+    nextLeg = size === viewport ? 'A' : 'B';
+    for (phase of ['complete', 'cancel', 'reject']) {
+      await refresh();
+      await cxTask(page);
+      const progress = board.locator('.cx-progress');
+      await button('任务记录').click();
+      await progress.locator('.cx-job-detail').getByText(phase === 'complete' ? /本批已完成/ :
+        phase === 'cancel' ? /未成交（CANCELLED）/ : /未成交（REJECT）/).waitFor();
+      await button('任务记录').click();
+      if (phase === 'reject') {
+        await warning.waitFor();
+        await progress.locator('.callout').getByText(/cx-m-11111111/).waitFor();
+        assert.equal(await progress.locator('.callout').getByRole('button', { name: '关闭提示' }).count(), 0);
+      } else {
+        assert.equal(await warning.count(), 0);
+        await progress.locator('.cx-leg-order').getByText('挂单在途').waitFor();
+        assert.doesNotMatch(await progress.innerText(), /等待下一批/);
+        await button('委托详情').click();
+        await progress.locator('.cx-job-detail').getByText(/cx-m-11111111.*2249543521423616/).waitFor();
+        await button('委托详情').click();
+        await page.evaluate(() => window.scrollTo(0, 0));
+        await noticeShot(page, 'next-' + phase);
+      }
+      await cxView(page, '总览');
+    }
+    nextLeg = undefined;
+    phase = 'routine';
     await select('KORU');
     await warning.getByText(/调仓委托待核/).waitFor();
     assert.equal(await page.locator('.cx-receipt').count(), 0);
@@ -1869,6 +1933,7 @@ test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交
 
 test('CrossEx 工作台通知遇连续账本竞争时只补读一次，超时和其他错误仍提示，1280 / 390', { timeout: 35000 }, async t => {
   const { page, open, button, orders } = await desk(t);
+  await noticeHost(page);
   const changing = '任务或账户正在变化，等待最新现场';
   let error = '';
   const hits = [];
@@ -1931,6 +1996,7 @@ test('CrossEx 工作台通知遇连续账本竞争时只补读一次，超时和
 
 test('CrossEx 工作台通知关闭后轮询不重现，再次向替身提交同文回执可见', { timeout: 25000 }, async t => {
   const { page, open, button, confirm, flags, changes } = await desk(t, { GATE: '3', BINANCE: '4', OKX: '12' });
+  await noticeHost(page);
   flags.adlSymbols = true;
   const notice = '两腿杠杆已核实，GATE_FUTURE_KORU_USDT 25×，BINANCE_FUTURE_KORU_USDT 20×';
   await page.route('**/api/crossex/state?*', async route => {

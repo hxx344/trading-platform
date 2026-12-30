@@ -231,6 +231,9 @@ test('CrossEx 常驻持仓情况、拒单后自动待补对冲恢复与双腿一
   await confirm('确认发送一键平衡委托');
   await refresh();
   assert.deepEqual(positions, { GATE: '0', BINANCE: '0', OKX: '0' });
+  const receipt = page.locator('.cx-desk > .callout.info').filter({ hasText: '双腿已一键平衡并核实持仓（只减平仓 100 股）' });
+  await receipt.getByRole('button', { name: '关闭提示' }).click();
+  await receipt.waitFor({ state: 'hidden' });
   await posPanel.getByText('当前没有持仓').waitFor();
   assert.equal(await posPanel.locator('.cx-pos-table, .cx-funding-strip').count(), 0);
   assert.equal(await posPanel.locator('.cx-balance').count(), 0);
@@ -589,6 +592,20 @@ test('CrossEx 通用双腿 MAGMA 1:1 残腿一键平衡（默认只减预览/确
   const posPanel = page.locator('.cx-positions-panel');
   const button = name => page.getByRole('button', { name, exact: true });
   await posPanel.locator('.cx-balance').getByText(/Bybit 多头多余 10 MAGMA/).waitFor();
+  // 交易请求已受理仍可能只拿到 pending 文案。只替换回执，不触碰替身持仓或跳过预览确认。
+  for (const message of ['一键平衡受理号与已见委托不符，保留原号', '一键平衡成交后持仓暂未能核实']) {
+    await page.route('**/api/trade-requests/v1/write/crossex/balance', route =>
+      route.fulfill({ json: { message } }), { times: 1 });
+    await button('预览一键平衡').click();
+    await button('确认一键平衡').click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认发送一键平衡委托', exact: true }).click();
+    const feedback = page.locator('.cx-desk > .callout').filter({ hasText: message });
+    await feedback.waitFor();
+    assert.equal(await feedback.getByRole('button', { name: '关闭提示' }).count(), 0, message);
+    assert.equal(await feedback.evaluate(el => el.classList.contains('warning')), true);
+    assert.deepEqual(positions, { [bybit]: '120', [binance]: '-110' });
+    await cxView(page, '风险');
+  }
   await button('预览一键平衡').click();
   await posPanel.locator('.cx-preview').getByText(/只减平掉多余腿：Bybit 卖 10 MAGMA（只减 · 限价 FOK）/).waitFor();
   await layout(page, '1280-magma-balance');
@@ -604,6 +621,9 @@ test('CrossEx 通用双腿 MAGMA 1:1 残腿一键平衡（默认只减预览/确
   await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
   await next;
   assert.deepEqual(positions, { [bybit]: '110', [binance]: '-110' });
+  const receipt = page.locator('.cx-desk > .callout.info').filter({ hasText: '双腿已一键平衡并核实持仓（只减平仓 10）' });
+  await receipt.getByRole('button', { name: '关闭提示' }).click();
+  await receipt.waitFor({ state: 'hidden' });
   await posPanel.locator('.cx-balance').waitFor({ state: 'hidden' });
   await layout(page, '390-magma-balanced');
 });

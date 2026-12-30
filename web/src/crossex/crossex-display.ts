@@ -1,9 +1,9 @@
 import {
-  accountPosFor, closeOrderSide, intentSymbol, isLegacyExecution, isLegacyVenue, openOrderSide,
+  accountPosFor, closeOrderSide, formatLegShort, intentSymbol, isLegacyExecution, isLegacyVenue, openOrderSide,
   isTradingSymbol, ownedSymbolMap, pairKey, parseSymbolInfo, residualInfoForPair, resolveMakerLeg, resolvePair, resolveRoleSpecs, samePair,
 } from '../../../src/crossex/pair.ts';
 import {
-  isMakerMode, isMarketOrder, LEGACY_VENUES, MAKER_MODES, MAKER_TTL_MS,
+  iocBatch, isMakerMode, isMarketOrder, LEGACY_VENUES, makerBatch, MAKER_MODES, MAKER_TTL_MS,
   type Intent, type Job, type Order, type PairConfig, type State, type Trade,
 } from '../../../src/crossex/types.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
@@ -29,6 +29,42 @@ export function verifiedLeverageNotice({ notice, pendingLeverage, activePair }: 
   if (pairLeverageReceipt(notice, activePair)) return true;
   const match = /^(\S+) 杠杆已核实为 ([1-9]\d*(?:\.\d+)?) 倍，其他(?:场所|合约)未调整$/.exec(notice);
   return Boolean(match && (isLegacyVenue(match[1]) || parseSymbolInfo(match[1])));
+}
+
+// client.amount 对交易所数量做过正数校验和 toFixed()，无指数、分组符、前导零或小数尾零。
+function positiveFill(value: string) {
+  return typeof value === 'string' && value !== '0' && /^(?:0|[1-9]\d{0,29})(?:\.\d{0,35}[1-9])?$/.test(value);
+}
+
+// 受理 200 也可能是待核结果。只允许本操作的完整成功回执关闭，未知业务文案保留警示。
+export function canDismissReceipt(operation: string, text: string, activePair: PairConfig) {
+  switch (operation) {
+    case 'balance': {
+      const match = /^双腿已一键平衡并核实持仓（(?:只减平仓|补齐缺失腿) (\S+?)(?: 股)?）$/.exec(text);
+      return !!match && positiveFill(match[1]);
+    }
+    case 'leverage':
+      return text === '已核实两腿均为上限杠杆，无需调整' || text === '已核实当前杠杆，无需调整' ||
+        verifiedLeverageNotice({ notice: text, activePair, pendingLeverage: null });
+    case 'portfolio':
+      return ['已保存配对', '已移除空闲配对', '已更新全户配额', '已暂停全部开仓计划',
+        '已核实本组外部平仓，保留其他组归属', '已核实全户空仓并完成交接'].includes(text);
+    case 'setup':
+      return text === '已核实账户并受理连接变更，请以最新账户读数为准' || text === '已停用专用连接';
+    case 'start':
+      return text === '已受理，将在每批发送前重新核对';
+    case 'control':
+      return ['已核对持仓与委托', '已记录人工交接并停止原计划', '已恢复，将重新检查两腿', '当前无待核调仓委托',
+        '已核实持仓并停止待核任务，保留已核准归属持仓，可继续调仓、平仓或外部全平交接'].includes(text);
+    case 'rebalance-config':
+      return ['已关闭自动调仓', '已开启当前持仓的 ADL 自动只减', '已停用 ADL 自动只减，仍监测成交'].includes(text) ||
+        /^已开启自动调仓（(?:美股收盘前窗口|每 [1-9]\d* 分钟)，超档保护：(?:减锚腿对齐|安全封顶)）$/.test(text);
+    case 'rebalance': {
+      const match = /^委托已成交：(\S+) (?:买入|卖出) (\S+) 股$/.exec(text);
+      return !!match && [activePair.legA.symbol, activePair.legB.symbol].includes(match[1]) && positiveFill(match[2]);
+    }
+    default: return false;
+  }
 }
 
 // 数量只加千分位，不能把未完成的进度四舍五入成已完成。
@@ -75,14 +111,54 @@ function sameMaker(a: Intent, b: Intent) {
 }
 
 function conflictingOrder(state: State, pending: Intent) {
-  const related = (row: Trade | Order, id?: string) => row.text === pending.text ||
-    (id === state.pendingId && row.venue === pending.venue && (!row.symbol || row.symbol === intentSymbol(pending)));
+  const related = (row: Trade | Order, id?: string) => {
+    if (row.text === pending.text) return true;
+    if (id !== state.pendingId) return false;
+    if (!row.venue) return true;
+    if (row.venue !== pending.venue) return false;
+    // parseTrade / parseOrder 仅对旧 KORU 省略合约。客户号不明或其他场所缺合约时仍保留反证。
+    if (row.symbol === undefined && isLegacyVenue(row.venue) && row.text && /^[A-Za-z0-9_-]{1,128}$/.test(row.text)) {
+      return intentSymbol(row) === intentSymbol(pending);
+    }
+    return !row.symbol || parseSymbolInfo(row.symbol)?.venue !== row.venue || row.symbol === intentSymbol(pending);
+  };
   const inconsistent = (order: Order) => order.id !== state.pendingId || !sameMaker(pending, order) ||
-    order.terminal || order.filled !== '0' || (order.status !== 'OPEN' && order.status !== 'NEW');
+    order.terminal || order.filled !== '0' || order.average != null || order.rejection || order.rejectionCode ||
+    (order.status !== 'OPEN' && order.status !== 'NEW');
   // 缺行不表示已撤。近期记录是整户视图，同号的其他合约不能证明本单成交。
   return state.account?.openOrders?.some(inconsistent) ||
     state.trades?.some(trade => related(trade, trade.orderId)) ||
-    state.orders?.some(order => related(order, order.id) && inconsistent(order));
+    state.orders?.some(order => related(order, order.id) && inconsistent(order)) ||
+    state.job?.lastOrders?.some(order => related(order, order.id));
+}
+
+// 通用首腿落盘时不改上一批 message。用最新终态原单还原原句，不能从“等待下一批”后缀推断成交或撤单。
+function priorBatchProgress(job: Job) {
+  const { pending, message, plan } = job;
+  if (!pending?.text || !message?.endsWith('，等待下一批')) return false;
+  const next = makerBatch(pending.text, pending.tif);
+  const last = job.lastOrders?.[0];
+  if (next?.prefix !== 'cx' || !last || (job.genericRepair && job.genericRepair.batch !== next.id)) return false;
+  const { makerSpec, hedgeSpec } = resolveRoleSpecs(resolvePair(plan), resolveMakerLeg(plan));
+  const firstLabel = formatLegShort(makerSpec);
+  const cancelled = message === firstLabel + ' 未成交（CANCELLED），等待下一批';
+  const first = cancelled ? last : job.lastOrders[1];
+  const prior = first?.text && makerBatch(first.text, first.tif);
+  if (!prior || prior.prefix !== 'cx' || prior.mode !== next.mode || prior.id === next.id ||
+      !first.id || !first.terminal || first.rejection || first.rejectionCode || first.reduceOnly !== pending.reduceOnly ||
+      first.venue !== makerSpec.venue || first.side !== pending.side || isMarketOrder(first) ||
+      (!first.symbol && !isLegacyVenue(first.venue)) || intentSymbol(first) !== makerSpec.symbol) return false;
+  if (cancelled) return first.status === 'CANCELLED' && first.makerZero === 'cancel' && first.filled === '0' && first.average === null;
+  const hedgeSide = plan.action === 'open' ? openOrderSide(hedgeSpec.side) : closeOrderSide(hedgeSpec.side);
+  return job.batches > 0 && positiveFill(first.filled) && positiveFill(first.qty) &&
+    (first.status === 'FILLED' ? first.filled === first.qty :
+      first.status === 'CANCELLED' && new Decimal(first.filled).lte(first.qty)) &&
+    !!last.id && last.terminal && !last.rejection && !last.rejectionCode && last.status === 'FILLED' &&
+    last.tif === 'IOC' && last.text?.startsWith('cx-i-') && iocBatch(last.text) === prior.id &&
+    last.venue === hedgeSpec.venue && last.side === hedgeSide && last.reduceOnly === pending.reduceOnly &&
+    (!!last.symbol || isLegacyVenue(last.venue)) && intentSymbol(last) === hedgeSpec.symbol &&
+    positiveFill(last.filled) && last.filled === last.qty &&
+    message === `本批已完成（${firstLabel} ${first.filled} / ${formatLegShort(hedgeSpec)} ${last.filled}），等待下一批`;
 }
 
 // 整户行与当前任务可能取自不同版本。只有同组同原号才能使用当前视图的回号和零成交下限。
@@ -103,7 +179,7 @@ function matchesMakerRow(state: State, job: Job, pair: PairConfig, pending: Inte
   if ((pair.ratioMode === 'qty' && residualInfoForPair(owned, pair).kind !== 'matched') ||
       !new Decimal(row.ownedA).eq(owned[pair.legA.symbol] ?? '0') ||
       !new Decimal(row.ownedB).eq(owned[pair.legB.symbol] ?? '0')) return false;
-  if (!isLegacyExecution(job.plan) && job.message && taskMessage(job, true)) return false;
+  if (!isLegacyExecution(job.plan) && job.message && (taskMessage(job, true) || taskMessage(peer, true))) return false;
   return [row.notice, state.notice].every(notice =>
     !notice || verifiedLeverageNotice({ notice, activePair: pair, pendingLeverage: state.pendingLeverage }));
 }
@@ -148,6 +224,6 @@ export function routineMaker(job: Job, state: State, unavailable: boolean, now: 
 // 通用挂单回号后，上一轮的等待文案可能还没刷新。只把确定过时的原文留在任务记录。
 export function taskMessage(job: Job, routine: boolean) {
   if (routine && (isLegacyExecution(job.plan) || job.message === '等待首批检查' ||
-      job.message === '盘口变化，已核清撤单，等待重挂')) return null;
+      job.message === '盘口变化，已核清撤单，等待重挂' || priorBatchProgress(job))) return null;
   return job.message;
 }

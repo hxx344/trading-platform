@@ -11,7 +11,7 @@ import { confirmedStepUpRefusal, handleCrossExSendError, type StepUpFailure } fr
 import { matchesPortfolio } from './portfolio-form.ts';
 import { useCrossExRead } from './use-crossex-read.ts';
 import { useCrossExInputs, useCrossExDrafts, errorText } from './use-crossex-drafts.ts';
-import { pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
+import { canDismissReceipt, pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
 
@@ -176,7 +176,8 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
         if (operation === 'leverage' && result.state === 'submitted' && pairLeverageReceipt(text, activePair)) {
           reopen();
         }
-        setBanner({ tone: 'info', text, scope,
+        const success = result.state === 'submitted' && canDismissReceipt(operation, text, activePair);
+        setBanner({ tone: success ? 'info' : 'warning', text, scope,
           untilRevisionChanges: operation === 'leverage' || operation === 'settle-leverage' || makerChange ||
             operation === 'rebalance-config' ? state?.revision : undefined });
       }
@@ -214,7 +215,9 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       if (result?.state !== 'accepted' && result?.state !== 'rejected') throw new Error('无法确认封存结果，已保留原号');
       if (outstanding() && !acknowledgeTradeRequest('crossex', requestId, sessionScope)) throw new Error('原号已核实，本地回执未能清除，请重新核对');
       if (token !== revision.current) return;
-      setBanner({ tone: 'info', scope, text: result.state === 'accepted' ? confirmedDomainTrade(requestId) : '原请求未受理，已封存原号 ' + requestId });
+      setBanner(result.state === 'accepted'
+        ? { tone: 'warning', scope, text: confirmedDomainTrade(requestId) }
+        : { tone: 'info', scope, text: '原请求未受理，已封存原号 ' + requestId });
     } finally {
       readFence.current.bump();
       if (token === revision.current) await latest.current.refresh();

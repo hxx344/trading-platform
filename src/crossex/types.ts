@@ -674,9 +674,21 @@ export interface RepairDepth {
 type KoruReduction = { text: string; batch: string; reason: 'exhausted' | 'dust' };
 type BookedKoruReduction = KoruReduction & { at: number; reduces: number };
 
+export interface ManualBalanceProof {
+  text: string;
+  expected: string;
+  intent?: string;
+  /** 逐腿独立保留仓号与创建时间摘要，null 表示全户空仓。旧账缺失时不得从现场补录。 */
+  identities?: Partial<Record<LegacyVenue, [string, string] | null>>;
+  transition?: 'open' | 'flat';
+  conflict?: true;
+}
+
 export interface Job {
-  /** 手动平衡原号与预期成交后双腿归属摘要。仅用于核仓，不能授予自动交易权限。 */
-  manualBalance?: { text: string; expected: string; transition?: 'open' | 'flat'; conflict?: true };
+  /** 本次手动平衡原号与预期结果，核零或拒绝不会覆盖上次已确认的余仓。 */
+  manualBalance?: ManualBalanceProof;
+  /** 最近一次已核实的余仓，只用于核仓，不能授予自动交易权限。 */
+  manualResidual?: ManualBalanceProof;
   /** 无自动续跑授权的计划内原仓依据。不能作为重启后追加委托的授权。 */
   koruPlanBasis?: NonNullable<Job['autoResume']>['koruBasis'];
   /** 人工全平交接留痕。原号无终态，不能作为已确认成交、拒绝或零成交。 */

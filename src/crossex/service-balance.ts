@@ -269,7 +269,6 @@ function pendingBalance(
   { jobId, at, intent, item, releaseL205Quota, checkMarket, send, generic, basis }: BalanceDispatch,
 ) {
   const pendingReceipt: Receipt = { message: '一键平衡委托已受理，结果待核对', jobId };
-  const prior = book.state.job?.manualBalance;
   let acceptedBalance = false;
   function dispatch() {
     journal.accept(pendingReceipt, draft => {
@@ -293,10 +292,7 @@ function pendingBalance(
     return send(guardDispatch, msg => {
       book.rejectAccepted(cmd.requestId, msg, draft => {
         if (generic) draft.inBatch = false;
-        if (draft.job!.manualBalance?.text === intent.text) {
-          if (prior) draft.job!.manualBalance = prior;
-          else delete draft.job!.manualBalance;
-        }
+        if (draft.job!.manualBalance?.text === intent.text) delete draft.job!.manualBalance;
         draft.job!.pending = null;
         draft.pendingAt = null;
         Object.assign(draft, emptyEvidence());

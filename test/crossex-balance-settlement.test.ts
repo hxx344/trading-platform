@@ -28,17 +28,25 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     snapshot: undefined as typeof positions | undefined, delay: async () => {}, afterOrder: () => {},
     live: false, leverage: '20', available: '9000', truncated: '', loseRead: false, hideOrder: false, max: '50000',
     reads: 0, lookups: [] as string[], reserved: 0, update: undefined as number | undefined,
+    rejectBefore: false, rejectPost: false, refusals: 0, zero: false, onLookup: async () => {},
   };
   const http: typeof fetch = async (url, init) => {
     const path = new URL(String(url)).pathname.split('crossex/')[1];
     if (path === 'orders' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
+      if (flags.rejectPost) {
+        flags.refusals++;
+        return Response.json({ label: 'TRADE_INSUFFICIENT_AVAILABLE_MARGIN_ERROR' }, { status: 422 });
+      }
       const venue = body.symbol === gate ? 'GATE' : 'BINANCE';
-      if (positions[venue] === '0') created[venue] = String(Date.now());
-      positions[venue] = String(Number(positions[venue]) + (body.side === 'SELL' ? -1 : 1) * Number(body.qty));
+      if (!flags.zero) {
+        if (positions[venue] === '0') created[venue] = String(Date.now());
+        positions[venue] = String(Number(positions[venue]) + (body.side === 'SELL' ? -1 : 1) * Number(body.qty));
+      }
       const order: Order = { venue, side: body.side, qty: body.qty, price: body.price, text: body.text,
         tif: body.time_in_force, reduceOnly: body.reduce_only === 'true', id: String(orders.length + 1),
-        at: Date.now(), terminal: true, status: 'FILLED', filled: body.qty, average: body.price };
+        at: Date.now(), terminal: true, status: flags.zero ? 'CANCELLED' : 'FILLED',
+        filled: flags.zero ? '0' : body.qty, average: flags.zero ? null : body.price };
       orders.push(order);
       flags.afterOrder();
       return Response.json({ order_id: order.id, text: order.text });
@@ -83,9 +91,13 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     },
     market: { async read(venue) { return { gate: quote('GATE'), short: quote(venue) }; } },
     clientFactory(key, _fetch, guard, expected, socket, tracked) {
-      const api = createClient(key, http, guard, expected, socket, tracked);
+      const api = createClient(key, http, () => {
+        if (flags.rejectBefore) throw new Error('请求未发出');
+        guard?.();
+      }, expected, socket, tracked);
       api.lookup = async intent => {
         flags.lookups.push(intent.text);
+        await flags.onLookup();
         return flags.hideOrder ? null : orders.find(o => o.text === intent.text) ?? null;
       };
       return api;
@@ -310,6 +322,22 @@ test('旧账缺失手动平衡依据保留待核，B 腿原号迟到且证据完
   }
 });
 
+test('旧手动只减缺少持仓依据，原号已核且实际全平也不能按自动只减结清', async t => {
+  const f = await fixture(t, true);
+  f.flags.hideOrder = true;
+  await f.send((await f.preview('reduce')).previewId);
+  const order = f.orders[0];
+  assert.equal(f.state().job!.pending?.text, order.text);
+  assert.deepEqual([order.venue, order.side, order.reduceOnly, order.filled], ['GATE', 'SELL', true, '5']);
+  f.flags.hideOrder = false;
+  await f.restart(true);
+  f.pending();
+  assert.deepEqual(f.state().owned, flat());
+  assert.equal(f.state().job!.autoResume, undefined);
+  await assert.rejects(f.reconcile('no-manual-proof'), /持仓身份/);
+  f.pending();
+});
+
 test('只减按上限分次核仓，全户核平后允许新计划正常开仓', async t => {
   const f = await fixture(t, true);
   f.flags.max = '3';
@@ -344,4 +372,173 @@ test('空腿补齐后旧仓号重用仍须有本笔成交时间附近的建仓�
   await f.reconcile('current-position');
   assert.equal(f.state().inBatch, false);
   assert.equal(f.orders.length, 1);
+});
+
+test('CX-BALANCE-AFTER-OPEN 分次补齐首次建仓后固定仓号，重启仅能补原仓剩余量', async t => {
+  for (const mode of ['同仓', '换号', '换创建时间', '首报缺证', '历史原号重开后换号', '历史原号正常重开']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t, true);
+      f.flags.max = '3';
+      if (mode.startsWith('历史')) {
+        f.created.BINANCE = String(Date.now());
+        f.flags.snapshot = { ...f.before, BINANCE: '-3' };
+        await f.observe();
+        f.flags.snapshot = undefined;
+        await f.observe();
+      }
+      if (mode === '首报缺证' || mode === '历史原号重开后换号') {
+        f.flags.onLookup = async () => {
+          f.flags.onLookup = async () => {};
+          if (mode === '首报缺证') f.ids.BINANCE = '';
+          await f.observe();
+          f.ids.BINANCE = '99';
+        };
+      }
+      const first = await f.preview('hedge');
+      assert.equal(first.qty, '3');
+      await f.send(first.previewId);
+      f.pending();
+      t.mock.timers.tick(100);
+      if (mode === '换号') f.ids.BINANCE = '99';
+      if (mode === '换创建时间') f.created.BINANCE = String(Date.now());
+      await f.restart();
+      const next = async () => {
+        const second = await f.preview('hedge');
+        assert.equal(second.qty, '2');
+        await f.send(second.previewId, 'second');
+      };
+      if (mode === '同仓' || mode === '历史原号正常重开') {
+        await next();
+        assert.deepEqual(f.orders.map(o => [o.venue, o.side, o.qty]), [['BINANCE', 'SELL', '3'], ['BINANCE', 'SELL', '2']]);
+        assert.equal(f.state().inBatch, false);
+        assert.equal(f.state().job!.done, '5');
+      } else {
+        await assert.rejects(next(), /持仓身份/);
+        f.pending();
+        const current = f.state().job!;
+        const proof = mode === '换号' || mode === '换创建时间' ? current.manualResidual : current.manualBalance;
+        assert.equal(proof?.text, f.orders[0].text);
+        assert.equal(proof?.conflict, true);
+        assert.equal(f.positions.BINANCE, '-3');
+        assert.equal(f.flags.reserved, 0);
+      }
+    });
+  }
+});
+
+test('CX-BALANCE-AFTER-PERSIST 挂单或数量滞后不能掩盖换仓反证，重启回流原号仍待核', async t => {
+  for (const mode of ['首次挂单', '首次旧量', '人工挂单', '人工旧量', '首次仅旧量', '人工仅旧量']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t);
+      const manual = mode.startsWith('人工'), replaced = !mode.includes('仅');
+      const evidence = () => {
+        if (replaced) f.ids.GATE = '99';
+        if (mode.endsWith('挂单')) f.flags.live = true;
+        else f.flags.snapshot = f.before;
+      };
+      f.flags.afterOrder = () => {
+        if (manual) f.flags.loseRead = true;
+        else evidence();
+      };
+      const view = await f.preview('hedge');
+      await f.send(view.previewId);
+      if (manual) {
+        f.flags.loseRead = false;
+        evidence();
+        await assert.rejects(f.reconcile('conflicting-read'), /挂单|持仓/);
+      }
+      f.pending();
+      const conflict = f.state().job!.manualBalance?.conflict;
+      f.ids.GATE = '1';
+      f.flags.live = false;
+      f.flags.snapshot = undefined;
+      await f.restart();
+      if (replaced) {
+        f.pending();
+        assert.equal(conflict, true);
+        await assert.rejects(f.reconcile('stale-read'), /持仓身份/);
+      } else {
+        assert.equal(conflict, undefined);
+        assert.equal(f.state().inBatch, false);
+        assert.equal(f.state().job!.status, 'completed');
+      }
+      assert.equal(f.orders.length, 1);
+    });
+  }
+});
+
+test('CX-BALANCE-REJECT-REPREVIEW 分次只减临发未发后恢复上次观察起点，只允许原仓重试', async t => {
+  for (const mode of ['先见空仓', '首次见仓', '拒后换号', '交易所拒绝']) {
+    await t.test(mode, async t => {
+      const f = await fixture(t, true);
+      f.flags.max = '3';
+      if (mode !== '首次见仓') {
+        f.flags.snapshot = flat();
+        await f.observe();
+        f.flags.snapshot = undefined;
+        await f.observe();
+      }
+      await f.send((await f.preview('reduce')).previewId);
+      f.pending();
+      const prior = structuredClone(f.state().job!.manualResidual);
+      assert.equal(prior?.text, f.orders[0].text);
+      f.flags.rejectPost = mode === '交易所拒绝';
+      f.flags.rejectBefore = !f.flags.rejectPost;
+      await assert.rejects(f.send((await f.preview('reduce')).previewId, 'not-sent'),
+        f.flags.rejectPost ? /可用保证金不足，委托已拒绝/ : /请求未发出/);
+      assert.equal(f.flags.refusals, f.flags.rejectPost ? 1 : 0);
+      f.pending();
+      assert.deepEqual(f.state().job!.manualResidual, prior);
+      assert.equal(f.state().job!.manualBalance, undefined);
+      f.flags.rejectBefore = f.flags.rejectPost = false;
+      if (mode === '拒后换号') {
+        f.ids.GATE = '99';
+        await f.observe();
+        f.ids.GATE = '1';
+        await f.observe();
+        await assert.rejects(f.preview('reduce'), /持仓身份/);
+        f.pending();
+      } else {
+        await f.send((await f.preview('reduce')).previewId, 'retry');
+        assert.deepEqual(f.orders.map(o => [o.reduceOnly, o.qty]), [[true, '3'], [true, '2']]);
+        assert.deepEqual(f.state().owned, flat());
+        assert.equal(f.state().inBatch, false);
+      }
+    });
+  }
+});
+
+test('CX-BALANCE-AFTER-ZERO 后续平衡单核零保留已证余仓，重启后不能沿用换仓前的归属', async t => {
+  for (const scenario of ['同仓', '换仓', '重启换仓', '原号迟到重启换仓']) {
+    await t.test(scenario, async t => {
+      const f = await fixture(t, true);
+      f.flags.max = '3';
+      await f.send((await f.preview('reduce')).previewId);
+      f.pending();
+      f.flags.zero = true;
+      f.flags.hideOrder = scenario.startsWith('原号迟到');
+      const result = await f.send((await f.preview('reduce')).previewId, 'zero');
+      if (!f.flags.hideOrder) assert.match(result.message, /FOK 未成交/);
+      f.flags.zero = f.flags.hideOrder = false;
+      assert.equal(f.positions.GATE, '2');
+      if (scenario !== '同仓') f.ids.GATE = '99';
+      if (scenario.includes('重启')) await f.restart();
+      assert.equal(f.state().job!.lastOrders[0].text, f.orders[1].text);
+      assert.equal(f.state().job!.lastOrders[0].filled, '0');
+      assert.equal(f.state().job!.manualResidual!.text, f.orders[0].text);
+      const retry = async () => f.send((await f.preview('reduce')).previewId, 'retry');
+      if (scenario === '同仓') {
+        await retry();
+        assert.deepEqual(f.orders.map(o => o.filled), ['3', '0', '2']);
+        assert.equal(f.state().job!.manualResidual, undefined);
+        assert.deepEqual(f.state().owned, flat());
+        assert.equal(f.state().inBatch, false);
+      } else {
+        await assert.rejects(retry(), /持仓身份/);
+        assert.deepEqual(f.orders.map(o => o.filled), ['3', '0']);
+        assert.equal(f.state().owned.GATE, '2');
+        assert.equal(f.state().inBatch, true);
+      }
+    });
+  }
 });

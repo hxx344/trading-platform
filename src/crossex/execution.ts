@@ -9,7 +9,7 @@ import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefu
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { hedgeCloseFence } from './batch-settlement.ts';
-import { verifyManualBalance } from './service-balance-position.ts';
+import { observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { otherLegResult } from './pair-leverage.ts';
@@ -328,10 +328,18 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
 }
 
 // 平衡原号查清后已移入 lastOrders。首次核仓、延迟重读和重启恢复都不能接受截断列表。
-function readKoruSettlement(client: CrossExClient, book: Book) {
+function readKoruSettlement(client: CrossExClient, runtime: Runtime) {
+  const { book } = runtime;
   const job = book.state.job;
-  const balance = job?.manualBalance || koruBalanceKind(job?.lastOrders[0]?.text ?? '');
-  return accountWithKoruVeto(book, client, undefined, balance ? { requireComplete: true } : undefined);
+  const manual = job?.manualBalance ?? job?.manualResidual;
+  const balance = manual || koruBalanceKind(job?.lastOrders[0]?.text ?? '');
+  const read = accountWithKoruVeto(book, client, undefined, balance ? { requireComplete: true } : undefined);
+  if (!manual) return read;
+  // 同一完整读数上的挂单或滞后数量不能掩盖另一腿换仓。延迟重读前也先落反证。
+  return read.then(account => {
+    observeManualBalance(runtime, account);
+    return account;
+  });
 }
 
 export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string) => void): Promise<(s: Ledger) => void> {
@@ -349,7 +357,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   // B 腿挂单原任务走通用执行，但手动平衡仍是旧式 KORU FOK，按实际在途或刚结清的原号核仓。
   const original = job.pending ?? job.lastOrders[0];
   const legacyBalance = !job.ioc && isLegacyKoruPair(resolvePair(job.plan)) &&
-    (job.manualBalance || (original && koruBalanceKind(original.text)));
+    (job.manualBalance || job.manualResidual || (original && koruBalanceKind(original.text)));
   const generic = !isLegacyExecution(job.plan);
   if (generic && !legacyBalance) {
     const msg = await reconcileGenericPending(runtime);
@@ -372,7 +380,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   // Read after lookup, never settle a pending order from a position delta alone.
   const account = settled.length
     ? await readAccountAfterSettled(runtime, client, settled)
-    : await readKoruSettlement(client, book);
+    : await readKoruSettlement(client, runtime);
   requireCurrent(account, now());
   if (account.uid !== book.state.binding?.uid) throw conflict('账户身份不符');
   if (generic) {
@@ -383,7 +391,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   }
   checkKoruResidualIdentity(book, account, now(), giveUp);
   requireOwned(book.state, account, now());
-  verifyManualBalance(runtime, account);
+  verifyManualBalance(runtime, account, job);
   const source = book.state.job?.autoResume?.koruBasis;
   if (entry && sentAt && entry.text === source?.text && entry.venue === 'GATE' &&
       source.flatGate && source.gateAt && source.id && !source.gate && source.binding === book.state.bindingVersion &&
@@ -428,6 +436,7 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
     if (closeReview) s.koruRefusals = s.koruRefusals?.filter(r => r.intent.text !== closeReview || !r.id);
     s.inBatch = false;
     delete s.job!.manualBalance;
+    delete s.job!.manualResidual;
     if (generic) delete s.job!.genericRepair;
     if (s.job) s.job.pendingHedge = null;
     const repairStop = clearMatchedKoruRepair(s, now());
@@ -907,7 +916,7 @@ async function waitOwned(
     if (current + delay > deadline) break;
     await pause(delay);
     waited = true;
-    account = await readKoruSettlement(client(), book);
+    account = await readKoruSettlement(client(), runtime);
     checkKoruResidualIdentity(book, account, now());
   }
   if (onVerified && samePositions(account.positions, book.state.owned)) {
@@ -1299,10 +1308,10 @@ export async function executeAcceptedBalance(
   }
   const revision = book.revision;
   try {
-    const post = await waitOwned(runtime, beforeBalance, await readKoruSettlement(runtime.client(), book),
+    const post = await waitOwned(runtime, beforeBalance, await readKoruSettlement(runtime.client(), runtime),
       [250, 500, 750], now() + 3000);
     requireOwned(book.state, post, now());
-    if (book.state.job?.manualBalance) verifyManualBalance(runtime, post);
+    if (book.state.job?.manualBalance) verifyManualBalance(runtime, post, job!);
     requireKoruVetoClear(book);
     if (!interrupted(revision) && job?.autoResume?.koruHedge === intent.text && intent.venue === job.plan.short) {
       koruDispatchGuard(runtime, reason => stopKoruPlan(book, reason, now()))(post);
@@ -1321,6 +1330,7 @@ export async function executeAcceptedBalance(
     const msg = '双腿已一键平衡并核实持仓（' + actionLabel + order.filled + ' 股）';
     book.update(s => {
       delete s.job!.manualBalance;
+      delete s.job!.manualResidual;
       s.inBatch = false;
       s.job!.pendingHedge = null;
       clearMatchedKoruRepair(s);

@@ -24,12 +24,12 @@ import { assertRebalancePreviewReady, computeRebalanceMetrics, emptyRebalanceSta
 import type { BalancePreview, Job, PairConfig, Preview, RebalancePreview } from './types.ts';
 import type { GuardL205, ServiceClient } from './service-access.ts';
 import type { BalanceItem } from './service-balance.ts';
-import { balanceEpochs, legacyBalancePosition, verifyManualBalance } from './service-balance-position.ts';
+import { balanceEpochs, legacyBalancePosition, observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
 import { projectBalanceAccount } from './portfolio-risk.ts';
 
 interface PreviewOptions {
   ready: Promise<void>;
-  runtime: Pick<Runtime, 'book' | 'now' | 'market' | 'positionEpoch' | 'positionStateEpoch' | 'latestAccount'>;
+  runtime: Pick<Runtime, 'book' | 'now' | 'market' | 'positionEpoch' | 'positionStateEpoch' | 'positionSegment' | 'latestAccount'>;
   hooks: Pick<EngineHooks, 'id' | 'store'>;
   client: ServiceClient;
   guardL205Open: GuardL205;
@@ -297,6 +297,7 @@ export function createServicePreviews(options: PreviewOptions) {
     const start = balanceEpochs(options.runtime, localInfo.shortVenue);
     const readAccount = async () => {
       const account = await accountWithKoruVeto(book, client(), undefined, { requireComplete: true });
+      observeManualBalance(options.runtime, account);
       const current = balanceEpochs(options.runtime, localInfo.shortVenue);
       if (current.some((leg, i) => leg.identity !== start[i].identity || leg.state !== start[i].state)) {
         throw conflict('持仓身份已变化，请重新预览一键平衡');

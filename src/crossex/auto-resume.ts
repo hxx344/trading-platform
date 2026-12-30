@@ -9,7 +9,7 @@ import { afterRepairDelay, beginRecoveredFill, beginRecoveryCheck, MAX_ATTEMPTS,
 import { isPairCleanlyMatched } from './batch-rules.ts';
 import { classify, fokZeroKey, pushedOrder } from './client.ts';
 import { needsRejectCheck } from './entry-rejects.ts';
-import { koruVetoWatch } from './evidence.ts';
+import { accountWithKoruVeto } from './evidence.ts';
 import { transition, verifyReconcile, type Runtime } from './execution.ts';
 import { reconcileGenericAccount, RepairDepthError, repairGenericResidual } from './generic-exec.ts';
 import { D, requireJobWindow, requireOwned, requirePlan } from './guards.ts';
@@ -166,7 +166,7 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
 
   // 用户选定「继续等价差」后，恢复只能回到等价差，不得改按滑点补齐或减仓。
   async function resumeSpreadWait() {
-    const account = await client().account(koruVetoWatch(book));
+    const account = await accountWithKoruVeto(book, client());
     if (!alive()) return;
     requireOwned(book.state, account, now());
     if (plan.action === 'open') {

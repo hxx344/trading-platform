@@ -1,6 +1,6 @@
 import { MAX_CLOSE_RESTORES } from './auto-resume-policy.ts';
 import { completeOpenOrderList, makerBase, ReadFailure, readVeto, TerminalOpenOrdersError, tightenAccountAvailable } from './client.ts';
-import { koruVetoWatch } from './evidence.ts';
+import { accountWithKoruVeto } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { D } from './guards.ts';
 import { conflict, venues, type Book, type Ledger } from './ledger.ts';
@@ -126,7 +126,7 @@ export async function readKoruAccount(
   let observed: Account | undefined;
   if (trackClose) audit!.trackCloseRead(true);
   try {
-    const a = await api.account(koruVetoWatch(book), auditOpen ? audit!.expected : trackClose ? {
+    const a = await accountWithKoruVeto(book, api, auditOpen ? audit!.expected : trackClose ? {
       plan, owned: book.state.owned, ownedBySymbol: book.state.ownedBySymbol, closeAudit: 'reduce',
     } : undefined);
     if (audit && a.uid === book.state.binding?.uid) audit.remember({ available: a.available, assetIssue: makerBase(a)?.assetIssue });

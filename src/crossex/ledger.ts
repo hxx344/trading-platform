@@ -231,7 +231,7 @@ export function ledgerStore() {
     budgets: {} as DailyBudgets,
     rows: new Map<string, Entry>(),
     // 同一账户所有近期私有读取的等待句柄。独立于发起读取的组合生命周期，不持久化。
-    accountReads: new Map<Promise<void>, { uid: string; bindingVersion: string; koruOnly?: boolean }>(),
+    accountReads: new Map<Promise<void>, { uid: string; bindingVersion: string; koruOnly?: boolean; koruJob?: string }>(),
     historyPages: historyPages(),
     listeners: new Map<string, (entry: Entry) => void>(),
     notify: undefined as CrossExNotify | undefined,

@@ -1,0 +1,277 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { createClient } from '../src/crossex/client.ts';
+import { flat, openLedger, type Ledger } from '../src/crossex/ledger.ts';
+import type { Quote } from '../src/crossex/market.ts';
+import { legacyKoruPair } from '../src/crossex/pair.ts';
+import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
+
+type Row = Record<string, unknown>;
+const subject = 'balance-test';
+const symbol = (venue: string) => venue + '_FUTURE_KORU_USDT';
+
+// 仅替换 HTTP 和行情。凭据核验、挂单原始页、查单、预览代次及临发互斥均走真实路径。
+async function fixture(t: TestContext, action: 'open' | 'close' = 'open', strategy: 'hedge' | 'reduce' = 'hedge') {
+  const dir = mkdtempSync(join(tmpdir(), 'koru-reads-'));
+  const at = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now: at });
+  let seq = 0;
+  const positions = flat(), sends: Row[] = [], orders = new Map<string, Row>();
+  const hooks = {
+    uid: '42', zero: false, quoteFailure: false, trades: [] as Row[],
+    async open(): Promise<Row[]> { return []; },
+  };
+  const fetcher: typeof fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname.split('/crossex/')[1];
+    const user_id = hooks.uid;
+    if (path === 'accounts') return Response.json({
+      user_id, account_mode: 'CROSS_EXCHANGE', position_mode: 'SINGLE', exchange_type: 'CROSSEX',
+      margin_balance: '10000', available_margin: '9000', initial_margin: '1000', maintenance_margin: '500',
+      initial_margin_rate: '10', maintenance_margin_rate: '20',
+    });
+    if (path === 'positions/leverage') return Response.json({
+      [symbol('GATE')]: '10', [symbol('BINANCE')]: '10', [symbol('OKX')]: '10',
+    });
+    if (path === 'positions') return Response.json(Object.entries(positions).flatMap(([venue, qty]) => qty === '0' ? [] : [{
+      user_id, symbol: symbol(venue), position_side: 'NONE', margin_mode: 'CROSS', leverage: '10', position_qty: qty,
+      position_id: venue === 'GATE' ? '101' : '102', create_time: String(at), update_time: String(Date.now()),
+    }]));
+    if (path === 'open_orders') return Response.json(await hooks.open());
+    if (path === 'history_orders') return Response.json([]);
+    if (path === 'history_trades') return Response.json(hooks.trades);
+    if (path === 'orders' && init?.method === 'POST') {
+      const body = JSON.parse(String(init.body));
+      sends.push(body);
+      if (sends.length === 1 && !hooks.zero) return Response.json({ label: 'TRADE_ORDER_FOK_FAILED' }, { status: 400 });
+      const order_id = String(20 + sends.length), zero = sends.length === 1;
+      if (!zero) {
+        const venue = body.symbol === symbol('GATE') ? 'GATE' : 'BINANCE';
+        positions[venue] = String(Number(positions[venue]) + (body.side === 'BUY' ? 2 : -2));
+      }
+      orders.set(order_id, { ...body, user_id, order_id, update_time: String(Date.now()),
+        ...(zero ? { state: 'REJECT', executed_qty: '0', executed_avg_price: '', reason: 'TRADE_ORDER_FOK_FAILED' }
+          : { state: 'FILLED', executed_qty: body.qty, executed_avg_price: body.price }) });
+      return Response.json({ order_id, text: body.text });
+    }
+    if (path.startsWith('orders/')) return Response.json(orders.get(path.slice(7)));
+    throw Error(path);
+  };
+  const quote = (venue: 'GATE' | 'BINANCE'): Quote => ({
+    venue, at: Date.now(), bid: '10', ask: '10.01', bids: [['10', '100']], asks: [['10.01', '100']],
+    mark: '10', markAt: Date.now(), capacity: null, capacityAt: Date.now(), capacityError: null, error: null,
+    funding: '0', nextFunding: at + 90000, ruleAt: Date.now(),
+    rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
+      defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
+  });
+  const options: ServiceOptions = {
+    dir, now: Date.now, assertWriter() {}, holdLocks: async () => ({ release() {} }),
+    async pause(ms) { t.mock.timers.tick(ms); },
+    market: { async read() {
+      if (hooks.quoteFailure) throw Error('行情中断');
+      return { gate: quote('GATE'), short: quote('BINANCE') };
+    } },
+    clientFactory: (key, _, guard, uid, ws, tracked) => createClient(key, fetcher, guard, uid, ws, tracked),
+  };
+  let service = openCrossEx(options);
+  t.after(() => { service.close(); rmSync(dir, { recursive: true, force: true }); });
+  const state = () => service.readonlyState();
+  const connect = () => service.command('setup', { confirm: true, requestId: 'connect-' + ++seq,
+    bindingVersion: state().bindingVersion, credentials: { key: 'fictional-key-' + seq, secret: 'fictional-secret' } }, subject);
+  function restart(change?: (draft: Ledger) => void) {
+    service.close();
+    if (change) {
+      const book = openLedger(dir, () => {});
+      try { book.update(change); } finally { book.close(); }
+    }
+    service = openCrossEx(options);
+  }
+  await connect();
+  Object.assign(positions, action === 'open' ? { GATE: '5', BINANCE: '-3' } : { GATE: '3', BINANCE: '-5' });
+  restart(s => {
+    s.activePair = legacyKoruPair('BINANCE');
+    s.owned = { ...positions };
+    s.inBatch = true;
+    s.job = {
+      id: 'residual', status: 'review', done: '3', startOwned: '0', batches: 1, pending: null, nextAt: null,
+      message: '核对残腿', createdAt: at, updatedAt: at, validUntil: at + 86_400_000, lastOrders: [],
+      plan: { action, short: 'BINANCE', qty: '5', slice: '5', intervalSec: 15, spreadBps: '-50',
+        slippageBps: '10', capital: '10000', gateLeverage: '10', shortLeverage: '10', feeBps: '5', dividend: '0' },
+    };
+  });
+  const preview = () => service.balancePreview({ strategy, slippageBps: '10' }, subject);
+  async function send() {
+    const { previewId } = await preview();
+    return service.command('balance', { requestId: 'balance-' + ++seq, confirm: true, previewId }, subject);
+  }
+  async function refuse() {
+    await assert.rejects(send(), /FOK|未成交/);
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0].qty, '2');
+    assert.equal(state().job?.pending, null);
+  }
+  const filled = (uid = '42') => ({ ...sends[0], user_id: uid, order_id: '21', state: 'FILLED',
+    executed_qty: '2', executed_avg_price: sends[0].price, update_time: String(Date.now()) });
+  function held() {
+    assert.equal(sends.length, 1);
+    assert.equal(state().job?.pending?.text, sends[0].text);
+    assert.equal(state().job?.status, 'review');
+    assert.equal(state().job?.done, '3');
+    assert.deepEqual(state().owned, positions);
+  }
+  async function late() {
+    const { symbol, text, side, price } = sends[0];
+    hooks.trades = [{ user_id: '42', symbol, text, side, order_id: '21', transaction_id: '333',
+      qty: '2', price, create_time: String(Date.now()) }];
+    await service.state('BINANCE', subject, { history: true });
+    hooks.trades = [];
+  }
+  async function handoff() {
+    Object.assign(positions, flat());
+    t.mock.timers.tick(11000);
+    await service.command('control', { requestId: 'handoff-' + ++seq, confirm: true, jobId: 'residual', action: 'handoff' }, subject);
+    assert.equal(state().job?.status, 'stopped');
+    assert.deepEqual(state().owned, flat());
+  }
+  return { hooks, state, sends, restart, connect, preview, send, refuse, filled, held, late, handoff };
+}
+
+test('CX-VETO-PENDING 被替换的预览或提前失败的行情仍须等账户反证返回才允许补发', async t => {
+  for (const mode of ['迟到成交', '行情中断', '空页', '请求失败']) await t.test(mode, async t => {
+    const f = await fixture(t);
+    await f.refuse();
+    let release!: () => void, begin!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const hit = mode === '迟到成交' || mode === '行情中断';
+    f.hooks.open = async () => {
+      f.hooks.open = async () => [];
+      begin();
+      await waiting;
+      if (mode === '请求失败') throw Error('断线');
+      return hit ? [f.filled()] : [];
+    };
+    f.hooks.quoteFailure = mode === '行情中断';
+    const stale = assert.rejects(f.preview(), /行情中断|挂单与终态矛盾|变更|失效|读取|网络|请求/);
+    await started;
+    if (f.hooks.quoteFailure) await stale;
+    f.hooks.quoteFailure = false;
+    try {
+      await assert.rejects(f.send(), /未发出|停止补发/);
+      assert.equal(f.sends.length, 1);
+    } finally { release(); await stale; }
+    await new Promise(resolve => setImmediate(resolve));
+    if (hit) {
+      f.held();
+      f.restart();
+      f.held();
+    } else {
+      await f.send();
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.state().job?.status, 'completed');
+    }
+  });
+});
+
+test('CX-VETO-CREDENTIAL 同户换凭据核验失败也须保留原号成交，异户和空页可正常重试', async t => {
+  for (const mode of ['同户', '异户', '异户回传旧 UID', '空页']) await t.test(mode, async t => {
+    const f = await fixture(t);
+    await f.refuse();
+    const version = f.state().bindingVersion;
+    if (mode !== '空页') {
+      f.hooks.uid = mode === '同户' ? '42' : '99';
+      f.hooks.open = async () => [f.filled(mode === '异户回传旧 UID' ? '42' : f.hooks.uid)];
+      await assert.rejects(f.connect(), mode === '同户' ? /挂单与终态矛盾/ : /账户发生变化/);
+      assert.equal(f.state().bindingVersion, version);
+      f.hooks.uid = '42';
+      f.hooks.open = async () => [];
+    }
+    await f.connect();
+    assert.notEqual(f.state().bindingVersion, version);
+    f.restart();
+    if (mode === '同户') {
+      await assert.rejects(f.send(), /未决|待核/);
+      f.held();
+    } else {
+      await f.send();
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.state().job?.status, 'completed');
+    }
+  });
+});
+
+test('KORU 只减核验等待所有旧预览释放，空读后不误拦减险', async t => {
+  const f = await fixture(t, 'open', 'reduce');
+  await f.refuse();
+  async function delayPreview() {
+    let begin!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { begin = resolve; });
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    f.hooks.open = async () => {
+      f.hooks.open = async () => [];
+      begin();
+      await waiting;
+      return [];
+    };
+    const stale = assert.rejects(f.preview(), /变更|失效/);
+    await started;
+    return async () => { release(); await stale; };
+  }
+  const first = await delayPreview(), second = await delayPreview();
+  await first();
+  try {
+    await assert.rejects(f.send(), /未发出|停止补发/);
+    assert.equal(f.sends.length, 1);
+  } finally { await second(); }
+  await f.send();
+  assert.equal(f.sends.length, 2);
+  assert.equal(f.sends[1].reduce_only, 'true');
+  assert.deepEqual(f.state().owned, { GATE: '3', BINANCE: '-3', OKX: '0' });
+});
+
+test('KORU 旧平仓仅余核零索引时停发，新版保留完整索引时仍核对准确原号', async t => {
+  for (const legacy of [true, false]) await t.test(legacy ? '仅旧平仓索引' : '完整索引', async t => {
+    const f = await fixture(t, 'close', 'reduce');
+    f.hooks.zero = true;
+    await f.send();
+    f.restart(s => {
+      if (legacy) {
+        const { intent, at, id } = s.koruRefusals![0];
+        s.closeZeros = [{ intent, at, id }];
+        s.job!.lastOrders = [];
+        delete s.koruRefusals;
+      }
+    });
+    await f.late();
+    await assert.rejects(f.send(), legacy ? /缺失/ : /未决|待核/);
+    assert.equal(f.sends.length, 1);
+    if (legacy) await f.handoff();
+    else f.held();
+  });
+});
+
+test('CX-VETO-LEGACY-MANUAL 旧库手动补齐或只减核零后丢失索引须停止补发并允许全平交接', async t => {
+  for (const [action, strategy] of [['open', 'hedge'], ['close', 'hedge'], ['close', 'reduce']] as const) {
+    await t.test(action + strategy, async t => {
+      const f = await fixture(t, action, strategy);
+      f.hooks.zero = true;
+      await f.send();
+      assert.equal(f.state().job?.lastOrders[0].filled, '0');
+      f.restart(s => {
+        assert.equal(s.koruRefusals?.length, 1);
+        assert.equal(s.job?.autoResume, undefined);
+        assert.equal(s.job?.pendingHedge, undefined);
+        delete s.koruRefusals;
+      });
+      await f.late();
+      await assert.rejects(f.send(), /缺失|未发出|停止补发/);
+      assert.equal(f.sends.length, 1);
+      assert.equal(f.state().job?.done, '3');
+      f.restart();
+      assert.match(f.state().job!.message, /缺失/);
+      await f.handoff();
+    });
+  }
+});

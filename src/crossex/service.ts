@@ -21,7 +21,7 @@ import {
   verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile,
   verifyResolveConflict, type Runtime,
 } from './execution.ts';
-import { capturePush, checkLateRouterEvidence, disputedFirstMessage, koruVetoWatch, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
+import { accountWithKoruVeto, capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
@@ -840,7 +840,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         if (action === 'resume-hedge') {
           const resume = resumeHedge(control, allowAutoResume, schedule.resetHedge);
-          const receipt = resume(await client().account(koruVetoWatch(book)));
+          const receipt = resume(await accountWithKoruVeto(book, client()));
           automaticCheck = false;
           return receipt;
         }
@@ -869,7 +869,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       if (operation === 'setup' && body.credentials !== null && s.binding) {
         const { credentials, trackedRotate } = prepareRotation(runtime, s, body, currentActivePair);
         let account: Account;
-        if (s.job?.pending || s.job?.ioc || s.rebalance?.pending) {
+        if (s.job?.pending || s.job?.ioc || s.rebalance?.pending || s.koruRefusals?.length ||
+            hooks.routerPeers().some(peer => peer.state.binding?.uid === s.binding?.uid && peer.state.koruRefusals?.length)) {
           const read = reads.begin();
           try {
             account = await clientFactory(credentials, undefined, undefined, undefined, undefined, trackedRotate).account(read?.watch);
@@ -889,7 +890,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         const balance = prepareBalance({ runtime, balancePreviews, connected, guardL205Open, assertNotPreempted, cmd, journal },
           s, body, subject);
         const [quote, account] = await Promise.all([balance.readTarget(),
-          client().account(koruVetoWatch(book), undefined, balance.requireComplete ? { requireComplete: true } : undefined)]);
+          accountWithKoruVeto(book, client(), undefined, balance.requireComplete ? { requireComplete: true } : undefined)]);
         const pending = balance.price(quote, account);
         try {
           const outcome = await pending.dispatch();

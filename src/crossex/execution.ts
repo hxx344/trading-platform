@@ -4,8 +4,8 @@ import { disarmAdl } from './adl-outcome.ts';
 import { retainFillEvidence } from './batch-budget.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
-import { disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, koruVetoWatch, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
-import { MAX_KORU_REFUSALS, isKoruRepair, rememberKoruRefusal } from './koru-hedge-veto.ts';
+import { accountWithKoruVeto, disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, koruVetoWatch, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
+import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefusal } from './koru-hedge-veto.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
 import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
@@ -92,10 +92,10 @@ export function markRestart(book: Book, now: number, autoResume = true) {
       (job!.status === 'running' || job!.autoResume?.until === job!.validUntil);
     book.update(s => {
       const { pendingHedge, autoResume: recovery } = s.job!;
-      // 旧版本只保存了尝试次数。持仓或最近 20 笔不足以重建所有已拒原号，不能据此续发。
+      // 旧库中仅凭计次或可见的核零记录无法重建全部原号，仓位也不能据以续发。
       if (s.inBatch && !s.koruRefusals && isLegacyExecution(s.job!.plan) &&
           ((pendingHedge?.consecutiveRejects ?? 0) > 0 || pendingHedge?.lastKind === 'rejected' ||
-           (recovery?.tries ?? 0) > (isKoruRepair(s) ? 1 : 0))) s.koruHistoryMissing = true;
+           (recovery?.tries ?? 0) > (isKoruRepair(s) ? 1 : 0) || hasUnindexedKoruZero(s))) s.koruHistoryMissing = true;
       if (s.koruHistoryMissing || (isKoruRepair(s) && s.pendingConflict)) {
         delete s.job!.autoResume;
         transition(s, 'review', s.koruHistoryMissing ? '本批拒单原号记录缺失，请人工核对并在外部全平后交接'
@@ -321,7 +321,7 @@ async function submit(runtime: Runtime, client: CrossExClient, intent: Intent, b
 // 平衡原号查清后已移入 lastOrders。首次核仓、延迟重读和重启恢复都不能接受截断列表。
 function readKoruSettlement(client: CrossExClient, book: Book) {
   const balance = koruBalanceKind(book.state.job?.lastOrders[0]?.text ?? '');
-  return client.account(koruVetoWatch(book), undefined, balance ? { requireComplete: true } : undefined);
+  return accountWithKoruVeto(book, client, undefined, balance ? { requireComplete: true } : undefined);
 }
 
 export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string) => void): Promise<(s: Ledger) => void> {
@@ -906,7 +906,7 @@ export async function executeHedgeTick(
     }
     const info = residualInfo(book.state.owned, plan.short);
     if (info.kind === 'matched') {
-      const acc = await client().account(koruVetoWatch(book));
+      const acc = await accountWithKoruVeto(book, client());
       checkKoruResidualIdentity(book, acc, now());
       requireOwned(book.state, acc, now());
       requireKoruVetoClear(book);
@@ -966,7 +966,7 @@ export async function executeHedgeTick(
       const started = opts.startedAt ?? now();
       const freshAt = now();
       const quoteRead = Promise.allSettled([readShort()]);
-      updated = await client().account(koruVetoWatch(book));
+      updated = await accountWithKoruVeto(book, client());
       let refreshed: typeof fresh | undefined;
       if (opts.beforeGate) {
         updated = await waitOwned(
@@ -993,7 +993,7 @@ export async function executeHedgeTick(
       if (pre.belowMinOrder) throw conflict(pre.errors[0]);
       if (pre.waitForSpread) return recordSpreadWait(pre.targetPrice);
       if (pre.errors.length) throw conflict(pre.errors[0]);
-      updated = await client().account(koruVetoWatch(book));
+      updated = await accountWithKoruVeto(book, client());
       if (book.state.job?.id !== job.id || book.state.job.pending) {
         return {};
       }
@@ -1103,7 +1103,7 @@ export async function executeHedgeTick(
     }
 
     const postHedge = await waitOwned(
-      runtime, beforeHedge, await client().account(koruVetoWatch(book)), [250, 500, 750], now() + 3000,
+      runtime, beforeHedge, await accountWithKoruVeto(book, client()), [250, 500, 750], now() + 3000,
     );
     requireOwned(book.state, postHedge, now());
     requireKoruVetoClear(book);

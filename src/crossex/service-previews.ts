@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { EngineHooks } from './portfolio.ts';
 import { exactSecretKeys } from '../contracts.ts';
 import type { Runtime } from './execution.ts';
-import { koruVetoWatch } from './evidence.ts';
+import { accountWithKoruVeto } from './evidence.ts';
 import { computePairPricing } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { hasAsterLeg } from './aster-rules.ts';
@@ -279,6 +279,7 @@ export function createServicePreviews(options: PreviewOptions) {
     if (s.rebalance?.pending) throw conflict('存在待核调仓委托，请先核对调仓');
     if (s.job.status === 'running') throw conflict('任务正在运行中，请先暂停或停止后再一键平衡');
     if (s.job.pending || s.job.ioc) throw conflict('存在未决委托，请先核对订单与持仓');
+    if (s.koruHistoryMissing) throw conflict('本批拒单原号记录缺失，请人工核对并在外部全平后交接');
     if (strategy === 'hedge' && s.leverage) throw conflict('杠杆变更结果待核对，暂不能开仓补齐');
     const localInfo = residualInfo(s.owned, s.job.plan.short ?? fallbackShort);
     if (localInfo.kind === 'abnormal') throw conflict(localInfo.reason);
@@ -293,7 +294,7 @@ export function createServicePreviews(options: PreviewOptions) {
     };
     // 行情可能晚到，账户一返回就固定这次读数的持仓身份与代次。
     const readAccount = async () => {
-      const account = await client().account(koruVetoWatch(book), undefined, { requireComplete: true });
+      const account = await accountWithKoruVeto(book, client(), undefined, { requireComplete: true });
       return { account, position: balancePosition(account, localInfo.shortVenue) };
     };
     const [targetQuote, { account, position }] = await Promise.all([readTarget(), readAccount()]);

@@ -1,10 +1,10 @@
-import { candidateAliases, classify } from './client.ts';
+import { candidateAliases, classify, paramConflict } from './client.ts';
 import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { logCheck } from './open-retry.ts';
 import { confirmedOtherContract } from './order-contract.ts';
-import { koruBalanceKind, mentionsOrderText } from './order-identity.ts';
+import { koruBalanceKind, koruFokBatch, makerBatch, mentionsOrderText } from './order-identity.ts';
 import type { EvidenceWatch, Order } from './types.ts';
 
 // 一轮等价差最多连续拒绝 10 次，单腿恢复同一进度最多 40 轮。还有手工续等和分段成交，
@@ -13,6 +13,16 @@ export const MAX_KORU_REFUSALS = 64;
 
 export function isKoruRepair(s: Ledger, intent = s.job?.pending) {
   return intent?.tif === 'FOK' && (intent.text.startsWith('koru-h-') || !!koruBalanceKind(intent.text));
+}
+
+// 旧库的手动平衡没有自动重试次数。仅查本批首腿之后的记录，不能拿上批已核清的零成交阻断新批。
+export function hasUnindexedKoruZero(s: Ledger) {
+  const orders = s.job!.lastOrders;
+  const first = orders.findIndex(o => o.venue === 'GATE' && o.filled !== '0' &&
+    (koruFokBatch(o.text) || makerBatch(o.text, o.tif)?.prefix === 'koru'));
+  if (orders.some((o, i) => (first < 0 || i < first) && o.terminal && o.filled === '0' &&
+      (koruBalanceKind(o.text) || isKoruRepair(s, o)))) return true;
+  return s.closeZeros?.some(r => koruBalanceKind(r.intent.text) && (first < 0 || r.at >= orders[first].at));
 }
 
 export function rememberKoruRefusal(s: Ledger, zero?: Order) {
@@ -55,9 +65,15 @@ export function checkKoruVeto(
   for (const { intent, disputed, id, status, restore } of koruRefusals ?? []) {
     if (priorTexts && !priorTexts.has(intent.text)) continue;
     if (intent.text === watch?.intent.text || !matches(intent, id)) continue;
-    const facts = factsFor({ uid: binding.uid, intent, orderId: id ?? null, record() {} });
-    if (id && !trade && row.order_id === id && row.state === status && row.executed_qty === '0' &&
-        facts.every(o => !o.conflict && !o.positive)) continue;
+    const target = { uid: binding.uid, intent, orderId: id ?? null, record() {} };
+    const facts = factsFor(target);
+    if (id && !trade && row.order_id === id && row.state === status && facts.every(o => !o.conflict && !o.positive)) {
+      // classify 沿用查单的严格十进制解析。末笔零不能替代缺失或损坏的累计量。
+      const cumulative = row.last_executed_qty == null ? facts : classify(target, [
+        { row: { ...row, last_executed_qty: undefined }, trade },
+      ]).seen;
+      if (cumulative[0]?.filled === '0') continue;
+    }
     const next = mergeObservations(disputed ?? emptyEvidence(), intent, identifyObservations(null, facts), {
       slot: 'pending', readDelta: 0, aliases: [], siblingAliases: [], provisional: false,
       checkingConflict: false, genericRepair: false,
@@ -69,6 +85,14 @@ export function checkKoruVeto(
   if (!watch || !isKoruRepair(book.state, watch.intent)) return;
   if (matches(watch.intent, watch.orderId)) return watch.record(factsFor(watch));
   if (watch.orderId || confirmedOtherContract(row, watch.intent)) return;
+  if (paramConflict(row, watch.intent, trade)) {
+    // 错客户号、错向等矛盾不能用于排除同合约受理号。沿用候选时间窗，只留 ID 供回号时否决。
+    const { order_id, create_time, update_time, state, executed_qty } = row;
+    const aliases = candidateAliases(watch, [{ row: { order_id, create_time, update_time, state, executed_qty }, trade }])
+      .map(o => ({ orderId: o.orderId, identityConflict: true }));
+    if (aliases.length) watch.record([], aliases);
+    return;
+  }
   const aliases = candidateAliases(watch, lines).map(o => invalidUid
     ? { at: o.at, orderId: o.orderId, conflict: true, positive: o.positive }
     : { ...peerVeto(o), orderId: o.orderId });

@@ -8,7 +8,7 @@ import { isGenericFirstOfBatch, mentionsOrderText } from './order-identity.ts';
 import { confirmedOtherContract, otherOrderContract } from './order-contract.ts';
 import { intentSymbol } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerMode } from './types.ts';
-import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
+import type { CrossExClient, EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
 
 export { FULL_FILL_TIME_SKEW_MS, hasSubmissionEvidence } from './evidence-facts.ts';
 
@@ -33,6 +33,7 @@ function routerReads(book: Book) {
       !(job?.status === 'review' && job.pending && isGenericLimitIoc(job.pending)))) return waits;
   if (koru) waits.push(...book.historyPages.pending);
   for (const [wait, read] of book.accountReads) {
+    if (read.koruJob !== undefined && read.koruJob !== job?.id) continue;
     if (read.uid === binding.uid && (koru || (!read.koruOnly && read.bindingVersion === bindingVersion))) waits.push(wait);
   }
   return waits;
@@ -145,6 +146,37 @@ export function koruVetoWatch(book: Book): ReadBatch | undefined {
       for (const { row } of evidenceRows(data, trade)) checkKoruVeto(book, row, trade, Date.now(), undefined, texts);
     },
   };
+}
+
+// 每次仍读自己的账户快照。相同 UID、同一任务的并行核验只共用一个等待句柄。
+// 不能随行情失败、预览被替换或凭据轮换提前释放。结算仍沿用私有读取的有界等待。
+const koruReads = new WeakMap<Book, { uid: string; job: string; count: number; finish(): void }>();
+type AccountArgs = Parameters<CrossExClient['account']>;
+export async function accountWithKoruVeto(
+  book: Book, api: CrossExClient, expected?: AccountArgs[1], options?: AccountArgs[2],
+) {
+  const watch = koruVetoWatch(book);
+  if (!watch) return api.account(undefined, expected, options);
+  const job = book.state.job!.id;
+  let group = koruReads.get(book);
+  if (!group || group.uid !== watch.uid || group.job !== job) {
+    let done!: () => void;
+    const wait = new Promise<void>(resolve => { done = resolve; });
+    book.accountReads.set(wait, { uid: watch.uid, bindingVersion: book.state.bindingVersion, koruOnly: true, koruJob: job });
+    group = { uid: watch.uid, job, count: 0, finish() { book.accountReads.delete(wait); done(); } };
+    koruReads.set(book, group);
+  }
+  group.count++;
+  try {
+    const account = await api.account(watch, expected, options);
+    if (account.uid === watch.uid) rememberEvidence(watch, account.openOrders);
+    return account;
+  } finally {
+    if (--group.count === 0) {
+      group.finish();
+      if (koruReads.get(book) === group) koruReads.delete(book);
+    }
+  }
 }
 
 export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {

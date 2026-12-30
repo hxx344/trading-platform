@@ -99,6 +99,14 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
     koru.fill(venue, positions[venue], '0', at);
     koru.fill(venue, '0', positions[venue], at);
   };
+  flags.gateAdl = (id, filled) => {
+    // 外部 ADL 成交同时改变账户与事件历史，沿用原仓身份，两个读口共享成交时刻。
+    const at = Date.now(), before = positions.GATE;
+    assert.ok(koru.rows.GATE && Number(before) >= Number(filled) && Number(filled) > 0);
+    positions.GATE = String(Number(before) - Number(filled));
+    koru.fill('GATE', before, positions.GATE, at);
+    (flags.adlEvents ??= []).push({ id, created: at, at, symbol: legacyKoruSymbol('GATE'), side: 'SELL', filled });
+  };
   let service;
   const site = await serve(t, h => {
     service = openCrossEx({
@@ -160,11 +168,6 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
           if (flags.adlPositions) return { account, positions: flags.adlPositions };
           account.positionsBySymbol ??= ownedSymbolMap(account.positions);
           const rows = adlPositions(account, account.uid, Object.keys(account.positionsBySymbol), opts?.allowStaleOpen);
-          // 外部 ADL 成交由场景单独注入，不能用轮询时间代替其发生时间。
-          for (const event of flags.adlEvents ?? []) {
-            const row = rows[event.symbol];
-            if (row && event.at > row.updated) row.updated = event.at;
-          }
           return { account, positions: rows };
         },
         async account() {
@@ -184,8 +187,9 @@ async function tradingSite(t, leverage = { GATE: '25', BINANCE: '20', OKX: '12' 
             if (account.positionsBySymbol) account.positionsBySymbol = { ...account.positionsBySymbol };
             return withPositionEvidence(account, flags.positionIdentities);
           }
-          return !account.positionsBySymbol && (orders.length || flags.adlSymbols || flags.positionIdentities)
-            ? koru.read(account) : account;
+          if (account.positionsBySymbol || !(orders.length || flags.adlSymbols || flags.positionIdentities)) return account;
+          if (flags.adlSymbols) account.positionsBySymbol = ownedSymbolMap(account.positions);
+          return koru.read(account);
         },
         async history(watch) {
           flags.historyReads++;

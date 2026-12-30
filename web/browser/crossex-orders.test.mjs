@@ -15,7 +15,7 @@ async function checkShort(page, venue) {
 
 test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、残腿核对和陈旧保护，1280 / 390', async t => {
   const browser = await launchBrowser();
-  const { site, service, positions, orders, flags } = await tradingSite(t);
+  const { site, service, positions, orders, changes, flags } = await tradingSite(t);
   t.after(async () => browser.close());
   const page = await openPage(t, browser, site, viewport);
   const progress = page.locator('.cx-progress');
@@ -129,17 +129,24 @@ test('CrossEx 真实页面与路由，替身账户分批开平、回执恢复、
   await page.getByLabel('调整实盘杠杆').selectOption('OKX');
   await page.getByLabel('目标倍数').fill('50');
   await click('修改杠杆');
+  const refused = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/write/crossex/leverage'));
   await confirm('确认修改杠杆');
+  assert.equal((await refused).ok(), false);
   await page.getByText(/已被拒绝.*目标杠杆超过当前风险档位上限/).waitFor();
   await click('设置');
   await page.locator('.cx-setup').getByText(/OKX · 12×/).waitFor();
-  assert.equal(await page.getByLabel('目标倍数').inputValue(), '');
+  // 拒绝未写入交易所，原合约草稿保留供修正；换合约不能沿用被拒绝的倍数。
+  assert.deepEqual(changes, []);
+  assert.equal(await page.getByLabel('调整实盘杠杆').inputValue(), 'OKX');
+  assert.equal(await page.getByLabel('目标倍数').inputValue(), '50');
   await page.getByLabel('调整实盘杠杆').selectOption('GATE');
+  assert.equal(await page.getByLabel('目标倍数').inputValue(), '');
   await page.getByLabel('目标倍数').fill('21');
   await click('修改杠杆');
   await confirm('确认修改杠杆');
   await click('设置');
   await page.getByText(/Gate · 21×/).waitFor();
+  assert.deepEqual(changes, [['GATE', '21']]);
   assert.equal(await page.getByLabel('目标倍数').inputValue(), '');
   await cxDismiss(page);
   await cxView(page, '委托');

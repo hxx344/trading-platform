@@ -60,8 +60,8 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await button('确认开启实盘保护').click();
   await button('停用 ADL 自动只减').waitFor();
   flags.wideSpread = true;
-  positions.GATE = '980';
-  flags.adlEvents = [{ id: '92210', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '20' }];
+  flags.gateAdl('92210', '20');
+  assert.equal(positions.GATE, '980');
   await service.pollAdl();
   await service.tick();
   await panel.getByText(/自动恢复中 · 等待盘口恢复/).waitFor();
@@ -95,8 +95,8 @@ test('CrossEx ADL 逐腿排名、实盘授权、停用和异常提醒，1280 / 3
   await button('确认开启自动调仓').click();
   await page.locator('.cx-rebalance-actions input:checked').waitFor();
   assert.equal((await service.state('BINANCE')).rebalance.config.enabled, true);
-  positions.GATE = '975';
-  flags.adlEvents = [...flags.adlEvents, { id: '92211', created: Date.now(), at: Date.now(), symbol: 'GATE_FUTURE_KORU_USDT', side: 'SELL', filled: '5' }];
+  flags.gateAdl('92211', '5');
+  assert.equal(positions.GATE, '975');
   await service.pollAdl();
   await panel.getByText(/已硬停需人工/).waitFor();
   await panel.getByText(/减仓 5（保护限价 IOC）/).waitFor();

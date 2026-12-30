@@ -12,10 +12,11 @@ import { digest, flat, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { ownedQtyFor } from '../src/crossex/pair.ts';
 import type { Order } from '../src/crossex/types.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const a = 'BYBIT_FUTURE_MAGMA_USDT', b = 'BINANCE_FUTURE_MAGMA_USDT';
 const uid = '1001';
-type Fill = [id: string, qty: string, price: string];
+type Fill = [id: string, qty: string | undefined, price: string | undefined];
 type Scenario = {
   mode?: 'maker' | 'fok';
   average: string;
@@ -23,9 +24,11 @@ type Scenario = {
   filled?: string;
   trades: Fill[];
   late?: Fill[];
+  amountReport?: { at: 'pending' | 'settled' | 'last'; value: string };
+  missingPosition?: boolean;
   projected?: boolean;
   lostLookup?: boolean;
-  legacy?: { stage: 'dispatch' | 'restart' | 'repair'; price: string };
+  legacy?: { stage: 'dispatch' | 'restart' | 'repair'; price: string } | { stage: 'resume' };
 };
 
 // 普通 1:1 名义组合，B 标记价 0.5、数量步长 1。只统计通过临发守卫的真实请求。
@@ -50,6 +53,9 @@ async function replay(t: TestContext, scenario: Scenario) {
     if (scenario.legacy) s.job.autoResume = { generic: true, attempts: 0, until: s.job.validUntil };
   });
   const sent: Order[] = [];
+  // 逐笔在终态前 1ms 成交，重启后才读到逐笔时仍使用同一建仓时刻。
+  const firstFillAt = (o: Order) => o.at - 1;
+  const hasTrade = scenario.trades.length || scenario.late?.length || scenario.legacy?.stage === 'resume';
   const now = () => clock;
   const quote = (venue: Quote['venue'], symbol: string): Quote => ({
     venue, symbol, quoteCoin: 'USDT', at: clock, mark: '0.5', markAt: clock, bid: '0.5', ask: '0.5001',
@@ -64,11 +70,21 @@ async function replay(t: TestContext, scenario: Scenario) {
     const first = sent[0];
     const rows = fills.map(([transaction_id, qty, price]) => ({
       user_id: uid, symbol: a, exchange_type: first.venue, text: first.text, order_id: first.id, side: first.side,
-      transaction_id, qty, price, create_time: String(first.at - 1),
+      transaction_id, qty, price, create_time: String(firstFillAt(first)),
     }));
     if (!history) return capturePush(book, rows, true);
     const read = reads.begin()!;
     try { read.watch.capture(rows, true); } finally { read.finish(); }
+  }
+  function report(at: NonNullable<Scenario['amountReport']>['at']) {
+    if (scenario.amountReport?.at !== at) return;
+    const first = sent[0];
+    const read = reads.begin()!;
+    try {
+      read.watch.capture({ user_id: uid, symbol: a, exchange_type: first.venue, text: first.text, order_id: first.id,
+        side: first.side, state: first.status, executed_qty: first.filled, executed_avg_price: first.average,
+        executed_amount: scenario.amountReport.value, update_time: String(first.at) }, false);
+    } finally { read.finish(); }
   }
   let delivered = false, restarted = false;
   // 回放升级前已入账的首腿，旧库保留了完整逐笔，但执行记录没有争议标记。
@@ -86,7 +102,9 @@ async function replay(t: TestContext, scenario: Scenario) {
     }
     if (sent.length === 1 && scenario.late && !delivered) {
       delivered = true;
+      report('settled');
       observe(scenario.late, true);
+      report('last');
     }
     return { gate: quote('BYBIT', a), short: quote('BINANCE', b) };
   };
@@ -96,11 +114,13 @@ async function replay(t: TestContext, scenario: Scenario) {
     client: guard => ({
       async account() {
         const second = sent.find(o => o.symbol === b && o.filled !== '0');
-        const ids = sent.filter(o => o.filled !== '0').map(o => [o.symbol, [o.id, String(o.at)]]).sort();
-        return { uid, at: clock, equity: '5000', initialMargin: '100', available: '4000', leverage: flat(), positions: flat(),
+        const ids = sent.filter(o => o.filled !== '0').map((o): [string, [string, string]] =>
+          [o.symbol!, [o.id, String(o === sent[0] && hasTrade ? firstFillAt(o) : o.at)]]).sort();
+        const account = { uid, at: clock, equity: '5000', initialMargin: '100', available: '4000', leverage: flat(), positions: flat(),
           leverageBySymbol: { [a]: '10', [b]: '10' }, positionsBySymbol: { [a]: sent[0]?.filled ?? '0', [b]: second ? '-' + second.filled : '0' },
           positionVersion: ids.length ? digest(JSON.stringify(ids)) : undefined,
           assetPrices: { USDT: '1' }, openOrders: [], risks: {}, openBlocked: null };
+        return scenario.missingPosition ? account : withPositionEvidence(account, Object.fromEntries(ids));
       },
       async place(intent) {
         guard!();
@@ -109,7 +129,10 @@ async function replay(t: TestContext, scenario: Scenario) {
         const filled = miss ? '0' : sent.length ? intent.qty : scenario.filled ?? intent.qty;
         sent.push({ ...intent, id, at: ++clock, terminal: true, status: filled === intent.qty ? 'FILLED' : 'CANCELLED', filled,
           average: miss ? null : sent.length ? '0.5' : scenario.average, executedAmount: sent.length ? undefined : scenario.executedAmount });
-        if (sent.length === 1) observe(scenario.trades, mode === 'fok');
+        if (sent.length === 1) {
+          observe(scenario.trades, mode === 'fok');
+          report('pending');
+        }
         return id;
       },
       async lookup(intent, _id, watch) {
@@ -133,7 +156,7 @@ async function replay(t: TestContext, scenario: Scenario) {
   if (scenario.legacy && scenario.legacy.stage !== 'dispatch') {
     assert.deepEqual(sent.map(o => o.filled), ['100', '0'], book.state.job!.message);
     assert.equal(book.state.job!.genericRepair?.first?.text, sent[0].text);
-    loadOldTrades(scenario.legacy.price);
+    if (scenario.legacy.stage !== 'resume') loadOldTrades(scenario.legacy.price);
   }
   book.close();
   book = open();
@@ -145,6 +168,74 @@ async function replay(t: TestContext, scenario: Scenario) {
 
 const full: Fill = ['81', '100', '0.5'];
 const history: Fill[] = [['81', '50', '0.5001'], ['82', '50', '0.5003']];
+
+test('CX-AMOUNT-ORDER 核清前后先报的累计金额须与迟到末笔核对，真实冲突不得补发对冲', async t => {
+  for (const at of ['pending', 'settled', 'last'] as const) await t.test(at, async t => {
+    const first: Fill = ['81', '40', '0.5'], last: Fill = ['82', '60', '0.5'];
+    for (const value of ['49.99', '50']) {
+      const { book, sent } = await replay(t, { average: '0.5', trades: [first], late: [last, first, last],
+        amountReport: { at, value } });
+      const disputed = value !== '50';
+      assert.deepEqual(sent.map(o => o.qty), disputed ? ['100'] : ['100', '100'], book.state.job!.message);
+      assert.equal(book.state.job!.status, disputed ? 'review' : 'completed');
+      assert.equal(book.hedgeDisputed(sent[0].text), disputed);
+      assert.equal(ownedQtyFor(book.state, a), '100');
+      assert.equal(ownedQtyFor(book.state, b), disputed ? '0' : '-100');
+      assert.deepEqual(book.currentExecutions(5).map(o => o.text), sent.map(o => o.text));
+    }
+  });
+});
+
+test('CX-AMOUNT-FIXTURE 补差须核实真实持仓身份，仅有版本摘要不允许发单', async t => {
+  for (const missingPosition of [true, false]) {
+    const f = await replay(t, { average: '0.5', trades: [], legacy: { stage: 'repair', price: '0.5' }, missingPosition });
+    if (missingPosition) await assert.rejects(f.repair(), /持仓身份/);
+    else assert.equal(await f.repair(), 'hedged');
+    assert.deepEqual(f.sent.map(o => o.filled), missingPosition ? ['100', '0'] : ['100', '0', '100']);
+    assert.equal(ownedQtyFor(f.book.state, b), missingPosition ? '0' : '-100');
+  }
+});
+
+test('CX-AMOUNT-ORDER 同一成交号数量和价格分开跨结清回报，补齐后才否决矛盾均价', async t => {
+  const qty: Fill = ['81', '100', undefined], price: Fill = ['81', undefined, '0.5'];
+  for (const [first, second] of [[qty, price], [price, qty]]) {
+    for (const average of ['0.49', '0.5']) {
+      const { sent, book } = await replay(t, { average, trades: [first], late: [second, second] });
+      assert.deepEqual(sent.map(o => o.qty), average === '0.49' ? ['100'] : ['100', '100'], book.state.job!.message);
+      assert.equal(book.hedgeDisputed(sent[0].text), average === '0.49');
+      assert.equal(ownedQtyFor(book.state, a), '100');
+    }
+  }
+  const { sent } = await replay(t, { average: '0.49', trades: [qty], late: [['82', undefined, '0.5']] });
+  assert.deepEqual(sent.map(o => o.qty), ['100', '98']);
+});
+
+test('CX-AMOUNT-FLOOR 已见逐笔金额超出终态可解释上限，不得按偏低均价发出 98 份对冲', async t => {
+  const trade: Fill = ['81', '99', '0.5'];
+  for (const executedAmount of ['49', undefined]) {
+    await pending(t, { average: '0.49', executedAmount, trades: [trade, trade] });
+  }
+  const partial: Fill = ['81', '50', '0.5'];
+  const { sent, book } = await replay(t, { average: '0.49', executedAmount: '49', trades: [partial, partial] });
+  assert.deepEqual(sent.map(o => o.qty), ['100', '98'], book.state.job!.message);
+  assert.equal(ownedQtyFor(book.state, b), '-98');
+});
+
+test('CX-AMOUNT-ORDER 核清前后已报金额跨重启保留，末笔补齐后只允许无争议的补差', async t => {
+  for (const at of ['pending', 'settled'] as const) for (const value of ['49.99', '50']) {
+    const f = await replay(t, { average: '0.5', trades: [], late: [], legacy: { stage: 'resume' },
+      amountReport: { at, value } });
+    const first = f.sent[0];
+    assert.equal(f.book.state.hedgeVeto?.amounts?.[first.text], value);
+    assert.equal(f.book.state.job!.genericRepair!.first!.executedAmount, undefined);
+    f.history([full, full]);
+    const disputed = value !== '50';
+    assert.equal(f.book.hedgeDisputed(first.text), disputed);
+    if (disputed) assert.equal(f.book.state.job!.autoResume, undefined);
+    assert.equal(await f.repair(), disputed ? undefined : 'hedged');
+    assert.deepEqual(f.sent.map(o => o.filled), disputed ? ['100', '0'] : ['100', '0', '100']);
+  }
+});
 
 async function pending(t: TestContext, scenario: Scenario) {
   const { book, sent, recheck } = await replay(t, scenario);

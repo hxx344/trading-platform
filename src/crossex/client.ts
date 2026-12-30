@@ -1621,6 +1621,15 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       const avg = usable(() => amount(row.executed_avg_price, 'positive'));
       if (avg) fact.orderAvg = avg;
     }
+    // KORU 不由投影推断终态。原始终态已报的累计金额不能被后续省略该项的查单擦除。
+    if (!trade && intent.text.startsWith('koru-') && (row.state === 'FILLED' || row.state === 'CANCELLED') &&
+        !absent(row.executed_amount)) {
+      const filled = usable(() => amount(row.executed_qty, 'positive'));
+      const executedAmount = usable(() => amount(row.executed_amount, 'positive'));
+      if (filled && executedAmount) {
+        fact.hedgeTerminal = { status: row.state, filled, executedAmount, ...(fact.orderAvg && { average: fact.orderAvg }) };
+      }
+    }
     if (trade && (child || first) && fact.orderId && fact.tradeId && fact.at && fact.tradePrice &&
         fact.filled && fact.filled !== '0' && row.user_id === uid && row.symbol === intentSymbol(intent) &&
         row.side === intent.side && cleanMakerFields(row)) fact.verifiedTrade = true;

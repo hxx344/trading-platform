@@ -30,8 +30,9 @@ export function sumObservedTrades(trades: PendingEvidence['pendingTrades']) {
 
 // 只接受能由逐笔原值四舍五入或截断得到的回报。至少核对 8 位小数和 8 位有效数，
 // 防止低价合约被固定绝对误差吞掉。回报带更多位时按实际精度核对。
-function matchesReported(value: Decimal, reported: string) {
+function matchesReported(value: Decimal, reported: string, lowerBound: boolean) {
   const n = new Exact(reported);
+  if (lowerBound && value.lt(n)) return true;
   const places = Math.max(8, 7 - n.e, n.dp());
   return n.eq(value) || n.eq(value.toDecimalPlaces(places, Exact.ROUND_HALF_UP)) ||
     n.eq(value.toDecimalPlaces(places, Exact.ROUND_DOWN));
@@ -43,16 +44,22 @@ export function tradeAmountConflict(report: FillReport, trades: PendingEvidence[
   if (!report.filled) return false;
   const qty = sumObservedTrades(trades);
   if (qty.gt(report.filled)) return true;
-  if (qty.isZero() || !qty.eq(report.filled)) return false;
+  if (qty.isZero()) return false;
+  let incomplete = qty.lt(report.filled);
   let amount = new Exact(0);
   for (const trade of Object.values(trades)) {
     if (!trade.filled || trade.filled === '0') continue;
-    if (!trade.tradePrice) return false;
+    if (!trade.tradePrice) { incomplete = true; continue; }
     amount = amount.plus(new Exact(trade.filled).times(trade.tradePrice));
   }
-  return report.average === null || report.executedAmount === null ||
-    (report.average !== undefined && !matchesReported(amount.div(qty), report.average)) ||
-    (report.executedAmount !== undefined && !matchesReported(amount, report.executedAmount));
+  // 缺量或缺价时，已知金额只是下限。即使余量按零价计仍超过回报的合法舍入区间才否决。
+  return (!incomplete && (report.average === null || report.executedAmount === null)) ||
+    (report.average != null && !matchesReported(amount.div(report.filled), report.average, incomplete)) ||
+    (report.executedAmount != null && !matchesReported(amount, report.executedAmount, incomplete));
+}
+
+export function settledReport(order: Order, veto: Ledger['hedgeVeto']) {
+  return { ...order, executedAmount: order.executedAmount ?? veto?.amounts?.[order.text] };
 }
 
 // 别组的同账户回报只提供反证，不能绑定本单受理号或授予缩量、跨时钟结算资格。
@@ -74,16 +81,21 @@ export function lateEvidence(
   order: Order, fact: Observation, state: unknown, trade: boolean,
   batch: Job['genericRepair'], hedgeVeto: Ledger['hedgeVeto'],
 ) {
-  const first = isGenericFirstText(order.text);
+  const first = isGenericFirstText(order.text) || hedgeVeto?.koruGate?.text === order.text;
   const filled = new D(order.filled);
   const prior = hedgeVeto?.trades?.[order.text] ?? {};
+  const batchId = batch?.batch ?? hedgeVeto?.batch;
+  const report = settledReport(order, hedgeVeto);
   if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
   if (!trade) {
     if (fact.routerOutcome === 'other' && batch?.routerRejects?.some(r => r.text === order.text)) return true;
-    if (fact.hedgeTerminal && inconsistentTerminal(fact.hedgeTerminal, order)) return true;
-    if (fact.hedgeTerminal && tradeAmountConflict({ ...order, ...fact.hedgeTerminal }, prior)) return true;
+    if (fact.hedgeTerminal && inconsistentTerminal(fact.hedgeTerminal, report)) return true;
+    if (fact.hedgeTerminal && tradeAmountConflict({ ...report, ...fact.hedgeTerminal }, prior)) return true;
     if (first && !state) return false; // 仅回显受理号或更新时间，不能据此改判终态。
-    return !!(fact.at && fact.at > order.at && state !== order.status);
+    if (fact.at && fact.at > order.at && state !== order.status) return true;
+    const executedAmount = fact.hedgeTerminal?.executedAmount;
+    if (batchId && report.executedAmount === undefined && executedAmount !== undefined) return { batchId, executedAmount };
+    return false;
   }
   // 部分撤单只能回放结清前已经核实的同一笔；新编号、缺项或改量改价仍须停发。
   if (order.status === 'CANCELLED' && fact.at === order.at + 1) {
@@ -93,17 +105,17 @@ export function lateEvidence(
   }
   const skew = order.status === 'FILLED' && filled.eq(order.qty) ? FULL_FILL_TIME_SKEW_MS : 0;
   if (fact.at && fact.at > order.at + skew) return true;
-  const batchId = batch?.batch ?? hedgeVeto?.batch;
-  if (!batchId || !fact.tradeId || !fact.filled || !new D(fact.filled).gt(0)) return !first;
+  if (!batchId || !fact.tradeId || (!fact.filled && !fact.tradePrice)) return !first;
   const key = 'trade-' + fact.tradeId;
   const old = prior[key];
   if (old) {
-    if (!new D(old.filled).eq(fact.filled) || (old.at && fact.at && old.at !== fact.at) ||
+    if ((old.filled && fact.filled && !new D(old.filled).eq(fact.filled)) || (old.at && fact.at && old.at !== fact.at) ||
         (old.tradePrice && fact.tradePrice && !new D(old.tradePrice).eq(fact.tradePrice))) return true;
-    if ((old.at || !fact.at) && (old.tradePrice || !fact.tradePrice)) return tradeAmountConflict(order, prior);
+    if ((old.filled || !fact.filled) && (old.at || !fact.at) &&
+        (old.tradePrice || !fact.tradePrice)) return tradeAmountConflict(report, prior);
   } else if (Object.keys(prior).length >= MAX_ALIASES) return true;
-  const next = { filled: fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
-  if (tradeAmountConflict(order, { ...prior, [key]: next })) return true;
+  const next = { filled: old?.filled ?? fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
+  if (tradeAmountConflict(report, { ...prior, [key]: next })) return true;
   return { batchId, key, next };
 }
 
@@ -214,11 +226,12 @@ export function reportVerdict(
       && current.pendingUpdate > order.at && current.pendingUpdate - order.at <= 1000) return 'reread' as const;
     return mismatch(REPORT_TIME_ERROR);
   }
-  // 旧账本可能只保存了逐笔，或在发现矛盾前中断。结清仍按当前原号重新核对。
-  if (order.terminal && isGenericBatchOrder(intent.text)) {
+  // KORU 快速路径可在终态落盘前先按增量对冲。落后于逐笔、仅供追赶或撤余的活单不记账。
+  if ((order.terminal && isGenericBatchOrder(intent.text)) ||
+      (intent.text.startsWith('koru-') && order.filled !== '0' && !lagging)) {
     const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
     if (tradeAmountConflict({ ...order, executedAmount }, current.pendingTrades)) {
-      return mismatch('逐笔成交与委托数量、均价或累计金额不符');
+      return { detail: '逐笔成交与委托数量、均价或累计金额不符', amountConflict: true };
     }
   }
 }

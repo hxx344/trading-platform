@@ -75,6 +75,18 @@ function countSlice(repair: GenericRepair, refund: boolean) {
   if (refund) repair.reductions = Math.max(0, repair.reductions - 1);
 }
 
+// 在清空未决证据前交接原号的量价片段。只有已核实的委托可记账。
+export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
+  const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
+    tradeId && (filled || tradePrice) ? [[id, { filled, tradePrice, at }]] : []);
+  const amount = order.executedAmount === undefined ? s.pendingHedgeTerminal?.executedAmount : undefined;
+  if (trades.length || amount !== undefined) {
+    const veto = s.hedgeVeto ??= { batch };
+    if (amount !== undefined) (veto.amounts ??= {})[order.text] = amount;
+    if (trades.length) (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
+  }
+}
+
 export function settleBatchOrder(s: Ledger, order: Order, now: number, filled: Decimal, routerFailure: boolean) {
   const job = s.job!;
   const repair = job.genericRepair;
@@ -85,13 +97,9 @@ export function settleBatchOrder(s: Ledger, order: Order, now: number, filled: D
   const partialRepair = child && filled.gt(0) && filled.lt(order.qty);
   if ((child || first) && filled.gt(0)) {
     // 单批也用本次已结首腿的批号核对迟到逐笔，不建立任何恢复授权。
-    if (first) s.hedgeVeto = { batch: order.text.slice(5) };
-    const trades = Object.entries(s.pendingTrades).flatMap(([id, { tradeId, filled, tradePrice, at }]) =>
-      filled && tradeId && new D(filled).gt(0) ? [[id, { filled, tradePrice, at }]] : []);
-    if (trades.length) {
-      const veto = s.hedgeVeto ??= { batch: repair!.batch };
-      (veto.trades ??= {})[order.text] = Object.fromEntries(trades);
-    }
+    const batch = first ? order.text.slice(5) : repair!.batch;
+    if (first) s.hedgeVeto = { batch };
+    retainFillEvidence(s, order, batch);
   }
   if (repair) {
     if (charged) {

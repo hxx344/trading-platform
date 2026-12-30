@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { ContractError } from '../contracts.ts';
 import { disarmAdl } from './adl-outcome.ts';
+import { retainFillEvidence } from './batch-budget.ts';
 import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
@@ -130,12 +131,17 @@ function applyFokTerminalDraft(s: Ledger, order: Order, now: number) {
   const job = s.job!;
   const filled = new D(order.filled);
   if (filled.isZero()) rememberCloseZero(s, order, fokZeroKey(order));
+  const batch = koruFokBatch(order.text);
+  if (batch && order.venue === 'GATE' && filled.gt(0) && filled.eq(order.qty)) {
+    s.hedgeVeto = { batch, koruGate: order };
+    retainFillEvidence(s, order, batch);
+  }
   applyKoruFill(s, order.venue, order.side, filled);
   job.pending = null;
   Object.assign(s, emptyEvidence());
   s.pendingAt = null;
   job.lastOrders = [order, ...job.lastOrders].slice(0, 20);
-  if (koruFokBatch(order.text)) recordFirstLegResult(job, order);
+  if (batch) recordFirstLegResult(job, order);
   job.updatedAt = now;
   advanceKoruFok(job, s.owned, order, filled, now);
 }
@@ -823,6 +829,11 @@ export interface HedgeTickOutcome {
   transientQuoteError?: string;
 }
 
+function requireGateAmountClear(book: Book) {
+  const message = disputedFirstMessage(book);
+  if (message) throw conflict(message);
+}
+
 export async function executeHedgeTick(
   runtime: Runtime,
   opts: { immediate?: boolean; beforeGate?: Record<LegacyVenue, string>; startedAt?: number; entryFence?: number } = {},
@@ -947,6 +958,7 @@ export async function executeHedgeTick(
     } else {
       fresh = await readShort();
       checkPosition();
+      requireGateAmountClear(book);
       const pre = planHedgeSlice(fresh, plan, now(), unhedged, job.pendingHedge.gateAvgPrice);
       if (pre.quoteTransient) return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: pre.errors[0] };
       if (pre.belowMinOrder) throw conflict(pre.errors[0]);
@@ -966,6 +978,7 @@ export async function executeHedgeTick(
       checkPosition(updated);
     }
 
+    requireGateAmountClear(book);
     const slice = planHedgeSlice(fresh, plan, now(), unhedged, book.state.job!.pendingHedge!.gateAvgPrice, updated);
     if (!immediate && slice.quoteTransient) return { retryAfterMs: HEDGE_POLL_MS, transientQuoteError: slice.errors[0] };
     if (slice.waitForSpread) return recordSpreadWait(slice.targetPrice);
@@ -980,6 +993,7 @@ export async function executeHedgeTick(
     const guardHedge = () => {
       const cur = book.state.job;
       if (!cur || cur.id !== job.id || !cur.pendingHedge) throw conflict('任务或待补状态已变化');
+      requireGateAmountClear(book);
       requireKoruVetoClear(book);
       if (fenceChanged()) throw conflict('任务已暂停或停止，不再补对冲');
       if (!immediate) {

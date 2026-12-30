@@ -359,7 +359,7 @@ export interface Observation {
   verifiedTrade?: true;
   /** 不完整或同号带错的记录不可用来解释跨通道时间差。 */
   partialUnsafe?: true;
-  /** 通用批次终态只提供反证。金额缺省兼容旧记录，null 表示显式坏值。 */
+  /** 通用批次终态与 KORU 已报终态金额只提供反证。金额缺省兼容旧记录，null 表示显式坏值。 */
   hedgeTerminal?: { status: string; filled?: string; average?: string; executedAmount?: string | null };
   /** 跨组原号只用于核对本组随后独立确认的受理号。 */
   vetoId?: string;

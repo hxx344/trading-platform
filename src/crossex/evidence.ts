@@ -1,11 +1,11 @@
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
+import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, settledReport, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, openingHedge } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
 import { isGenericFirstOfBatch, mentionsOrderText } from './order-identity.ts';
-import { otherOrderContract } from './order-contract.ts';
+import { confirmedOtherContract, otherOrderContract } from './order-contract.ts';
 import { intentSymbol } from './pair.ts';
 import { isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerMode } from './types.ts';
 import type { EvidenceWatch, Observation, Order, ReadBatch, ReadWatch, Trade } from './types.ts';
@@ -85,6 +85,7 @@ function rememberRejectHint(book: Book, slot: 'pending' | 'ioc', watch: Evidence
 // 或紧接它的同批第二腿，不能拿上批、手动平衡或其他任务作依据。
 function settledFirst({ job, inBatch, bindingVersion, hedgeVeto }: Book['state']) {
   if (!job) return;
+  if (hedgeVeto?.koruGate && job.pendingHedge?.batchId === hedgeVeto.batch) return hedgeVeto.koruGate;
   const batch = job.genericRepair;
   if (batch) return batch.binding === bindingVersion ? batch.first : undefined;
   if (!inBatch || !hedgeVeto || job.ioc || job.pendingHedge) return;
@@ -102,10 +103,10 @@ const FIRST_DISPUTE = '首腿原号迟到回报与结算记录冲突，已停止
 export function firstOrderDisputed(book: Book, first: Order) {
   if (book.hedgeDisputed(first.text)) return true;
   const { hedgeVeto } = book.state;
-  if (!hedgeVeto || !isGenericFirstOfBatch(first.text, hedgeVeto.batch)) return false;
+  if (!hedgeVeto || (hedgeVeto.koruGate?.text !== first.text && !isGenericFirstOfBatch(first.text, hedgeVeto.batch))) return false;
   const trades = hedgeVeto.trades?.[first.text];
   if (!trades) return false;
-  try { return tradeAmountConflict(first, trades); }
+  try { return tradeAmountConflict(settledReport(first, hedgeVeto), trades); }
   catch { return true; } // 损坏的旧记录交人工，保留重启核单入口。
 }
 
@@ -124,10 +125,10 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   if (conflict || !fact) return conflict;
   const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto);
   if (typeof verdict === 'boolean') return verdict;
-  const { batchId, key, next } = verdict;
   book.update(s => {
-    const veto = s.hedgeVeto ??= { batch: batchId };
-    ((veto.trades ??= {})[order.text] ??= {})[key] = next;
+    const veto = s.hedgeVeto ??= { batch: verdict.batchId };
+    if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
+    else ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
   });
   return false;
 }
@@ -135,7 +136,7 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
 export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>, trade: boolean, now: number) {
   if (book.state.koruRefusals || openingHedge(book.state)) {
     checkKoruVeto(book, row, trade, now, watchEvidence(book));
-    return;
+    if (!book.state.hedgeVeto?.koruGate) return;
   }
   const { binding, job, hedgeVeto } = book.state;
   const batch = job?.genericRepair;
@@ -143,7 +144,7 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   if (!binding || !job || !first || orderUid(row, binding.uid, first) === 'other') return;
   const matches = (text: string) => mentionsOrderText(row, text);
   const refused = batch && hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
-  const firstConflict = (matches(first.text) || row.order_id === first.id) &&
+  const firstConflict = (matches(first.text) || (row.order_id === first.id && !confirmedOtherContract(row, first))) &&
     contradictsHedge(book, first, row, trade);
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
   const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
@@ -163,8 +164,8 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
 
 export function capturePush(book: Book, data: unknown, trade: boolean) {
   const rows = evidenceRows(data, trade);
-  if (book.state.koruRefusals || openingHedge(book.state)) {
-    for (const { row } of rows) checkKoruVeto(book, row, trade, Date.now(), watchEvidence(book));
+  if (settledFirst(book.state) || book.state.koruRefusals || openingHedge(book.state)) {
+    for (const { row } of rows) checkLateRouterEvidence(book, row, trade, Date.now());
   }
   for (const slot of ['pending', 'ioc', 'rebalance'] as const) {
     if (slot === 'pending' && openingHedge(book.state)) continue;
@@ -493,7 +494,11 @@ export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc'
     if (slot !== 'pending' || !current || !binding || !pendingAt ||
         !confirmedPartialCancel(order, binding.uid) || hasPrivateRead(book) ||
         !partialCancelMatchesTrades(order, current, pendingAt)) return mismatch(REPORT_TIME_ERROR);
-  } else if (verdict) return mismatch(verdict.detail);
+  } else if (verdict) {
+    // 回报已通过原号和身份核对。跨通道金额反证须保留到重启，不能用后续干净回声消除。
+    if ('amountConflict' in verdict) merge(book, slot, [{ conflict: true }]);
+    return mismatch(verdict.detail);
+  }
   if (!opts?.allowConflict && order.terminal && order.filled === '0' && order.rejectionReason === MISSING_REASON) {
     const hint = rejectHints.get(book)?.[slot];
     if (hint?.note && hint.binding === book.state.bindingVersion && hint.job === book.state.job?.id &&

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { rememberEvidence } from '../src/crossex/evidence.ts';
-import { hasSubmissionEvidence, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict } from '../src/crossex/evidence-facts.ts';
+import { hasSubmissionEvidence, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, tradeAmountConflict } from '../src/crossex/evidence-facts.ts';
 import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
 import { emptyEvidence, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { Intent, Observation, Order } from '../src/crossex/types.ts';
@@ -131,6 +131,22 @@ test('终态与分笔到达顺序不影响反证，同号补价后才核金额�
     assert.equal(next.pendingIdentityConflict, false);
     assert.equal(next.pendingMakerRecheck, undefined);
     assert.equal(merge(next, [terminal]), undefined);
+  }
+});
+
+test('CX-AMOUNT-FLOOR 缺价及缺量只核已知金额下限，允许均价与金额各自的合法截断', () => {
+  for (const second of [{}, { filled: '1' }]) {
+    const trades = { a: { filled: '1', tradePrice: '1.00000000999' }, b: second };
+    assert.equal(tradeAmountConflict({ filled: '2', average: '0.5', executedAmount: '1' }, trades), false);
+    trades.a.tradePrice = '1.00000001';
+    assert.equal(tradeAmountConflict({ filled: '2', average: '0.5', executedAmount: '1' }, trades), true);
+    assert.equal(tradeAmountConflict({ filled: '2', average: '0.5' }, trades), false);
+    trades.a.tradePrice = '1.00000002';
+    assert.equal(tradeAmountConflict({ filled: '2', average: '0.5' }, trades), true);
+    trades.a.tradePrice = '0.00000000200000002';
+    assert.equal(tradeAmountConflict({ filled: '2', average: '0.000000001' }, trades), false);
+    trades.a.tradePrice = '0.0000000020000002';
+    assert.equal(tradeAmountConflict({ filled: '2', average: '0.000000001' }, trades), true);
   }
 });
 

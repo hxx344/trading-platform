@@ -178,7 +178,7 @@ export function mergeObservations(
     else floor = D.max(floor, total);
   }
   // 旧记录可能在发现矛盾前中断，即使本次只是同一终态的回声也要补记争议。
-  if (trackPartial && terminal && (changed || rows.some(row => row.hedgeTerminal)) &&
+  if (terminal && (changed || rows.some(row => row.hedgeTerminal)) &&
       tradeAmountConflict(terminal, trades)) dispute();
   const next: PendingEvidence = {
     pendingHedgeTerminal: terminal,

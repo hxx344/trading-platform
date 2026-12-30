@@ -70,7 +70,11 @@ export interface Ledger extends PendingEvidence {
   /** 只用于本批反证。同步拒绝无交易所号，已结成交按逐笔号保留已知量价和时间。 */
   hedgeVeto?: {
     batch: string; refused?: string[];
-    trades?: Record<string, Record<string, { filled: string; at?: number; tradePrice?: string }>>;
+    /** 本批等价差期间核对 Gate 原号的快照，不作为补单授权。 */
+    koruGate?: Order;
+    /** 同号终态先报而结算查单省略的累计金额，只作反证。 */
+    amounts?: Record<string, string | null>;
+    trades?: Record<string, Record<string, { filled?: string; at?: number; tradePrice?: string }>>;
   };
   /** 仅在本次开仓残腿核清前有效。拒单原号不构成成交、核零或重试授权。 */
   koruRefusals?: { intent: NonNullable<Job['pending']>; at: number; reservation?: Ledger['reservation']; disputed?: PendingEvidence }[];
@@ -425,7 +429,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (draft.hedgeVeto) {
       const { batch } = draft.hedgeVeto;
       // 无自动授权时只保留本批首腿结清至本批关账的逐笔反证，不得带到下一次意图。
-      const current = draft.job?.genericRepair ? draft.job.genericRepair.batch === batch
+      const current = draft.hedgeVeto.koruGate ? draft.job?.pendingHedge?.batchId === batch
+        : draft.job?.genericRepair ? draft.job.genericRepair.batch === batch
         : draft.inBatch && (!draft.job?.pending || isGenericChildOrder(draft.job.pending.text, batch));
       if (!current || draft.job?.id !== previous.job?.id || draft.bindingVersion !== previous.bindingVersion) delete draft.hedgeVeto;
     }

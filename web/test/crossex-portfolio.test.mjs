@@ -610,6 +610,10 @@ test('CX-NEXT-MAKER PEPE 双向挂单在上批完成或核清撤余后进入下�
     check(done, [hedge, { ...maker, qty: String(Number(maker.qty) * 2), status: 'CANCELLED' }], true);
     check(done, [hedge, maker], false, { pendingId: null });
     check(done, [hedge, maker], false, { pendingId: maker.id });
+    // CX-PRIOR-ID-TEST 排除当前挂单与整户历史的干扰，只让本次受理号与上批首腿终态发生冲突。
+    const ledgerOnly = { account: { ...state.account, openOrders: [] }, orders: [], trades: [] };
+    check(done, [hedge, maker], true, { ...ledgerOnly, pendingId: state.pendingId });
+    check(done, [hedge, maker], false, { ...ledgerOnly, pendingId: maker.id });
     check(done, [hedge, maker], false, { pendingConflict: true });
     check(done, [hedge, maker], false, { pendingFill: '0.1' });
     check(done, [hedge, maker], false, { account: { ...state.account, at: now - 6000 } });

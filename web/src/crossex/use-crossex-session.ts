@@ -140,6 +140,13 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     }
   }
 
+  // 确认可能早于到期重绘返回。编号写入和手动封存都按最新快照的实际年龄核对。
+  const hasAccount = () => !!(account || latest.current.state?.account);
+  const freshAccount = () => {
+    const { state: current, serverNow, unavailable } = latest.current;
+    return !!current && !unavailable && !!accountId && currentTaskAccount(current, serverNow())?.uid === accountId;
+  };
+
   async function write(operation: Operation, body: Record<string, unknown>, stop?: ScopedTradeStop, pauseRow?: PortfolioRow) {
     if (!dialog.isAlive()) return;
     if (!sessionScope) throw new Error('登录会话已变化，请重新确认');
@@ -150,13 +157,9 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     const revoking = operation === 'rebalance-config' && body.activePair === undefined &&
       ((config?.adl === false && config.enabled === undefined) || (config?.enabled === false && config.adl === undefined));
     const handoff = body.action === 'handoff' || body.action === 'handoff-conflict';
-    const needsAccount = !stop && operation !== 'setup' && !revoking &&
-      (operation !== 'portfolio' || (!!account && body.action === 'handoff-flat')) &&
-      (operation !== 'control' || !handoff || !!account);
-    const freshAccount = () => {
-      const { state: current, serverNow, unavailable } = latest.current;
-      return !!current && !unavailable && !!accountId && currentTaskAccount(current, serverNow())?.uid === accountId;
-    };
+    // 连接、组合管理和外部交接允许没有读数。有读数时，确认和发送须与页面的到期禁用一致。
+    const accountOptional = operation === 'setup' || operation === 'portfolio' || (operation === 'control' && handoff);
+    const needsAccount = !stop && !revoking && (!accountOptional || hasAccount());
     const checkScope = (): undefined => {
       const { state: current, activeKey: selected } = latest.current;
       if (current?.sessionScope !== sessionScope) throw new Error('登录会话已变化，请重新确认');
@@ -263,11 +266,21 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       const matching = sessionPending('crossex', sessionScope).filter(item => item.requestId === requestId);
       return matching.length === 1 && matching[0].operation === operation;
     };
-    if (unavailable || !outstanding()) return;
+    // 首次配置等没有账户读数的原号仍可核查。请求发出后只按会话和原号认领结果。
+    const canSeal = () => {
+      if (!outstanding()) return false;
+      const { state: current, unavailable } = latest.current;
+      if (!current || unavailable || current.bindingVersion !== state?.bindingVersion ||
+          current.configured !== state.configured || (hasAccount() && !freshAccount())) {
+        throw new Error('账户现场已过期或变化，未提交封存，已保留原号，请刷新后重新确认');
+      }
+      return true;
+    };
+    if (!canSeal()) return;
     const text = 'CrossEx · ' + operation + '\n原号 ' + requestId +
       '\n仅封存未到达服务的原号，封存后该编号的迟到请求将被拒绝。已受理的请求仍会执行。此操作不会停止任务、撤单或平仓。';
     if (!await dialog.confirm(text, { title: '封存未到达的原号', confirmLabel: '确认核查并封存', tone: 'danger' })) return;
-    if (!dialog.isAlive() || latest.current.unavailable || !outstanding()) return;
+    if (!dialog.isAlive() || !canSeal()) return;
     const token = revision.current;
     readFence.current.bump();
     try {

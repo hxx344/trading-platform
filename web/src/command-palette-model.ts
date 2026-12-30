@@ -38,6 +38,7 @@ const ENTRY_KEYWORDS: Record<NavEntry, readonly string[]> = {
   options: ['options', 'iv', 'dvol', 'deribit', '期权', '波动率'],
   mev: ['mev', 'eth', 'flashbots', 'builder', '链上', '套利'],
   'chain-arb': ['chain-arb', 'dex', 'discount', '链上折价', '折价'],
+  'onchain-discount': ['onchain', 'discount', 'overmint', 'dump', 'wtao', 'wrap', 'wrapped', 'stake', 'lst', '折价', '超发', '砸盘', '包装币', '质押币', '脱锚'],
   apyx: ['apyx', 'strc', 'morpho', 'cow', 'kyber', 'flash', '循环贷', '闪电贷', '链上'],
   'cap-yt': ['cap', 'yt', 'pendle', 'stcusd', 'cap-yt'],
   replay: ['replay', 'sim', 'backtest', '历史回放', '回放', '模拟'],

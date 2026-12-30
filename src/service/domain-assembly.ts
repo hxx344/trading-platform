@@ -31,7 +31,7 @@ import { DEPENDENCY_HISTORY_FILE, historyOpenError, openDependencyHistory, unava
 import { createDeskRisk } from './desk-risk.ts';
 import { createDexLink } from './dex.ts';
 import { openExDivArb, type ExDivArbManager, type ExDivArbServiceOptions } from './exdiv-arb.ts';
-import { capYtCategory, fundingArbCategory, healthCategory, mevCategory, tokenRegimeCategory } from './feishu-alerts.ts';
+import { capYtCategory, fundingArbCategory, healthCategory, mevCategory, onchainDiscountCategory, tokenRegimeCategory } from './feishu-alerts.ts';
 import { openFundingArb, type FundingArbServiceOptions } from './funding-arb.ts';
 import { openFundingBook, perpetualSource, type FundingBookManager } from './fundingbook.ts';
 import { createGateMarginCache, type GateMarginCache } from './gate-margin-cache.ts';
@@ -50,6 +50,7 @@ import type { OptionsSupervisor } from './options.ts';
 import { createSecurityRuntime } from './security-wiring.ts';
 import type { ServiceLog } from './service-log.ts';
 import { openTokenRegime, type TokenRegimeServiceOptions } from './token-regime.ts';
+import { openOnchainDiscount, type OnchainDiscountServiceOptions } from './onchain-discount.ts';
 import type { prepareObserverModules } from './observer-modules.ts';
 
 export interface LateDomainRefs {
@@ -60,6 +61,7 @@ export interface LateDomainRefs {
   fundingbook?: FundingBookManager;
   capYt?: ReturnType<typeof openCapYt>;
   tokenRegime?: ReturnType<typeof openTokenRegime>;
+  onchainDiscount?: ReturnType<typeof openOnchainDiscount>;
   fundingArb?: ReturnType<typeof openFundingArb>;
   dex?: ReturnType<typeof createDexLink> | null;
   monitor?: MonitorRuntime | null;
@@ -101,6 +103,7 @@ export interface DomainAssemblyInput {
   readonly apyx?: ApyxServiceOptions;
   readonly capYt?: CapYtServiceOptions;
   readonly tokenRegime?: TokenRegimeServiceOptions;
+  readonly onchainDiscount?: OnchainDiscountServiceOptions;
   readonly fundingArb?: FundingArbServiceOptions;
   readonly exdivArb?: Partial<Omit<ExDivArbServiceOptions, 'dataDir'>>;
   readonly mevOptions?: MevOptions;
@@ -118,7 +121,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     varDirectory, readNewsFlash, readVarScreener,
     fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
     optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions,
-    tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions,
+    tokenRegime: tokenRegimeOptions, onchainDiscount: onchainDiscountOptions, fundingArb: fundingArbOptions, exdivArb: exdivArbOptions,
     mevOptions, dailyReportRunner,
     setCollector, readRuntimeStatus, readWatchStatus, log,
   } = input;
@@ -376,6 +379,18 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     : undefined;
   refs.tokenRegime = tokenRegime;
   if (tokenRegime) lifecycle.register('tokenRegime.close', () => tokenRegime.close(), { phase: 'drain' });
+
+  const onchainDiscount = onchainDiscountOptions && !isDefaultModuleDisabled(config, 'onchainDiscount')
+    ? openOnchainDiscount(dir, {
+      ...(fetchImpl ? { fetchImpl } : {}),
+      ...onchainDiscountOptions,
+    }, {
+      log,
+      ...alerts.monitorOutboxHooks(onchainDiscountCategory),
+    })
+    : undefined;
+  refs.onchainDiscount = onchainDiscount;
+  if (onchainDiscount) lifecycle.register('onchainDiscount.close', () => onchainDiscount.close(), { phase: 'drain' });
 
   const fundingArb = fundingArbEnabled && fundingArbOptions
     ? openFundingArb(dir, {
@@ -722,6 +737,7 @@ export function assembleDomainRuntimes(input: DomainAssemblyInput) {
     apyx,
     capYt,
     tokenRegime,
+    onchainDiscount,
     fundingArb,
     exdivArb,
     crossEx,

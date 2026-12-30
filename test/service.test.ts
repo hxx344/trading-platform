@@ -690,7 +690,7 @@ test('服务进程：没有任何模块也启动，页面导入接口可用；�
         ['oil', 'absent'], ['options', 'absent'], ['monitor', 'absent'], ['asset', 'absent'],
         ['news', 'on'], ['varScreener', 'on'], ['crossExKoru', 'on'],
         ['optionsIv', 'on'], ['fundingArb', 'on'], ['tokenRegime', 'on'], ['capYt', 'on'],
-        ['dailyReport', 'on'], ['replay', 'on'], ['analytics', 'on'],
+        ['dailyReport', 'on'], ['replay', 'on'], ['analytics', 'on'], ['onchainDiscount', 'on'],
       ],
     );
     const absent = await fetch(`http://127.0.0.1:${port}/api/import`, { method: 'POST', headers: { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' }, body: JSON.stringify({ action: 'modules', modules: { oil: false } }) });
@@ -887,7 +887,7 @@ test('模块开关扩展：关闭新增默认模块后不挂载路由并在 shel
   const { mkdirSync, readFileSync, writeFileSync } = await import('node:fs');
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(dataDir, 'environment'), 'mainnet\n', { mode: 0o600 });
-  const raw = configRaw({ disabledModules: ['fundingArb', 'tokenRegime', 'capYt', 'optionsIv', 'dailyReport', 'replay', 'analytics'] });
+  const raw = configRaw({ disabledModules: ['fundingArb', 'tokenRegime', 'capYt', 'optionsIv', 'dailyReport', 'replay', 'analytics', 'onchainDiscount'] });
   const parsed = parseServiceConfig(raw);
   const fake = new FakeAster();
   const run = await startService({
@@ -901,6 +901,7 @@ test('模块开关扩展：关闭新增默认模块后不挂载路由并在 shel
     fundingArb: {},
     tokenRegime: {},
     capYt: {},
+    onchainDiscount: {},
     optionsIv: {},
   });
   try {
@@ -910,11 +911,11 @@ test('模块开关扩展：关闭新增默认模块后不挂载路由并在 shel
     }
     const cookie = (await fetch(link, { redirect: 'manual' })).headers.get('set-cookie')!.split(';')[0]!;
     const shell = await (await fetch(`http://127.0.0.1:${port}/api/shell`, { headers: { cookie } })).json() as { modules: Record<string, boolean | undefined> };
-    for (const key of ['fundingArb', 'tokenRegime', 'capYt', 'dailyReport', 'replay', 'analytics']) {
+    for (const key of ['fundingArb', 'tokenRegime', 'capYt', 'dailyReport', 'replay', 'analytics', 'onchainDiscount']) {
       assert.equal(shell.modules[key], false, `shell.modules.${key}`);
     }
     assert.equal(Boolean(shell.modules.optionsIv), false, 'shell.modules.optionsIv');
-    for (const path of ['/api/funding-arb/state', '/api/token-regime/state', '/api/cap-yt', '/api/options/iv', '/api/daily-report', '/api/replay/datasets', '/api/analytics/overview']) {
+    for (const path of ['/api/funding-arb/state', '/api/token-regime/state', '/api/cap-yt', '/api/options/iv', '/api/daily-report', '/api/replay/datasets', '/api/analytics/overview', '/api/onchain-discount/state']) {
       const reply = await fetch(`http://127.0.0.1:${port}${path}`, { headers: { cookie } });
       assert.equal(reply.status, 404, path);
     }

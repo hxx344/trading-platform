@@ -46,6 +46,11 @@ export const isTokenRegimeKey = (key: string) =>
   || key.startsWith('/api/token-regime/detail?')
   || key === '/api/token-regime/alpha-control'
   || key.startsWith('/api/token-regime/alpha-control?');
+export const isOnchainDiscountKey = (key: string) =>
+  key === '/api/onchain-discount/state'
+  || key === '/api/onchain-discount/detail'
+  || key.startsWith('/api/onchain-discount/detail?')
+  || key === '/api/onchain-discount/alerts';
 export const isFundingArbKey = (key: string) =>
   key === '/api/funding-arb/state'
   || key.startsWith('/api/funding-arb/state?')
@@ -67,6 +72,7 @@ export const invalidateOptionsIvDisplay = invalidator(isOptionsIvKey);
 export const invalidateNewsDisplay = invalidator(isNewsKey);
 export const invalidateFundingBookDisplay = invalidator(isFundingBookKey);
 export const invalidateTokenRegimeDisplay = invalidator(isTokenRegimeKey);
+export const invalidateOnchainDiscountDisplay = invalidator(isOnchainDiscountKey);
 export const invalidateFundingArbDisplay = invalidator(isFundingArbKey);
 export const invalidateTickerTapeDisplay = invalidator(isTickerTapeKey);
 export const invalidateOverviewDisplay = invalidator(isOverviewKey);

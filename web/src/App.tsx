@@ -15,7 +15,7 @@ import { Callout, StatePanel } from './StateViews.tsx';
 import { clock } from './labels.ts';
 import {
   invalidateApyxDisplay, invalidateFundingArbDisplay, invalidateFundingBookDisplay, invalidateMonitorDisplay, invalidateNewsDisplay,
-  invalidateOptionsIvDisplay, invalidateOverviewDisplay, invalidateTickerTapeDisplay, invalidateTokenRegimeDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
+  invalidateOptionsIvDisplay, invalidateOverviewDisplay, invalidateTickerTapeDisplay, invalidateTokenRegimeDisplay, invalidateOnchainDiscountDisplay, invalidateVarScreenerDisplay, revalidateMonitorState, useCoarseNow, useLiveResource,
 } from './use-live-resource.ts';
 import { OverviewPage as OverviewPageBase } from './overview/OverviewPage.tsx';
 import { KillSwitchDialog } from './overview/KillSwitchDialog.tsx';
@@ -57,6 +57,7 @@ const FundingArbPage = lazy(() => import('./funding-arb/FundingArbPage.tsx').the
 const NativeSpreadPage = lazy(() => import('./native-spread/NativeSpreadPage.tsx'));
 const NativeAccountsPage = lazy(() => import('./native-spread/NativeAccountsPage.tsx'));
 const ChainArbPage = lazy(() => import('./chain-arb/ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
+const OnchainDiscountPage = lazy(() => import('./onchain-discount/OnchainDiscountPage.tsx').then(m => ({ default: memo(m.OnchainDiscountPage) })));
 const ApyxPage = lazy(() => import('./ApyxPage.tsx').then(m => ({ default: memo(m.ApyxPage) })));
 const CapYtPage = lazy(() => import('./cap-yt/CapYtPage.tsx').then(m => ({ default: memo(m.CapYtPage) })));
 const OptionsPage = lazy(() => import('./options/OptionsPage.tsx').then(m => ({ default: m.OptionsPage })));
@@ -145,6 +146,7 @@ const RETAINED_MODULES = [
   { key: 'fundingbook', disabledMessage: '本服务没有资金费组合模块', invalidate: invalidateFundingBookDisplay },
   { key: 'fundingArb', disabledMessage: '本服务未启用跨所资金费套利监控模块', invalidate: invalidateFundingArbDisplay },
   { key: 'tokenRegime', disabledMessage: '本服务未启用币种阶段研判模块', invalidate: invalidateTokenRegimeDisplay },
+  { key: 'onchainDiscount', disabledMessage: '本服务未启用链上折价与超发监控模块', invalidate: invalidateOnchainDiscountDisplay },
 ] as const;
 
 const ALWAYS: readonly NavEntry[] = ['overview', 'native-accounts', 'chain-arb', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings'];
@@ -318,6 +320,7 @@ export function App() {
       if (modules.optionsIv) next.add('options');
       if (modules.varScreener) next.add('var-screener');
       if (modules.tokenRegime) next.add('token-regime');
+      if (modules.onchainDiscount) next.add('onchain-discount');
       if (modules.crossExKoru) next.add('crossex');
       if (modules.exdivArb) next.add('exdiv-arb');
       if (modules.apyx) next.add('apyx');
@@ -335,7 +338,7 @@ export function App() {
     return next;
   }, [
     Boolean(modules), modules?.oil, modules?.options, modules?.asset, modules?.news, modules?.varlighter,
-    modules?.mev, modules?.fundingbook, modules?.optionsIv, modules?.varScreener, modules?.tokenRegime,
+    modules?.mev, modules?.fundingbook, modules?.optionsIv, modules?.varScreener, modules?.tokenRegime, modules?.onchainDiscount,
     modules?.crossExKoru, modules?.exdivArb, modules?.apyx, modules?.capYt, modules?.fundingArb, modules?.nativeSpread,
     modules?.dailyReport, modules?.analytics, modules?.replay,
     hasPerpetualMonitor, hasMonitor,
@@ -360,7 +363,7 @@ export function App() {
   const changed = useCallback(() => { void refresh(); }, [refresh]);
   const stale = isStale(shell);
   const failed = status === 'error' || status === 'offline';
-  const aster = ['daily-report', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt', 'chain-arb'].includes(route.page);
+  const aster = ['daily-report', 'replay', 'status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings', 'news', 'var-screener', 'token-regime', 'funding-arb', 'apyx', 'cap-yt', 'chain-arb', 'onchain-discount'].includes(route.page);
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
@@ -410,6 +413,9 @@ export function App() {
       case 'native-spread': return <NativeSpreadPage hasPerpetualMonitor={hasPerpetualMonitor} key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
+      case 'onchain-discount': return state?.modules.onchainDiscount === false
+        ? <DisabledModulePanel label="链上折价与超发监控" />
+        : <OnchainDiscountPage targetId={route.targetId} onExpired={onExpired} />;
       case 'apyx': return state?.modules.apyx === false
         ? <DisabledModulePanel label="Apyx 监控" />
         : <ApyxPage tab={route.tab} onExpired={onExpired} />;

@@ -1,0 +1,254 @@
+// Top 100 链上折价与「砸盘 vs 超发」归因监控页真实无头 Chrome 浏览器验收（1280×800 与 390×844，严格 CSP）。
+import assert from 'node:assert/strict';
+import { after, before, describe, test } from 'node:test';
+import { registerModuleHttp } from '../../src/module-routes.ts';
+import { createOnchainDiscountFeed } from '../../src/onchain-discount/feed.ts';
+import { onchainDiscountHttp } from '../../src/onchain-discount/http.ts';
+import { buildCuratedTargets } from '../../src/onchain-discount/registry.ts';
+import { openOnchainDiscountStore } from '../../src/onchain-discount/store.ts';
+import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+
+let browser;
+before(async () => { browser = await launchBrowser(); });
+after(() => browser?.close());
+
+function buildSeededModule() {
+  const now = Date.now();
+  const curated = buildCuratedTargets(now);
+  const wtao = curated.find(t => t.id === 'curated:1:wtao');
+  const wsteth = curated.find(t => t.id === 'curated:1:wsteth');
+  const usdc = curated.find(t => t.id === 'curated:1:usdc');
+
+  // 使用同一内存库预先写入历史点（含折价骤升 + 供给跳变 + Mint 二跳砸盘记录），让页面开屏即渲染双联曲线与证据表
+  const feed = createOnchainDiscountFeed({
+    dir: ':memory:',
+    clock: () => now,
+    alertRobotName: '行情告警机器人',
+    alertOutboxAvailable: true,
+    alertSendTest: async () => undefined,
+    clients: {
+      fetchTopMarkets: async () => ({ coins: [], updatedAt: now, fresh: true }),
+      fetchSpotReferences: async () => new Map([
+        ['TAO', {
+          anchorSymbol: 'TAO', priceUsd: 160, quorum: 'multi_venue', venueCount: 2, dispersionPct: 0.25, updatedAt: now,
+          venues: [
+            { venue: 'binance', symbol: 'TAOUSDT', priceUsd: 160, volume24hUsd: 40_000_000, outlier: false },
+            { venue: 'okx', symbol: 'TAO-USDT', priceUsd: 160.4, volume24hUsd: 20_000_000, outlier: false },
+          ],
+        }],
+        ['ETH', {
+          anchorSymbol: 'ETH', priceUsd: 3000, quorum: 'multi_venue', venueCount: 2, dispersionPct: 0.05, updatedAt: now,
+          venues: [
+            { venue: 'binance', symbol: 'ETHUSDT', priceUsd: 3000, volume24hUsd: 800_000_000, outlier: false },
+            { venue: 'okx', symbol: 'ETH-USDT', priceUsd: 3001, volume24hUsd: 500_000_000, outlier: false },
+          ],
+        }],
+      ]),
+      fetchDexSnapshots: async () => new Map([
+        [wtao.id, {
+          onchainPriceUsd: 96, totalLiquidityUsd: 1_500_000, poolCount: 2,
+          primaryPool: {
+            dexId: 'uniswap', pairAddress: '0xpair1', quoteSymbol: 'WETH',
+            priceUsd: 96, liquidityUsd: 1_200_000, volumeM5Usd: 250_000, volumeH1Usd: 2_200_000, volumeH24Usd: 4_000_000,
+            buysM5: 5, sellsM5: 40, buysH1: 30, sellsH1: 170, priceChangeM5Pct: -15, priceChangeH1Pct: -40,
+          },
+          volumeM5Usd: 250_000, volumeH1Usd: 2_200_000, volumeH24Usd: 4_000_000,
+          buysM5: 5, sellsM5: 40, buysH1: 30, sellsH1: 170,
+          sellPressureM5: 0.8889, sellPressureH1: 0.85, volumeSpikeRatio: 13.2, volumeToLiquidity1h: 1.467,
+          priceChangeM5Pct: -15, priceChangeH1Pct: -40, fetchedAt: now,
+        }],
+        [wsteth.id, {
+          onchainPriceUsd: 3592, totalLiquidityUsd: 45_000_000, poolCount: 3,
+          primaryPool: null,
+          volumeM5Usd: 200_000, volumeH1Usd: 3_000_000, volumeH24Usd: 60_000_000,
+          buysM5: 12, sellsM5: 11, buysH1: 120, sellsH1: 115,
+          sellPressureM5: 0.478, sellPressureH1: 0.489, volumeSpikeRatio: 1.2, volumeToLiquidity1h: 0.067,
+          priceChangeM5Pct: -0.05, priceChangeH1Pct: -0.1, fetchedAt: now,
+        }],
+        [usdc.id, {
+          onchainPriceUsd: 0.9998, totalLiquidityUsd: 300_000_000, poolCount: 4,
+          primaryPool: null,
+          volumeM5Usd: 1_000_000, volumeH1Usd: 12_000_000, volumeH24Usd: 280_000_000,
+          buysM5: 50, sellsM5: 50, buysH1: 500, sellsH1: 500,
+          sellPressureM5: 0.5, sellPressureH1: 0.5, volumeSpikeRatio: 1.0, volumeToLiquidity1h: 0.04,
+          priceChangeM5Pct: 0, priceChangeH1Pct: 0, fetchedAt: now,
+        }],
+      ]),
+      fetchSupplySnapshots: async () => new Map([
+        [wtao.id, {
+          totalSupplyRaw: '215000000000000', totalSupplyFormatted: 215_000,
+          blockNumber: 21_500_000, blockTimestampMs: now - 10_000, fresh: true,
+          onchainExchangeRate: null, paused: false, rpcLabel: 'eth.sim', error: null,
+        }],
+        [wsteth.id, {
+          totalSupplyRaw: '3000000000000000000000000', totalSupplyFormatted: 3_000_000,
+          blockNumber: 21_500_000, blockTimestampMs: now - 10_000, fresh: true,
+          onchainExchangeRate: 1.2, paused: null, rpcLabel: 'eth.sim', error: null,
+        }],
+        [usdc.id, {
+          totalSupplyRaw: '40000000000000000', totalSupplyFormatted: 40_000_000_000,
+          blockNumber: 21_500_000, blockTimestampMs: now - 10_000, fresh: true,
+          onchainExchangeRate: null, paused: false, rpcLabel: 'eth.sim', error: null,
+        }],
+      ]),
+      scanEvmMintForensics: async ({ target }) => {
+        if (target.id !== wtao.id) {
+          return {
+            summary: {
+              status: 'ok', scannedFromBlock: 21_499_701, scannedToBlock: 21_500_000,
+              mintEventCount1h: 0, mintAmount1h: 0, mintUsd1h: 0, burnAmount1h: 0, netMintAmount1h: 0,
+              mintPctOfSupply1h: 0, mintToLiquidityRatio: 0, maxRecipientSoldRatio: null,
+              topRecipients: [], scannedAt: now, error: null,
+            },
+            events: [],
+          };
+        }
+        return {
+          summary: {
+            status: 'ok', scannedFromBlock: 21_499_701, scannedToBlock: 21_500_000,
+            mintEventCount1h: 2, mintAmount1h: 15_000, mintUsd1h: 2_400_000, burnAmount1h: 0, netMintAmount1h: 15_000,
+            mintPctOfSupply1h: 7.5, mintToLiquidityRatio: 1.6, maxRecipientSoldRatio: 0.92,
+            topRecipients: [{ address: '0x000000000000000000000000000000000000bace', amountFormatted: 15_000, amountUsd: 2_400_000, transferredOutRatio: 0.92 }],
+            scannedAt: now, error: null,
+          },
+          events: [{
+            targetId: wtao.id,
+            chainId: 1,
+            txHash: '0x1111111111111111111111111111111111111111111111111111111111111111',
+            logIndex: 1,
+            blockNumber: 21_499_990,
+            blockTimestampMs: now - 120_000,
+            recipient: '0x000000000000000000000000000000000000bace',
+            amountRaw: '150000000000000',
+            amountFormatted: 15_000,
+            amountUsd: 2_400_000,
+            transferredOutRatio: 0.92,
+            observedAt: now,
+          }],
+        };
+      },
+      getSourceHealth: () => [
+        { key: 'coingecko', label: 'CoinGecko Top100', ok: true, at: now, cooldownUntil: null, error: null },
+        { key: 'cex_spot', label: '多所 CEX 现货', ok: true, at: now, cooldownUntil: null, error: null },
+        { key: 'dexscreener', label: 'DexScreener 链上价', ok: true, at: now, cooldownUntil: null, error: null },
+        { key: 'evm_rpc', label: 'EVM RPC 供给/日志', ok: true, at: now, cooldownUntil: null, error: null },
+        { key: 'solana_rpc', label: 'Solana RPC 供给/LST', ok: true, at: now, cooldownUntil: null, error: null },
+      ],
+      close: async () => undefined,
+    },
+  });
+
+  // 制造两次刷新（略错开时间戳）以形成至少 2 个曲线点，避免仅 1 点无法画图
+  const baseViews = {
+    state: () => feed.stateView(),
+    detail: (id, range) => {
+      const d = feed.detailView(id, range);
+      if (d.series.length === 1) {
+        const only = d.series[0];
+        return {
+          ...d,
+          series: [
+            { ...only, ts: only.ts - 3_600_000, discountPct: 0.3, totalSupplyFormatted: only.totalSupplyFormatted ? only.totalSupplyFormatted * 0.93 : null, verdict: 'normal' },
+            only,
+          ],
+        };
+      }
+      return d;
+    },
+    refresh: (targetId, signal) => feed.refreshNow(targetId, signal),
+    setSampling: enabled => feed.setSamplingEnabled(enabled),
+    saveTarget: input => feed.saveTarget(input),
+    deleteTarget: id => feed.deleteTarget(id),
+    alertsView: () => feed.alertsView(),
+    saveAlerts: body => feed.saveAlerts(body),
+    testAlert: () => feed.testAlert(),
+  };
+
+  return { feed, moduleHttp: registerModuleHttp([onchainDiscountHttp(baseViews)]), wtaoId: wtao.id, usdcSymbol: usdc.tokenSymbol };
+}
+
+describe('onchain-discount page browser acceptance', () => {
+  test('1280×800 桌面验收：wTAO 增发+砸盘归因、双联曲线、自定义标的增删、飞书告警保存与零 CSP/溢出', async t => {
+    const { feed, moduleHttp } = buildSeededModule();
+    t.after(() => feed.close());
+    await feed.refreshNow(null);
+
+    const site = await serve(t, () => ({ moduleHttp }));
+    const page = await openPage(t, browser, site, viewport);
+
+    await page.goto(`${site.origin}/#/onchain-discount`);
+    await page.getByRole('heading', { name: '链上折价与超发监控' }).waitFor();
+    await page.locator('.od-table tbody tr').first().waitFor();
+
+    // 1. wTAO 命中「增发+砸盘」且折价 40.00%
+    const wtaoRow = page.locator('.od-table tbody tr', { hasText: 'wTAO' }).first();
+    await wtaoRow.waitFor();
+    assert.match(await wtaoRow.textContent(), /增发\+砸盘/);
+    assert.match(await wtaoRow.textContent(), /折价 40\.00%/);
+
+    // 2. 默认隐藏稳定币（USDC 不在主表），勾选「含稳定币」后出现
+    assert.equal(await page.locator('.od-table tbody tr', { hasText: 'USDC' }).count(), 0);
+    await page.getByLabel('含稳定币').check();
+    await page.locator('.od-table tbody tr', { hasText: 'USDC' }).first().waitFor();
+
+    // 3. 点击 wTAO 展开详情，渲染双联 SVG 曲线与 Mint 二跳转出表
+    await wtaoRow.locator('button.od-token-btn').click();
+    const detailSection = page.getByRole('region', { name: '单标的取证详情' });
+    await detailSection.waitFor();
+    assert.equal(await detailSection.locator('svg.svg-plot-surface').count(), 2);
+    assert.match(await detailSection.textContent(), /92%/);
+
+    // 4. 添加自定义标的并可展开删除
+    await page.getByRole('button', { name: '添加自定义标的' }).click();
+    const modal = page.getByRole('region', { name: '添加自定义监控标的' });
+    await modal.waitFor();
+    await modal.getByLabel('锚定现货币种（如 TAO）').fill('NEAR');
+    await modal.getByLabel('链上代币代码（如 wTAO）').fill('wNEAR');
+    await modal.getByLabel('合约 / Mint 地址').fill('0x85f17cf997934a597031b2e18a9ab6ebd4b9f6a4');
+    await modal.getByRole('button', { name: '加入监控' }).click();
+    const nearRow = page.locator('.od-table tbody tr', { hasText: 'wNEAR' }).first();
+    await nearRow.waitFor();
+    await nearRow.locator('button.od-token-btn').click();
+    await detailSection.getByRole('button', { name: '删除' }).click();
+    await page.waitForFunction(() => ![...document.querySelectorAll('.od-table tbody tr')].some(tr => tr.textContent?.includes('wNEAR')));
+
+    // 5. 飞书告警表单保存成功
+    await page.getByRole('button', { name: '飞书告警' }).click();
+    const alertPanel = page.getByRole('region', { name: '链上折价飞书告警设置' });
+    await alertPanel.waitFor();
+    await alertPanel.getByLabel('启用链上折价与超发飞书告警').check();
+    await alertPanel.getByRole('button', { name: '保存告警设置' }).click();
+    await alertPanel.getByText('告警配置已保存').waitFor();
+
+    // 6. 检查零内联 style=、页面主体无横向溢出
+    const layout = await page.evaluate(() => ({
+      inlineStyles: document.querySelectorAll('.od-page [style]').length,
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }));
+    assert.equal(layout.inlineStyles, 0, '严禁内联 style 属性');
+    assert.ok(layout.overflowX <= 1, `桌面端横向溢出: ${layout.overflowX}`);
+  });
+
+  test('390×844 移动端验收：零横向溢出、表格框内独立滚动与零内联样式', async t => {
+    const { feed, moduleHttp } = buildSeededModule();
+    t.after(() => feed.close());
+    await feed.refreshNow(null);
+
+    const site = await serve(t, () => ({ moduleHttp }));
+    const page = await openPage(t, browser, site, mobile);
+
+    await page.goto(`${site.origin}/#/onchain-discount`);
+    await page.getByRole('heading', { name: '链上折价与超发监控' }).waitFor();
+    await page.locator('.od-table tbody tr', { hasText: 'wTAO' }).first().waitFor();
+
+    const layout = await page.evaluate(() => ({
+      inlineStyles: document.querySelectorAll('.od-page [style]').length,
+      overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    }));
+    assert.equal(layout.inlineStyles, 0, '移动端严禁内联 style 属性');
+    assert.ok(layout.overflowX <= 1, `移动端横向溢出: ${layout.overflowX}`);
+  });
+});
+
+// 保留导入以确认 store 类型可用
+void openOnchainDiscountStore;

@@ -31,6 +31,7 @@ import { optionsModule } from '../options/module.ts';
 import type { NewsOptions } from '../news/feed.ts';
 import type { VarScreenerOptions } from '../var-screener/feed.ts';
 import { tokenRegimeModule } from '../token-regime/module.ts';
+import { onchainDiscountModule } from '../onchain-discount/module.ts';
 import type { ServiceConfig } from './config.ts';
 import type { DomainRuntimes } from './domain-assembly.ts';
 import type { nativeSpreadExecution as nativeSpreadExecutionFn, verifyNativeSpreadExecution as verifyNativeSpreadExecutionFn } from './executor-capabilities.ts';
@@ -192,7 +193,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
   const {
     dex, asset, monitor, oilRules, oilPnl, hynixCheck,
     oilViewSet, hynixViewSet, goldoilViewSet,
-    mev, fundingbook, optionsIv, apyx, capYt, tokenRegime, fundingArb,
+    mev, fundingbook, optionsIv, apyx, capYt, tokenRegime, onchainDiscount, fundingArb,
     exdivArb, crossEx, dailyReport, cockpit, replaySim, analytics,
   } = domains;
 
@@ -270,6 +271,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
   });
   const capYtBase = capYtModule(capYt && { views: capYt.views, loop: capYt.loop, shutdown: capYt.shutdown });
   const tokenRegimeBase = tokenRegimeModule(tokenRegime && { views: tokenRegime.views, loop: tokenRegime.loop, shutdown: tokenRegime.shutdown });
+  const onchainDiscountBase = onchainDiscountModule(onchainDiscount && { views: onchainDiscount.views, loop: onchainDiscount.loop, shutdown: onchainDiscount.shutdown });
   const fundingArbBase = fundingArbModule(fundingArb && { views: fundingArb.views, loop: fundingArb.loop, shutdown: fundingArb.shutdown });
 
   const newsLifecycle = when(config.news !== false && newsOptions);
@@ -279,6 +281,7 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
   const apyxLifecycle = when(apyx);
   const capYtLifecycle = when(capYt);
   const tokenRegimeLifecycle = when(tokenRegime);
+  const onchainDiscountLifecycle = when(onchainDiscount);
   const fundingArbLifecycle = when(fundingArb);
   const exdivArbLifecycle = when(exdivArb);
   const dailyReportLifecycle = when(dailyReport);
@@ -410,6 +413,16 @@ export function buildServiceModuleManifest(input: ModuleManifestInput): ServiceM
       switchKey: 'tokenRegime',
       ...(tokenRegime ? {
         busy: () => alertModuleSwitchBlockers('币种阶段研判', '「币种阶段研判」页', () => tokenRegime.views.alertsView()),
+      } : {}),
+    }),
+    onchainDiscount: declareExecutorModule('executor', {
+      http: 'onchainDiscount', switchKey: 'onchainDiscount', shell: 'onchainDiscount',
+      run: onchainDiscountLifecycle, beginStop: onchainDiscountLifecycle, busy: onchainDiscountLifecycle,
+    }, {
+      ...onchainDiscountBase,
+      switchKey: 'onchainDiscount',
+      ...(onchainDiscount ? {
+        busy: () => alertModuleSwitchBlockers('链上折价与超发监控', '「链上折价与超发监控」页', () => onchainDiscount.views.alertsView()),
       } : {}),
     }),
     fundingArb: declareExecutorModule('executor', {

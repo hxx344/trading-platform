@@ -70,7 +70,7 @@ test('开关计划：有配置块的模块进出 disabledModules，默认开启�
   assert.equal(parseServiceConfig(crossExOff.config).crossExKoru, false);
   assert.deepEqual(planModuleSwitch(crossExOff.config, { crossExKoru: true }).config, config);
   const defaultToggleStates = {
-    optionsIv: 'on', fundingArb: 'on', tokenRegime: 'on', capYt: 'on', dailyReport: 'on', replay: 'on', analytics: 'on',
+    optionsIv: 'on', fundingArb: 'on', tokenRegime: 'on', onchainDiscount: 'on', capYt: 'on', dailyReport: 'on', replay: 'on', analytics: 'on',
   };
   assert.deepEqual(stateOf(config), { oil: 'absent', options: 'absent', monitor: 'on', asset: 'on', news: 'on', varScreener: 'on', crossExKoru: 'on', ...defaultToggleStates });
   const off = planModuleSwitch(config, { asset: false, monitor: false, news: false });

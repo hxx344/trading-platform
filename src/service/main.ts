@@ -218,7 +218,7 @@ async function startWired(
     app, oilFetch, okxFetch, monitorFetch, variationalFetch, hyperliquidFetch, bitgetFetch, gateFetch, lighterFetch,
     rhLighterFetch, optionsFetch, optionsPreflightMs, optionsRetryMs, optionsAiRunner, dailyReportAiRunner,
     optionsIv: optionsIvOptions, watchOptions, updateFetch, news: newsOptions, varScreener: varScreenerOptions,
-    apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, fundingArb: fundingArbOptions,
+    apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions, onchainDiscount: onchainDiscountOptions, fundingArb: fundingArbOptions,
     exdivArb: exdivArbOptions, dexSocketPath, mevOptions,
   } = options;
 
@@ -371,6 +371,7 @@ async function startWired(
       hasOptionsIv: Boolean(optionsIvOptions && !isDefaultModuleDisabled(config, 'optionsIv')),
       hasApyx: Boolean(apyxOptions),
       hasTokenRegime: Boolean(tokenRegimeOptions && !isDefaultModuleDisabled(config, 'tokenRegime')),
+      hasOnchainDiscount: Boolean(onchainDiscountOptions && !isDefaultModuleDisabled(config, 'onchainDiscount')),
       hasFundingArb: Boolean(fundingArbOptions && !isDefaultModuleDisabled(config, 'fundingArb')),
       notifyFetch,
       chainArbNotificationExpiry: (key, text) => {
@@ -387,6 +388,7 @@ async function startWired(
         ...(refs.exdivArb ? ['exdiv-arb' as const] : []),
         ...(refs.fundingArb ? ['funding-arb' as const] : []),
         ...(refs.tokenRegime ? ['token-regime' as const] : []),
+        ...(refs.onchainDiscount ? ['onchain-discount' as const] : []),
         ...(optionsSupervisor ? ['options' as const] : []),
         ...(refs.dex ? ['dex' as const] : []),
       ]),
@@ -409,6 +411,7 @@ async function startWired(
       lifecycle, refs, varDirectory: observation.varDirectory, readNewsFlash: observation.readNewsFlash,
       readVarScreener: observation.readVarScreener, fetchImpl, oilFetch, okxFetch, bitgetFetch, monitorFetch, notifyFetch, gateFetch,
       optionsIv: optionsIvOptions, apyx: apyxOptions, capYt: capYtOptions, tokenRegime: tokenRegimeOptions,
+      onchainDiscount: onchainDiscountOptions,
       fundingArb: fundingArbOptions, exdivArb: exdivArbOptions, mevOptions,
       dailyReportRunner: gatedDailyReportRunner,
       setCollector: next => { collector = next; },
@@ -603,7 +606,7 @@ async function runServiceCli(): Promise<void> {
     secrets, dir, socketPath: values.socket, marketSocketPath, configBuild, app,
     ...(importDir ? { importDir } : {}),
     ...(password ? { password } : {}),
-    news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, fundingArb: {}, exdivArb: {},
+    news: {}, varScreener: {}, optionsIv: {}, apyx: {}, capYt: {}, tokenRegime: {}, onchainDiscount: {}, fundingArb: {}, exdivArb: {},
     ...(dexSocketPath === undefined || resolveDexRuntimeMode(config) !== 'on' ? {} : { dexSocketPath }),
     ...(backupStatusFile ? { backupHealth: { statusFile: backupStatusFile } } : {}),
   });

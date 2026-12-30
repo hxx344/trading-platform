@@ -2537,6 +2537,7 @@ const STATIC_404_FALLBACK_FILES: Readonly<Record<string, string>> = {
   optionsIv: 'src/options/iv-http.ts',
   security: 'src/security/http.ts',
   tokenRegime: 'src/token-regime/http.ts',
+  onchainDiscount: 'src/onchain-discount/http.ts',
 };
 
 function assertStatic404FallbackSource(moduleKey: string, relativeFile: string): void {

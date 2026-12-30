@@ -20,6 +20,7 @@ export const DISABLED_DEFAULT_MODULES = [
   { id: 'optionsIv', label: '期权 IV 监控', shortLabel: '期权 IV' },
   { id: 'fundingArb', label: '资金费套利', shortLabel: '资金费套利' },
   { id: 'tokenRegime', label: '币种阶段研判', shortLabel: '币种阶段' },
+  { id: 'onchainDiscount', label: '链上折价与超发监控', shortLabel: '链上折价' },
   { id: 'capYt', label: 'Cap YT 监控', shortLabel: 'Cap YT' },
   { id: 'dailyReport', label: 'AI 每日汇报', shortLabel: 'AI 日报' },
   { id: 'replay', label: '历史回放', shortLabel: '历史回放' },

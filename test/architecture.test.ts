@@ -248,6 +248,16 @@ test('币种阶段读取合约规格时不加载专属行情组件，保持执�
   }
 });
 
+test('链上折价与超发监控不加载专属行情或 DEX 引擎组件，保持执行器边界清晰', () => {
+  const entry = 'src/onchain-discount/clients.ts';
+  assert.ok(runtime.has(entry));
+  const files = new Set([entry]);
+  for (const file of files) for (const dependency of runtime.get(file) ?? []) files.add(dependency);
+  for (const file of files) {
+    assert.ok(!file.startsWith('src/market/') && !file.startsWith('src/varlighter/') && !file.startsWith('src/dex/'), entry + ' -> ' + file);
+  }
+});
+
 test('跨模块引用：资产账本查询、链上套利的资产端接口、期权行情回退和 ASTER 不依赖服务层', () => {
   const reachable = (entry: string) => {
     const seen = new Set([entry]);

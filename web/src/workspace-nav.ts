@@ -14,7 +14,7 @@ export const workspaceLabels: Record<WorkspaceId, string> = {
   options: '期权', onchain: '链上', research: '研究室', system: '系统',
 };
 
-export type NavEntry = 'overview' | 'analytics' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'perpetual' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'apyx' | 'cap-yt' | 'options' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
+export type NavEntry = 'overview' | 'analytics' | 'native-spread' | 'crossex' | 'native-accounts' | 'asset' | 'positions' | 'daily-report' | 'monitor' | 'perpetual' | 'news' | 'var-screener' | 'token-regime' | 'oil' | 'hynix' | 'goldoil' | 'varlighter' | 'exdiv-arb' | 'fundingbook' | 'funding-arb' | 'mev' | 'chain-arb' | 'onchain-discount' | 'apyx' | 'cap-yt' | 'options' | 'replay' | 'status' | 'logs' | 'crowdsec' | 'audit' | 'feishu-alerts' | 'settings';
 
 /** Every entry of the side navigation, in its order inside the workspace. A new page is registered here. */
 export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string; href: string }> = {
@@ -56,6 +56,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   // MEV 套利（docs/mev.md）：总是显示；还没启用时页面是启用向导。
   mev: { workspace: 'onchain', text: 'MEV 套利', href: '#/mev' },
   'chain-arb': { workspace: 'onchain', text: '链上折价套利', href: '#/chain-arb' },
+  // Top 100 链上折价与「砸盘 vs 超发」监控（docs/onchain-discount.md）：零凭据公开监控，命令行入口默认启用。
+  'onchain-discount': { workspace: 'onchain', text: '链上折价监控', href: '#/onchain-discount' },
   // Apyx 独立监控（docs/apyx.md）：纯只读公开链上与 Morpho 池监控，命令行入口默认启用。
   apyx: { workspace: 'onchain', text: 'Apyx 监控', href: '#/apyx' },
   // Cap Pendle YT-stcUSD 监控（docs/cap-yt.md）：复用资产 EVM 钱包与交易所 CAP 空单，命令行入口默认启用。
@@ -100,6 +102,7 @@ export function tabHref(route: Route): string {
   if (route.page === 'native-spread' && route.pair) return nativeSpreadHref(route.pair);
   if (route.page === 'native-accounts' && route.venue) return home + '/' + route.venue;
   if (route.page === 'token-regime' && route.tokenId) return home + '/' + route.tokenId;
+  if (route.page === 'onchain-discount' && route.targetId) return home + '/' + encodeURIComponent(route.targetId);
   if (route.page === 'funding-arb' && route.assetKey) return home + '/' + route.assetKey.replace(':', '/');
   if ('tab' in route) {
     const root = parseRoute(home);

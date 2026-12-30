@@ -13,6 +13,7 @@ import type { BackfillDetails, FundingArbDetailView, FundingArbStateView } from 
 import type { CrowdSecView } from './service/crowdsec.ts';
 import type { AlphaControlStateView } from './token-regime/alpha-control-rules.ts';
 import type { SourceHealthItem, TokenRegimeDetailView, TokenRegimeStateView, WatchedTokenSummaryView } from './token-regime/types.ts';
+import type { OnchainDiscountDetailView, OnchainDiscountItemView, OnchainDiscountStateView } from './onchain-discount/types.ts';
 
 function shortHex(raw: string | null | undefined): string | null {
   if (typeof raw !== 'string') return null;
@@ -1536,5 +1537,101 @@ export function readTokenApyxFlashLoopView(view: FlashLoopStateView): unknown {
     })),
     unlockCount: view.unlocks.length,
     ...(view.autoResume ? { autoResume: view.autoResume } : {}),
+  };
+}
+
+function projectOnchainDiscountItem(item: OnchainDiscountItemView) {
+  const t = item.target;
+  return {
+    target: {
+      id: t.id,
+      anchorSymbol: t.anchorSymbol,
+      tokenSymbol: t.tokenSymbol,
+      displayName: t.displayName,
+      chainId: t.chainId,
+      tokenShort: shortHex(t.tokenAddress),
+      decimals: t.decimals,
+      category: t.category,
+      origin: t.origin,
+      marketCapRank: t.marketCapRank,
+      marketCapUsd: t.marketCapUsd,
+      protocol: t.protocol,
+      fixedCap: t.fixedCap,
+      enabled: t.enabled,
+    },
+    latest: item.latest ? {
+      ts: item.latest.ts,
+      spotRefPriceUsd: item.latest.spotRefPriceUsd,
+      spotQuorum: item.latest.spotQuorum,
+      onchainExchangeRate: item.latest.onchainExchangeRate,
+      fairPriceUsd: item.latest.fairPriceUsd,
+      onchainPriceUsd: item.latest.onchainPriceUsd,
+      discountPct: item.latest.discountPct,
+      totalLiquidityUsd: item.latest.totalLiquidityUsd,
+      volumeH1Usd: item.latest.volumeH1Usd,
+      volumeH24Usd: item.latest.volumeH24Usd,
+      sellPressureM5: item.latest.sellPressureM5,
+      sellPressureH1: item.latest.sellPressureH1,
+      volumeSpikeRatio: item.latest.volumeSpikeRatio,
+      totalSupplyFormatted: item.latest.totalSupplyFormatted,
+      supplyDelta15mPct: item.latest.supplyDelta15mPct,
+      supplyDelta1hPct: item.latest.supplyDelta1hPct,
+      supplyDelta24hPct: item.latest.supplyDelta24hPct,
+      mintUsd1h: item.latest.mintUsd1h,
+      mintToLiquidityRatio: item.latest.mintToLiquidityRatio,
+      verdict: item.latest.verdict,
+      confidence: item.latest.confidence,
+      summary: shortenPublicHex(item.latest.summary),
+      evidence: item.latest.evidence,
+    } : null,
+    stale: item.stale,
+    updatedAt: item.updatedAt,
+  };
+}
+
+/** Read-only projection for GET /api/onchain-discount/state (public scope, 0 network calls, zero alias pollution). */
+export function readTokenOnchainDiscountStateView(view: OnchainDiscountStateView): unknown {
+  return {
+    storageAvailable: view.storageAvailable,
+    storageError: view.storageError ? shortenPublicHex(view.storageError) : null,
+    samplingEnabled: view.samplingEnabled,
+    polling: view.polling,
+    lastPollAt: view.lastPollAt,
+    nextPollAt: view.nextPollAt,
+    top100UpdatedAt: view.top100UpdatedAt,
+    kpis: view.kpis,
+    sourceHealth: view.sourceHealth,
+    items: view.items.map(projectOnchainDiscountItem),
+  };
+}
+
+/** Read-only projection for GET /api/onchain-discount/detail (public scope, 0 network calls, zero alias pollution). */
+export function readTokenOnchainDiscountDetailView(view: OnchainDiscountDetailView): unknown {
+  return {
+    storageAvailable: view.storageAvailable,
+    storageError: view.storageError ? shortenPublicHex(view.storageError) : null,
+    range: view.range,
+    item: view.item ? projectOnchainDiscountItem(view.item) : null,
+    series: view.series,
+    mintEvents: view.mintEvents.slice(0, 30).map(ev => ({
+      chainId: ev.chainId,
+      txShort: shortHex(ev.txHash),
+      logIndex: ev.logIndex,
+      blockNumber: ev.blockNumber,
+      recipientShort: shortHex(ev.recipient),
+      amountFormatted: ev.amountFormatted,
+      amountUsd: ev.amountUsd,
+      transferredOutRatio: ev.transferredOutRatio,
+      observedAt: ev.observedAt,
+    })),
+    recentAlerts: view.recentAlerts.slice(0, 20).map(a => ({
+      kind: a.kind,
+      verdict: a.verdict,
+      discountPct: a.discountPct,
+      supplyDelta1hPct: a.supplyDelta1hPct,
+      title: shortenPublicHex(a.title),
+      sentAt: a.sentAt,
+      accepted: a.accepted,
+    })),
   };
 }

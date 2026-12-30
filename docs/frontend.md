@@ -60,7 +60,7 @@
 | 交易中心 | 合约价差图手选的稳定度窗口、Var 详情曲线。[原油](oil.md)盈亏区间。[原生跨所](native-spread.md)已实现费率区间、两腿各自的订单簿档数。[CrossEx](crossex.md)组合状态、图表窗口和单位、盘口档数、资金费天数、记录页签及全部成交的视图、场所与每页条数。[DEX](dexspread.md)走势区间、分场所的账户图表、候选范围、预测挂单遥测窗口与配对、Entropy 成本分类和时段 |
 | 策略与风险 | [资金费套利](funding-arb.md)复盘持有时长与成交口径、可用的回补不足原因、详情时间窗及只读测算口径。机会榜明确带入的参数在当次优先，详情里的手动选择分别保存 |
 | 期权 | [期权链与收益统计](options.md)盘口精简或完整、收益结算币种 |
-| 链上 | [Apyx](apyx.md)曲线与窗口，CoW、循环贷的历史记录模式分开记忆。[Cap YT](cap-yt.md)图表和退出曲线窗口 |
+| 链上 | [Apyx](apyx.md)曲线与窗口，CoW、循环贷的历史记录模式分开记忆。[Cap YT](cap-yt.md)图表和退出曲线窗口。[链上折价监控](onchain-discount.md)搜索、归因、类别、链、流动性、稳定币开关与排序（`tp.filters.onchainDiscount.v1`） |
 | 系统 | [运行状态与日志](observability.md)依赖和性能窗口、内存与 GC 指标、数据库排序、日志来源、级别、关键词、Trace 和时间条件。[拦截统计](crowdsec.md)防火墙、趋势、封禁或告警和搜索。[操作审计](security-audit.md)已应用的关键词、操作、结果及时间窗口 |
 
 首次打开保留各页默认值。同一浏览器、同一站点刷新或重新进入时恢复选择，清空与重置也生效。相对时间按当前时刻或最新数据滚动，日志自定义区间用本机时间，资金费历史用 UTC。无效时间及未提交搜索草稿不替换已应用条件。分页从首页开始。CrossEx 全部成交只在手动改变条件且查询成功、账户绑定版本一致时保存，自动读取、刷新和翻页不回写。
@@ -201,6 +201,7 @@
 | 期权 | 期权 | `#/options`，子页 `#/options/positions`、`#/options/orders`、`#/options/performance`、`#/options/rfq`、`#/options/ai`、`#/options/iv` | 已配置期权（`modules.options`，后台重试期间也显示）或启用 Deribit IV 监控（`modules.optionsIv`） | 《期权页》，做法见 [options.md](options.md) |
 | 链上 | MEV 套利 | `#/mev`，子页 `#/mev/opportunities`、`#/mev/transactions`、`#/mev/pools`、`#/mev/settings`、`#/mev/deploy` | 启用 MEV 入口（`modules.mev`，v0.86.0 起默认显示；未启用时是启用向导） | 《MEV 套利页》《MEV 套利页：以太坊主网 PBS、二期订单流与远端节点 Worker 双平面》，做法见 [mev.md](mev.md) |
 | 链上 | 链上折价套利 | `#/chain-arb` | 总是显示（未配置时可进入设置，监控关闭时可进入合约价差开关） | 《链上折价套利》，测算见 [chain-arb.md](chain-arb.md) |
+| 链上 | 链上折价监控 | `#/onchain-discount`（单币取证 `#/onchain-discount/<id>`） | 命令行入口默认启用（`modules.onchainDiscount` 为真时显示，可在模块开关停用） | 《Top 100 链上折价与「砸盘 vs 超发」归因监控页（`#/onchain-discount`，2026-12-31，R2，回滚版本 `v0.430.8`）》，做法见 [onchain-discount.md](onchain-discount.md) |
 | 链上 | Apyx 监控 | `#/apyx`，子页 `#/apyx/trade`、`#/apyx/wallet`、`#/apyx/history`、`#/apyx/flash-loop` | 命令行入口默认启用（`modules.apyx` 为真时显示） | 《Apyx 独立监控与 CoW Swap 实盘执行页》《Apyx apyUSD 单块循环贷页签》，做法见 [apyx.md](apyx.md) |
 | 链上 | Cap YT | `#/cap-yt`，子页 `#/cap-yt/hedge`（对冲方案与空单）、`#/cap-yt/market`（全网与市场）、`#/cap-yt/alerts`（告警与配置） | 命令行入口默认启用（`modules.capYt` 为真时显示） | 《Cap Pendle YT-stcUSD 监控页（`#/cap-yt`，R3，回滚版本 v0.254.1）》，做法见 [cap-yt.md](cap-yt.md) |
 | 研究室 | 历史回放 | `#/replay` | 总是显示（Wave 3 离线回放与多策略模拟，独立懒加载 `ReplayPage.tsx` + `replay-model.ts` + `replay.css`） | 做法见 [replay-sim.md](replay-sim.md)（R2，回滚 `v0.311.0`） |

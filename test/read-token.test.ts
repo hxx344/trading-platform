@@ -133,7 +133,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       ...['goldoil', 'hynix', 'native-spread', 'oil', 'options'].map(module => `../src/${module}/module-http.ts`),
       '../src/options/iv-http.ts',
       '../src/crossex/module.ts',
-      ...['apyx', 'asset', 'cap-yt', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'token-regime'].map(module => `../src/${module}/http.ts`),
+      ...['apyx', 'asset', 'cap-yt', 'dex', 'exdiv-arb', 'funding-arb', 'fundingbook', 'mev', 'monitor', 'onchain-discount', 'token-regime'].map(module => `../src/${module}/http.ts`),
       '../src/service/funding-ranking.ts', '../src/service/news.ts', '../src/service/var-screener.ts', '../src/service/observer-http.ts',
       '../src/daily-report/http.ts',
       '../src/replay/http.ts',
@@ -158,6 +158,7 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
       '/api/cap-yt', '/api/cap-yt/history', '/api/cap-yt/alerts',
       '/api/funding-arb/state', '/api/funding-arb/detail', '/api/funding-arb/backfill', '/api/funding-arb/alerts',
       '/api/token-regime/state', '/api/token-regime/detail', '/api/token-regime/alpha-control', '/api/token-regime/alpha-control/refresh', '/api/token-regime/search', '/api/token-regime/alerts',
+      '/api/onchain-discount/state', '/api/onchain-discount/detail', '/api/onchain-discount/alerts', '/api/onchain-discount/refresh',
       '/api/crowdsec',
       '/api/daily-report', '/api/daily-report/reports/0123456789abcdef',
       '/api/replay/datasets', '/api/replay/run', '/api/replay/runs', '/api/replay/runs/0123456789abcdef', '/api/replay/runs/0123456789abcdef/export',
@@ -264,6 +265,11 @@ test('只读令牌：白名单外的 GET、所有 POST、页面、静态资源�
     assert.equal(readTokenAllows(new URL('/api/token-regime/detail?tokenId=tok1', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/token-regime/search?q=BTC', 'http://x')), false);
     assert.equal(readTokenAllows(new URL('/api/token-regime/alerts', 'http://x')), false);
+    assert.equal(readTokenScope(new URL('/api/onchain-discount/state', 'http://x')), 'public');
+    assert.equal(readTokenScope(new URL('/api/onchain-discount/detail?id=curated:1:wtao&range=24h', 'http://x')), 'public');
+    assert.equal(readTokenAllows(new URL('/api/onchain-discount/detail?foo=1', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/onchain-discount/alerts', 'http://x')), false);
+    assert.equal(readTokenAllows(new URL('/api/onchain-discount/refresh', 'http://x')), false);
     assert.equal(readTokenScope(new URL('/api/crowdsec', 'http://x')), 'system');
     assert.equal(readTokenScope(new URL('/api/apyx/exec/state', 'http://x')), 'portfolio');
     assert.equal(readTokenScope(new URL('/api/apyx/flash-loop/state', 'http://x')), 'portfolio');

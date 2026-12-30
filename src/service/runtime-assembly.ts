@@ -25,6 +25,7 @@ import { monitorStatus } from './monitor.ts';
 import type { OptionsIvServiceOptions } from './options-iv.ts';
 import type { SocketLike } from './stream.ts';
 import type { TokenRegimeServiceOptions } from './token-regime.ts';
+import type { OnchainDiscountServiceOptions } from './onchain-discount.ts';
 import type { createServiceUpdates, UpdateFetch } from './update.ts';
 import { createWatch, watchLoop, type Watch } from './watch.ts';
 
@@ -88,6 +89,8 @@ export interface StartOptions {
   capYt?: CapYtServiceOptions;
   /** 币种阶段与见顶见底研判（docs/token-regime.md）；不给就不连。命令行入口默认开启。 */
   tokenRegime?: TokenRegimeServiceOptions;
+  /** Top 100 链上折价与「砸盘 vs 超发」监控（docs/onchain-discount.md）；不给就不连。命令行入口默认开启。 */
+  onchainDiscount?: OnchainDiscountServiceOptions;
   /** 跨所资金费套利监控（docs/funding-arb.md）；不给就不连。命令行入口默认开启。 */
   fundingArb?: FundingArbServiceOptions;
   /** 除息套利（路径 A/B/C，docs/exdiv-arb.md）；不给就不连。命令行入口默认开启。 */

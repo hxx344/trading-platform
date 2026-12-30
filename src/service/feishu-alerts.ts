@@ -16,6 +16,7 @@ export type AlertGroup =
   | 'trading'
   | 'funding-arb'
   | 'token-regime'
+  | 'onchain-discount'
   | 'fundingbook'
   | 'options'
   | 'dex'
@@ -31,6 +32,7 @@ export const ALERT_GROUPS: Record<AlertGroup, string> = {
   trading: '双腿交易（原油、海力士、金油、原生跨所）',
   'funding-arb': '跨所资金费套利',
   'token-regime': '币种阶段研判',
+  'onchain-discount': '链上折价与超发监控',
   fundingbook: '资金费组合',
   options: '期权',
   dex: 'DEX 价差',
@@ -79,6 +81,8 @@ export const ALERT_CATEGORIES = [
   { id: 'funding-arb-progress', group: 'funding-arb', name: '资金费套利机会与汇总', detail: '全市场高稳定度跨所资金费套利机会与周期机会汇总', critical: false },
   { id: 'token-regime-fault', group: 'token-regime', name: '币种阶段高危异动', detail: '大额充所、OI 骤降、高位资金费率坍塌与见顶/派发等高危阶段切换', critical: true },
   { id: 'token-regime-progress', group: 'token-regime', name: '币种阶段常规切换', detail: '非高危阶段切换播报、初筛雷达入池与状态恢复提示', critical: false },
+  { id: 'onchain-discount-fault', group: 'onchain-discount', name: '链上折价与超发高危告警', detail: 'Top 100 链上代币/包装币/LST 异常超发、增发伴随砸盘、LST 汇率/合约异常及显著折价提醒', critical: true },
+  { id: 'onchain-discount-progress', group: 'onchain-discount', name: '链上折价恢复提示', detail: '链上折价确认新鲜恢复正常后的绿卡通知', critical: false },
   { id: 'fundingbook-fault', group: 'fundingbook', name: '资金费组合异常与风控', detail: '组合求解或路径规划失败、模拟盘风控异常与行情采集故障', critical: true },
   { id: 'fundingbook-progress', group: 'fundingbook', name: '资金费组合调仓与汇总', detail: '资金费组合换仓计划、轮次收益汇总与常规运行状态', critical: false },
   { id: 'options-fault', group: 'options', name: '期权异常', detail: '期权未启动、订单状态未确认、任务部分成交、失败或已停止、询价未成交或回退、定时开仓未执行、M50 信号缺失、AI 提案凭据过期或异常', critical: true },
@@ -151,6 +155,14 @@ export const fundingbookCategory = (text: string): AlertCategory =>
 /** CrowdSec 拦截统计：恢复与概览汇总归信息，攻击突增/采集故障归异常。 */
 export const crowdsecCategory = (text: string): AlertCategory =>
   /^【(?:CrowdSec|拦截统计)[^】]*(?:(?<!仍未)恢复|汇总|概览)】/.test(text) ? 'crowdsec-info' : 'crowdsec-fault';
+/** 链上折价与超发监控：仅确认恢复类绿卡归进度，超发/增发砸盘/折价/LST 异常归高危告警。 */
+export const onchainDiscountCategory = (text: string, card?: FeishuCard): AlertCategory => {
+  const { template, title } = readCardHeaderMeta(card);
+  const combined = `${title} ${text}`;
+  if (/仍未恢复|未恢复/.test(combined)) return 'onchain-discount-fault';
+  if (template === 'green') return 'onchain-discount-progress';
+  return /^【链上折价已恢复】/.test(text.trim()) ? 'onchain-discount-progress' : 'onchain-discount-fault';
+};
 
 export interface AlertSettingsView {
   /** False when the switches could not be opened: every category is sent and saves are refused. */

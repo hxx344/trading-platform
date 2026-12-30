@@ -11,7 +11,7 @@ export function git(...args: string[]): string {
 }
 
 const paths = (...args: string[]) => git(...args).split('\0').filter(Boolean);
-const modules = ('ai analytics apyx asset aster cap-yt chain-arb control crossex daily-report dex eth exdiv-arb funding-arb funding-ranking fundingbook goldoil hynix market mev monitor native-spread news oil operations options overview replay research security settings token-regime var-screener varlighter').split(' ');
+const modules = ('ai analytics apyx asset aster cap-yt chain-arb control crossex daily-report dex eth exdiv-arb funding-arb funding-ranking fundingbook goldoil hynix market mev monitor native-spread news oil onchain-discount operations options overview replay research security settings token-regime var-screener varlighter').split(' ');
 const unit = (file: string) => UNIT_PATTERNS.some(pattern => posix.matchesGlob(file, pattern));
 const browser = (file: string) => posix.matchesGlob(file, 'web/browser/*.test.mjs');
 const production = /^(?:web\/)?src\//;

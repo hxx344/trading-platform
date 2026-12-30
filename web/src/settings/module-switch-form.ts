@@ -14,6 +14,7 @@ export type SwitchKey =
   | 'optionsIv'
   | 'fundingArb'
   | 'tokenRegime'
+  | 'onchainDiscount'
   | 'capYt'
   | 'dailyReport'
   | 'replay'
@@ -33,6 +34,7 @@ export const SWITCH_EFFECTS: Record<SwitchKey, string> = {
   optionsIv: 'Deribit 期权 IV 监控与波动率曲面历史停止采集；若未配置期权实盘账户，「期权」导航入口一并隐藏。已有历史数据保留。',
   fundingArb: '「资金费套利」页面停用，停止跨所资金费排行归档、自选跟踪与告警。已有自选与历史数据保留。',
   tokenRegime: '「币种阶段研判」页面停用，停止链上与衍生品阶段追踪和异动告警。已有观察币与历史数据保留。',
+  onchainDiscount: '「链上折价监控」页面停用，停止 Top 100 折价采样、Mint 日志取证与飞书告警。已有自定义标的与历史曲线保留。',
   capYt: '「Cap YT」页面停用，停止 Pendle YT 链上采集与告警，资产账本暂不汇总累计 $CAP。已有手动对冲与成本数据保留。',
   dailyReport: '「AI 每日汇报」页面停用，停止每日定时生成与飞书日报推送。已有日报与昨日记忆保留。',
   replay: '「历史回放」页面停用，停止离线回放与多策略模拟接口。已有行情录制与回放记录保留。',

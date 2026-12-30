@@ -19,6 +19,9 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/bitget-koru', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/okx-koru', 'overview', '总览与资产'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'overview', '总览与资产'],
     ['#/chain-arb', 'chain-arb', '链上'],
+    ['#/onchain-discount', 'onchain-discount', '链上'],
+    ['#/onchain-discount/', 'onchain-discount', '链上'],
+    ['#/onchain-discount/curated:1:wtao', 'onchain-discount', '链上'],
     ['#/apyx', 'apyx', '链上'],
     ['#/cap-yt', 'cap-yt', '链上'], ['#/cap-yt/', 'cap-yt', '链上'], ['#/cap-yt/hedge', 'cap-yt', '链上'], ['#/cap-yt/market', 'cap-yt', '链上'], ['#/cap-yt/dump', 'cap-yt', '链上'], ['#/cap-yt/alerts', 'cap-yt', '链上'], ['#/cap-yt/unknown', 'overview', '总览与资产'],
     ['#/fundingbook', 'fundingbook', '策略与风险'], ['#/fundingbook/plan', 'fundingbook', '策略与风险'], ['#/fundingbook/paper', 'fundingbook', '策略与风险'], ['#/fundingbook/settings', 'fundingbook', '策略与风险'], ['#/fundingbook/unknown', 'overview', '总览与资产'],
@@ -42,7 +45,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   const all = workspaceGroups(new Set(Object.keys(navEntries) as NavEntry[]));
   assert.deepEqual(all.map(group => group.label), ['总览与资产', '市场与机会', '交易中心', '策略与风险', '期权', '链上', '研究室', '系统']);
   assert.deepEqual(all.find(group => group.id === 'research')!.entries, ['replay']);
-  assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'apyx', 'cap-yt']);
+  assert.deepEqual(all.find(group => group.id === 'onchain')!.entries, ['mev', 'chain-arb', 'onchain-discount', 'apyx', 'cap-yt']);
   assert.deepEqual(all.find(group => group.id === 'strategy')!.entries, ['fundingbook', 'funding-arb'], '策略与风险包含资金费组合与跨所资金费套利监控');
   assert.deepEqual(all[0]!.entries, ['overview', 'analytics', 'asset', 'positions', 'daily-report'], '总览驾驶舱在总览与资产首位，随后依次为绩效归因、资产、持仓与 AI 每日汇报');
   assert.deepEqual(all.find(group => group.id === 'market')!.entries, ['monitor', 'perpetual', 'news', 'var-screener', 'token-regime'], '市场与机会下合约价差紧随行情监控');
@@ -56,7 +59,7 @@ test('groups follow the plan order and leave out workspaces without an entry', (
 
 test('已打开页面保留已解析的子路由，不复制查询参数或未知路径', () => {
   for (const hash of [
-    '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo',
+    '#/native-spread/BTCUSDT/binance/rh-lighter', '#/native-accounts/okx', '#/token-regime/ondo', '#/onchain-discount/curated:1:wtao',
     '#/funding-arb', '#/funding-arb/crypto/CAP',
     '#/cap-yt', '#/cap-yt/hedge', '#/cap-yt/market', '#/cap-yt/dump', '#/cap-yt/alerts',
     '#/options/iv', '#/varlighter/arb', '#/varlighter?tab=maker&unused=omit', '#/perpetual', '#/replay', '#/settings', '#/unknown',

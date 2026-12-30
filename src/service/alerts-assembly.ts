@@ -27,11 +27,12 @@ export function shouldOpenMonitorOutbox(input: {
   hasOptionsIv: boolean;
   hasApyx: boolean;
   hasTokenRegime?: boolean;
+  hasOnchainDiscount?: boolean;
   hasFundingArb?: boolean;
   hasFeishuMonitor: boolean;
   outboxExists: boolean;
 }): boolean {
-  return (input.hasMonitor || input.hasOptionsIv || input.hasApyx || Boolean(input.hasTokenRegime) || Boolean(input.hasFundingArb))
+  return (input.hasMonitor || input.hasOptionsIv || input.hasApyx || Boolean(input.hasTokenRegime) || Boolean(input.hasOnchainDiscount) || Boolean(input.hasFundingArb))
     && (input.hasFeishuMonitor || input.outboxExists);
 }
 
@@ -107,6 +108,7 @@ export interface AlertInfraInput {
   readonly hasOptionsIv: boolean;
   readonly hasApyx: boolean;
   readonly hasTokenRegime: boolean;
+  readonly hasOnchainDiscount?: boolean;
   readonly hasFundingArb: boolean;
   readonly notifyFetch?: (url: string, init: RequestInit) => Promise<Response>;
   readonly chainArbNotificationExpiry: (key: string, text: string) => number | null;
@@ -120,7 +122,7 @@ export interface AlertInfraInput {
 export function createAlertInfra(input: AlertInfraInput) {
   const {
     config, secrets, dir, db, executor, oil, options,
-    hasOptionsIv, hasApyx, hasTokenRegime, hasFundingArb,
+    hasOptionsIv, hasApyx, hasTokenRegime, hasOnchainDiscount, hasFundingArb,
     notifyFetch, chainArbNotificationExpiry, alertGroups,
     lifecycle, createNotifier, createSummary, log,
   } = input;
@@ -189,6 +191,7 @@ export function createAlertInfra(input: AlertInfraInput) {
     hasOptionsIv,
     hasApyx,
     hasTokenRegime,
+    hasOnchainDiscount,
     hasFundingArb,
     hasFeishuMonitor: Boolean(secrets.feishuMonitor),
     outboxExists: existsSync(join(dir, MONITOR_OUTBOX_FILE)),

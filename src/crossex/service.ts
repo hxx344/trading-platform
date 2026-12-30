@@ -10,7 +10,10 @@ import {
   createAdlMonitor, disarmAdl, ensureAdlRecovery, idleAdlCandidate, IdleAdlHistoryError, verifyIdleAdl,
 } from './adl.ts';
 import { adlStream } from './adl-stream.ts';
-import { autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, HEDGE_WAIT_MS, runAutoResume } from './auto-resume.ts';
+import {
+  autoResumeAt, autoResumeJob, checkLateClosePush, checkLateMakerClosePush, grantAutoResume, HEDGE_WAIT_MS,
+  runAutoResume,
+} from './auto-resume.ts';
 import { canCheckMakerConflict, fullMakerConflict } from './auto-conflict.ts';
 import { needsRejectCheck, rejectPause, REJECT_REVIEW } from './entry-rejects.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
@@ -18,104 +21,61 @@ import type { RunContext } from '../executor-module.ts';
 import { holdAccountLocks } from '../live/setup.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { validTradeRequestId } from '../trade-request.ts';
-import { AccountDataError, createClient, makerBase, OrderRejected, ReadFailure } from './client.ts';
+import { createClient, makerBase, OrderRejected } from './client.ts';
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
-import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
+import {
+  absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge,
+  markRestart, reconcile, transition, unknownIocHandoffAfter, verifyHandoff, verifyHandoffConflict, verifyMissing,
+  verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime,
+} from './execution.ts';
 import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
-import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
+import {
+  computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, isPairCleanlyMatched, pickTierForNotional,
+  reconcileGenericPending,
+} from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
 import { mainHyperliquidQuote } from './limit-orders.ts';
-import { active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps, requireBalanceDirection, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned, requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo } from './guards.ts';
-import { analyzeCrossExHistory, buildCrossExLocalHistory, historyRowKey, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot, type HistoryAnalysis } from './history.ts';
+import {
+  active, D, isFlat, matched, matchedPairPositions, parseBalanceStrategy, parsePlan, parseShort, parseSlippageBps,
+  requireBalanceDirection, requireBalanceReady, requireCurrent, requireLeverageReady, requireOwned,
+  requirePairBalanceReady, requirePlan, requireTradingPair, residualInfo,
+} from './guards.ts';
+import { buildCrossExLocalHistory, type CrossExLocalHistoryQuery, type CrossExLocalHistorySnapshot } from './history.ts';
 import { historyRepairBatches } from './history-repairs.ts';
 import { hedgeQuality } from './hedge-quality.ts';
 import { executionReason, logCheck } from './open-retry.ts';
-import { createOpeningScan, OPENING_ORDER_LIMIT } from './opening-history.ts';
 import { EXIT_DAY } from './exit-conditions.ts';
 import { requireExitBalance, requireExitOwnership } from './conditional-exit.ts';
-import { readFundingHistory } from './funding-history.ts';
-import { currentPair, unsettled } from './portfolio-risk.ts';
 import { conflict, digest, emptyEvidence, makerCloseReview, openLedger, venues, type Command, type ExecutionRecord, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
-  accountLevFor,
-  accountMaxLevFor,
-  accountPosFor,
-  accountRisksFor,
-  activeOwnedSymbols,
-  baseCoinOf,
-  canReadOpeningHistory,
-  continuousRepriceScope,
-  closeOrderSide,
-  collectRequiredSymbols,
-  collectTrackedSymbols,
-  defaultPair,
-  fxRateForCoin,
-  hasNonLegacyOwned,
-  intentSymbol,
-  koreaPair,
-  isLegacyExecution,
-  canRestoreClose,
-  closeRestoreGrant,
-  isLegacyKoruPair,
-  isLegacyVenue,
-  isVenue,
-  legacyKoruPair,
-  legacyKoruSymbol,
-  limitOnlyVenue,
-  openOrderSide,
-  ownedQtyFor,
-  ownedSymbolMap,
-  pairKey,
-  parsePairConfig,
-  isTradingPair,
-  isTradingSymbol,
-  READ_ONLY_MARKET,
-  parseSymbolInfo,
-  quoteCoinOf,
-  residualInfoForPair,
-  resolveMakerLeg,
-  resolvePair,
-  splitKoruOpen,
-  supportsMinSpread,
-  resolveRoleSpecs,
+  accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor, activeOwnedSymbols, continuousRepriceScope,
+  closeOrderSide, collectRequiredSymbols, defaultPair, fxRateForCoin, hasNonLegacyOwned, intentSymbol, koreaPair,
+  isLegacyExecution, canRestoreClose, closeRestoreGrant, isLegacyKoruPair, isLegacyVenue, isVenue, legacyKoruPair,
+  legacyKoruSymbol, limitOnlyVenue, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey, parsePairConfig,
+  isTradingPair, isTradingSymbol, READ_ONLY_MARKET, parseSymbolInfo, quoteCoinOf, residualInfoForPair, resolveMakerLeg,
+  resolvePair, splitKoruOpen, supportsMinSpread, resolveRoleSpecs,
 } from './pair.ts';
 import { leverageCheck, priceBalance, pricePlan } from './pricing.ts';
 import { calibratePositionPnl } from './pnl-calibration.ts';
 import {
-  assertRebalancePreviewReady,
-  buildRebalanceView,
-  computeRebalanceMetrics,
-  closeWindow, emptyRebalanceState, hasCloseRemainder, observeClosePositions,
-  executeRebalance,
-  isDueAutoRebalance,
-  MAX_CONSECUTIVE_ZERO_FILLS,
-  parseRebalanceConfig,
-  resolvePendingRebalance,
-  rebalancePositionVersion,
-  verifyHandoffRebalanceConflict,
+  assertRebalancePreviewReady, buildRebalanceView, computeRebalanceMetrics, closeWindow, emptyRebalanceState,
+  hasCloseRemainder, observeClosePositions, executeRebalance, isDueAutoRebalance, MAX_CONSECUTIVE_ZERO_FILLS,
+  parseRebalanceConfig, resolvePendingRebalance, rebalancePositionVersion, verifyHandoffRebalanceConflict,
   verifyMissingRebalance,
 } from './rebalance.ts';
 import { matchesMaker, recoverMaker } from './rpi.ts';
 import { connectMaker, MAX_MAKER_RECONNECTS, recheckMakerGroup } from './maker-state.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
-import { ALL_VENUES, isTradingVenue, isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES, usesKoruOpenRecovery } from './types.ts';
-import type { Account, BalancePreview, Credentials, CrossExHistoryPage, HistoryKind, HistoryQuery, HistoryStreamStatus, HistoryTruncatedReason, HistoryVenueFilter, HistoryView, Intent, Job, LegacyVenue, Order, PairConfig, Preview, RebalancePreview, Receipt, ShortVenue, State, Trade, Venue } from './types.ts';
-
-const HISTORY_PAGE_SIZE = 100;
-const HISTORY_BATCH_PAGES = 5;
-const HISTORY_BATCH_DEADLINE_MS = 12_000;
-const HISTORY_MAX_CONCURRENCY = 3;
-const HISTORY_MAX_PAGES_PER_STREAM = 50;
-const HISTORY_MAX_ROWS_PER_KIND = 10_000;
-const HISTORY_STALE_MS = 60_000;
-const HISTORY_EVICT_MS = 10 * 60_000;
-const ACCOUNT_OPEN_ORDERS_MAX_AGE_MS = 6_000;
-const HISTORY_VIEWS = new Set<HistoryView>(['trades', 'pairs', 'unmatched']);
-const HISTORY_VENUE_FILTERS = new Set<HistoryVenueFilter>(['ALL', ...ALL_VENUES]);
-const HISTORY_PAGE_SIZES = new Set<number>([20, 50, 100]);
+import {
+  isTradingVenue, isFokMode, isGenericChildOrder, isGenericFirstText, isMakerMode, isMakerTif, makerBatch, MAKER_MODES,
+  usesKoruOpenRecovery, type Account, type BalancePreview, type Credentials, type Intent, type Job, type Order,
+  type PairConfig, type Preview, type RebalancePreview, type Receipt, type ShortVenue, type State, type Venue,
+} from './types.ts';
+import { fingerprint, reason, repairs, sessionScope } from './service-access.ts';
+import { createServiceHistory } from './service-history.ts';
 
 function pendingLeverageView(pending: Ledger['leverage']): State['pendingLeverage'] {
   if (!pending) return null;
@@ -123,71 +83,8 @@ function pendingLeverageView(pending: Ledger['leverage']): State['pendingLeverag
   return { venue, ...(symbol && { symbol }), target, requestedAt, requestId };
 }
 
-interface HistoryStreamCache<T extends Order | Trade> {
-  venue: Venue;
-  symbol: string;
-  kind: HistoryKind;
-  rows: Map<string, T>;
-  loadedPages: number;
-  nextPage: number;
-  complete: boolean;
-  hasMore: boolean;
-  truncatedReason: HistoryTruncatedReason | null;
-  error: string | null;
-  overlapDetected: boolean;
-  reportedTotal: number | null;
-}
+export { sessionScope } from './service-access.ts';
 
-interface HistoryCache {
-  bindingVersion: string;
-  uid: string;
-  bindingFingerprint: string;
-  symbolsKey: string;
-  loadedAt: number;
-  lastAccessAt: number;
-  orderStreams: Map<string, HistoryStreamCache<Order>>;
-  tradeStreams: Map<string, HistoryStreamCache<Trade>>;
-  mergedOrders: Order[];
-  mergedTrades: Trade[];
-  openOrdersIncluded: boolean;
-  analysis: HistoryAnalysis;
-}
-
-function emptyStream<T extends Order | Trade>(venue: Venue, symbol: string, kind: HistoryKind): HistoryStreamCache<T> {
-  return {
-    venue, symbol, kind, rows: new Map<string, T>(), loadedPages: 0, nextPage: 1,
-    complete: false, hasMore: true, truncatedReason: null, error: null,
-    overlapDetected: false, reportedTotal: null,
-  };
-}
-
-function cloneStream<T extends Order | Trade>(source: HistoryStreamCache<T>): HistoryStreamCache<T> {
-  return { ...source, rows: new Map(source.rows) };
-}
-
-function toStreamStatus<T extends Order | Trade>(stream: HistoryStreamCache<T>): HistoryStreamStatus {
-  return {
-    venue: stream.venue,
-    kind: stream.kind,
-    loadedPages: stream.loadedPages,
-    loadedRows: stream.rows.size,
-    complete: stream.complete,
-    hasMore: stream.hasMore,
-    truncatedReason: stream.truncatedReason,
-    error: stream.error,
-    overlapDetected: stream.overlapDetected,
-    reportedTotal: stream.reportedTotal,
-  };
-}
-
-function compareDesc<T extends { at: number; id: string; venue: Venue }>(a: T, b: T) {
-  return b.at - a.at || b.id.localeCompare(a.id) || a.venue.localeCompare(b.venue);
-}
-
-const fingerprint = ({ key, secret }: Credentials) => digest(JSON.stringify([key, secret]));
-export const sessionScope = (subject: string) => digest('crossex:page:' + subject);
-const reason = (error: unknown) => error instanceof Error && /^(CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)/.test(error.message)
-  ? error.message : 'CrossEx 请求失败，请核对账户、权限与网络';
 const options = {
   portfolio: ['bindingVersion', 'version', 'action'],
   setup: ['credentials', 'bindingVersion'], leverage: ['venue', 'leverage', 'uid', 'expectedLeverage'],
@@ -367,28 +264,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
   const inflightStates = new Map<string, Promise<StateSnapshot>>();
   let latestAccountCache: { account: Account; bindingFingerprint: string; updatedAt: number } | null = null;
   function readRecentExecutions() { return book.recentExecutions(10_000); }
-  // 账户记录覆盖全部组合，按各自的结算顺序核对补单。单组持仓校准只取本组 rows。
-  function repairs(groups: Map<string, ExecutionRecord[]>, orders: readonly Order[]) {
-    const links: Record<string, string> = {};
-    for (const rows of groups.values()) Object.assign(links, historyRepairBatches(rows, orders));
-    return links;
-  }
-  let historyEpoch = 0;
-  let openingCache: {
-    revision: number; lastAccess: number; scan: ReturnType<typeof createOpeningScan>;
-    flight?: Promise<void>;
-  } | null = null;
-  let historyCache: HistoryCache | null = null;
-  let historyInflight: { bindingVersion: string; epoch: number; symbolsKey: string; mode: 'initial' | 'refresh' | 'loadMore'; promise: Promise<HistoryCache> } | null = null;
-  function clearAccountHistory() {
-    historyEpoch++;
-    historyCache = null;
-    historyInflight = null;
-  }
-  function clearHistoryCache() {
-    openingCache = null;
-    clearAccountHistory();
-  }
+
   let idleGrant = idleAdlCandidate(book.state, autoResume);
   try {
     if (book.state.adl?.arm) book.update(s => {
@@ -763,6 +639,11 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       runtime.link = undefined;
     }
   }
+
+  const serviceReads = { book, dir, ready, now, client, connected, blocked, currentActivePair, reads };
+  const { history, fundingHistory, openingHistory, clearHistoryCache } = createServiceHistory({
+    ...serviceReads, hooks, assertActive, latestAccount, stopped: () => stopping || Boolean(context?.stopped()),
+  });
 
   async function state(short: ShortVenue, subject = '', opts: { history?: boolean; pair?: PairConfig } = {}, retry = true): Promise<State> {
     await ready;
@@ -2960,564 +2841,6 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       return null;
     }
     return { apiKey: creds.key, apiSecret: creds.secret, uid: binding.uid, revision: binding.fingerprint };
-  }
-  let fundingBusy = false;
-  async function fundingHistory(key: string, bindingVersion: string, days: number, before?: number) {
-    await ready;
-    const ledger = book.state, pair = currentPair(ledger), sequence = hooks.store.sequence;
-    const start = now(), to = before ?? start, from = to - days * 86400000 + 1;
-    const epoch = historyEpoch;
-    if (!pair || !isTradingPair(pair) || key !== pairKey(pair) || !ledger.binding ||
-        ![7, 30, 90].includes(days) || !Number.isSafeInteger(to) || to > start || from <= 0) {
-      throw new ContractError(409, 'funding_scope_changed', '配对或查询范围已变化，请刷新');
-    }
-    function check() {
-      assertActive();
-      if (book.blocked || ledger.bindingVersion !== bindingVersion || epoch !== historyEpoch ||
-          hooks.store.sequence !== sequence || unsettled(ledger) || ledger.job?.status === 'review' || now() - start > 17000) {
-        throw new ContractError(409, 'funding_read_changed', '配对正在核对或账户已变化，请稍后刷新资金费');
-      }
-      connected();
-    }
-    check();
-    if (fundingBusy) throw new ContractError(409, 'funding_busy', '正在核对配对资金费，请稍后再试');
-    fundingBusy = true;
-    try {
-      const snapshot = hooks.latest();
-      const account = snapshot?.uid === ledger.binding.uid && snapshot.at <= start && start - snapshot.at < 6000 ? snapshot : null;
-      const result = await readFundingHistory({ api: client(), pair, ledger, scope: hooks.id, account,
-        executions: readRecentExecutions().groups, from, to, observedAt: start, check }, 'display');
-      check();
-      return result;
-    } catch (error) {
-      if (error instanceof ReadFailure && error.auth) {
-        if (book.state.bindingVersion === bindingVersion) clearHistoryCache();
-        throw new ContractError(502, 'crossex_auth_failed', 'CrossEx 鉴权失败，请核对连接');
-      }
-      if (error instanceof ContractError) throw error;
-      if (error instanceof ReadFailure && error.transient) {
-        throw new ContractError(502, 'funding_history_unavailable', '交易所资金费账单暂时不可用，请稍后刷新账单');
-      }
-      if (error instanceof ReadFailure && error.reason === 'http') {
-        throw new ContractError(502, 'funding_history_rejected', '交易所拒绝资金费查询，请核对查询区间与账户权限');
-      }
-      if (error instanceof AccountDataError || error instanceof ReadFailure) {
-        throw new ContractError(502, 'funding_history_invalid', '资金费流水或历史持仓的账户、响应格式无法核对');
-      }
-      throw new ContractError(502, 'funding_history_failed', '资金费账单核对失败，请稍后刷新账单');
-    } finally {
-      fundingBusy = false;
-    }
-  }
-
-  async function openingHistory(jobId: string, bindingVersion: string, page: number, refresh: boolean) {
-    await ready;
-    assertActive();
-    const { binding, job } = book.state;
-    if (!binding || !job || job.id !== jobId || book.state.bindingVersion !== bindingVersion ||
-        book.state.inBatch || !canReadOpeningHistory(job)) throw conflict('开仓任务或账户已变化，请刷新');
-    if (!Number.isInteger(page) || page < 1 || page > 200) throw conflict('成交页码无效');
-    // Recheck the locked UID and on-disk fingerprint even when serving a finished scan.
-    try { connected(); } catch (error) { openingCache = null; throw error; }
-    if (!openingCache || openingCache.revision !== book.revision ||
-        (!openingCache.flight && (refresh || now() - openingCache.lastAccess >= HISTORY_EVICT_MS))) {
-      openingCache = {
-        revision: book.revision, lastAccess: now(),
-        scan: createOpeningScan(job, book.currentExecutions(OPENING_ORDER_LIMIT + 1)),
-      };
-    }
-    const entry = openingCache;
-    const current = () => {
-      if (entry !== openingCache || entry.revision !== book.revision || stopping || context?.stopped()) return false;
-      connected();
-      return true;
-    };
-    try {
-      if (!entry.flight) {
-        entry.flight = entry.scan.advance(client(), current, now).finally(() => { entry.flight = undefined; });
-      }
-      await entry.flight;
-      assertActive();
-      if (!current()) throw conflict('开仓任务或账户已变化，请刷新');
-      entry.lastAccess = now();
-      return entry.scan.result(bindingVersion, page);
-    } catch (error) {
-      if (openingCache === entry) openingCache = null;
-      if (error instanceof ReadFailure && error.auth) {
-        if (book.state.bindingVersion === bindingVersion) clearHistoryCache();
-        throw new ContractError(502, 'crossex_auth_failed', 'CrossEx 鉴权失败，请核对连接');
-      }
-      if (error instanceof ContractError) throw error;
-      throw new ContractError(502, 'opening_history_failed', '本次开仓成交补查失败，请稍后重试');
-    }
-  }
-
-  function historyTargetSymbols(): string[] {
-    const syms = new Set<string>(venues.map(legacyKoruSymbol));
-    for (const symbol of hooks.historySymbols()) syms.add(symbol);
-    const activeP = currentActivePair();
-    syms.add(activeP.legA.symbol);
-    syms.add(activeP.legB.symbol);
-    for (const sym of activeOwnedSymbols(book.state)) syms.add(sym);
-    if (book.state.job?.plan) {
-      const jp = resolvePair(book.state.job.plan);
-      syms.add(jp.legA.symbol);
-      syms.add(jp.legB.symbol);
-    }
-    if (book.state.rebalance?.pending) {
-      syms.add(book.state.rebalance.pending.pair.legA.symbol);
-      syms.add(book.state.rebalance.pending.pair.legB.symbol);
-      syms.add(intentSymbol(book.state.rebalance.pending.intent));
-    }
-    return [...syms];
-  }
-  function readValidHistoryCache(binding: NonNullable<Ledger['binding']>, currentBindingVersion: string, symbolsKey: string): HistoryCache | null {
-    if (!historyCache) return null;
-    const at = now();
-    if (historyCache.bindingVersion !== currentBindingVersion
-      || historyCache.uid !== binding.uid
-      || historyCache.bindingFingerprint !== binding.fingerprint) {
-      clearHistoryCache();
-      return null;
-    }
-    if (historyCache.symbolsKey !== symbolsKey || at - historyCache.lastAccessAt >= HISTORY_EVICT_MS) {
-      clearAccountHistory();
-      return null;
-    }
-    let creds: ReturnType<typeof readCredentials>;
-    try { creds = readCredentials(dir); } catch {
-      clearHistoryCache();
-      throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
-    }
-    if (!creds || fingerprint(creds) !== binding.fingerprint) {
-      clearHistoryCache();
-      throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
-    }
-    return historyCache;
-  }
-
-  function sliceHistoryCache(
-    cache: HistoryCache,
-    view: HistoryView,
-    venue: HistoryVenueFilter,
-    page: number,
-    pageSize: 20 | 50 | 100,
-    resetFromStart: boolean,
-  ): CrossExHistoryPage {
-    const filteredTrades = venue === 'ALL' ? cache.mergedTrades : cache.mergedTrades.filter(t => t.venue === venue);
-    const filteredPairs = venue === 'ALL'
-      ? cache.analysis.pairs
-      : cache.analysis.pairs.filter(p => p.gate.venue === venue || p.short.venue === venue || p.shortVenue === venue);
-    const filteredUnmatched = venue === 'ALL'
-      ? cache.analysis.unmatched
-      : cache.analysis.unmatched.filter(u => u.venue === venue);
-    const counts = {
-      trades: filteredTrades.length,
-      pairs: filteredPairs.length,
-      unmatched: filteredUnmatched.length,
-    };
-    const totalItems = counts[view];
-    const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
-    const safePage = Math.min(Math.max(1, page), totalPages);
-    const start = (safePage - 1) * pageSize;
-    const end = start + pageSize;
-    const streams = [
-      ...[...cache.orderStreams.values()].map(s => toStreamStatus(s)),
-      ...[...cache.tradeStreams.values()].map(s => toStreamStatus(s)),
-    ];
-    return {
-      bindingVersion: cache.bindingVersion,
-      loadedAt: cache.loadedAt,
-      stale: now() - cache.loadedAt >= HISTORY_STALE_MS,
-      resetFromStart,
-      openOrdersIncluded: cache.openOrdersIncluded,
-      view,
-      venue,
-      page: safePage,
-      pageSize,
-      totalItems,
-      totalPages,
-      counts,
-      summary: cache.analysis.summary,
-      streams,
-      complete: streams.every(s => s.complete),
-      canLoadMore: streams.some(s => s.hasMore),
-      overlapDetected: streams.some(s => s.overlapDetected),
-      trades: view === 'trades' ? filteredTrades.slice(start, end) : [],
-      pairs: view === 'pairs' ? filteredPairs.slice(start, end) : [],
-      unmatched: view === 'unmatched' ? filteredUnmatched.slice(start, end) : [],
-    };
-  }
-
-  async function history(rawQuery: HistoryQuery = {}, _subject = ''): Promise<CrossExHistoryPage> {
-    await ready;
-    const view = rawQuery.view ?? 'trades';
-    const venue = rawQuery.venue ?? 'ALL';
-    const page = rawQuery.page ?? 1;
-    const pageSize = rawQuery.pageSize ?? 50;
-    const refresh = Boolean(rawQuery.refresh);
-    const loadMore = Boolean(rawQuery.loadMore);
-    if (!HISTORY_VIEWS.has(view)) throw new ContractError(400, 'invalid_param', 'view 仅支持 trades、pairs 或 unmatched');
-    if (!HISTORY_VENUE_FILTERS.has(venue)) throw new ContractError(400, 'invalid_param', 'venue 参数无效');
-    if (!Number.isInteger(page) || page < 1 || page > 10_000) throw new ContractError(400, 'invalid_param', 'page 须为 1 至 10000 的整数');
-    if (!HISTORY_PAGE_SIZES.has(pageSize)) throw new ContractError(400, 'invalid_param', 'pageSize 仅支持 20、50 或 100');
-    if (refresh && loadMore) throw new ContractError(400, 'invalid_param', 'refresh 与 loadMore 不能同时开启');
-    const binding = book.state.binding;
-    const currentBindingVersion = book.state.bindingVersion;
-    if (rawQuery.bindingVersion !== undefined && rawQuery.bindingVersion !== currentBindingVersion) {
-      throw conflict('账户连接已变化，请刷新后重试');
-    }
-    if (!binding) throw conflict('尚未连接专用 Gate CrossEx 账户');
-    const targetSyms = historyTargetSymbols();
-    const symbolsKey = [...targetSyms].sort().join(',');
-    if (historyInflight && historyInflight.symbolsKey !== symbolsKey) clearAccountHistory();
-    const historySourceChanged = (expectedEpoch: number) => stopping || Boolean(context?.stopped()) ||
-      expectedEpoch !== historyEpoch || book.state.bindingVersion !== currentBindingVersion;
-    const assertHistoryScope = (expectedEpoch: number) => {
-      if (historySourceChanged(expectedEpoch) || historyTargetSymbols().sort().join(',') !== symbolsKey) {
-        throw conflict('账户连接或服务状态已变化，请重试');
-      }
-    };
-    const reqMode: 'initial' | 'refresh' | 'loadMore' = refresh ? 'refresh' : loadMore ? 'loadMore' : 'initial';
-    // Wait out an in-flight batch of a different mode so refresh never reuses loadMore and loadMore never inherits refresh's 502.
-    while (historyInflight && historyInflight.bindingVersion === currentBindingVersion && historyInflight.epoch === historyEpoch && historyInflight.mode !== reqMode) {
-      const priorFlight = historyInflight;
-      await priorFlight.promise.catch(() => {});
-      assertHistoryScope(priorFlight.epoch);
-    }
-    const cached = readValidHistoryCache(binding, currentBindingVersion, symbolsKey);
-    if (cached && !refresh && !loadMore) {
-      cached.lastAccessAt = now();
-      return sliceHistoryCache(cached, view, venue, page, pageSize, false);
-    }
-    const resetFromStart = loadMore && !cached;
-    if (loadMore && cached) {
-      const hasAnyMore = [...cached.orderStreams.values(), ...cached.tradeStreams.values()].some(s => s.hasMore);
-      if (!hasAnyMore) {
-        cached.lastAccessAt = now();
-        return sliceHistoryCache(cached, view, venue, page, pageSize, false);
-      }
-    }
-    const epoch = historyEpoch;
-    let activeFlight = historyInflight;
-    if (!activeFlight || activeFlight.bindingVersion !== currentBindingVersion || activeFlight.epoch !== epoch ||
-        activeFlight.symbolsKey !== symbolsKey || activeFlight.mode !== reqMode) {
-      const baseCache = refresh ? null : cached;
-      const promise = (async (): Promise<HistoryCache> => {
-        assertActive();
-        const api = client();
-        if (!api.historyPage) throw conflict('当前连接不支持分页查询历史记录');
-        const orderStreams = new Map<string, HistoryStreamCache<Order>>();
-        const tradeStreams = new Map<string, HistoryStreamCache<Trade>>();
-        for (const sym of targetSyms) {
-          const info = parseSymbolInfo(sym);
-          if (!info) continue;
-          orderStreams.set(
-            sym,
-            baseCache?.orderStreams.get(sym)
-              ? cloneStream(baseCache.orderStreams.get(sym)!)
-              : emptyStream<Order>(info.venue, sym, 'orders'),
-          );
-          tradeStreams.set(
-            sym,
-            baseCache?.tradeStreams.get(sym)
-              ? cloneStream(baseCache.tradeStreams.get(sym)!)
-              : emptyStream<Trade>(info.venue, sym, 'trades'),
-          );
-        }
-        const countKindRows = (kind: HistoryKind) => {
-          const map = kind === 'orders' ? orderStreams : tradeStreams;
-          let sum = 0;
-          for (const st of map.values()) sum += st.rows.size;
-          return sum;
-        };
-        // Prioritize trades before orders so slow order endpoints cannot starve the primary trades view.
-        const tasks: Array<HistoryStreamCache<Order> | HistoryStreamCache<Trade>> = [
-          ...[...tradeStreams.values()],
-          ...[...orderStreams.values()],
-        ].filter(s => s.hasMore);
-        const deadline = now() + HISTORY_BATCH_DEADLINE_MS;
-        let abortAll = false;
-        let authError: ReadFailure | null = null;
-        let totalSuccessPages = 0;
-        let firstNonAuthError: string | null = null;
-        const staleRun = () => abortAll || historySourceChanged(epoch);
-        let cursor = 0;
-        const runStream = async (stream: HistoryStreamCache<Order> | HistoryStreamCache<Trade>) => {
-          for (let step = 0; step < HISTORY_BATCH_PAGES; step++) {
-            if (staleRun()) return;
-            if (countKindRows(stream.kind) >= HISTORY_MAX_ROWS_PER_KIND) {
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'memory-cap';
-              return;
-            }
-            if (stream.loadedPages >= HISTORY_MAX_PAGES_PER_STREAM) {
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'page-limit';
-              return;
-            }
-            if (now() >= deadline) {
-              stream.complete = false;
-              stream.hasMore = true;
-              stream.truncatedReason = 'time-budget';
-              return;
-            }
-            const pageNum = stream.nextPage;
-            let reply;
-            const pages = book.historyPages;
-            let finish!: () => void;
-            const wait = new Promise<void>(resolve => { finish = resolve; });
-            pages.pending.add(wait);
-            let captured = false;
-            try {
-              reply = await api.historyPage!(stream.kind, stream.venue, pageNum, stream.symbol, raw => {
-                if (book.state.bindingVersion !== currentBindingVersion || book.state.binding?.uid !== binding.uid) return;
-                reads.routerVeto(raw, stream.kind === 'trades', true);
-                captured = true;
-              });
-            } catch (error) {
-              if (staleRun()) return;
-              if (error instanceof ReadFailure && error.auth) {
-                authError = error;
-                abortAll = true;
-                return;
-              }
-              const msg = reason(error);
-              if (!firstNonAuthError) firstNonAuthError = msg;
-              stream.complete = false;
-              stream.hasMore = true;
-              stream.truncatedReason = 'error';
-              stream.error = msg;
-              return;
-            } finally {
-              // 分页早于第二轮核仓结束也不能漏掉失败，页面自身仍按原有规则展示已取回的部分。
-              if (!reply || !captured) pages.failures++;
-              pages.pending.delete(wait);
-              finish();
-            }
-            if (staleRun()) return;
-            totalSuccessPages++;
-            stream.error = null;
-            const { rawCount, foreignVenueCount, nonKoruCount, headers } = reply;
-            const rowsMap = stream.rows as Map<string, Order | Trade>;
-            const insertUpToCap = (items: readonly (Order | Trade)[]) => {
-              let hitCap = false;
-              for (const item of items) {
-                const key = historyRowKey(item);
-                if (rowsMap.has(key)) continue;
-                if (countKindRows(stream.kind) >= HISTORY_MAX_ROWS_PER_KIND) {
-                  hitCap = true;
-                  break;
-                }
-                rowsMap.set(key, item);
-              }
-              return hitCap;
-            };
-            // L093: strict stop/completeness order for page >= 1.
-            if (foreignVenueCount > 0 || nonKoruCount > 0) {
-              insertUpToCap(reply.rows);
-              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
-              stream.nextPage = pageNum + 1;
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'filter-mismatch';
-              return;
-            }
-            const expectedOffset = (pageNum - 1) * HISTORY_PAGE_SIZE;
-            const badOffset = headers.offset !== null && headers.offset !== expectedOffset;
-            const badLimit = headers.limit !== null && (headers.limit < rawCount || (rawCount < HISTORY_PAGE_SIZE && headers.limit <= rawCount));
-            const totalTooSmall = headers.total !== null && headers.total < expectedOffset + rawCount;
-            if (headers.headerInvalid || headers.hasContentRange || badOffset || badLimit || totalTooSmall) {
-              insertUpToCap(reply.rows);
-              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
-              stream.nextPage = pageNum + 1;
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'pagination-mismatch';
-              return;
-            }
-            if (headers.total !== null) stream.reportedTotal = headers.total;
-            if (rawCount === 0) {
-              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
-              stream.nextPage = pageNum + 1;
-              if (headers.total === null || headers.total <= expectedOffset) {
-                stream.complete = true;
-                stream.hasMore = false;
-                stream.truncatedReason = null;
-              } else {
-                stream.complete = false;
-                stream.hasMore = false;
-                stream.truncatedReason = 'pagination-mismatch';
-              }
-              return;
-            }
-            const newItems: (Order | Trade)[] = [];
-            let overlapped = 0;
-            for (const item of reply.rows) {
-              if (rowsMap.has(historyRowKey(item))) overlapped++;
-              else newItems.push(item);
-            }
-            if (newItems.length === 0) {
-              stream.overlapDetected = true;
-              stream.loadedPages = Math.max(stream.loadedPages, pageNum);
-              stream.nextPage = pageNum + 1;
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'no-progress';
-              return;
-            }
-            if (overlapped > 0) stream.overlapDetected = true;
-            if (countKindRows(stream.kind) + newItems.length > HISTORY_MAX_ROWS_PER_KIND) {
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'memory-cap';
-              return;
-            }
-            for (const item of newItems) {
-              rowsMap.set(historyRowKey(item), item);
-            }
-            stream.loadedPages = Math.max(stream.loadedPages, pageNum);
-            stream.nextPage = pageNum + 1;
-            if (rawCount < HISTORY_PAGE_SIZE) {
-              if (headers.total === null || headers.total <= expectedOffset + rawCount) {
-                stream.complete = true;
-                stream.hasMore = false;
-                stream.truncatedReason = null;
-              } else {
-                stream.complete = false;
-                stream.hasMore = false;
-                stream.truncatedReason = 'pagination-mismatch';
-              }
-              return;
-            }
-            if (stream.loadedPages >= HISTORY_MAX_PAGES_PER_STREAM) {
-              stream.complete = false;
-              stream.hasMore = false;
-              stream.truncatedReason = 'page-limit';
-              return;
-            }
-            if (now() >= deadline) {
-              stream.complete = false;
-              stream.hasMore = true;
-              stream.truncatedReason = 'time-budget';
-              return;
-            }
-            if (step === HISTORY_BATCH_PAGES - 1) {
-              stream.complete = false;
-              stream.hasMore = true;
-              stream.truncatedReason = 'page-limit';
-              return;
-            }
-          }
-        };
-        const worker = async () => {
-          while (!abortAll && !staleRun()) {
-            const idx = cursor++;
-            if (idx >= tasks.length) return;
-            await runStream(tasks[idx]);
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(HISTORY_MAX_CONCURRENCY, tasks.length) }, worker));
-        // 鉴权依据是当前绑定和代次。合约集合变更不能让鉴权失败的缓存重新生效。
-        if (authError && !historySourceChanged(epoch)) {
-          clearHistoryCache();
-          throw new ContractError(502, 'crossex_auth_failed', (authError as ReadFailure).message);
-        }
-        assertHistoryScope(epoch);
-        let creds: ReturnType<typeof readCredentials>;
-        try { creds = readCredentials(dir); } catch {
-          clearHistoryCache();
-          throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
-        }
-        if (!creds || fingerprint(creds) !== binding.fingerprint) {
-          clearHistoryCache();
-          throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
-        }
-        if (refresh && totalSuccessPages === 0 && cached) {
-          throw new ContractError(502, 'history_refresh_failed', firstNonAuthError ?? 'CrossEx 历史记录刷新失败，已保留旧快照');
-        }
-        if (loadMore && baseCache && totalSuccessPages === 0 && tasks.length > 0 && (firstNonAuthError !== null || tasks.every(s => s.hasMore))) {
-          throw new ContractError(502, 'history_load_more_failed', firstNonAuthError ?? 'CrossEx 继续加载失败，已保留原记录');
-        }
-        if (!baseCache && totalSuccessPages === 0 && tasks.length > 0) {
-          throw new ContractError(502, 'history_load_failed', firstNonAuthError ?? 'CrossEx 历史记录读取失败，请稍后重试');
-        }
-        const dedupMerge = <T extends Order | Trade>(streamsMap: Map<string, HistoryStreamCache<T>>): T[] => {
-          const seen = new Map<string, T>();
-          for (const st of streamsMap.values()) {
-            for (const item of st.rows.values()) {
-              const k = historyRowKey(item);
-              if (!seen.has(k)) seen.set(k, item);
-            }
-          }
-          return [...seen.values()].sort(compareDesc);
-        };
-        const mergedOrders = dedupMerge(orderStreams);
-        const mergedTrades = dedupMerge(tradeStreams);
-        const ordersTruncated = [...orderStreams.values()].some(st => !st.complete);
-        const tradesTruncated = [...tradeStreams.values()].some(st => !st.complete);
-        const truncatedTailByVenue: Partial<Record<Venue, number>> = {};
-        const truncatedTailBySymbol: Record<string, number> = {};
-        for (const [sym, st] of tradeStreams) {
-          if (!st.complete && st.rows.size > 0) {
-            let streamMinAt = Infinity;
-            for (const trade of st.rows.values()) {
-              if (trade.at < streamMinAt) streamMinAt = trade.at;
-            }
-            if (Number.isFinite(streamMinAt)) {
-              truncatedTailBySymbol[sym] = streamMinAt;
-              const prev = truncatedTailByVenue[st.venue];
-              truncatedTailByVenue[st.venue] = prev === undefined ? streamMinAt : Math.max(prev, streamMinAt);
-            }
-          }
-        }
-        const live = hooks.latest();
-        const acct = live && live.uid === binding.uid ? { account: live, updatedAt: live.at } : latestAccount();
-        const checkedAt = now();
-        // Only cold start and refresh advance loadedAt; loadMore preserves the original snapshot timestamp (L049).
-        const loadedAt = baseCache ? baseCache.loadedAt : checkedAt;
-        const openOrdersIncluded = Boolean(acct && acct.updatedAt <= checkedAt && checkedAt - acct.updatedAt < ACCOUNT_OPEN_ORDERS_MAX_AGE_MS);
-        const openOrders = openOrdersIncluded && acct ? acct.account.openOrders : [];
-        const analysis = analyzeCrossExHistory(mergedOrders, mergedTrades, {
-          repairBatches: blocked() ? undefined : repairs(readRecentExecutions().groups, mergedOrders),
-          ordersTruncated,
-          tradesTruncated,
-          truncatedTailByVenue,
-          truncatedTailBySymbol,
-          openOrders,
-          makerJob: [...hooks.store.rows.values()].some(r => isMakerMode(r.state.job?.plan.mode)),
-        });
-        const nextCache: HistoryCache = {
-          bindingVersion: currentBindingVersion,
-          uid: binding.uid,
-          bindingFingerprint: binding.fingerprint,
-          symbolsKey,
-          loadedAt,
-          lastAccessAt: checkedAt,
-          orderStreams,
-          tradeStreams,
-          mergedOrders,
-          mergedTrades,
-          openOrdersIncluded,
-          analysis,
-        };
-        assertHistoryScope(epoch);
-        historyCache = nextCache;
-        return nextCache;
-      })().finally(() => {
-        if (historyInflight?.promise === promise) historyInflight = null;
-      });
-      activeFlight = { bindingVersion: currentBindingVersion, epoch, symbolsKey, mode: reqMode, promise };
-      historyInflight = activeFlight;
-    }
-    await activeFlight.promise;
-    assertHistoryScope(epoch);
-    const activeCache = readValidHistoryCache(binding, currentBindingVersion, symbolsKey);
-    if (!activeCache) throw conflict('账户连接或服务状态已变化，请重试');
-    if (activeCache === historyCache) activeCache.lastAccessAt = now();
-    return sliceHistoryCache(activeCache, view, venue, resetFromStart ? 1 : page, pageSize, resetFromStart);
   }
 
   function preemptInFlight() {

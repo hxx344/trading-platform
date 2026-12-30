@@ -3817,31 +3817,47 @@ test('CrossEx 双 FOK 冲突解困：异号实仓偏差拦截 resolve-conflict�
   assert.deepEqual(stopped.owned, flat());
   assert.equal(stopped.job!.lastOrders.length, lastLen);
 
-  // 2. Dual-FOK Gate leg conflict where authoritative terminal lookup confirms 15 filled and real positions match -> resolve-conflict settles into review + pendingHedge
-  const f2 = await fixture(t);
-  f2.flags.gateFill = '15';
-  f2.flags.onPlace = async () => {
-    f2.orders[0].id = '31';
-    f2.orders[0].terminal = false;
-    f2.orders[0].status = 'OPEN';
-    await f2.read();
-    f2.flags.hideHistory = true;
-    f2.orders[0].id = '32';
-  };
-  await f2.start();
-  await f2.tick();
-  const held2 = await f2.read();
-  assert.equal(held2.pendingConflict, true);
-  const text2 = held2.job!.pending!.text;
-  f2.a.positions = { GATE: '15', BINANCE: '0', OKX: '0' };
-  f2.flags.lookup = o => ({ ...o, id: '31', filled: '15', average: '10', status: 'FILLED', terminal: true, at: f2.flags.now });
-  await f2.send('control', {
+  // 2. 实仓和原号均确认成交 15，仍须核对首报与终态均价。
+  async function gateConflict(firstAverage: string) {
+    const f2 = await fixture(t);
+    f2.flags.gateFill = '15';
+    f2.flags.onPlace = async () => {
+      f2.orders[0].id = '31';
+      f2.orders[0].average = firstAverage;
+      f2.orders[0].terminal = false;
+      f2.orders[0].status = 'OPEN';
+      await f2.read();
+      f2.flags.hideHistory = true;
+      f2.orders[0].id = '32';
+    };
+    await f2.start();
+    await f2.tick();
+    const held2 = await f2.read();
+    assert.equal(held2.pendingConflict, true);
+    const text2 = held2.job!.pending!.text;
+    f2.a.positions = { GATE: '15', BINANCE: '0', OKX: '0' };
+    f2.flags.lookup = o => ({ ...o, id: '31', filled: '15', average: '10', status: 'FILLED', terminal: true, at: f2.flags.now });
+    return { f2, held2, text2 };
+  }
+  const resolve = ({ f2, held2, text2 }: Awaited<ReturnType<typeof gateConflict>>) => f2.send('control', {
     jobId: held2.job!.id, action: 'resolve-conflict',
     slot: 'pending', pendingText: text2, uid: '42', revision: held2.revision,
     positionVersion: held2.account!.positionVersion,
     expectedGate: '15', expectedBinance: '0', expectedOkx: '0',
   });
-  const settled2 = await f2.read();
+  const disputed = await gateConflict('10.005');
+  await assert.rejects(resolve(disputed), (e: unknown) =>
+    e instanceof ContractError && e.status === 409 && /同一累计成交量的均价冲突/.test(e.message));
+  const unresolved = await disputed.f2.read();
+  assert.equal(unresolved.pendingConflict, true);
+  assert.equal(unresolved.job!.pending?.text, disputed.text2);
+  assert.equal(unresolved.job!.pendingHedge, undefined);
+  assert.deepEqual(unresolved.owned, flat());
+  assert.equal(disputed.f2.orders.length, 1);
+
+  const matched = await gateConflict('10');
+  await resolve(matched);
+  const settled2 = await matched.f2.read();
   assert.equal(settled2.job!.pending, null);
   assert.equal(settled2.pendingConflict, false);
   assert.equal(settled2.job!.status, 'review');

@@ -1704,7 +1704,7 @@ test('resolve-conflict 失败路径全覆盖、部分成交转待补残腿与双
   f.flags.iocUnknown = false;
   f.restart();
 
-  const cur = await f.state();
+  let cur = await f.state();
   assert.equal(cur.iocConflict, true);
   assert.deepEqual(f.a.positions, { GATE: '10', BINANCE: '-4', OKX: '0' });
   const baseArgs = () => ({
@@ -1731,6 +1731,14 @@ test('resolve-conflict 失败路径全覆盖、部分成交转待补残腿与双
   // 5. filled < pendingFill
   f.flags.report = o => ({ ...o, filled: '3' });
   await assert.rejects(f.control('resolve-conflict', baseArgs()), /不符/);
+  // 新增累计量 3 的均价反证已落盘，即使重新查到正常回报也不能复用旧确认。
+  f.flags.report = o => o;
+  await assert.rejects(f.control('resolve-conflict', baseArgs()), /账户或任务状态已变化/);
+  const previousRevision = cur.revision;
+  cur = await f.state();
+  assert.ok(cur.revision > previousRevision);
+  assert.equal(cur.iocConflict, true);
+  assert.equal(cur.job!.ioc?.text, iocText);
   // 6. pendingPositive && filled === '0'
   f.flags.report = o => ({ ...o, filled: '0', average: null, status: 'CANCELLED' });
   await assert.rejects(f.control('resolve-conflict', baseArgs()), /不符/);

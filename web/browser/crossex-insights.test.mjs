@@ -18,7 +18,9 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   const button = name => page.getByRole('button', { name, exact: true });
   const calls = [], writes = [];
   const pair = legacyKoruPair('BINANCE'), key = pairKey(pair);
-  let rotated = false, pending = false;
+  let rotated = false, pending = false, hold = false;
+  const captured = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
   page.on('request', r => { if (r.method() === 'POST' && r.url().includes('crossex')) writes.push(r.url()); });
   await page.route('**/api/crossex/state?*', async route => {
     const s = await (await route.fetch()).json();
@@ -48,7 +50,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     const q = Object.fromEntries(new URL(route.request().url()).searchParams);
     calls.push(q);
     const to = Number(q.before || Date.now()), from = to - Number(q.days) * 86400000 + 1;
-    await route.fulfill({ json: { key: q.pairKey, bindingVersion: q.bindingVersion, from, to,
+    const json = { key: q.pairKey, bindingVersion: q.bindingVersion, from, to,
       total: pending ? {} : { USDT: '0.76' }, complete: calls.length > 1, positionsIncomplete: calls.length === 1,
       conflicts: calls.length === 1 ? 2 : undefined, ownershipPending: pending,
       unassigned: pending ? 3 : 1, unmapped: 0, periods: [
@@ -56,7 +58,12 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
           a: { USDT: '-0.24' }, b: { USDT: '1' }, net: { USDT: '0.76' } },
         { at: to - 3600000, recordedAt: to - 3500000, settlement: true, verified: false,
           a: {}, b: { USDT: '-0.07' }, net: { USDT: '-0.07' } },
-      ] } });
+      ] };
+    if (hold) {
+      captured.resolve();
+      await release.promise;
+    }
+    await route.fulfill({ json });
   });
   const card = page.getByRole('region', { name: '当前组合收益' });
   const marginRate = card.locator('.cx-earning-values > div').filter({ hasText: '下期杠杆年化' });
@@ -163,6 +170,24 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await records.getByRole('button', { name: '刷新账单' }).click();
   for (const panel of [card, records]) await panel.locator('.cx-funding-total b').getByText('+0.76 USDT').waitFor();
   assert.equal(calls.length, beforePending + 1);
+  // 服务已生成正常响应，但送达前同一任务经历待核和解除。旧应答不得复活归属。
+  hold = true;
+  await card.getByRole('button', { name: '刷新账单' }).click();
+  await captured.promise;
+  pending = true;
+  for (const panel of [card, records]) await panel.getByText(/本次仅列已入账流水/).waitFor();
+  pending = false;
+  await card.getByText('+5.42', { exact: true }).waitFor();
+  hold = false;
+  release.resolve();
+  for (const panel of [card, records]) {
+    await panel.getByRole('button', { name: '刷新账单', disabled: false }).waitFor();
+    assert.equal(await panel.locator('.cx-funding-total b').innerText(), '—', '跨待核迟到的响应不能复活旧小计');
+    assert.equal(await panel.getByRole('table').getByText('未归属').count(), 2);
+  }
+  await card.getByRole('button', { name: '刷新账单' }).click();
+  for (const panel of [card, records]) await panel.locator('.cx-funding-total b').getByText('+0.76 USDT').waitFor();
+  assert.equal(calls.length, beforePending + 3);
   await cxRecord(page, '双腿持仓');
   pending = true;
   await card.getByText(/本次仅列已入账流水/).waitFor();

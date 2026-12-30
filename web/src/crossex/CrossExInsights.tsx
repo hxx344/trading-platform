@@ -27,6 +27,7 @@ const amounts = (values: Record<string, string>) => Object.entries(values)
 const discard = () => true;
 // 两个入口订阅同一份响应。待核解除后，只有新取得的账单才能再次确认归属。
 const pendingLedgers = new WeakSet<FundingHistory>();
+const fundingReads = new Map<string, { pending: boolean }>();
 
 // 历史账单独立于实时盈亏。仍要求当前会话的账户快照和所选组合一致。
 export function canReadFundingLedger(row: PortfolioRow, state: State, vm: CrossExVM) {
@@ -43,18 +44,34 @@ export function FundingLedger({ row, state, onExpired }: { row: PortfolioRow; st
   const before = ends.at(-1), bindingVersion = state.bindingVersion;
   const path = '/api/crossex/funding-history?' + new URLSearchParams({ pairKey: row.key, bindingVersion, days: String(days),
     ...(before && { before: String(before) }) });
+  const scope = path + '#' + state.sessionScope + '/' + (row.job?.id ?? '');
   const read = useCallback(async (signal: AbortSignal) => {
-    const data = await api<FundingHistory>(path, { signal, timeoutMs: 25000 });
-    if (data.key !== row.key || data.bindingVersion !== bindingVersion) throw new Error('账户或配对已变化');
-    return data;
-  }, [path, bindingVersion, row.key]);
-  const { data, error, refresh, status } = useLiveResource(path + '#' + state.sessionScope + '/' + (row.job?.id ?? ''), {
+    const request = { pending: false };
+    fundingReads.set(scope, request);
+    try {
+      const data = await api<FundingHistory>(path, { signal, timeoutMs: 25000 });
+      if (data.key !== row.key || data.bindingVersion !== bindingVersion) throw new Error('账户或配对已变化');
+      if (request.pending) pendingLedgers.add(data);
+      return data;
+    } finally {
+      if (fundingReads.get(scope) === request) fundingReads.delete(scope);
+    }
+  }, [scope, path, bindingVersion, row.key]);
+  const { data, error, refresh, status } = useLiveResource(scope, {
     intervalMs: null, read, onExpired, clearOnError: discard,
   });
   const checking = row.pending || row.pendingLeverage || row.job?.status === 'review';
   useLayoutEffect(() => {
-    if (checking && data) pendingLedgers.add(data);
-  }, [checking, data]);
+    if (!checking) return;
+    if (data) pendingLedgers.add(data);
+    // 进入和离开待核时都检查共享请求，覆盖待核前发出和待核期间发出的两种迟到响应。
+    const markPending = () => {
+      const request = fundingReads.get(scope);
+      if (request) request.pending = true;
+    };
+    markPending();
+    return markPending;
+  }, [checking, data, scope, status]);
   const pending = checking || data?.ownershipPending || (data && pendingLedgers.has(data));
   const [a, b] = marginLegLabels(row.pair);
   const offset = page * 12;

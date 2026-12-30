@@ -1081,7 +1081,8 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
   function orderEvent(row: Row, trade: boolean): boolean {
     const priorGate = book.evidence;
     const gateConflict = priorGate.pendingConflict, iocConflict = book.iocEvidence?.pendingConflict;
-    capturePush(book, row, trade);
+    const maker = checkLate && !trade ? book.state.job?.pending : undefined;
+    capturePush(book, row, trade, maker ? reports.get(maker.text)?.order : undefined);
     if (trade && ((!gateConflict && book.evidence.pendingConflict) || (!iocConflict && book.iocEvidence?.pendingConflict))) {
       throw new PushProblem((!gateConflict && book.evidence.pendingConflict ? 'Gate' : plan.short) + ' 逐笔成交证据冲突');
     }

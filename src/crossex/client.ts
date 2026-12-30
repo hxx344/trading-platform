@@ -1620,17 +1620,18 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       continue;
     }
     const fact = observation(row, trade);
-    if (!trade && fact.at && fact.filled && !absent(row.executed_avg_price)) {
+    // 末笔量也能抬高成交下限，但不能把这一行的均价挂到恰好相等的旧累计量上。
+    const cumulative = !trade && !absent(row.executed_qty) ? usable(() => amount(row.executed_qty, 'nonnegative')) : undefined;
+    if (fact.at && cumulative && cumulative === fact.filled && !absent(row.executed_avg_price)) {
       const avg = usable(() => amount(row.executed_avg_price, 'positive'));
       if (avg) fact.orderAvg = avg;
     }
     // KORU 不由投影推断终态。原始终态已报的累计金额不能被后续省略该项的查单擦除。
     if (!trade && intent.text.startsWith('koru-') && (row.state === 'FILLED' || row.state === 'CANCELLED') &&
         !absent(row.executed_amount)) {
-      const filled = usable(() => amount(row.executed_qty, 'positive'));
       const executedAmount = usable(() => amount(row.executed_amount, 'positive'));
-      if (filled && executedAmount) {
-        fact.hedgeTerminal = { status: row.state, filled, executedAmount, ...(fact.orderAvg && { average: fact.orderAvg }) };
+      if (cumulative && cumulative !== '0' && executedAmount) {
+        fact.hedgeTerminal = { status: row.state, filled: cumulative, executedAmount, ...(fact.orderAvg && { average: fact.orderAvg }) };
       }
     }
     if (trade && (child || first) && fact.orderId && fact.tradeId && fact.at && fact.tradePrice &&
@@ -1642,7 +1643,6 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
       fact.conflict = conflict = true;
     }
     if (!trade && (child || first)) {
-      const cumulative = usable(() => amount(row.executed_qty, 'nonnegative'));
       const last = usable(() => amount(row.last_executed_qty, 'nonnegative'));
       // 金额和均价只能与本行累计量对应。显式坏值不能被后续正常查单洗掉。
       if ((!absent(row.executed_qty) && cumulative === undefined) || (!absent(row.last_executed_qty) && last === undefined)) {

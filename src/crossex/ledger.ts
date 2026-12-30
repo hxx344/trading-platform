@@ -74,6 +74,8 @@ export interface Ledger extends PendingEvidence {
     koruGate?: Order;
     /** 同号终态先报而结算查单省略的累计金额，只作反证。 */
     amounts?: Record<string, string | null>;
+    /** 同量回报中比结算价更精确的均价，只用于核对迟到逐笔。 */
+    preciseAverages?: Record<string, string>;
     trades?: Record<string, Record<string, { filled?: string; at?: number; tradePrice?: string }>>;
   };
   /** 仅在本批残腿核清前有效。拒单原号不构成成交、核零或重试授权。 */

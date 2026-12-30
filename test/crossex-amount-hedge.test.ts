@@ -24,7 +24,7 @@ type Scenario = {
   filled?: string;
   trades: Fill[];
   late?: Fill[];
-  amountReport?: { at: 'pending' | 'settled' | 'last'; value: string };
+  amountReport?: { at: 'pending' | 'settled' | 'last'; value?: string; average?: string; progress?: string; lastOnly?: string };
   missingPosition?: boolean;
   projected?: boolean;
   lostLookup?: boolean;
@@ -81,9 +81,13 @@ async function replay(t: TestContext, scenario: Scenario) {
     const first = sent[0];
     const read = reads.begin()!;
     try {
-      read.watch.capture({ user_id: uid, symbol: a, exchange_type: first.venue, text: first.text, order_id: first.id,
-        side: first.side, state: first.status, executed_qty: first.filled, executed_avg_price: first.average,
-        executed_amount: scenario.amountReport.value, update_time: String(first.at) }, false);
+      const { value, average, progress, lastOnly } = scenario.amountReport;
+      const row = { user_id: uid, symbol: a, exchange_type: first.venue, text: first.text, order_id: first.id,
+        side: first.side, state: progress ? 'PARTIALLY_FILLED' : first.status, executed_qty: progress ?? first.filled,
+        executed_avg_price: average ?? first.average, executed_amount: value, update_time: String(first.at - (progress ? 1 : 0)) };
+      read.watch.capture(row, false);
+      if (lastOnly) read.watch.capture({ ...row, executed_qty: undefined, last_executed_qty: lastOnly,
+        executed_avg_price: first.average, update_time: String(first.at) }, false);
     } finally { read.finish(); }
   }
   let delivered = false, restarted = false;
@@ -168,6 +172,54 @@ async function replay(t: TestContext, scenario: Scenario) {
 
 const full: Fill = ['81', '100', '0.5'];
 const history: Fill[] = [['81', '50', '0.5001'], ['82', '50', '0.5003']];
+
+test('CX-AMOUNT-AVG 普通部分撤余同量均价冲突不对冲，正常增量和舍入仍按原号结清', async t => {
+  for (const [progress, average, disputed] of [
+    ['50', '0.5', true], ['40', '0.489', false], ['50', '0.490000001', false],
+  ] as const) await t.test(progress + ' @ ' + average, async t => {
+    const { book, sent } = await replay(t, { average: '0.49', filled: '50', trades: [],
+      amountReport: { at: 'pending', progress, average } });
+    assert.deepEqual(sent.map(o => o.qty), disputed ? ['100'] : ['100', '49'], book.state.job!.message);
+    assert.equal(book.evidence.pendingConflict, disputed);
+    assert.equal(ownedQtyFor(book.state, a), disputed ? '0' : '50');
+    assert.equal(ownedQtyFor(book.state, b), disputed ? '0' : '-49');
+    if (disputed) assert.equal(book.state.job!.pending?.text, sent[0].text);
+  });
+  // 40 @ 0.49 后再成交 40 @ 0.5，末笔量恰等于上次累计量，不能与新均价拼成旧进度。
+  const { book, sent } = await replay(t, { average: '0.495', filled: '80', trades: [],
+    amountReport: { at: 'pending', progress: '40', average: '0.49', lastOnly: '40' } });
+  assert.deepEqual(sent.map(o => o.qty), ['100', '79'], book.state.job!.message);
+  assert.equal(ownedQtyFor(book.state, a), '80');
+});
+
+test('CX-AMOUNT-AVG 同量均价可互相舍入时仍须按较高精度核对迟到逐笔', async t => {
+  for (const at of ['pending', 'settled', 'last'] as const) await t.test(at, async t => {
+    for (const price of ['0.49', '0.490000001']) {
+      const { sent, book } = await replay(t, { average: '0.49', trades: [], late: [['81', '100', price]],
+        amountReport: { at, average: '0.490000001' } });
+      const disputed = price === '0.49';
+      assert.deepEqual(sent.map(o => o.qty), disputed ? ['100'] : ['100', '98'], book.state.job!.message);
+      assert.equal(book.hedgeDisputed(sent[0].text), disputed);
+      assert.equal(book.currentExecutions(3)[0].average, '0.49');
+    }
+  });
+});
+
+test('CX-AMOUNT-AVG 高精度均价跨重启只否决矛盾逐笔，补差数量仍按原号结算价计算', async t => {
+  for (const price of ['0.5', '0.499999999']) {
+    const f = await replay(t, { average: '0.5', trades: [], late: [], legacy: { stage: 'resume' },
+      amountReport: { at: 'settled', average: '0.499999999' } });
+    const first = f.sent[0];
+    assert.equal(f.book.state.hedgeVeto?.preciseAverages?.[first.text], '0.499999999');
+    assert.equal(f.book.state.job!.genericRepair!.first!.average, '0.5');
+    f.history([['81', '100', price]]);
+    const disputed = price === '0.5';
+    assert.equal(f.book.hedgeDisputed(first.text), disputed);
+    assert.equal(await f.repair(), disputed ? undefined : 'hedged');
+    assert.deepEqual(f.sent.map(o => o.filled), disputed ? ['100', '0'] : ['100', '0', '100']);
+    assert.equal(f.book.currentExecutions(3)[0].average, '0.5');
+  }
+});
 
 test('CX-AMOUNT-ORDER 核清前后先报的累计金额须与迟到末笔核对，真实冲突不得补发对冲', async t => {
   for (const at of ['pending', 'settled', 'last'] as const) await t.test(at, async t => {

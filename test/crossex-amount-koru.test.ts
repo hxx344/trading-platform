@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { grantAutoResume } from '../src/crossex/auto-resume.ts';
-import { createClient } from '../src/crossex/client.ts';
-import { privateReads } from '../src/crossex/evidence.ts';
+import { createClient, pushedOrder } from '../src/crossex/client.ts';
+import { privateReads, rememberEvidence } from '../src/crossex/evidence.ts';
 import { executeBatch, markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -14,7 +14,8 @@ import { exchange } from './crossex-ws-fixture.ts';
 const uid = '42', gate = 'GATE_FUTURE_KORU_USDT', short = 'BINANCE_FUTURE_KORU_USDT';
 
 // Gate 确认后空腿买一降至 9.98。按 10 的均价应等待 9.99，错误采用 9.97 会立即卖出。
-type Delivery = 'quote' | 'guard' | 'early-amount';
+type Echo = { stage: 'pending' | 'guard'; average: string; amount?: string; projected?: boolean };
+type Delivery = 'quote' | 'guard' | 'early-amount' | Echo;
 async function fok(t: TestContext, average: string, traded = '10', amount?: string, delivery?: Delivery) {
   const dir = mkdtempSync(join(tmpdir(), 'cx-amount-koru-'));
   let at = Date.now();
@@ -37,6 +38,20 @@ async function fok(t: TestContext, average: string, traded = '10', amount?: stri
   const reads = privateReads(book, now);
   t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
   const sends: string[] = [], orders = new Map<string, Record<string, unknown>>();
+  let parsedAverage: string | null | undefined;
+  function echo(stage: Echo['stage']) {
+    if (typeof delivery !== 'object' || delivery.stage !== stage) return;
+    const intent = stage === 'pending' ? book.state.job!.pending! : book.state.hedgeVeto!.koruGate!;
+    const raw = { ...orders.get('1'), exchange_type: 'GATE', business_type: 'FUTURE', attribute: 'COMMON',
+      executed_avg_price: delivery.average, ...(delivery.amount && { executed_amount: delivery.amount }) };
+    const parsed = pushedOrder(raw, { uid, intent, orderId: '1', record() {} });
+    parsedAverage = parsed.average;
+    const read = reads.begin()!;
+    try {
+      if (delivery.projected) rememberEvidence(read.watch, [parsed]);
+      else read.watch.capture(raw, false);
+    } finally { read.finish(); }
+  }
   function observe(id: string, text: string, qty: string, transaction_id: string) {
     const read = reads.begin()!;
     try {
@@ -54,7 +69,7 @@ async function fok(t: TestContext, average: string, traded = '10', amount?: stri
     if (path === 'positions/leverage') return Response.json({
       [gate]: '10', [short]: '10', OKX_FUTURE_KORU_USDT: '10',
     });
-    if (path === 'positions') return Response.json([...orders.values()].map(o => ({
+    if (path === 'positions') return Response.json([...orders.values()].filter(o => o.executed_qty !== '0').map(o => ({
       user_id: uid, symbol: o.symbol, position_side: 'NONE', margin_mode: 'CROSS', leverage: '10',
       position_qty: o.side === 'BUY' ? '10' : '-10', position_id: o.order_id,
       create_time: o.update_time, update_time: o.update_time,
@@ -64,14 +79,16 @@ async function fok(t: TestContext, average: string, traded = '10', amount?: stri
       const body = JSON.parse(String(init.body));
       sends.push([body.side, body.qty, body.price].join(' '));
       const id = String(sends.length);
-      if (body.side === 'BUY') observe(id, body.text, traded, '333');
-      const order = { ...body, user_id: uid, order_id: id, state: 'FILLED', executed_qty: body.qty,
+      const zero = body.side === 'BUY' && average === '0';
+      if (body.side === 'BUY' && !zero) observe(id, body.text, traded, '333');
+      const order = { ...body, user_id: uid, order_id: id, state: zero ? 'CANCELLED' : 'FILLED', executed_qty: zero ? '0' : body.qty,
         executed_avg_price: body.side === 'BUY' ? average : body.price, update_time: String(at) };
       if (delivery === 'early-amount' && body.side === 'BUY') {
         const read = reads.begin()!;
         try { read.watch.capture({ ...order, executed_amount: amount }, false); } finally { read.finish(); }
-      } else if (body.side === 'BUY') order.executed_amount = amount;
+      } else if (body.side === 'BUY' && amount !== undefined) order.executed_amount = amount;
       orders.set(id, order);
+      if (body.side === 'BUY') echo('pending');
       return Response.json({ text: body.text, order_id: id });
     }
     const order = orders.get(path.slice('orders/'.length));
@@ -101,17 +118,79 @@ async function fok(t: TestContext, average: string, traded = '10', amount?: stri
       return { gate: quote('GATE'), short: quote('BINANCE') };
     } },
     client: guard => createClient({ key: 'fixture', secret: 'fixture' }, fake, () => {
-      if (book.state.job?.pending?.side === 'SELL') supplement('guard');
+      if (book.state.job?.pending?.side === 'SELL') {
+        supplement('guard');
+        echo('guard');
+      }
       guard!();
     }, uid),
   });
   await executeBatch(runtime());
+  if (typeof delivery === 'object') assert.equal(parsedAverage, delivery.average, book.state.job!.message);
   if (delivery === 'quote' || delivery === 'guard') assert.ok(delivered);
   book.close();
   book = open();
   markRestart(book, at);
   return { sends, book, first: orders.get('1')! };
 }
+
+test('CX-AMOUNT-AVG Gate 临发前同号终态均价冲突，省略累计金额也不按 9.971 卖出', async t => {
+  for (const echo of [
+    { average: '10' }, { average: '10', amount: '100' }, { average: '10', projected: true },
+    { average: '9.97' }, { average: '9.970000001' },
+  ]) await t.test(JSON.stringify(echo), async t => {
+    const { sends, book, first } = await fok(t, '9.97', '4', undefined, { stage: 'guard', ...echo });
+    const disputed = echo.average === '10';
+    assert.deepEqual(sends, disputed ? ['BUY 10 10.01'] : ['BUY 10 10.01', 'SELL 10 9.971'], book.state.job!.message);
+    assert.equal(book.hedgeDisputed(String(first.text)), disputed);
+    assert.equal(book.state.owned.GATE, '10');
+    assert.equal(book.state.owned.BINANCE, disputed ? '0' : '-10');
+    assert.equal(book.currentExecutions(3).length, sends.length);
+    if (disputed) {
+      assert.equal(book.state.job!.status, 'review');
+      assert.equal(book.state.job!.autoResume, undefined);
+    }
+  });
+});
+
+test('CX-AMOUNT-AVG Gate 先报同量不同均价后查单，核清前留原号且禁止入账', async t => {
+  const { sends, book, first } = await fok(t, '9.97', '4', undefined, { stage: 'pending', average: '10' });
+  assert.deepEqual(sends, ['BUY 10 10.01'], book.state.job!.message);
+  assert.equal(book.state.job!.pending?.text, first.text);
+  assert.equal(book.evidence.pendingConflict, true);
+  assert.equal(book.evidence.pendingIdentityConflict, false);
+  assert.deepEqual(book.currentExecutions(3), []);
+  assert.equal(book.state.owned.GATE, '0');
+});
+
+test('CX-AMOUNT-AVG Gate 原号核零的零均价不构成成交或均价冲突', async t => {
+  const { sends, book } = await fok(t, '0', '0', '0');
+  assert.deepEqual(sends, ['BUY 10 10.01'], book.state.job!.message);
+  assert.equal(book.evidence.pendingConflict, false);
+  assert.equal(book.evidence.pendingPositive, false);
+  assert.ok(!book.state.job!.pendingHedge);
+  assert.deepEqual(book.currentExecutions(3).map(o => [o.filled, o.average]), [['0', null]]);
+});
+
+test('CX-AMOUNT-AVG 快速 Maker 冲突后即使配平也不能凭缺证或争议金额自动续批', async t => {
+  for (const patch of [{ business_type: '' }, { executed_amount: '98' }]) {
+    const f = await exchange(t);
+    f.flags.onIoc = o => {
+      const gate = f.orders[0];
+      f.push('order', { ...gate, executed_avg_price: '9.98', update_time: String(Number(gate.update_time) - 10), ...patch });
+      f.fill(o, o.qty);
+    };
+    await f.start({ qty: '20', slice: '10' });
+    await f.tick();
+    f.restart();
+    const s = await f.tick();
+    assert.equal(s.job?.status, 'review', s.job?.message);
+    assert.equal(s.autoRecovering, false);
+    assert.equal(f.ledger().pendingConflict, true);
+    assert.equal(f.ledger().pendingMakerRecheck, undefined);
+    assert.equal(f.orders.length, 2);
+  }
+});
 
 test('CX-AMOUNT-KORU 双 FOK 完整逐笔与 Gate 均价矛盾不按争议价反向卖出，重启保留原号', async t => {
   const { sends, book, first } = await fok(t, '9.97');
@@ -163,6 +242,29 @@ test('KORU 双 FOK 完整一致按原均价等价差，逐笔缺量仍按已核�
     assert.equal(sends.length, 1);
     assert.equal(book.evidence.pendingConflict, true);
     assert.equal(book.state.owned.GATE, '0');
+  });
+});
+
+test('CX-AMOUNT-AVG 快速 Maker 同量均价矛盾时禁止发 IOC，成交递增时按实际数量对冲', async t => {
+  for (const disputed of [true, false]) await t.test(disputed ? '同量改价' : '增量改价', async t => {
+    const f = await exchange(t);
+    f.flags.onMaker = o => {
+      const at = Date.now();
+      f.fill(o, '4', at - 1, '9.98');
+      if (disputed) {
+        o.executed_avg_price = '9.97';
+        f.cancel(o);
+      } else f.fill(o, o.qty, at, '9.97');
+    };
+    await f.start();
+    const s = await f.tick();
+    assert.deepEqual(f.orders.map(o => o.side), disputed ? ['BUY'] : ['BUY', 'SELL'], s.job?.message);
+    assert.equal(s.owned.BINANCE, disputed ? '0' : '-10');
+    if (disputed) {
+      f.restart();
+      assert.equal(f.ledger().pendingConflict, true);
+      assert.equal(f.ledger().job?.pending?.text, f.orders[0].text);
+    }
   });
 });
 

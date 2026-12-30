@@ -3,7 +3,7 @@ import type { EvidenceSlot, PendingEvidence } from './ledger.ts';
 import { isGenericBatchOrder } from './order-identity.ts';
 import type { Intent, Observation } from './types.ts';
 import {
-  Exact, inconsistentTerminal, MAX_ALIASES, sumObservedTrades, timedReport, tradeAmountConflict, type PartialReport,
+  conflictingAverages, Exact, finerAverage, inconsistentTerminal, MAX_ALIASES, sumObservedTrades, timedReport, tradeAmountConflict, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -86,6 +86,7 @@ export function mergeObservations(
   let nonTrade = old.pendingNonTradeUpdate ?? old.pendingUpdate, partialUnsafe = !!old.pendingPartialUnsafe;
   const partialAmounts = { ...old.pendingPartialAmounts };
   const trackPartial = slot === 'pending' && isGenericBatchOrder(intent.text);
+  const checkAverage = trackPartial || intent.text.startsWith('koru-');
   let partialChanged = false;
   if (trackPartial && ((old.pendingNonTradeUpdate === undefined && old.orderEvidence) ||
       (old.pendingOrderUpdate && !Object.hasOwn(partialAmounts, old.pendingOrderFill ?? '0')))) partialUnsafe = true;
@@ -148,9 +149,16 @@ export function mergeObservations(
       if (row.at && Number.isSafeInteger(row.at) && row.filled !== undefined) {
         const fill = new D(row.filled);
         const rowAvg = row.orderAvg;
-        const avgMismatch = (row.at === latestOrder || fill.eq(latestOrderFill)) && latestOrderAvg !== null &&
-          rowAvg !== undefined && !new D(rowAvg).eq(latestOrderAvg);
-        if (avgMismatch) partialUnsafe = true;
+        const sameQty = fill.gt(0) && fill.eq(latestOrderFill);
+        const avgMismatch = latestOrderAvg !== null && rowAvg !== undefined && (checkAverage
+          ? sameQty && conflictingAverages(rowAvg, latestOrderAvg)
+          : (row.at === latestOrder || fill.eq(latestOrderFill)) && !new D(rowAvg).eq(latestOrderAvg));
+        if (avgMismatch) {
+          partialUnsafe = true;
+          if (checkAverage) dispute(slot === 'pending' && row.makerReportConflict === true);
+        }
+        // 通用批次和 Gate FOK 待结算时仅保留同一累计量的最高精度，最终成交价仍取原号查单。
+        const keepPrecision = sameQty && !avgMismatch && (trackPartial || intent.text.startsWith('koru-f-'));
         const regressed = latestOrder > 0 && (
           (row.at > latestOrder && fill.lt(latestOrderFill)) ||
           (row.at < latestOrder && fill.gt(latestOrderFill)) ||
@@ -161,8 +169,10 @@ export function mergeObservations(
         } else if (row.at > latestOrder || (row.at === latestOrder && fill.gt(latestOrderFill))) {
           latestOrder = row.at;
           latestOrderFill = fill.toFixed();
-          latestOrderAvg = rowAvg ?? null;
-        } else if (row.at === latestOrder && fill.eq(latestOrderFill) && latestOrderAvg === null && rowAvg !== undefined) {
+          const precise = keepPrecision ? finerAverage(rowAvg, latestOrderAvg) : undefined;
+          latestOrderAvg = precise ?? rowAvg ?? (checkAverage && sameQty ? latestOrderAvg : null);
+        } else if (sameQty && rowAvg && ((latestOrderAvg === null && (checkAverage || row.at === latestOrder)) ||
+            (keepPrecision && finerAverage(latestOrderAvg, rowAvg)))) {
           latestOrderAvg = rowAvg;
         }
       }

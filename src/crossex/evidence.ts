@@ -1,4 +1,4 @@
-import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
 import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, settledReport, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
@@ -128,8 +128,9 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   if (typeof verdict === 'boolean') return verdict;
   book.update(s => {
     const veto = s.hedgeVeto ??= { batch: verdict.batchId };
+    if (verdict.key !== undefined) ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
-    else ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
+    if (verdict.preciseAverage) (veto.preciseAverages ??= {})[order.text] = verdict.preciseAverage;
   });
   return false;
 }
@@ -208,7 +209,19 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   });
 }
 
-export function capturePush(book: Book, data: unknown, trade: boolean) {
+// 仅保留现有快速挂单通道的冲突来源。两个满成推送都须已按原号验证。
+// 仍先停发，只有配平、持仓及两次原号复核全部通过后，才可能零增量结清。
+function checkedMakerEcho(prior: Order, watch: EvidenceWatch, rows: EvidenceRow[]) {
+  if (rows.length !== 1 || rows[0].trade || !prior.terminal || prior.status !== 'FILLED' ||
+      prior.text !== watch.intent.text || prior.id !== watch.orderId || !cleanMakerReport(prior) ||
+      prior.executedAmount !== undefined) return false;
+  try {
+    const echo = pushedOrder(rows[0].row, watch);
+    return echo.status === 'FILLED' && echo.executedAmount === undefined && cleanMakerReport(echo);
+  } catch { return false; }
+}
+
+export function capturePush(book: Book, data: unknown, trade: boolean, priorMaker?: Order) {
   const rows = evidenceRows(data, trade);
   if (settledFirst(book.state) || book.state.koruRefusals?.length || isKoruRepair(book.state)) {
     for (const { row } of rows) checkLateRouterEvidence(book, row, trade, Date.now());
@@ -217,6 +230,13 @@ export function capturePush(book: Book, data: unknown, trade: boolean) {
     if (slot === 'pending' && isKoruRepair(book.state)) continue;
     const watch = watchEvidence(book, slot);
     if (!watch) continue;
+    if (slot === 'pending' && priorMaker && book.state.job?.makerFilled === priorMaker.qty &&
+        book.evidence.pendingOrderAvg === priorMaker.average && !book.evidence.pendingHedgeTerminal &&
+        checkedMakerEcho(priorMaker, watch, rows)) {
+      const record = watch.record;
+      watch.record = (facts, aliases) => record(facts.map(fact => fact.conflict ? fact :
+        { ...fact, makerReportConflict: true }), aliases);
+    }
     collectEvidence(watch, rows);
     if (!trade && slot !== 'rebalance') {
       for (const { row } of rows) rememberRejectHint(book, slot, watch, row);

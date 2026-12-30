@@ -283,6 +283,41 @@ test('CX-VETO-DIRECTED 定向回执和原号查单的身份冲突只作反证，
   }
 });
 
+test('CX-VETO-POST-UID 定向回执含执行事实须核户，缺户裸回号仍可按原号查单', async t => {
+  for (const user_id of [undefined, null, uid]) for (const kind of ['满成', '核零', '裸回号']) {
+    await t.test(String(user_id) + kind, async t => {
+      const f = fixture(t, 'koru-h-');
+      f.hooks.zero = true;
+      f.hooks.directed = (step, original) => {
+        if (step !== 'POST' || original.order_id !== '2') return;
+        if (kind === '裸回号') return Response.json({ text: original.text, order_id: '2', user_id });
+        const row = kind === '满成' ? { ...original, state: 'FILLED', executed_qty: '10',
+          executed_avg_price: original.price, reason: undefined } : original;
+        if (user_id === uid) f.orders.set('2', row);
+        return Response.json({ ...row, user_id });
+      };
+      await f.first();
+      f.hooks.zero = f.hooks.reject = false;
+      if (user_id === uid || kind === '裸回号') {
+        if (kind !== '满成') await f.retry();
+        assert.equal(f.sends.length, kind === '满成' ? 2 : 3);
+        assert.equal(f.book.state.job?.done, '10');
+        assert.equal(f.book.state.owned.BINANCE, '-10');
+        return;
+      }
+      f.restart();
+      await f.retry(8000);
+      assert.equal(f.sends.length, 2);
+      assert.equal(f.book.state.pendingId, null);
+      assert.equal(f.book.state.pendingFill, '0');
+      assert.equal(f.book.state.pendingOrderAvg, null);
+      assert.equal(f.book.state.pendingPositive, kind === '满成');
+      assert.equal(f.book.state.pendingIdentityConflict, true);
+      f.held();
+    });
+  }
+});
+
 test('CX-VETO-FIELDS 缺状态和累计量的非法执行字段在回号前后均阻止核零补发', async t => {
   for (const kind of ['回号后', '回号前', '未知状态', '无时间', '异户', '异号', '裸回号', '部分成交']) await t.test(kind, async t => {
     const f = fixture(t, 'koru-h-');
@@ -520,7 +555,7 @@ test('KORU 核零前同号早到或缺时间的异常委托只作反证，异号
     f.hooks.reject = false;
     f.hooks.afterSend = () => {
       const row = kind === '仅回号' ? { text: f.sends[1], order_id: '2' }
-        : filled ? { ...f.hooks.latest, order_id: '2', fee: '1e0' }
+        : filled ? { ...f.hooks.latest, order_id: '2', executed_avg_price: f.hooks.latest.price, fee: '1e0' }
         : { ...f.hooks.latest, text: '', order_id: kind === '异号' ? '8' : '2', state: 'REJECT',
           executed_avg_price: '', executed_qty: kind === '缺累计量' ? undefined : kind === '坏累计量' ? '0e0' : '0.000',
           last_executed_qty: kind.endsWith('累计量') ? '0' : '1e0',

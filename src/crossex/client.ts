@@ -1656,10 +1656,12 @@ export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
 
 type EvidenceSource = 'detail' | 'history' | 'exact';
 
-// 按原号查单的两种来源必须核户。写回执与已核户的列表投影允许省略 UID，
+// 按原号查单的两种来源必须核户。裸回号与已核户的列表投影允许省略 UID，
 // 但通用批次的显式坏身份只能否决，不能当成另一有效账户直接排除。
 export function orderUid(row: Row, expected: string, intent: Intent, source?: EvidenceSource) {
   if (row.user_id == null) {
+    if (source === 'exact' && isKoruRepairIntent(intent) &&
+        ['state', 'executed_qty', 'transaction_id', ...EXECUTION_FIELDS].some(key => !absent(row[key]))) return 'invalid';
     return source === 'detail' || (source === 'history' && isGenericBatchOrder(intent.text)) ? 'invalid' : 'ok';
   }
   if (isGenericBatchOrder(intent.text) && !usable(() => id(row.user_id))) return 'invalid';

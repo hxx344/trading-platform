@@ -162,7 +162,7 @@ export function advanceKoruFok(
 ) {
   const balance = koruBalanceKind(order.text);
   if (balance) settleKoruRepair(job, order, filled.gt(0), now);
-  const source = job.autoResume?.koruBasis;
+  const source = job.autoResume?.koruBasis ?? job.koruPlanBasis;
   if (source && filled.gt(0)) {
     if (order.text === source.text && order.venue === 'GATE') {
       source.id = order.id;

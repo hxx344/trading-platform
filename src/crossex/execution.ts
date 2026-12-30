@@ -22,7 +22,7 @@ import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingReba
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
 import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
-import { captureFokGate, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, requireKoruHedge } from './koru-basis.ts';
+import { captureKoruFill, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, requireKoruHedge, stopKoruPlan } from './koru-basis.ts';
 import { koruBalanceKind, koruFokBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -353,6 +353,8 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
       s.notice = msg;
     };
   }
+  const entry = job.pending, sentAt = book.state.pendingAt;
+  const checkPosition = koruDispatchGuard(runtime, giveUp ?? (reason => stopKoruPlan(book, reason, now())));
   let settled: SettledOrder[] = [];
   if (isMakerMode(job.plan.mode) && (job.ioc || isMakerTif(job.pending?.tif))) {
     settled = await recoverMaker(runtime);
@@ -377,8 +379,19 @@ export async function verifyReconcile(runtime: Runtime, giveUp?: (reason: string
   checkKoruResidualIdentity(book, account, now(), giveUp);
   requireOwned(book.state, account, now());
   verifyManualBalance(runtime, account);
+  const source = book.state.job?.autoResume?.koruBasis;
+  if (entry && sentAt && entry.text === source?.text && entry.venue === 'GATE' &&
+      source.flatGate && source.gateAt && source.id && !source.gate && source.binding === book.state.bindingVersion &&
+      book.state.job!.lastOrders.some(o => o.text === entry.text && o.id === source.id && o.terminal && o.filled === source.filled)) {
+    checkPosition(account);
+    captureKoruFill(book, account, 'GATE', sentAt);
+  }
   if (!matched(book.state.owned, book.state.job!.plan.short)) {
     throw conflict('存在残腿，可使用一键平衡、继续等价差补对冲，或到 CrossEx 处理至空仓后交接');
+  }
+  if (source && giveUp) {
+    checkPosition(account);
+    requireKoruHedge(book.state, account);
   }
   return (s: Ledger) => {
     // 人工核对期间才出现的反证，不在本次核对范围内。
@@ -849,7 +862,7 @@ async function waitOwned(
   initialAccount: Account,
   delays: readonly number[],
   deadline: number,
-  refreshFresh?: () => Promise<void>,
+  onVerified?: (account: Account, waited: boolean) => Promise<void>,
 ): Promise<Account> {
   const { book, client, now, pause } = runtime;
   let account = initialAccount;
@@ -870,7 +883,10 @@ async function waitOwned(
     account = await readKoruSettlement(client(), book);
     checkKoruResidualIdentity(book, account, now());
   }
-  if (waited && samePositions(account.positions, book.state.owned)) await refreshFresh?.();
+  if (onVerified && samePositions(account.positions, book.state.owned)) {
+    requireOwned(book.state, account, now());
+    await onVerified(account, waited);
+  }
   return account;
 }
 
@@ -949,11 +965,7 @@ export async function executeHedgeTick(
       throw conflict(info.kind === 'abnormal' ? info.reason : '残腿方向或场所与当前任务不符');
     }
     const unhedged = info.residualQty;
-    const revoke = (reason: string) => book.update(s => {
-      delete s.job!.autoResume;
-      transition(s, 'review', reason + '，已停止自动恢复，请人工核对', now());
-    });
-    let checkPosition = koruDispatchGuard(runtime, revoke);
+    const checkPosition = koruDispatchGuard(runtime, reason => stopKoruPlan(book, reason, now()));
     const readShort = () => market.readQuote
       ? market.readQuote(plan.short, { fresh: true, capacity: !closing, funding: false })
       : market.read(plan.short, true);
@@ -992,13 +1004,14 @@ export async function executeHedgeTick(
       if (opts.beforeGate) {
         updated = await waitOwned(
           runtime, opts.beforeGate, updated, [250, 500, 750, 1000], started + 8500,
-          async () => { if (now() - freshAt > 2000) refreshed = await readShort(); },
+          async (account, waited) => {
+            checkPosition(account);
+            captureKoruFill(book, account, 'GATE');
+            if (waited && now() - freshAt > 2000) refreshed = await readShort();
+          },
         );
       }
       requireOwned(book.state, updated, now());
-      captureFokGate(book, updated);
-      rememberKoruPositions(runtime);
-      checkPosition = koruDispatchGuard(runtime, revoke);
       const [quote] = await quoteRead;
       checkPosition(updated);
       requireKoruHedge(book.state, updated);
@@ -1128,6 +1141,9 @@ export async function executeHedgeTick(
     );
     requireOwned(book.state, postHedge, now());
     requireKoruVetoClear(book);
+    checkPosition(postHedge);
+    captureKoruFill(book, postHedge, plan.short);
+    requireKoruHedge(book.state, postHedge);
     if (matched(book.state.owned, plan.short)) {
       book.update(s => {
         s.inBatch = false;
@@ -1261,6 +1277,11 @@ export async function executeAcceptedBalance(
     requireOwned(book.state, post, now());
     if (book.state.job?.manualBalance) verifyManualBalance(runtime, post);
     requireKoruVetoClear(book);
+    if (!interrupted(revision) && job?.autoResume?.koruHedge === intent.text && intent.venue === job.plan.short) {
+      koruDispatchGuard(runtime, reason => stopKoruPlan(book, reason, now()))(post);
+      captureKoruFill(book, post, job.plan.short);
+      requireKoruHedge(book.state, post);
+    }
   } catch (error) {
     if (interrupted(revision)) return hold();
     const reason = error instanceof ContractError ? error.message : '一键平衡成交后持仓暂未能核实';
@@ -1294,6 +1315,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
   }
   const { plan } = job, closing = plan.action === 'close';
   const batchStartDone = job.done;
+  const checkPosition = koruDispatchGuard(runtime, reason => stopKoruPlan(book, reason, now()));
   const sameJob = () => book.state.job?.id === job.id && book.state.job.status === 'running';
   const fence = runtime.killFence?.();
   const split = splitOpenPlan(plan);
@@ -1369,6 +1391,8 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     const base = job.startOwned ?? '0';
     const pendingAsset = checkAssets ? checkAssetFeed(link, account, assetRead, book) : undefined;
     requirePlan(book.state, account, plan, now(), job.done, base);
+    checkPosition(account);
+    if (job.autoResume?.koruBasis || job.koruPlanBasis) requireKoruHedge(book.state, account);
     if (checkAssets) {
       const meta = makerBase(account);
       const issue = meta?.assetIssue ?? (pendingAsset ? { reason: pendingAsset, retryable: true } : undefined);
@@ -1499,6 +1523,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
     firstFok = true;
     const gate = await submit(runtime, client(() => {
       requireWindow();
+      checkPosition(account);
       requirePlan(book.state, account, plan, now(), job.done, base);
       marketMoved = now() >= price.expiresAt;
       if (!sameJob() || marketMoved || market.isBookCurrent?.(snapshot.gate) === false

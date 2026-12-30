@@ -676,6 +676,8 @@ type KoruReduction = { text: string; batch: string; reason: 'exhausted' | 'dust'
 export interface Job {
   /** 手动平衡原号与预期成交后双腿归属摘要。仅用于核仓，不能授予自动交易权限。 */
   manualBalance?: { text: string; expected: string; transition?: 'open' | 'flat'; conflict?: true };
+  /** 无自动续跑授权的计划内原仓依据。不能作为重启后追加委托的授权。 */
+  koruPlanBasis?: NonNullable<Job['autoResume']>['koruBasis'];
   /** 人工全平交接留痕。原号无终态，不能作为已确认成交、拒绝或零成交。 */
   unknownIocHandoff?: { intent: Intent; sentAt: number; first: number; second: number };
   /** 仅当次进程内有效。触发后 validUntil 还受执行窗口约束。 */
@@ -711,6 +713,7 @@ export interface Job {
     koruBasis?: {
       job: string; binding: string; pair: string; action: Plan['action']; until: number;
       text: string; before: string; done: string; gate?: string; short?: string;
+      flatGate?: boolean; flatShort?: boolean; gateRevoked?: true;
       id?: string; filled?: string; gateAt?: number; shortAt?: number; reduced?: string;
       /** 在途标记结算后仍须能核验本批只减冷却和补齐核零计次。 */
       bookedReduction?: KoruReduction & { at: number; reduces: number };

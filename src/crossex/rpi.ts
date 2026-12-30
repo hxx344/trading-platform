@@ -13,7 +13,7 @@ import { MarketMoved } from './maker-market.ts';
 import { activeOpenReadCheck, canRepeatIdleRead, executionReason, logCheck, openReadCheck, partialReadRisk, PUSH_CHECK_LIMIT } from './open-retry.ts';
 import { InvalidOpenProtection, type Market, type Quote } from './market.ts';
 import { applyKoruFill } from './koru-settlement.ts';
-import { captureMakerGate, recordKoruBasis, rememberKoruPositions } from './koru-basis.ts';
+import { captureKoruFill, captureMakerGate, koruDispatchGuard, recordKoruBasis, rememberKoruPositions, stopKoruPlan } from './koru-basis.ts';
 import { intentSymbol, isLegacyVenue, splitOpenPlan } from './pair.ts';
 import { canReconnect, privateFailureMessage } from './private-stream.ts';
 import {
@@ -81,7 +81,10 @@ function clearIntent(s: Ledger, slot: Slot) {
 async function send(rt: Runtime, slot: Slot, intent: Intent, guard: () => void, continuingBatch = false,
   unexplainedPosition?: () => boolean, basis?: Account) {
   const { book, reads, now } = rt;
-  const api = rt.client(guard);
+  const checkPosition = koruDispatchGuard(rt, reason => stopKoruPlan(book, reason, now()));
+  const check = () => checkPosition(basis && makerPositionSource(basis));
+  const api = rt.client(() => { check(); guard(); });
+  check();
   guard();
   book.update(s => {
     const job = s.job!;
@@ -162,7 +165,7 @@ export function applyMakerTerminalDraft(s: Ledger, slot: Slot, order: Order, at:
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约委托不能写入 Maker/RPI 归属');
   applyKoruFill(s, order.venue, order.side, delta);
   job.updatedAt = at;
-  const source = job.autoResume?.koruBasis;
+  const source = job.autoResume?.koruBasis ?? job.koruPlanBasis;
   if (source && maker && source.text === order.text && order.terminal && matchesMaker(job, order)) {
     source.id = order.id;
     source.filled = order.filled;
@@ -221,7 +224,7 @@ function applyReport({ book, now, link }: Runtime, slot: Slot, order: Order, onS
     applyKoruFill(s, order.venue, order.side, delta);
     job.updatedAt = at;
     job.makerFilled = order.filled;
-    const source = job.autoResume?.koruBasis;
+    const source = job.autoResume?.koruBasis ?? job.koruPlanBasis;
     if (source && source.text === order.text) source.gateAt = order.at;
   }, undefined, order.terminal ? order : undefined);
   if (order.terminal) {
@@ -1115,6 +1118,11 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       return checkLatePush(fast!.pushFault!);
     }
     if (raw && auditAssets) fast!.acceptIdleRead(version);
+    if (raw && !book.state.job?.pending && !book.state.job?.ioc) {
+      koruDispatchGuard(rt, reason => stopKoruPlan(book, reason, now()))(raw);
+      captureKoruFill(book, raw, 'GATE');
+      captureKoruFill(book, raw, plan.short);
+    }
     return { a, raw, version };
   }
   async function readIdleAccount(previous: Account['positions'], start: Account['positions'] = batchStartOwned) {
@@ -1979,7 +1987,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         if (stopBatch || withdrawing || now() >= deadline) {
           throw continuingBatch ? new PauseMaker('私有连接或挂单授权失效') : conflict('私有连接或挂单授权失效');
         }
-      }, continuingBatch, split ? () => observed.gt(0) : undefined, closing ? initialBase : orderBase);
+      }, continuingBatch, split ? () => observed.gt(0) : undefined, orderBase);
       ordersPlaced++;
       firstPlacedAt ??= placedAt;
       lastPlacedAt = placedAt;
@@ -2378,6 +2386,17 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
                 s.job!.autoResume ? '立即转入自动补齐' : '等待人工处理');
             });
           } catch { /* preserve original error */ }
+        }
+        // 部分 IOC 直接走残腿交接，跳过正常批末核仓。无私有推送时，在原单查撤及交接落盘后仅核一次首仓。
+        const source = book.state.job?.autoResume?.koruBasis ?? book.state.job?.koruPlanBasis;
+        if (!fast && !closing && source?.text === maker.text && source.flatShort && source.shortAt &&
+            !source.short && settled && !rt.stopping()) {
+          const account = await rt.client().account().catch(() => undefined);
+          if (account) {
+            koruDispatchGuard(rt, reason => stopKoruPlan(book, reason, now()))(account);
+            requireOwned(book.state, account, now());
+            captureKoruFill(book, account, plan.short);
+          }
         }
       }
       throw error;

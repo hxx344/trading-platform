@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { D } from '../src/crossex/guards.ts';
+import { koruDispatchGuard, recordKoruBasis } from '../src/crossex/koru-basis.ts';
+import type { Book } from '../src/crossex/ledger.ts';
+import { legacyKoruPair, legacyKoruSymbol } from '../src/crossex/pair.ts';
+import { projectAccount } from '../src/crossex/portfolio-account.ts';
+import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { exchange, type Sim } from './crossex-ws-fixture.ts';
 
 // 走真实 HTTP 客户端解析 FOK，不生成挂单路径特有的私有 WS 帧。
@@ -21,6 +26,33 @@ async function paired(f: Sim) {
   assert.equal(f.ledger().job!.status, 'completed', f.ledger().job!.message);
   assert.deepEqual(f.ledger().owned, { GATE: '45', BINANCE: '-45', OKX: '0' });
 }
+
+test('本组尚未开仓时保留全户共享腿身份，同量换号不当成首次建仓', async t => {
+  const f = await fok(t);
+  await f.start({ mode: 'fok', qty: '30', slice: '15' });
+  const state = f.ledger(), symbol = legacyKoruSymbol('GATE');
+  const peer = { ...state, job: null, activePair: legacyKoruPair('OKX'),
+    owned: { GATE: '6', BINANCE: '0', OKX: '-6' }, ownedBySymbol: undefined };
+  const full = (id: string) => withPositionEvidence({
+    uid: state.binding!.uid, at: Date.now(), equity: '200', available: '100', initialMargin: '0',
+    positions: peer.owned, openOrders: [], openBlocked: null, risks: {}, leverage: { GATE: '10', BINANCE: '10', OKX: '10' },
+  }, { [symbol]: [id, '1600000000000'] });
+  let latest = await full('100');
+  const scope = { self: () => state, peers: () => [peer], availableDebit: () => '0', observe() {} };
+  const account = projectAccount(latest, scope);
+  assert.equal(account.positions.GATE, '0');
+  recordKoruBasis(state, { text: 'koru-f-11111111-1111-4111-8111-111111111111', venue: 'GATE',
+    side: 'BUY', qty: '15', price: '10', reduceOnly: false, tif: 'FOK' }, account);
+  assert.ok(state.job!.autoResume!.koruBasis!.gate);
+  assert.equal(state.job!.autoResume!.koruBasis!.flatGate, false);
+  let revoked = 0;
+  const check = koruDispatchGuard({ book: { state } as Book, latestAccount: () => latest,
+    positionEpoch: () => 0, positionStateEpoch: () => 0 }, () => { revoked++; });
+  check(account);
+  latest = await full('200');
+  assert.throws(() => check(projectAccount(latest, scope)), /GATE 持仓编号/);
+  assert.equal(revoked, 1);
+});
 
 test('CX-KORU-GUARD 首腿、双 FOK 对冲与挂单 IOC 临发遇换号均停发，独立于自动续跑', async t => {
   for (const mode of ['fok', 'maker', 'rpi'] as const) for (const side of ['首腿', '对冲'] as const) {
@@ -196,6 +228,67 @@ test('CX-KORU-WAIT 第五次核仓成功即保存首仓，随后刷新盘口失�
     }
     assert.equal(f.ledger().job!.done, '30', f.ledger().job!.message);
     assert.equal(f.orders.length, 4);
+  });
+});
+
+test('CX-KORU-WAIT 待核首腿重启只在原号成交与首仓时间相符时恢复，不得凭重启现场追认新仓', async t => {
+  for (const issue of ['原仓', '新仓', '无下单前空仓依据', '缺创建时间']) await t.test(issue, async t => {
+    const f = await fok(t);
+    await f.start({ mode: 'fok', qty: '30', slice: '15' });
+    f.flags.missing = 'FOK';
+    const at = Date.now();
+    await f.service.tick();
+    const entry = f.ledger().job!.pending!;
+    assert.equal(entry.text, f.orders[0].text);
+    assert.equal(f.orders.length, 1);
+    if (issue === '无下单前空仓依据') f.mutateLedger(s => { delete s.job!.autoResume!.koruBasis!.flatGate; });
+    f.flags.missing = '';
+    f.hooks.restPosition = o => {
+      if (o.symbol.startsWith('GATE')) {
+        o.create_time = String(at + (issue === '新仓' ? 1 : 0));
+        if (issue === '缺创建时间') delete o.create_time;
+      }
+      return o;
+    };
+    f.restart();
+    for (let i = 0; i < 6; i++) {
+      t.mock.timers.tick(1500);
+      await f.service.tick();
+    }
+    const after = f.ledger();
+    assert.equal(after.job!.pending, null);
+    assert.equal(f.orders.filter(o => o.text === entry.text).length, 1);
+    assert.equal(f.orders.length, issue === '原仓' ? 4 : 1, after.job!.message);
+    assert.equal(after.owned.GATE, issue === '原仓' ? '30' : '15');
+    assert.equal(after.owned.BINANCE, issue === '原仓' ? '-30' : '0');
+  });
+});
+
+test('首腿重启仍查无时保留原号，核清后沿用已证实的非空仓号', async t => {
+  for (const changed of [false, true]) await t.test(changed ? '更换多腿' : '沿用多腿', async t => {
+    const f = await fok(t);
+    await paired(f);
+    await f.start({ mode: 'fok', qty: '30', slice: '15' });
+    f.flags.missing = 'FOK';
+    await f.service.tick();
+    const entry = f.ledger().job!.pending!.text;
+    const count = f.orders.length;
+    f.restart();
+    await f.service.tick();
+    assert.equal(f.ledger().job!.pending?.text, entry);
+    assert.equal(f.orders.length, count);
+    if (changed) f.ids.GATE = '9521';
+    f.flags.missing = '';
+    for (let i = 0; i < 6; i++) {
+      t.mock.timers.tick(4000);
+      await f.service.tick();
+    }
+    const after = f.ledger();
+    assert.equal(after.job!.pending, null);
+    assert.equal(f.orders.filter(o => o.text === entry).length, 1);
+    assert.equal(f.orders.length, changed ? count : count + 3, after.job!.message);
+    assert.equal(after.owned.GATE, changed ? '60' : '75');
+    assert.equal(after.owned.BINANCE, changed ? '-45' : '-75');
   });
 });
 

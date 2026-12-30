@@ -1,67 +1,100 @@
-import { stopAutoResume } from './auto-resume-stop.ts';
 import { makerBase } from './client.ts';
 import type { Runtime } from './execution.ts';
 import { D, matched } from './guards.ts';
 import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { closePositionId, type MakerLink } from './maker-state.ts';
 import { isFokMode, koruFokBatch, makerBatch, MAKER_MODES } from './order-identity.ts';
-import { isLegacyExecution, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
-import { legacyBalancePosition } from './service-balance-position.ts';
-import type { Account, Intent, LegacyVenue } from './types.ts';
+import { accountPosFor, isLegacyExecution, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
+import { positionIdentityFor } from './portfolio-account.ts';
+import type { Account, Intent, Job, LegacyVenue } from './types.ts';
 
-// 与首腿同一事务保存。只减的原仓依据不随「暂停全部开仓」撤掉，也不授予买开权限。
+const basisOf = (job?: Job | null) => job?.autoResume?.koruBasis ?? job?.koruPlanBasis;
+const total = (a: Account, v: LegacyVenue) =>
+  new D(a.positions[v]).plus(a.peerPositionsBySymbol?.[legacyKoruSymbol(v)] ?? '0');
+const legs = (job: Job) => ['GATE', job.plan.short] as const;
+const missing = (v: LegacyVenue) => conflict(v + ' 持仓编号或创建时间缺失或变化，请人工核对');
+
+// 本组尚无份额时，共享合约仍可能有其他组的仓位。只取分仓前已核实的身份。
+function originalId(a: Account, v: LegacyVenue) {
+  if (!new D(a.positions[v]).isZero()) return closePositionId(a, v);
+  if (total(a, v).isZero()) return;
+  const row = positionIdentityFor(a, legacyKoruSymbol(v));
+  if (!row || !/^[1-9]\d{0,39}$/.test(row[0]) || !/^[1-9]\d{12}$/.test(row[1]) ||
+      Number(row[1]) > a.at + 1000) throw missing(v);
+  return digest(JSON.stringify([a.uid, v, row]));
+}
+
+// 计划内防换仓不依赖自动续跑权限。盘口、下单意图和成交分别不能代替实仓证据。
 export function recordKoruBasis(s: Ledger, intent: Intent, account: Account) {
   const job = s.job!, auto = job.autoResume;
-  if (!auto || auto.generic) return;
-  if (intent.venue === 'GATE') {
-    delete auto.koruBasis;
-    if (account.uid !== s.binding?.uid || !matched(s.owned, job.plan.short)) return;
-    auto.koruBasis = {
-      job: job.id, binding: s.bindingVersion, until: job.validUntil, action: job.plan.action,
-      pair: pairKey(resolvePair(job.plan)), text: intent.text, before: s.owned.GATE, done: job.done,
-      gate: closePositionId(account, 'GATE'), short: closePositionId(account, job.plan.short),
-    };
+  if (auto?.generic || !isLegacyExecution(job.plan)) return;
+  if (intent.venue !== 'GATE') {
+    const source = basisOf(job);
+    if (source) {
+      captureInitial(s, source, account, 'GATE');
+      captureInitial(s, source, account, job.plan.short);
+    }
     return;
   }
-  const gate = initialGateId(s, account);
-  if (gate) auto.koruBasis!.gate = gate;
+  if (account.uid !== s.binding?.uid || !matched(s.owned, job.plan.short)) throw conflict('本批持仓归属已变化');
+  const source = {
+    job: job.id, binding: s.bindingVersion, until: job.validUntil, action: job.plan.action,
+    pair: pairKey(resolvePair(job.plan)), text: intent.text, before: s.owned.GATE, done: job.done,
+    gate: originalId(account, 'GATE'), short: originalId(account, job.plan.short),
+    flatGate: total(account, 'GATE').isZero(), flatShort: total(account, job.plan.short).isZero(),
+  };
+  if (auto) {
+    delete job.koruPlanBasis;
+    auto.koruBasis = source;
+  } else job.koruPlanBasis = source;
 }
 
-// 从空仓开出的多仓只能由本批即时对冲前的真实核仓或挂单私有推送确认。
-function initialGateId(s: Ledger, account: Account) {
-  const source = s.job?.autoResume?.koruBasis;
-  if (source?.action !== 'open' || source.gate || source.before !== '0' || !source.gateAt ||
-      account.uid !== s.binding?.uid || !new D(account.positions.GATE).eq(s.owned.GATE)) return;
-  const meta = makerBase(account);
-  if ((meta?.positionUpdates.GATE ?? 0) >= source.gateAt && Number(meta?.positions.GATE?.[1]) <= source.gateAt) {
-    return closePositionId(account, 'GATE');
+type Basis = NonNullable<Job['koruPlanBasis']>;
+function captureInitial(s: Ledger, source: Basis, a: Account, v: LegacyVenue, sentAt?: number) {
+  const key = v === 'GATE' ? 'gate' : 'short';
+  const at = v === 'GATE' ? source.gateAt : source.shortAt;
+  if (source.action !== 'open' || source.before !== '0' || source[key] || !at ||
+      source.job !== s.job?.id || source.binding !== s.bindingVersion || a.uid !== s.binding?.uid ||
+      new D(s.owned[v]).isZero() || !new D(a.positions[v]).eq(s.owned[v])) return;
+  const meta = makerBase(a), created = Number(meta?.positions[v]?.[1]);
+  if ((meta?.positionUpdates[v] ?? 0) < at || !created || created > at ||
+      (sentAt !== undefined && (created < sentAt || !source.flatGate || !total(a, v).eq(s.owned[v])))) return;
+  const id = closePositionId(a, v);
+  if (id) source[key] = id;
+}
+
+// 只在本次原号成交后第一次核实归属时保存。普通恢复读数不能用于补齐历史缺证。
+export function captureKoruFill(book: Book, account: Account, venue: LegacyVenue, sentAt?: number) {
+  const s = book.state, source = basisOf(s.job);
+  if (!source?.id || !source.filled || source.gateRevoked) return;
+  const draft = { ...source };
+  captureInitial(s, draft, account, venue, sentAt);
+  if (draft.gate !== source.gate || draft.short !== source.short) {
+    book.update(next => { Object.assign(basisOf(next.job)!, draft); });
   }
 }
 
-export function captureFokGate(book: Book, account: Account) {
-  const s = book.state, source = s.job?.autoResume?.koruBasis;
-  if (!source?.id || !source.filled || !s.job?.pendingHedge ||
-      koruFokBatch(source.text) !== s.job.pendingHedge.batchId) return;
-  const gate = initialGateId(s, account);
-  if (gate) book.update(draft => { draft.job!.autoResume!.koruBasis!.gate = gate; });
-}
-
-// 快速对冲可能只用了推送。只在本批退出时接收已核实的身份，恢复轮不能据现仓补录。
+// 快速对冲可能完全使用私有推送。离开本批前只接收已核实的同一连接和对应成交量。
 export function captureMakerGate(book: Book, link: MakerLink) {
   const { job, binding, bindingVersion, owned } = book.state;
-  const source = job?.autoResume?.koruBasis, seen = link.verified, id = seen?.positions.GATE;
-  if (!job || !binding || !source || source.action !== 'open' || source.gate || source.before !== '0' ||
-      !source.gateAt || matched(owned, job.plan.short) || book.blocked || !seen || seen.uid !== binding.uid ||
-      link.job !== job.id || link.binding !== bindingVersion || seen.quantities?.GATE !== owned.GATE ||
-      !id || !/^[1-9]\d{0,39}$/.test(id[0]) || !/^\d{13}$/.test(id[1]) || Number(id[1]) > source.gateAt) return;
-  book.update(s => { s.job!.autoResume!.koruBasis!.gate = digest(JSON.stringify([binding.uid, 'GATE', id])); });
+  const source = basisOf(job), seen = link.verified;
+  if (!job || !binding || !source || source.action !== 'open' || source.before !== '0' ||
+      book.blocked || !seen || seen.uid !== binding.uid || link.job !== job.id || link.binding !== bindingVersion) return;
+  const fresh: Partial<Basis> = {};
+  for (const v of legs(job)) {
+    const key = v === 'GATE' ? 'gate' : 'short', id = seen.positions[v];
+    const at = v === 'GATE' ? source.gateAt : source.shortAt;
+    if (!at || source[key] || new D(owned[v]).isZero() || seen.quantities?.[v] !== owned[v] ||
+        !id || !/^[1-9]\d{0,39}$/.test(id[0]) || !/^\d{13}$/.test(id[1]) || Number(id[1]) > at) continue;
+    fresh[key] = digest(JSON.stringify([binding.uid, v, id]));
+  }
+  if (fresh.gate || fresh.short) book.update(s => { Object.assign(basisOf(s.job)!, fresh); });
 }
 
-// 只有可归属、已反映本腿成交的新鲜持仓才能确定换仓。短暂缺行和成交前快照只阻止本次只减。
 function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
-  const source = s.job?.autoResume?.koruBasis;
+  const source = basisOf(s.job);
   const expected = venue === 'GATE' ? source?.gate : source?.short;
-  const actual = closePositionId(account, venue);
+  const actual = originalId(account, venue);
   if (!source || !expected || !actual || !account.positionVersion || account.uid !== s.binding?.uid ||
       source.binding !== s.bindingVersion || source.job !== s.job?.id) return 'missing';
   const lastFill = venue === 'GATE' ? source.gateAt : source.shortAt;
@@ -69,102 +102,137 @@ function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
   return actual === expected ? 'same' : 'changed';
 }
 
-// 代次只在当前服务进程内有意义。新批按已核实原仓记起点，重启后仍按落盘身份逐腿核对。
-type Epochs = { text: string; legs: Partial<Record<LegacyVenue, number>> };
-const observed = new WeakMap<Book, Epochs>();
-export function rememberKoruPositions({ book, positionEpoch }: Runtime) {
-  const job = book.state.job, source = job?.autoResume?.koruBasis;
-  if (!positionEpoch || !job || !source) return;
+type Observer = Pick<Runtime, 'book' | 'positionEpoch' | 'positionStateEpoch' | 'positionSeen' | 'latestAccount'>;
+type Origin = { epoch: number; state: number; held: boolean; seen: boolean };
+type Window = { job: string; binding: string; text?: string; legs: Map<LegacyVenue, Origin> };
+const observed = new WeakMap<Book, Window>();
+
+// 读取前固定起点。进程内只在新原号通过旧依据核对后换批，不能在首次核仓时重置计数。
+function startWindow(rt: Observer, first: boolean) {
+  const { book } = rt, job = book.state.job!, source = basisOf(job);
   const prior = observed.get(book);
-  const legs = prior?.text === source.text ? prior.legs : {};
-  if (source.gate) legs.GATE ??= positionEpoch(legacyKoruSymbol('GATE'));
-  if (source.short) legs[job.plan.short] ??= positionEpoch(legacyKoruSymbol(job.plan.short));
-  observed.set(book, { text: source.text, legs });
+  if (prior?.job === job.id && prior.binding === book.state.bindingVersion && prior.text === source?.text) return prior;
+  const window: Window = { job: job.id, binding: book.state.bindingVersion, text: source?.text, legs: new Map() };
+  const latest = rt.latestAccount?.();
+  for (const v of legs(job)) {
+    const symbol = legacyKoruSymbol(v);
+    const restart = source && !first;
+    window.legs.set(v, {
+      epoch: restart ? 0 : rt.positionEpoch?.(symbol) ?? 0,
+      state: restart ? 0 : rt.positionStateEpoch?.(symbol) ?? 0,
+      held: restart ? !new D(book.state.owned[v]).isZero() : latest ? accountPosFor(latest, symbol) !== '0' : false,
+      seen: !restart && !!rt.positionSeen?.(symbol),
+    });
+  }
+  observed.set(book, window);
+  return window;
 }
 
-// 取价和发送队列共用同一份依据。全户只提供反证，不得用其覆盖分仓后已经核实的份额。
-export function koruDispatchGuard(runtime: Pick<Runtime, 'book' | 'positionEpoch' | 'latestAccount'>, revoke: (reason: string) => void) {
-  const { book, positionEpoch, latestAccount } = runtime;
-  const job = book.state.job!, source = job.autoResume?.koruBasis;
-  const previous = observed.get(book);
-  const legs = ['GATE', job.plan.short] as const;
-  const epochs = legs.map(v => {
-    const baseline = previous?.text === source?.text ? previous?.legs[v] : undefined;
-    // 进程重启后本批没有内存起点。已有原仓的腿自重启以来也不应发生换号。
-    if (!previous && positionEpoch && (v === 'GATE' ? source?.gate : source?.short)) return 0;
-    return baseline ?? positionEpoch?.(legacyKoruSymbol(v));
+export function rememberKoruPositions(rt: Runtime) {
+  startWindow(rt, true);
+}
+
+export function stopKoruPlan(book: Book, reason: string, at: number) {
+  book.update(s => {
+    const job = s.job!;
+    delete job.autoResume;
+    if (job.status === 'running') job.status = 'review';
+    job.nextAt = null;
+    job.message = reason + '，已停止自动恢复，请人工核对后继续';
+    job.updatedAt = at;
   });
-  let snapshot: string | undefined;
+}
+
+function revokeGate(book: Book) {
+  const source = basisOf(book.state.job);
+  if (!source || source.gateRevoked) return;
+  book.update(s => {
+    const job = s.job!;
+    if (job.autoResume) delete job.autoResume.restoreClose;
+    const basis = basisOf(job)!;
+    delete basis.gate;
+    basis.gateRevoked = true;
+  });
+}
+
+// 只允许已入账成交对应的首次建仓或归零。曾有仓号的全户归零重开可产生一次新号。
+function changed(rt: Observer, v: LegacyVenue, origin: Origin, source: Basis | undefined) {
+  const symbol = legacyKoruSymbol(v);
+  const state = rt.positionStateEpoch?.(symbol) ?? 0, epoch = rt.positionEpoch?.(symbol) ?? 0;
+  const entry = source?.action === 'open' && !origin.held && (v === 'GATE' ? source.flatGate && source.gateAt : source.flatShort && source.shortAt);
+  const exit = origin.held && new D(rt.book.state.owned[v]).isZero() && (v === 'GATE' ? source?.gateAt : source?.shortAt);
+  const transition = state === origin.state + 1 && (entry || exit);
+  return (state !== origin.state && !transition) ||
+    (epoch !== origin.epoch && !(transition && entry && origin.seen && epoch === origin.epoch + 1));
+}
+
+// 计划与自动修复共同核对实际合约和全户数量。私有快速对冲已有推送守卫，全户读数只可否决。
+export function koruDispatchGuard(rt: Observer, revoke: (reason: string) => void) {
+  const { book } = rt, job = book.state.job!, window = startWindow(rt, false);
   return (account?: Account, reduceOnly = false) => {
-    const s = book.state;
-    if (!s.job?.autoResume || s.job.id !== job.id || s.job.autoResume.generic || job.pendingHedge?.manual) return;
-    const latest = latestAccount?.();
-    let lag: LegacyVenue | undefined;
-    for (const [i, v] of legs.entries()) {
-      if (reduceOnly && job.plan.action === 'close' && v === 'GATE') continue;
-      const status = latest && koruPositionStatus(s, latest, v);
-      if (status === 'lag' && !new D(s.owned[v]).isZero()) {
-        lag = v;
-        continue;
-      }
-      if (epochs[i] !== positionEpoch?.(legacyKoruSymbol(v)) ||
-          (!new D(s.owned[v]).isZero() && status === 'changed')) {
+    const s = book.state, current = basisOf(s.job);
+    // 首腿从预检至临发仍属旧窗口。意图已写入新批时，不能丢掉上一批已核实的开平转换。
+    const source = current?.text === window.text ? current : basisOf(job);
+    if (s.job?.id !== job.id || s.bindingVersion !== window.binding) throw conflict('任务或账户已变化');
+    const latest = rt.latestAccount?.();
+    const closeReduction = reduceOnly && job.plan.action === 'close';
+    for (const v of [job.plan.short, 'GATE'] as const) {
+      if (closeReduction && v === 'GATE' && source?.gateRevoked) continue;
+      const held = !new D(s.owned[v]).isZero() || (v === 'GATE' ? source?.flatGate === false : source?.flatShort === false);
+      const other = held && latest && koruPositionStatus(s, latest, v) === 'changed';
+      if (other || changed(rt, v, window.legs.get(v)!, source)) {
         const reason = v + ' 持仓编号或创建时间已变化';
-        revoke(reason);
+        if (closeReduction && v === 'GATE') revokeGate(book);
+        else revoke(reason);
         throw conflict(reason);
       }
     }
-    if (!account) return;
-    if (lag) throw conflict(lag + ' 持仓更新时间早于已确认成交');
-    if (latestAccount) {
-      const current = legacyBalancePosition(s, account, job.plan.short, latest, positionEpoch);
-      if (snapshot && current !== snapshot) throw conflict('全户持仓已变化，暂不自动修复');
-      snapshot = current;
+    if (!account || !rt.latestAccount) return;
+    if (!latest || latest.uid !== account.uid || account.uid !== s.binding?.uid || latest.at < account.at) {
+      throw conflict('全户持仓读数缺失或滞后，请重新核对');
+    }
+    for (const v of legs(job)) {
+      const symbol = legacyKoruSymbol(v), qty = total(account, v);
+      if (!qty.eq(accountPosFor(latest, symbol)) || !qty.eq(latest.positions[v])) throw conflict('全户持仓数量已变化');
+      if (qty.isZero() || (closeReduction && v === 'GATE' && source?.gateRevoked)) continue;
+      const raw = closePositionId(latest, v);
+      if (!raw || originalId(account, v) !== raw) throw missing(v);
+      if (koruPositionStatus(s, latest, v) === 'lag') throw conflict(v + ' 持仓更新时间早于已确认成交');
+      // 首次建仓已可核实。即使交易所重用了上个空仓前的仓号，也不能再放行一次身份变化。
+      const origin = window.legs.get(v)!;
+      if (!origin.held && source?.action === 'open' && (v === 'GATE' ? source.gateAt : source.shortAt)) {
+        origin.held = true;
+        origin.epoch = rt.positionEpoch?.(symbol) ?? 0;
+        origin.state = rt.positionStateEpoch?.(symbol) ?? 0;
+      }
     }
   };
 }
 
-// 核清在途单后、按数量判断残腿之前先保留换仓反证。配平后仍有持仓时也不能直接续批。
 export function checkKoruResidualIdentity(book: Book, account: Account, at: number, giveUp?: (reason: string) => void) {
-  const s = book.state, job = s.job;
-  if (!job?.autoResume?.koruBasis || s.closeReview || job.pending || job.ioc ||
+  const s = book.state, job = s.job, source = basisOf(job);
+  if (!job || !source || s.closeReview || job.pending || job.ioc ||
       !Number.isSafeInteger(account.at) || account.at > at || at - account.at >= 6000) return;
-  // 平仓残腿仍可单独减原空腿，买开权限另核。开仓补空及续批均依赖两腿。
   const { plan } = job;
   const paired = matched(s.owned, plan.short);
   const venue = ([plan.short, 'GATE'] as const).find(v => !new D(s.owned[v]).isZero() &&
-    (koruPositionStatus(s, account, v) === 'changed' ||
-      (paired && plan.action === 'close' && v === 'GATE' && !job.autoResume!.koruBasis!.gate)));
+    (koruPositionStatus(s, account, v) === 'changed' || (paired && v === 'GATE' && source.gateRevoked)));
   if (!venue) return;
   if (venue === 'GATE' && plan.action === 'close' && !paired && !isFokMode(plan.mode)) {
-    // 已确认换仓的 Gate 不再允许买开或续批。原空腿只减仍按自己的身份核验。
-    book.update(draft => {
-      const auto = draft.job!.autoResume!;
-      delete auto.restoreClose;
-      delete auto.koruBasis!.gate;
-    });
+    revokeGate(book);
     return;
   }
   const reason = venue + ' 持仓编号或创建时间已变化';
   if (giveUp) giveUp(reason);
-  else stopAutoResume(book, reason, at);
+  else stopKoruPlan(book, reason, at);
   throw conflict(book.state.job!.message);
 }
 
-// 补齐依赖已成交的 Gate 仓和增仓前已有的空仓。没有原仓依据时禁止用恢复现场补授。
 export function requireKoruHedge(s: Ledger, account: Account) {
-  const job = s.job!, auto = job.autoResume;
-  if (!auto || auto.generic || job.pendingHedge?.manual) return;
-  const source = auto.koruBasis;
-  for (const v of ['GATE', job.plan.short] as const) {
-    if (new D(s.owned[v]).isZero()) continue;
-    if (v !== 'GATE' && source?.before === '0' && !source.short) {
-      if (source.shortAt && (makerBase(account)?.positionUpdates[v] ?? 0) < source.shortAt) {
-        throw conflict(v + ' 持仓更新时间早于已确认成交');
-      }
-      continue;
-    }
-    requireKoruPosition(s, account, v);
+  const job = s.job!;
+  if (job.autoResume?.generic || job.pendingHedge?.manual || (!job.autoResume && !job.koruPlanBasis)) return;
+  for (const v of legs(job)) {
+    if (!new D(s.owned[v]).isZero()) requireKoruPosition(s, account, v);
   }
 }
 

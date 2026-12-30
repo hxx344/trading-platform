@@ -523,6 +523,12 @@ test('重启前运行中的分批任务按原号核清后自动续跑，未决�
     await f.start();
     if (when === 'between') await f.run(1);
     else {
+      // 空仓首成交创建持仓，后续增仓沿用其编号和创建时间。
+      f.flags.onPlaced = order => {
+        if (new D(order.filled).gt(0)) {
+          f.flags.identities[legacyKoruSymbol(order.venue as LegacyVenue)] ??= [order.id, String(order.at)];
+        }
+      };
       f.flags.lost = f.flags.hidden = true;
       await f.service.tick();
       assert.ok((await f.job()).pending);

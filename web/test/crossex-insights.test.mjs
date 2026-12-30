@@ -173,42 +173,91 @@ test('本组在仓累计净收付与下期净年化分开，按实仓各自周�
   assert.equal(view.paid.toFixed(), '-0.1');
   assert.equal(view.next, null);
   assert.equal(view.annual.toFixed(), '3.723');
-  assert.equal(read({ funding: '-0.001' }).annual.toFixed(), '-3.504');
-  assert.equal(read({ funding: '0.001', mark: '100', intervalHours: 8 }).annual.toFixed(), '0');
+  assert.equal(view.marginAnnual.toFixed(), '148.92');
+  const negative = read({ funding: '-0.001' });
+  assert.equal(negative.annual.toFixed(), '-3.504');
+  assert.equal(negative.marginAnnual.toFixed(), '-140.16');
+  const zero = read({ funding: '0.001', mark: '100', intervalHours: 8 });
+  assert.equal(zero.annual.toFixed(), '0');
+  assert.equal(zero.marginAnnual.toFixed(), '0');
   const early = { ...short, intervalHours: 1 / 12, nextFunding: gate.nextFunding, fundingAt: now - 1 };
   for (const at of [now, short.intervalUntil, short.intervalUntil + 1]) {
     const crossed = holdingView({ ...state, market: { gate, short: early } }, row, at);
     assert.equal(crossed.b.next, null);
     assert.equal(crossed.next, null);
     assert.equal(crossed.annual, null);
+    assert.equal(crossed.marginAnnual, null);
     assert.equal(crossed.paid.toFixed(), '-0.1');
   }
   assert.equal(read({ intervalHours: undefined, nextFunding: gate.nextFunding }).next.toFixed(), '0.24');
   for (const stale of [{ intervalUntil: now }, { intervalHours: 0 }, { intervalHours: undefined },
     { fundingAt: now - 20000 }, { fundingAt: now - 15000, nextFunding: now + 14400000 }, { nextFunding: now },
     { funding: null }, { symbol: 'BINANCE_FUTURE_OTHER_USDT' }]) {
-    assert.equal(read(stale).annual, null);
-    assert.equal(read(stale).paid.toFixed(), '-0.1');
+    const unavailable = read(stale);
+    assert.equal(unavailable.annual, null);
+    assert.equal(unavailable.marginAnnual, null);
+    assert.equal(unavailable.paid.toFixed(), '-0.1');
   }
-  assert.equal(holdingView({ ...state, market: { gate, short } }, { ...row, residual: true }, now).annual, null);
+  const residual = holdingView({ ...state, market: { gate, short } }, { ...row, residual: true }, now);
+  assert.equal(residual.annual, null);
+  assert.equal(residual.marginAnnual, null);
   const legB = { venue: 'LIGHTER', symbol: 'LIGHTER_FUTURE_KORU_USDC', side: 'SHORT' };
   const custom = { ...pair, legB, ratioMode: 'notional', ratio: '3' };
   const positions = { ...account.positions, BINANCE: '0' };
   const positionsBySymbol = { [legB.symbol]: '-4' };
   const customState = { ...state, activePair: custom, owned: positions, ownedBySymbol: positionsBySymbol,
     market: { gate: { ...gate, symbol: pair.legA.symbol }, short: { ...short, ...legB, mark: '100' } },
-    account: { ...account, positions, positionsBySymbol, positionDetailsBySymbol: { [legB.symbol]: { qty: '-4', fundingFee: '1' } } } };
+    account: { ...account, positions, positionsBySymbol, positionDetailsBySymbol: {
+      [legB.symbol]: { qty: '-4', fundingFee: '1', initialMargin: '20' },
+    } } };
   const customRow = { ...row, pair: custom, key: pairKey(custom), ownedB: '-4' };
   const held = holdingView(customState, customRow, now);
   assert.equal(held.paid.toFixed(), '0.7');
   assert.equal(held.annual.toFixed(), '30.441');
+  assert.equal(held.im.toFixed(), '20'); // 2 USDT + 20 USDC × 0.9
+  assert.equal(held.marginAnnual.toFixed(), '304.41');
   assert.equal(flatFundingRate(customState, custom, now), null);
   customState.account.assetPrices = {};
   assert.equal(holdingView(customState, customRow, now).annual, null);
+  assert.equal(holdingView(customState, customRow, now).marginAnnual, null);
   assert.equal(holdingView(customState, customRow, now).paid, null);
   const empty = { GATE: '0', BINANCE: '0', OKX: '0' };
   const flat = { ...customState, owned: empty, ownedBySymbol: {}, account: { ...account, positions: empty } };
   assert.equal(flatFundingRate(flat, custom, now).toFixed(), '51.465');
+});
+
+test('杠杆年化只用两腿独占且为正的实仓初始保证金，缺证不套用全户金额、预留或杠杆倍数', () => {
+  const current = { ...row, reservedUsd: '12' };
+  const snapshot = { ...state, ownedPair: pair, market: {
+    gate: { ...market.gate, intervalHours: 8, fundingAt: now },
+    short: { ...market.short, intervalHours: 8, fundingAt: now },
+  } };
+  const read = (overrides = {}) => holdingView({ ...snapshot, account: {
+    ...account, initialMargin: '1000', leverage: { GATE: '3', BINANCE: '7' }, ...overrides,
+  } }, current, now);
+  // 两腿下期净收 0.2 USD，每年 1095 期，主腿名义 200 USD，实际占用 2 + 3 USD。
+  assert.equal(read().annual.toFixed(), '1.095');
+  assert.equal(read().marginAnnual.toFixed(), '43.8');
+  for (const change of [{ ownedPair: { ...pair, ratio: '2' } }, { pendingLeverage: { venue: 'GATE' } }]) {
+    assert.equal(holdingView({ ...snapshot, ...change }, current, now).marginAnnual, null);
+  }
+  const details = account.positionDetails;
+  for (const change of [
+    { peerPositionsBySymbol: { [pair.legA.symbol]: '1' } },
+    { positionDetails: { GATE: details.GATE } },
+    { positionDetails: { ...details, GATE: { ...details.GATE, qty: '3' } } },
+    { positionDetails: { ...details, GATE: { ...details.GATE, initialMargin: '0' } } },
+    ...[undefined, '0', '-1', 'bad'].map(initialMargin => ({
+      positionDetails: { ...details, BINANCE: { ...details.BINANCE, initialMargin } },
+    })),
+  ]) {
+    const value = read(change);
+    assert.equal(value.annual.toFixed(), '1.095');
+    assert.equal(value.marginAnnual, null);
+  }
+  for (const change of [{ pending: true }, { pendingLeverage: true }, { job: { status: 'review' } }]) {
+    assert.equal(holdingView(snapshot, { ...current, ...change }, now), null);
+  }
 });
 
 test('下单前后按首批带符号数量，开仓预留计整笔，减仓不预报保证金释放', () => {

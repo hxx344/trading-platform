@@ -121,7 +121,9 @@ export function PairFundingSummary({ row, vm, state }: { row?: PortfolioRow; vm:
       <span>下期预估 <b className={tone(view?.next)}>{view?.separate ? '分期结算' : money(view?.next, true, 4) + ' USD'}</b></span>
     </>}
     <span>下期净年化 <b className={tone(annual)}>{annualText(annual)}</b></span>
-    <small>{flat ? '空仓按配比试算' : '按本组实仓'} · 以主腿名义计，未乘杠杆{view?.shared && ' · 共享腿累计不分摊'}</small>
+    <span>下期杠杆年化 <b className={tone(view?.marginAnnual)}>{annualText(view?.marginAnnual)}</b></span>
+    <small>{flat ? '空仓仅按配比试算净年化' : '净年化按主腿名义，杠杆年化按两腿占用保证金'}
+      {view?.shared && ' · 共享腿的累计资金费和保证金不分摊'}</small>
   </div>;
 }
 
@@ -179,13 +181,20 @@ export function PairEarnings({ row, vm, state, onExpired }: {
         <small>{view?.next ? stamp(view.a.next?.at) : '按两腿结算时间核对'}</small></div>
       <div><dt>下期净年化</dt><dd className={tone(annual)}>{annualText(annual)}</dd>
         <small>{flat ? '空仓按配比试算' : '按主腿名义 · 未乘杠杆'}</small></div>
-      <div><dt>在仓初始保证金</dt><dd>{money(view?.im)}</dd><small>任务预留 {formatDecimal(row.reservedUsd, 2)}</small></div>
+      <div><dt>下期杠杆年化</dt><dd className={tone(view?.marginAnnual)}>{annualText(view?.marginAnnual)}</dd>
+        <small>{flat ? '空仓无保证金占用' : view?.shared ? '共享腿不分摊'
+          : annual && !view?.marginAnnual ? '保证金待核' : '按两腿占用保证金'}</small></div>
     </dl>
+    <div className="cx-line">
+      <span>在仓初始保证金 <b>{money(view?.im)}</b> USD</span>
+      <small>任务预留 {formatDecimal(row.reservedUsd, 2)} USD</small>
+    </div>
     <div className="cx-line">
       <details><summary>逐腿收支与口径</summary>
         {view && [view.a, view.b].map(leg => <p key={leg.name}>{leg.name}　本组 {money(leg.qty, true, 8)}　
           在仓资金费 {money(leg.paid, true, 4)}　下期 {money(leg.next?.value, true, 4)}　{stamp(leg.next?.at)} · 周期 {leg.next?.hours ?? '—'} 小时</p>)}
-        <p>累计资金费按当前持仓周期汇总，正收负付。下期净年化按各腿预估收付分别除以结算小时数，合计乘 8,760，再除以主腿名义金额。周期缺失或过期时不折算。</p>
+        <p>累计资金费按当前持仓周期汇总，正收负付。两腿下期预估收付分别除以各自的结算小时数，合计乘 8,760 得到全年预估净额。周期缺失或过期时不折算。</p>
+        <p>下期净年化按全年预估净额除以主腿名义金额计算。下期杠杆年化改用两腿在仓初始保证金之和作分母，不含任务预留。两腿保证金须均可独立核实且大于零。</p>
         <p>交易损益 = 已实现毛盈亏 + 浮盈 − 手续费，按账户汇率折算。两腿结算相差不超过 60 秒才汇总下期预估。缺数据或汇率时显示 —。</p>
         <p>综合净收益 = 本轮已实现毛利 + 浮盈 − 本轮实收手续费 + 在仓资金费净额。按当前标记价和账户汇率估值，不含预计平仓成本、下期预估及以往轮次。负手续费为返佣。</p>
         <p>开仓均价按本组当前持仓周期的已核实成交移动加权计算（减仓保持剩余均价），并与成本账本及实时账户交叉核对；仅等量同标的且同计价币组合折算实际开仓价差（按多空单位价差折算 bp），跨计价币或非价差配比只列两腿均价。未决委托、单腿修复、实仓不符或本地成交记录截断时降级为 —。</p>

@@ -45,7 +45,7 @@
 | CrossEx 当前配对两腿一键调整、上限杠杆与最大持仓数量和金额 | [模块说明](crossex.md#当前配对两腿调至杠杆上限2026-12-29r3) · [审查与验证](reviews/2026-12-29-crossex-pair-leverage-funding.md) |
 | CrossEx 分组合约杠杆调整与冲突提示 | [docs/crossex.md](crossex.md#按合约核对跨组合杠杆冲突2026-12-29r3) |
 | CrossEx 多配对在线、分仓与共享腿、全户额度、原号恢复及急停 | [docs/crossex.md](crossex.md#同-uid-多配对持仓并发执行与共享合约r32026-12-26) |
-| CrossEx 组合收益、OKX 分钟费率、逐期账单与历史持仓核对、首批成本和委托前后对照 | [模块说明](crossex.md#组合收益首批成本与委托对照2026-12-28r2) · [累计资金费与下期年化](crossex.md#当前配对两腿调至杠杆上限2026-12-29r3) · [费率时效与账单口径](crossex.md#配对历史资金费) · [收益审查](reviews/2026-12-28-crossex-insights.md) · [费率与账单审查](reviews/2026-12-30-crossex-funding-display.md) |
+| CrossEx 组合收益、OKX 分钟费率、逐期账单与历史持仓核对、首批成本和委托前后对照 | [模块说明](crossex.md#组合收益首批成本与委托对照2026-12-28r2) · [累计资金费与下期年化](crossex.md#当前配对两腿调至杠杆上限2026-12-29r3) · [下期杠杆年化](crossex.md#下期杠杆年化2026-12-30r2) · [费率时效与账单口径](crossex.md#配对历史资金费) · [收益审查](reviews/2026-12-28-crossex-insights.md) · [费率与账单审查](reviews/2026-12-30-crossex-funding-display.md) |
 | CrossEx 通用双腿挂撤、查单、对冲与自动复核提速 | [docs/crossex.md](crossex.md#通用双腿挂撤查单对冲与自动复核提速2026-12-28r3回滚版本-v03980) |
 | CrossEx 挂单腿建议、对冲买卖点差与滑点内首批深度 | [docs/crossex.md](crossex.md#挂单腿建议2026-12-28r2) |
 | CrossEx 通用普通 Maker 分批开仓零成交后持续追价与授权范围 | [docs/crossex.md](crossex.md#普通-maker-分批开仓持续追价2026-12-28r3回滚版本-v03950) |

@@ -39,7 +39,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
     s.ownedBySymbol = s.account.positionsBySymbol = { [pair.legA.symbol]: '10', [pair.legB.symbol]: '-10' };
     s.account.positionDetails = {
       GATE: { qty: '10', fundingFee: '-0.2', initialMargin: '4' },
-      BINANCE: { qty: '-10', fundingFee: '0.3', initialMargin: '5' },
+      BINANCE: { qty: '-10', fundingFee: '0.3', initialMargin: rotated ? undefined : '5' },
     };
     await route.fulfill({ json: s });
   });
@@ -56,6 +56,19 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
           a: {}, b: { USDT: '-0.07' }, net: { USDT: '-0.07' } },
       ] } });
   });
+  const card = page.getByRole('region', { name: '当前组合收益' });
+  const marginRate = card.locator('.cx-earning-values > div').filter({ hasText: '下期杠杆年化' });
+  await page.goto(site.origin + '/#/crossex');
+  await button('收益明细').click();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await card.getByText('+32.85%', { exact: true }).waitFor();
+    await marginRate.getByText('+365%', { exact: true }).waitFor();
+    await marginRate.getByText('按两腿占用保证金').waitFor();
+    await card.getByText('在仓初始保证金 9 USD').scrollIntoViewIfNeeded();
+    await layout(page, size.width + '-margin-annual');
+  }
+  await page.setViewportSize(viewport);
   await page.goto(site.origin + '/#/crossex/detail');
   const stateRead = withHistory => page.waitForResponse(r => r.url().includes('/api/crossex/state?') &&
     r.url().includes('history=0') !== withHistory && r.ok());
@@ -63,7 +76,6 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await page.locator('.cx-history[open]').waitFor();
   await Promise.all([stateRead(false), button('组合收益').click()]);
   assert.equal(await page.locator('.cx-history').isVisible(), false);
-  const card = page.getByRole('region', { name: '当前组合收益' });
   await card.getByText('+24', { exact: true }).waitFor();
   await card.getByText('+5.42', { exact: true }).waitFor();
   const list = page.getByRole('table', { name: '组合持仓与任务' });
@@ -72,6 +84,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await list.getByText('实收手续费 -0.02').waitFor();
   await card.getByText('+0.1', { exact: true }).waitFor();
   await card.getByText('+32.85%', { exact: true }).waitFor();
+  await marginRate.getByText('+365%', { exact: true }).waitFor();
   assert.equal(calls.length, 0);
   await button('历史已实现资金费').click();
   const table = card.getByRole('table');
@@ -102,6 +115,7 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   assert.equal(await table.evaluate(node => node.scrollWidth <= node.parentElement.clientWidth), true);
   await button('盘口与委托').click();
   await page.locator('.cx-pair-funding').getByText('+32.85%', { exact: true }).waitFor();
+  await page.locator('.cx-pair-funding').getByText('+365%', { exact: true }).waitFor();
   await page.locator('.cx-pair-funding').getByText('+0.1 USD', { exact: true }).waitFor();
   await button('按股数').click();
   const qty = page.getByLabel('每腿总股数');
@@ -126,6 +140,9 @@ test('CrossEx 组合实收和分期明细按需读取，切区保留委托，模
   await table.waitFor({ state: 'hidden' });
   await list.getByText(/综合净收益.*待核/).waitFor();
   await card.getByText(/本轮综合净收益.*待核/).waitFor();
+  await marginRate.getByText('—', { exact: true }).waitFor();
+  await marginRate.getByText('保证金待核').waitFor();
+  await card.getByText('+32.85%', { exact: true }).waitFor();
   assert.equal(await card.getByText('+0.76 USDT').count(), 0);
   assert.deepEqual(writes, []);
   assert.deepEqual(orders, []);

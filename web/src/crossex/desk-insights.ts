@@ -142,12 +142,12 @@ function legForecast(state: State, pair: PairConfig, i: number, now: number, acc
   return { at: view.next, price: mark.times(fx), rate, hours: valid && q.fundingAt !== undefined ? hours : null };
 }
 
-// 统一折成每小时现金流，再按主腿名义折单利年化。错期也只外推各自的一期费率。
-function annualRate(a: ReturnType<typeof legForecast>, b: ReturnType<typeof legForecast>,
+// 错期也只外推各自的一期费率。两种年化共用未取整的全年净收付。
+function annualFunding(a: ReturnType<typeof legForecast>, b: ReturnType<typeof legForecast>,
   signedA: InstanceType<typeof D>, signedB: InstanceType<typeof D>) {
   if (!a?.hours || !b?.hours || signedA.isZero() || signedB.isZero()) return null;
-  return signedA.times(a.rate).div(a.hours).plus(signedB.times(b.rate).div(b.hours))
-    .neg().times(8760).div(signedA.abs());
+  const usd = signedA.times(a.rate).div(a.hours).plus(signedB.times(b.rate).div(b.hours)).neg().times(8760);
+  return { usd, rate: usd.div(signedA.abs()) };
 }
 
 export function flatFundingRate(state: State, pair: PairConfig, now: number) {
@@ -161,7 +161,8 @@ export function flatFundingRate(state: State, pair: PairConfig, now: number) {
   if (!a || !b) return null;
   const quantityRatio = pair.navQtyRatio ?? pair.indexQtyRatio ?? (pair.ratioMode === 'qty' ? pair.ratio : null);
   const notionalB = quantityRatio ? b.price.times(quantityRatio) : a.price.times(pair.ratio);
-  return annualRate(a, b, a.price.times(signedFactor(pair.legA.side)), notionalB.times(signedFactor(pair.legB.side)));
+  return annualFunding(a, b, a.price.times(signedFactor(pair.legA.side)),
+    notionalB.times(signedFactor(pair.legB.side)))?.rate ?? null;
 }
 
 // 在仓资金费是持仓周期口径，与累计交易损益分开。不给共享合约分摊交易所整仓费用。
@@ -192,12 +193,18 @@ export function holdingView(state: State, row: PortfolioRow, now: number) {
   const [a, b] = legs;
   if (!a || !b || (a.qty.isZero() && b.qty.isZero())) return null;
   const sameWindow = a.next && b.next && Math.abs(a.next.at - b.next.at) <= 60_000;
+  const funding = !row.residual && a.notional && b.notional
+    ? annualFunding(a.forecast, b.forecast, a.notional, b.notional) : null;
+  const im = a.im && b.im ? a.im.plus(b.im) : null;
+  const marginReady = a.im?.gt(0) && b.im?.gt(0) && !state.pendingLeverage &&
+    (!state.ownedPair || pairKey(state.ownedPair) === row.key);
   return {
     ...result, a, b, shared: a.shared || b.shared,
     paid: a.paid && b.paid ? a.paid.plus(b.paid) : null,
-    im: a.im && b.im ? a.im.plus(b.im) : null,
+    im,
     next: sameWindow && a.next && b.next ? a.next.value.plus(b.next.value) : null,
-    annual: !row.residual && a.notional && b.notional ? annualRate(a.forecast, b.forecast, a.notional, b.notional) : null,
+    annual: funding?.rate ?? null,
+    marginAnnual: funding && im && marginReady ? funding.usd.div(im) : null,
     separate: !!a.next && !!b.next && !sameWindow,
   };
 }

@@ -5,6 +5,7 @@ import { shellMarkets, type MarketScope, type MonitorScopes, type ShellView } fr
 import { AppDialogHost } from './AppDialog.tsx';
 import { LazyBoundary } from './LazyBoundary.tsx';
 import { useRoute } from './route.ts';
+import { createCrossTab, CrossTabContext } from './arbitrage/cross-tab.ts';
 import { NativeTabContext, type NativeTab } from './native-spread/native-tab-draft.ts';
 import { HostStatusBadge } from './operations/HostStatusBadge.tsx';
 import { ConnectionStatus } from './operations/ConnectionStatus.tsx';
@@ -49,12 +50,11 @@ const OilPage = lazy(() => import('./dual-leg/OilPage.tsx').then(m => ({ default
 const HynixPage = lazy(() => import('./dual-leg/HynixPage.tsx').then(m => ({ default: m.HynixPage })));
 const GoldOilPage = lazy(() => import('./dual-leg/GoldOilPage.tsx').then(m => ({ default: m.GoldOilPage })));
 const VarLighterPage = lazy(() => import('./varlighter/VarLighterPage.tsx').then(m => ({ default: memo(m.VarLighterPage) })));
-const CrossExPage = lazy(() => import('./crossex/CrossExPage.tsx').then(m => ({ default: memo(m.CrossExPage) })));
+const ArbitrageDesk = lazy(() => import('./arbitrage/ArbitrageDesk.tsx'));
 const ExDivArbPage = lazy(() => import('./exdiv-arb/ExDivArbPage.tsx').then(m => ({ default: memo(m.ExDivArbPage) })));
 const MevPage = lazy(() => import('./mev/MevPage.tsx').then(m => ({ default: memo(m.MevPage) })));
 const FundingBookPage = lazy(() => import('./fundingbook/FundingBookPage.tsx').then(m => ({ default: memo(m.FundingBookPage) })));
 const FundingArbPage = lazy(() => import('./funding-arb/FundingArbPage.tsx').then(m => ({ default: memo(m.FundingArbPage) })));
-const NativeSpreadPage = lazy(() => import('./native-spread/NativeSpreadPage.tsx'));
 const NativeAccountsPage = lazy(() => import('./native-spread/NativeAccountsPage.tsx'));
 const ChainArbPage = lazy(() => import('./chain-arb/ChainArbPage.tsx').then(m => ({ default: m.ChainArbPage })));
 const OnchainDiscountPage = lazy(() => import('./onchain-discount/OnchainDiscountPage.tsx').then(m => ({ default: memo(m.OnchainDiscountPage) })));
@@ -345,6 +345,9 @@ export function App() {
   ]);
   const current = entryOf(route), crumb = breadcrumbOf(route);
   const [nativeTab, setNativeTab] = useState<NativeTab | null>({ draft: null, resumeHref: null });
+  const crossEnabled = !expired && !readAccessDenied(error) && !state?.retired && available.has('crossex');
+  const crossTab = useMemo(() => crossEnabled ? createCrossTab() : null,
+    [crossEnabled, state?.generation, state?.transport]);
   const lastNativeScope = useRef<string | null>(null);
   useLayoutEffect(() => {
     if (expired || readAccessDenied(error) || state?.retired || (state && !available.has('native-spread'))) {
@@ -399,9 +402,17 @@ export function App() {
       case 'asset': return <AssetPage tab={route.tab} onExpired={onExpired} />;
       case 'positions': return <AssetPositions onExpired={onExpired} />;
       case 'varlighter': return <VarLighterPage tab={route.tab} enabled={state ? state.modules.varlighter : null} onExpired={onExpired} />;
-      case 'crossex': return !state ? <StatePanel kind="loading" title="正在核对 CrossEx 模块状态…" />
-        : state.modules.crossExKoru && !expired ? <CrossExPage key={route.contracts ?? 'default'} contracts={route.contracts} onExpired={onExpired} retired={state.retired} />
-          : expired ? <StatePanel kind="empty" title="请重新登录" /> : <DisabledModulePanel label="CrossEx" />;
+      case 'native-spread':
+      case 'crossex': {
+        if (expired || readAccessDenied(error)) return <StatePanel kind="empty" title="请重新登录" />;
+        if (!state && route.page === 'crossex') return <StatePanel kind="loading" title="正在核对 CrossEx 模块状态…" />;
+        const native = !state || available.has('native-spread'), cross = available.has('crossex');
+        if (!native && !cross) return <DisabledModulePanel label={route.page === 'crossex' ? 'CrossEx' : '原生跨所套利'} />;
+        return <ArbitrageDesk key={JSON.stringify([route, !!state?.retired,
+          route.page === 'crossex' ? [state?.generation, state?.transport, cross] : native])} route={route} native={native} cross={cross}
+          hasPerpetualMonitor={hasPerpetualMonitor} hasVarScreener={Boolean(state?.modules.varScreener)}
+          onExpired={onExpired} retired={Boolean(state?.retired)} />;
+      }
       case 'exdiv-arb': return state?.modules.exdivArb === false
         ? <DisabledModulePanel label="除息套利" />
         : <ExDivArbPage tab={route.tab} onExpired={onExpired} />;
@@ -410,7 +421,6 @@ export function App() {
       case 'funding-arb': return state?.modules.fundingArb === false
         ? <DisabledModulePanel label="资金费套利" />
         : <FundingArbPage assetKey={route.assetKey} hasNativeSpread={Boolean(state?.modules.nativeSpread)} onExpired={onExpired} />;
-      case 'native-spread': return <NativeSpreadPage hasPerpetualMonitor={hasPerpetualMonitor} key={JSON.stringify(route.pair)} pair={route.pair} hasVarScreener={Boolean(state?.modules.varScreener)} onExpired={onExpired} />;
       case 'native-accounts': return <NativeAccountsPage focusVenue={route.venue} onExpired={onExpired} />;
       case 'chain-arb': return <ChainArbPage shell={shell} onExpired={onExpired} />;
       case 'onchain-discount': return state?.modules.onchainDiscount === false
@@ -450,7 +460,7 @@ export function App() {
     <TradingModeTopbar enabled={Boolean(state?.security)} onExpired={onExpired} />
   ), [state?.security, onExpired]);
 
-  return <NativeTabContext value={nativeTab}>
+  return <NativeTabContext value={nativeTab}><CrossTabContext value={crossTab}>
     <TerminalShell route={route} available={available} tokenNotice={tokenNotice} optionsNotice={optionsNotice} tickerSupported={Boolean(state?.tickerTape)} onExpired={onExpired} onOpenKillSwitch={openKillSwitch} tradingModeBar={tradingModeBar} statusBar={statusBar}>
       <main className="app-content">
         <div className="app-content-inner">
@@ -475,5 +485,5 @@ export function App() {
       ) : null}
       <StepUpModalHost />
     </TerminalShell>
-  </NativeTabContext>;
+  </CrossTabContext></NativeTabContext>;
 }

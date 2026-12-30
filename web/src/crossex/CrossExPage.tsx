@@ -3,7 +3,10 @@ import { createPortal } from 'react-dom';
 import { ImpactTable, CostComparison, PairFundingSummary } from './CrossExInsights.tsx';
 import { EXIT_FUNDING_UNAVAILABLE, supportsExit, supportsExitFunding, supportsExitSpread } from '../../../src/crossex/exit-conditions.ts';
 import { KoreaPanel, KoreaConditions } from './CrossExKorea.tsx';
-import { lazy, memo, Suspense, useLayoutEffect, useRef, useState } from 'react';
+import { ActiveCross, DeskOverlay } from '../arbitrage/active.ts';
+import { useDeskSelection } from '../arbitrage/selection.ts';
+import { pepeHedge } from '../../../src/crossex/pepe.ts';
+import { lazy, memo, Suspense, useContext, useLayoutEffect, useRef, useState } from 'react';
 import { isMakerMode, MAKER_DUST_MS, MAKER_TTL_MS, usesMarketHedge, type PairConfig, type ShortVenue, type State } from '../../../src/crossex/types.ts';
 import { accountLevFor, baseCoinOf, genericMarketHedgeIssue, limitOnlyVenue, VENUE_NAME, koreaPair, legacyKoruPair, quoteCoinOf, resolveRoleSpecs } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
@@ -340,9 +343,9 @@ function Ticket({ state, vm, settings }: { state: State; vm: CrossExVM; settings
 
 type PageProps = { onExpired: () => void; retired: boolean };
 
-export const CrossExPage = memo(function CrossExPage({ contracts, ...props }: PageProps & { contracts?: string }) {
+export const CrossExPage = memo(function CrossExPage({ contracts, selected, ...props }: PageProps & { contracts?: string; selected?: PairConfig }) {
   const { pair, detail, offline, loading, canRetry, retryNow, retryStep, maxRetries, retryBusy } = useCrossExEntry(contracts, props.onExpired, 'desk');
-  if (!contracts) return <CrossExDesk {...props} />;
+  if (!contracts) return <CrossExDesk {...props} initialPair={selected} />;
   if (pair) return <CrossExDesk {...props} initialPair={pair} />;
   if (offline) {
     return <StatePanel
@@ -418,6 +421,12 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
   const vm = useCrossEx(onExpired, retired, records, initialPair);
   const [settings, setSettings] = useState(false);
   const { state, busy, resource: { status, error, refresh }, now } = vm;
+  const overlay = useContext(DeskOverlay);
+  const qty = vm.draft.unit === 'quantity' ? vm.draft.qty : vm.estimate?.plan?.qty;
+  const multiplier = pepeHedge(vm.activePair)?.a ?? 1;
+  const quantity = qty && /^\d+(?:\.\d+)?$/.test(qty) ? new D(qty).mul(multiplier).toFixed() : undefined;
+  useDeskSelection(state && !retired && !vm.switchingShort && !vm.mainBlocked
+    ? { channel: 'crossex', pair: vm.activePair, quantity } : null);
   // 带参直达只展示核过的两腿。默认首页才可选择第一组。
   const initialBoard = useRef(!initialPair);
   useLayoutEffect(() => {
@@ -489,6 +498,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
     <QuoteSource key={bindingKey} short={vm.draft.short} now={now} enabled={!retired && !vm.switchingPair}
       market={state.market} pair={vm.activePair}>
+      <ActiveCross value={vm}>{overlay}</ActiveCross>
       <CrossExWorkbench state={state} vm={vm} direct={!!initialPair}
         current={current} history={history} setLiveHost={setLiveHost} setTaskHost={setTaskHost} setCarryHost={setCarryHost}
         onExpired={onExpired} onRecords={setRecords} onSettings={setSettings} settings={accountSettings}

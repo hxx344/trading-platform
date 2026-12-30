@@ -1,5 +1,5 @@
 // 全局快捷命令面板（Ctrl+K / /）纯数据模型：无 DOM 依赖，供桌面/移动端速搜与单测复用。
-import { navEntries, workspaceLabels, workspaceOrder, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
+import { navEntries, tabPage, visibleEntries, workspaceLabels, workspaceOrder, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
 
 export interface CommandPaletteItem {
   id: string;
@@ -58,8 +58,7 @@ export function buildCommandItems(
   available: ReadonlySet<NavEntry>,
   options?: { hasKillSwitch?: boolean; currentPage?: NavEntry },
 ): CommandPaletteItem[] {
-  const entries = (Object.keys(navEntries) as NavEntry[])
-    .filter(entry => available.has(entry))
+  const entries = visibleEntries(available)
     .sort((a, b) => {
       const wa = WORKSPACE_PRIORITY[navEntries[a].workspace] ?? 99;
       const wb = WORKSPACE_PRIORITY[navEntries[b].workspace] ?? 99;
@@ -77,8 +76,9 @@ export function buildCommandItems(
       workspaceLabel: wsLabel,
       page: entry,
       href: meta.href,
-      keywords: [entry, meta.text, meta.href, wsLabel, ...ENTRY_KEYWORDS[entry]],
-      badge: options?.currentPage === entry ? '当前' : undefined,
+      keywords: [entry, meta.text, meta.href, wsLabel, ...ENTRY_KEYWORDS[entry],
+        ...(entry === 'native-spread' && available.has('crossex') ? ENTRY_KEYWORDS.crossex : [])],
+      badge: options?.currentPage && tabPage(options.currentPage) === tabPage(entry) ? '当前' : undefined,
     };
   });
 
@@ -124,7 +124,13 @@ export function filterCommandItems(items: readonly CommandPaletteItem[], query: 
   const scored: { item: CommandPaletteItem; score: number; index: number }[] = [];
   items.forEach((item, index) => {
     const score = scoreItem(item, tokens);
-    if (score > 0) scored.push({ item, score, index });
+    if (score <= 0) return;
+    // An explicit engine search retains its deep link, while the unfiltered menu has one result.
+    if (item.page === 'native-spread' && item.keywords.includes('crossex')
+      && tokens.some(token => ENTRY_KEYWORDS.crossex.includes(token) && token !== '跨所')) {
+      item = { ...item, href: navEntries.crossex.href, subtitle: item.workspaceLabel + ' · #/crossex' };
+    }
+    scored.push({ item, score, index });
   });
   scored.sort((a, b) => b.score - a.score || a.index - b.index);
   return scored.map(entry => entry.item);

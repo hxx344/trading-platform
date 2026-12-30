@@ -1,6 +1,7 @@
 import { currentAsterQuote, hasAsterLeg } from '../../../src/crossex/aster-rules.ts';
 import { mainHyperliquidQuote } from '../../../src/crossex/limit-orders.ts';
-import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { CrossTabContext } from '../arbitrage/cross-tab.ts';
+import { useCallback, useContext, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
 import type { Job, PairConfig, State } from '../../../src/crossex/types.ts';
 import { isLegacyExecution, isLegacyKoruPair, isTradingPair, legacyKoruSymbol, pairKey, samePair,
 } from '../../../src/crossex/pair.ts';
@@ -13,6 +14,10 @@ import { createWriteReadFence } from './crossex-write.ts';
 import { matchesPortfolio, portfolioOccupied } from './portfolio-form.ts';
 import { accountWindow, createReadClock } from './crossex-display.ts';
 
+// TimedRead is shared by URL. A channel remount or a second read-only subscriber must
+// observe the same write generation and monotonic clock as the original subscriber.
+const crossReadFence = createWriteReadFence();
+const clock = createReadClock();
 type TimedRead = { state: State; startedAt: number; key: string };
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
@@ -20,7 +25,6 @@ export function useCrossExRead(
   draft: Draft, hasPreview: boolean, onExpired: () => void, retired: boolean, showHistory: boolean, initialPair?: PairConfig,
 ) {
   const retained = useRef<TimedRead | null>(null);
-  const [clock] = useState(() => createReadClock());
   const [lastBusyOrReview, setLastBusyOrReview] = useState(false);
   const wantHistory = showHistory || lastBusyOrReview;
   const activePair = activePairOfDraft(draft);
@@ -32,7 +36,7 @@ export function useCrossExRead(
   const isLegacyPair = isLegacyKoruPair(activePair);
   const isLegacyExec = isLegacyExecution({ pair: activePair, short: draft.short, mode: draft.mode, makerLeg: draft.makerLeg });
   const path = STATE_PATH(draft.short, wantHistory, activePair, true);
-  const readFence = useRef(createWriteReadFence());
+  const readFence = useRef(crossReadFence);
   const readState = useCallback((signal: AbortSignal) =>
     readFence.current.read(async s => {
       // 写入代次变化会重新请求。只有获采纳的响应及其请求起点会一起进入页面。
@@ -40,13 +44,17 @@ export function useCrossExRead(
       const snapshot = await api<State>(path, { signal: s, timeoutMs: 15000 });
       if (!matchesPortfolio(snapshot, activeKey)) throw new Error('返回的组合或任务与所选双腿不符，请重新读取');
       return { state: snapshot, startedAt, key: activeKey };
-    }, signal), [path, activeKey, clock]);
+    }, signal), [path, activeKey]);
   const [retryPath, setRetryPath] = useState<string | null>(null);
   const resource = useLiveResource<TimedRead>(path, {
     onExpired, intervalMs: retryPath === path ? 500 : 2000, timeoutMs: 15000, clearOnError: readAccessDenied, read: readState,
   });
   const { refresh, status } = resource;
   const accessDenied = readAccessDenied(resource.error);
+  const tab = useContext(CrossTabContext);
+  useLayoutEffect(() => {
+    if (accessDenied || retired) tab?.clear();
+  }, [accessDenied, retired, tab]);
   // 首次取历史或切腿途中切到后台，保持已有工作区挂载。旧快照只供切换期间展示。
   const awaitingRead = status === 'loading' || (status === 'paused' && !resource.error);
   const clearCache = retired || accessDenied || status === 'offline' || (!resource.data && !awaitingRead);

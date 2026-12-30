@@ -86,7 +86,7 @@ export function useCrossExEntry(contracts: string | undefined, onExpired: () => 
   const loading = !!symbols && (catalogStatus === 'loading' || (!catalogError && catalogStatus === 'paused')
     || waitingNextRetry || resumingInterruptedRetry);
   return {
-    pair, detail, offline, loading, canRetry: !!symbols, retryNow, maxRetries,
+    pair, catalogData, catalogStatus, detail, offline, loading, canRetry: !!symbols, retryNow, maxRetries,
     retryStep: waitingNextRetry ? attempts + 1 : attempts,
     retryBusy: catalogStatus === 'loading' || resumingInterruptedRetry,
   };

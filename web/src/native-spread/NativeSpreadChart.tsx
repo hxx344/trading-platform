@@ -165,8 +165,8 @@ export function NativeSpreadChart() {
       </div>
       {rows.length > 1 ? <Plot rows={rows} hourly={false} key={key} />
         : live ? <small>已记录首个报价，下一次同步后开始绘图。</small> : null}
-      <small>本页近 15 分钟 · 约 5 秒采样 · 北京时间{hasVar && ' · ' + (series.varLabel ?? 'Var 仅用认证询价')}<br />
-        开仓（空买一 − 多卖一）÷ 多卖一 · 平仓（空卖一 − 多买一）÷ 多买一</small>
+      <details><summary>本页近 15 分钟 · 约 5 秒采样 · 北京时间{hasVar && ' · ' + (series.varLabel ?? 'Var 仅用认证询价')}</summary>
+        开仓（空买一 − 多卖一）÷ 多卖一 · 平仓（空卖一 − 多买一）÷ 多买一</details>
     </> : <>
       {reason && <Callout role="status" tone={retry ? 'warning' : 'info'}
         action={retry ? { label: '重试', onClick: () => void retry() } : undefined}>{reason}{last && ' · 仅显示已有记录'}</Callout>}
@@ -175,7 +175,7 @@ export function NativeSpreadChart() {
           <span>有效 {history.values.length}/{history.rows.length} 小时</span></div>
         <Plot rows={history.rows} hourly key={key + days} />
       </>}
-      <small>小时成交收盘价参考 · 北京时间 · 缺档断线<br />（空腿 − 多腿）÷ 多腿，未计买卖点差与汇率变动。</small>
+      <details><summary>小时成交收盘价参考 · 北京时间 · 缺档断线</summary>（空腿 − 多腿）÷ 多腿，未计买卖点差与汇率变动。</details>
     </>}
   </section>;
 }

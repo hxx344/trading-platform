@@ -7,6 +7,16 @@
 - 资产页交易所连接（`#/asset/connections`，`web/src/asset/AssetConnections.tsx`、`AssetPage.tsx`、`asset-format.ts`、`asset.css`）的 Bitget 卡片现统一展示账户模式与总资产同步状态；当未配置独立连接、复用配置正常且原生跨所 Bitget 可用时，卡片直接展示来源模式/脱敏 UID 与「一键复用原生跨所账户」按钮（点击弹出 Bitget 专属只读二次确认弹窗，经 `/api/credential-reuse` 触发 Step-Up/2FA 防护并同步失效资产与总览视图缓存）。
 - 设置页「跨模块兼容 API 复用」（`#/settings`，`CredentialReusePanel.tsx`、`credential-reuse-form.ts`）纳入 `native-spread:bitget` 来源与 `asset:bitget` 消费端，动态按本次启用的 Gate / Bitget 目标展示对应只读二次确认文案；`web/browser/credential-reuse.test.mjs` 在 1280×800 与 390×844 双视口下完成一键复用与资产明细入账验收（0 横向溢出、0 内联样式、0 CSP 报错）。详见 [docs/asset.md](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04350) 与 [审查与验收](reviews/2026-12-31-asset-bitget-reuse.md)。
 
+## 跨所套利统一工作台（R3）
+
+交易中心、速搜和已打开页面共用「跨所套利」入口，保留原生跨所、CrossEx 及其带参地址。只开启一个通道时导航直达该通道。两个通道都可用时，新的侧栏入口先进入原生跨所，速搜 CrossEx 可直达专户。站内页签保留最近一次访问的通道和已解析地址。资金费和合约价差直达仍按各自来源带入。原生交易账户和 CrossEx 设置、模块开关分别保留。
+
+桌面按本站 `6895d400` 的 CrossEx 布局排组合、盘口与图表、委托与任务风险区。手机在总览、委托、任务和风险间切换。复用 `crossex/workbench.css`、订单簿样式与已有 SVG 图表。原生按本页实时样本或小时收盘绘制，CrossEx 按所选成交窗口绘制。两种采样分别标明。共用外壳在 `web/src/arbitrage/`，同一时间只挂一个交易页。双通道数据按需读取，离开即取消订阅。Vite 将共用界面、合约入口、盘口与估算分别合包，两个交易页与只读工具继续懒加载，保持 256 个资源的加载上限。
+
+- 顶部切换按实际多空匹配，先核对原生合约与 CrossEx 在售目录，失败时保留原通道并说明。用户可另选不带组合进入。对比用同一基础币数量逐档估算普通盘，注明价格单位、手续费和杠杆依据、时间与可开量限制。询价、非等量或无法核对的组合不强行比较。
+- 「持仓与任务」按来源筛选。历史覆盖原生近期结束的规则和任务、CrossEx 各组合保留的已结束任务。完整成交、账单和恢复操作在原通道。原号、授权、预览和确认始终隔离。站内恢复只使用内存中的本通道草稿，关闭页签、账户或会话失效后清除。
+- 实现与回滚见[原生跨所](native-spread.md#跨所套利统一工作台r3)和 [CrossEx](crossex.md#跨所套利统一工作台r3)。浏览器替身见[统一工作台](../web/browser/arbitrage-desk.test.mjs)。回退版本为 `v0.435.0`。
+
 ## 全平台说明精简（2026-12-31，R2）
 
 先写用户要核对的结果、限制和下一步。同一处风险只提示一次。公式、采样方法和操作原理按主题展开。金额与单位、时间范围、缺数和过期状态随数据展示。沿用原字号和提示组件，不统一截断文本，不折叠阻断错误。
@@ -196,8 +206,7 @@
 | 交易中心 | 原油 | `#/oil` | 服务已接入原油执行（`modules.oil`） | 《原油页样式》《原油自动规则区块》《原油盈亏与资金费》，页面内容见 [oil.md](oil.md) 第 3 节 |
 | 交易中心 | 海力士 | `#/hynix` | 同原油（`modules.oil`），两者共用执行账户 | 《海力士页》，页面内容见 [hynix.md](hynix.md) 第 3 节 |
 | 交易中心 | 金油 | `#/goldoil` | 同原油（`modules.oil`），三者共用执行账户 | 《金油页（G1，v0.74.0）》，页面内容见 [goldoil.md](goldoil.md) 第 3 节 |
-| 交易中心 | 原生跨所套利 | `#/native-spread`（直达配对 `#/native-spread/<SYMBOL>/<long>/<short>`） | 接入原生跨所、原油、Var 标的筛选或合约价差监控任一时显示 | 《原生跨所套利：页面重排为交易工作区》《交易账户独立模块与原生跨所页精简》，做法见 [native-spread.md](native-spread.md) |
-| 交易中心 | CrossEx | `#/crossex` | 服务开启 CrossEx（`modules.crossExKoru`，默认开启，可在模块开关停用） | 《CrossEx 分时等股对冲（R3，回滚 v0.302.1）》，做法见 [crossex.md](crossex.md) |
+| 交易中心 | 跨所套利 | `#/native-spread`、`#/native-spread/<SYMBOL>/<long>/<short>`、`#/crossex`、`#/crossex/<longContract>/<shortContract>` | 原生跨所、原油、Var 标的筛选、合约价差监控任一可用，或已启用 CrossEx（`modules.crossExKoru`） | [跨所套利统一工作台](#跨所套利统一工作台r3) |
 | 交易中心 | 交易账户 | `#/native-accounts`（聚焦单所 `#/native-accounts/<venue>`） | 总是显示 | 《交易账户独立模块与原生跨所页精简（`#/native-accounts`，v0.269.0，R3，回滚版本 v0.268.0）》 |
 | 交易中心 | DEX 价差 | `#/varlighter`，子页 `#/varlighter/ready`（实盘）、`#/varlighter/settings`（设置）、`#/varlighter/arb`（自适应套利）、`#/varlighter/maker`（预测挂单）、`#/varlighter/order-bench`（下单测速）、`#/varlighter/accounts`（资产，v0.249.0）；v0.237.0 起其余旧子页地址回到总览 | 服务开启该模块（`modules.varlighter`，默认开启，`"varLighter": false` 关闭，遗留 `"external"` 折算为 `false`） | 《DEX 价差页》（以最上面三条「v0.249.0 资产」「v0.238.0 恢复」「v0.237.0 精简」为准，下面各条是历史做法），内容见 [varlighter.md](varlighter.md) 第 10 节、[dexspread.md](dexspread.md) 第 10–49 节 |
 | 交易中心 | 除息套利 | `#/exdiv-arb`，子页 `#/exdiv-arb/desk`、`#/exdiv-arb/positions`、`#/exdiv-arb/settings`、`#/exdiv-arb/bitget-koru` | 启用除息套利（`modules.exdivArb`，默认开启；常驻只读监控，实盘需显式切换并录入/复用账户） | 《除息套利页（`#/exdiv-arb`，R3，回滚版本 v0.256.0）》《除息套利 Bitget 50× 跨所四腿 + 海力士保证金护盾页签（`#/exdiv-arb/bitget-koru`，R3，回滚版本 `v0.367.0`）》，内容见 [exdiv-arb.md](exdiv-arb.md) |

@@ -1,0 +1,41 @@
+.arb-desk { min-width:0; font-variant-numeric:tabular-nums }
+.arb-toolbar,.arb-toolbar nav,.arb-toolbar button,.arb-dialog>header {
+  display:flex; align-items:center; gap:var(--space-sm)
+}
+.arb-toolbar {
+  padding:var(--space-xs) var(--desk-pad); border-bottom:1px solid var(--border);
+  background:var(--surface-1); font-size:clamp(.8125rem,1vw,1rem)
+}
+.arb-toolbar nav {
+  padding:var(--space-xs); border-radius:var(--radius-md); background:var(--surface-3); gap:0
+}
+.arb-toolbar button,.arb-dialog>header button {
+  gap:var(--space-xs); padding:0 var(--space-md); min-height:var(--control-height);
+  border:0; background:transparent; color:var(--text-secondary); border-radius:var(--radius-sm);
+  white-space:nowrap; font-weight:550; font-size:inherit
+}
+.arb-toolbar button[aria-pressed=true] { background:var(--accent); color:var(--surface-0); font-weight:650 }
+.arb-toolbar button:not([aria-pressed=true]):enabled:hover,.arb-dialog>header button:hover {
+  color:var(--text-primary); background:var(--surface-4)
+}
+.arb-toolbar button:disabled { opacity:.55 }
+.arb-toolbar>button:last-child { margin-left:auto }
+.arb-toolbar>button:first-of-type { color:var(--accent) }
+.arb-dialog {
+  background:var(--surface-1); color:var(--text-primary); border:1px solid var(--border); border-radius:var(--radius-lg);
+  width:min(94vw,950px); max-width:94vw; max-height:88dvh; box-sizing:border-box;
+  padding:var(--space-lg); overscroll-behavior:contain; font-size:.875rem; overflow-wrap:anywhere
+}
+.arb-dialog::backdrop { background:color-mix(in srgb,var(--surface-0) 68%,transparent) }
+.arb-dialog>header { justify-content:space-between; margin-bottom:var(--space-md) }
+.arb-dialog>header h2 { font-size:1.0625rem; margin:0 }
+.arb-dialog>header button { display:grid; place-items:center; padding:var(--space-sm) }
+@media(max-width:600px) {
+  .arb-toolbar { gap:var(--space-xs); font-size:.8125rem; padding-inline:var(--space-xs) }
+  .arb-toolbar button { justify-content:center; padding-inline:var(--space-sm); min-height:36px }
+  .arb-toolbar button svg,.arb-toolbar button small { display:none }
+  .arb-dialog { padding:var(--space-sm) }
+}
+@media(max-width:365px) {
+  .arb-toolbar button { padding-inline:var(--space-xs); font-size:.75rem }
+}

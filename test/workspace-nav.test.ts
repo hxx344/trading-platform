@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { legacyPerpetualRedirect, parseRoute } from '../web/src/route-parse.ts';
+import { buildCommandItems, filterCommandItems } from '../web/src/command-palette-model.ts';
 import { breadcrumbOf, entryOf, navEntries, tabHref, workspaceGroups, type NavEntry } from '../web/src/workspace-nav.ts';
 
 test('every address keeps its entry and gets the workspace of the plan', () => {
@@ -16,7 +17,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
     // 已下线的 #/cex-wick 与 #/aster-wick 均回落到总览驾驶舱。
     ['#/cex-wick', 'overview', '总览与资产'], ['#/cex-wick/universe', 'overview', '总览与资产'], ['#/cex-wick/settings', 'overview', '总览与资产'], ['#/cex-wick/history', 'overview', '总览与资产'], ['#/cex-wick/unknown', 'overview', '总览与资产'],
     ['#/aster-wick', 'overview', '总览与资产'], ['#/aster-wick/settings', 'overview', '总览与资产'],
-    ['#/crossex', 'crossex', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/bitget-koru', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/okx-koru', 'overview', '总览与资产'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
+    ['#/crossex', 'native-spread', '交易中心'], ['#/exdiv-arb', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/desk', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/positions', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/settings', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/bitget-koru', 'exdiv-arb', '交易中心'], ['#/exdiv-arb/okx-koru', 'overview', '总览与资产'], ['#/exdiv-arb/unknown', 'overview', '总览与资产'],
     ['#/mev', 'mev', '链上'], ['#/mev/opportunities', 'mev', '链上'], ['#/mev/transactions', 'mev', '链上'], ['#/mev/pools', 'mev', '链上'], ['#/mev/settings', 'mev', '链上'], ['#/mev/deploy', 'mev', '链上'], ['#/mev/unknown', 'overview', '总览与资产'],
     ['#/chain-arb', 'chain-arb', '链上'],
     ['#/onchain-discount', 'onchain-discount', '链上'],
@@ -38,7 +39,7 @@ test('every address keeps its entry and gets the workspace of the plan', () => {
 });
 
 test('entries keep the addresses the pages had before the regrouping', () => {
-  for (const [entry, { href }] of Object.entries(navEntries)) assert.equal(entryOf(parseRoute(href)), entry, href);
+  for (const [entry, { href }] of Object.entries(navEntries)) assert.equal(parseRoute(href).page, entry, href);
 });
 
 test('groups follow the plan order and leave out workspaces without an entry', () => {
@@ -50,11 +51,28 @@ test('groups follow the plan order and leave out workspaces without an entry', (
   assert.deepEqual(all[0]!.entries, ['overview', 'analytics', 'asset', 'positions', 'daily-report'], '总览驾驶舱在总览与资产首位，随后依次为绩效归因、资产、持仓与 AI 每日汇报');
   assert.deepEqual(all.find(group => group.id === 'market')!.entries, ['monitor', 'perpetual', 'news', 'var-screener', 'token-regime'], '市场与机会下合约价差紧随行情监控');
   assert.deepEqual(all.at(-1)!.entries, ['status', 'logs', 'crowdsec', 'audit', 'feishu-alerts', 'settings']);
-  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'crossex', 'native-accounts', 'varlighter', 'exdiv-arb'], '海力士在原油之后，金油之后是原生跨所、CrossEx 与交易账户，随后是 DEX 价差与除息套利');
+  assert.deepEqual(all.find(group => group.id === 'trading')!.entries, ['oil', 'hynix', 'goldoil', 'native-spread', 'native-accounts', 'varlighter', 'exdiv-arb'], '海力士在原油之后，金油之后是跨所套利与交易账户，随后是 DEX 价差与除息套利');
   assert.deepEqual(all.map(group => group.id), ['overview', 'market', 'trading', 'strategy', 'options', 'onchain', 'research', 'system']);
   // A service with no module configured (an empty config.json is valid since the pairs were retired).
   const bare = workspaceGroups(new Set<NavEntry>(['status', 'logs', 'settings']));
   assert.deepEqual(bare.map(group => [group.label, group.entries]), [['系统', ['status', 'logs', 'settings']]]);
+});
+
+test('跨所套利只有一个导航项和命令，保留两套开关、带参地址和搜索别名', () => {
+  const deep = '#/crossex/BYBIT_FUTURE_BTC_USDT/BINANCE_FUTURE_BTC_USDT';
+  assert.equal(tabHref(parseRoute(deep)), deep);
+  assert.equal(entryOf(parseRoute(deep)), entryOf(parseRoute('#/native-spread')));
+  assert.equal(breadcrumbOf(parseRoute(deep)).page, '跨所套利');
+  for (const keys of [['native-spread'], ['crossex'], ['native-spread', 'crossex']] as const) {
+    const enabled = new Set<NavEntry>(keys);
+    assert.deepEqual(workspaceGroups(enabled).flatMap(group => group.entries), [keys[0]]);
+    const items = buildCommandItems(enabled, { currentPage: keys[0] === 'crossex' || keys.length > 1 ? 'crossex' : 'native-spread' });
+    assert.deepEqual(items.map(item => [item.title, item.badge]), [['跨所套利', '当前']]);
+    for (const key of ['crossex', 'native-spread'] as const) {
+      const result = filterCommandItems(items, key === 'crossex' ? 'CrossEx' : '原生跨所');
+      assert.deepEqual(result.map(item => item.href), enabled.has(key) ? ['#/' + key] : []);
+    }
+  }
 });
 
 test('已打开页面保留已解析的子路由，不复制查询参数或未知路径', () => {

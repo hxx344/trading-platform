@@ -10,9 +10,10 @@ import type { Route } from './route.ts';
 import { CommandPalette } from './CommandPalette.tsx';
 import { UpdateStatus } from './operations/UpdateStatus.tsx';
 import { TickerTape } from './TickerTape.tsx';
-import { navEntries, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
+import { CrossTabContext } from './arbitrage/cross-tab.ts';
+import { entryOf, navEntries, tabPage, tabHref, workspaceGroups, workspaceLabels, type NavEntry, type WorkspaceId } from './workspace-nav.ts';
 
-const ICONS: Record<NavEntry, LucideIcon> = { overview: Gauge, analytics: BarChart3, 'native-spread': ArrowLeftRight, crossex: Layers, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, perpetual: TrendingUp, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, 'onchain-discount': OctagonAlert, apyx: Landmark, 'cap-yt': Coins, replay: History, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
+const ICONS: Record<NavEntry, LucideIcon> = { overview: Gauge, analytics: BarChart3, 'native-spread': ArrowLeftRight, crossex: ArrowLeftRight, 'native-accounts': KeyRound, asset: Wallet, positions: Layers, 'daily-report': FileText, monitor: Activity, perpetual: TrendingUp, news: Newspaper, 'var-screener': SlidersHorizontal, 'token-regime': Compass, oil: ArrowLeftRight, hynix: Cpu, goldoil: Scale, varlighter: Waves, 'exdiv-arb': CalendarClock, fundingbook: Percent, 'funding-arb': Scale, options: Sigma, mev: Zap, 'chain-arb': Link2, 'onchain-discount': OctagonAlert, apyx: Landmark, 'cap-yt': Coins, replay: History, 'feishu-alerts': BellRing, status: Server, logs: ScrollText, crowdsec: ShieldCheck, audit: Lock, settings: Settings2 };
 
 const RAIL: Record<WorkspaceId, [string, LucideIcon]> = {
   overview: ['总览', Gauge], market: ['行情', Activity], trading: ['交易', ArrowLeftRight],
@@ -35,7 +36,8 @@ type PageTab = { page: NavEntry; href: string };
 /** One shortcut per module, including the last visited subroute. Never render inactive desks. */
 const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
   const nativeTab = useContext(NativeTabContext);
-  const { page } = route;
+  const crossTab = useContext(CrossTabContext);
+  const page = entryOf(route);
   const href = tabHref(route);
   const [tabs, setTabs] = useState<PageTab[]>(() => [{ page, href }]);
   const active = useRef<HTMLAnchorElement>(null);
@@ -48,7 +50,14 @@ const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
       return prev.map(tab => tab.page === page ? { page, href } : tab);
     });
   }, [page, href]);
-  const visible = tabs.filter(tab => tab.page === page || available.has(tab.page));
+  const visible = tabs.flatMap(tab => {
+    if (tab.page === page) return [tab];
+    if (tab.page !== 'native-spread') return available.has(tab.page) ? [tab] : [];
+    const target = tab.href.startsWith('#/crossex') ? 'crossex' : 'native-spread';
+    if (available.has(target)) return [tab];
+    const fallback = target === 'crossex' ? 'native-spread' : 'crossex';
+    return available.has(fallback) ? [{ page: tab.page, href: navEntries[fallback].href }] : [];
+  });
   const order = visible.map(tab => tab.page).join(',');
   useLayoutEffect(() => {
     const link = active.current;
@@ -62,14 +71,18 @@ const OpenPages = memo(function OpenPages({ route, available }: DockProps) {
     else if (bounds.left < viewport.left) strip.scrollLeft -= viewport.left - bounds.left;
   }, [page, order]);
   function resume(tab: PageTab) {
-    if (nativeTab) nativeTab.resumeHref = tab.page === 'native-spread' ? tab.href : null;
+    if (nativeTab) nativeTab.resumeHref = tab.href.startsWith('#/native-spread') ? tab.href : null;
+    if (crossTab) crossTab.resumeHref = tab.href.startsWith('#/crossex') ? tab.href : null;
   }
   function close(tab: PageTab, index: number) {
     const next = visible[index + 1] ?? visible[index - 1];
     if (!next) return;
     refocus.current = true;
     setTabs(prev => prev.filter(item => item.page !== tab.page));
-    if (nativeTab && tab.page === 'native-spread') nativeTab.draft = null;
+    if (tab.page === 'native-spread') {
+      if (nativeTab) { nativeTab.draft = null; nativeTab.resumeHref = null; }
+      crossTab?.clear();
+    }
     if (tab.page === page) { resume(next); location.hash = next.href; }
   }
   return <nav className="open-pages" aria-label="已打开的页面">
@@ -158,7 +171,7 @@ const TerminalSidebar = memo(function TerminalSidebar({
         const hint = dotNotice ? ' · ' + dotNotice : '';
         const cls = current.workspace === group.id ? 'rail-item active' : 'rail-item';
         return single ? <a key={group.id} className={cls} href={navEntries[single].href} title={navEntries[single].text + hint}
-          aria-label={navEntries[single].text + hint} aria-current={route.page === single ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
+          aria-label={navEntries[single].text + hint} aria-current={entryOf(route) === tabPage(single) ? 'page' : undefined} onClick={closeMenu}>{contents}</a>
           : <button type="button" className={cls} key={group.id} title={group.label + hint} aria-label={group.label + hint} aria-expanded={activeSection === group.id}
             aria-controls="module-list" onClick={e => show(group.id, e.currentTarget)}>{contents}</button>;
       })}
@@ -173,7 +186,7 @@ const TerminalSidebar = memo(function TerminalSidebar({
           <div className="nav-group" role="group" aria-label={group.label} key={group.id}>
             <div className="nav-label" aria-hidden="true">{group.label}</div>
             {group.entries.map(entry => {
-              const Icon = ICONS[entry], active = entry === route.page;
+              const Icon = ICONS[entry], active = tabPage(entry) === entryOf(route);
               const notice = entry === 'settings' ? tokenNotice : entry === 'options' ? optionsNotice : null;
               return <a key={entry} href={navEntries[entry].href} title={navEntries[entry].text} className={`nav-item${active ? ' active' : ''}`}
                 aria-current={active ? 'page' : undefined} onClick={activeSection ? closeMenu : undefined}>

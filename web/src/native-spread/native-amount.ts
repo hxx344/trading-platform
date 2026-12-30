@@ -25,7 +25,7 @@ export function nativeMarketMatches(pair: NativePair, data: NativeSpreadDetails 
   });
 }
 
-function instrument(leg: NativeLegDetail, symbol: string) {
+export function instrument(leg: NativeLegDetail, symbol: string) {
   const { venue, spec } = leg;
   if (!spec.catalogVersion || (venue === 'gate' && cmp(spec.contractSize!, spec.quantityStep!) !== 0)
     || (venue !== 'gate' && venue !== 'okx' && cmp(spec.contractSize!, leg.venueSymbol === BINANCE_PEPE ? PEPE_SIZE : '1') !== 0)) {

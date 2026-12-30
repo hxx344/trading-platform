@@ -37,7 +37,8 @@ import { PauseRules, RuleMaintenance } from './NativeRuleControls.tsx';
 import { NativeHistoryProvider, NativeQuantiles } from './NativeSpreadChart.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
 import { NativeSpreadDetails } from './NativeSpreadDetails.tsx';
-import { focusNativeTicket, NativePositionIndex, NativeWorkspaceNav, positionsSynced, singleRowKey } from './NativeWorkbench.tsx';
+import { focusNativeTicket, NativeWorkspace, NativeWorkspaceNav, positionsSynced, singleRowKey, useNativeScreen } from './NativeWorkbench.tsx';
+import { useDeskSelection } from '../arbitrage/selection.ts';
 import { NativeSymbolInput } from './NativeSymbolInput.tsx';
 import { NativeSingleOrder } from './NativeSingleOrder.tsx';
 import { pairBalance, singleIssue, type SingleDraft } from './single-order-form.ts';
@@ -798,7 +799,7 @@ function Ticket({
   const here = useCallback((epoch: number) => isAlive() && location.hash === deskHash.current && navigation.current === epoch, [isAlive]);
   planRef.current = plan;
   const formLocked = plan !== null || pending !== null || record === 'invalid' || busy;
-  useEffect(() => { onLockChange(formLocked); }, [formLocked, onLockChange]);
+  useLayoutEffect(() => { onLockChange(formLocked); }, [formLocked, onLockChange]);
   const wasReviewing = useRef(false);
   useLayoutEffect(() => {
     if (plan || wasReviewing.current) focusNativeTicket();
@@ -842,6 +843,7 @@ function Ticket({
   const amount = form.openAmount !== undefined ? nativeOpenAmount(form, stale ? null : details, marketNow) : null;
   const checkAmount = useRef<(preview: NativePreview) => string>(() => '');
   checkAmount.current = preview => nativeAmountIssue(form, stale || state.error ? null : details, marketNow + Math.max(0, Date.now() - sampledAt), preview);
+  const canConfirm = useRef(false);
   const amountIssue = plan && amount ? checkAmount.current(plan) : '';
   const unavailable = state.error || (portionChanged ? '配对量或合约规格已变化，请核对后重选比例或手动输入数量。' : '') || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
     ? (missingVenues.length === 1
@@ -929,6 +931,10 @@ function Ticket({
       setMessage({ tone: 'err', text: '配对数量或状态已变化，请返回修改后重新核对。' });
       return;
     }
+    if (!canConfirm.current) {
+      setMessage({ tone: 'err', text: '账户或持仓状态已变化，请刷新后重新预览。' });
+      return;
+    }
     if (current.expiresAt <= Date.now()) {
       setMessage({ tone: 'err', text: '预览已过期，请返回修改后重新预览。' });
       return;
@@ -944,7 +950,10 @@ function Ticket({
     setRecord(command); block(true); setMessage({ tone: 'muted', text: '正在提交…' });
     try {
       const result = await writeTradeRequest<{ rule?: { id: string }; job?: { id: string } }>(auto ? '/api/native-spread/start' : '/api/confirm',
-        { previewId: command.previewId, requestId: command.requestId, confirmLive: true });
+        { previewId: command.previewId, requestId: command.requestId, confirmLive: true }, {
+          canReplay: () => here(epoch) && canConfirm.current && planRef.current?.id === current.id
+            && Date.now() < current.expiresAt && !portionBlocked.current && !checkAmount.current(current),
+        });
       const id = nativeAcceptedId(command, auto ? result.rule?.id : result.job?.id);
       if (!here(epoch)) return;
       onAccepted(auto ? null : id);
@@ -1014,6 +1023,7 @@ function Ticket({
   const increasePair = form.increase && state.portfolio?.pairs.find(pair => pair.increaseBaselineId === form.increase!.baselineId);
   const increaseChanged = !!form.increase && !increasePair;
   const planUnavailable = !!amountIssue || portionChanged || increaseChanged || !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
+  canConfirm.current = !stale && !planUnavailable;
   const includesVar = form.longVenue === 'variational' || form.shortVenue === 'variational';
   const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid' || form.longVenue === 'hl-xyz' || form.shortVenue === 'hl-xyz';
   const includesLighter = form.longVenue === 'lighter' || form.shortVenue === 'lighter' || form.longVenue === 'rh-lighter' || form.shortVenue === 'rh-lighter';
@@ -1092,13 +1102,13 @@ function Ticket({
           <div className="ns-venue-row ns-span-all">
             <label className="execution-choice">做多交易所（{VENUE_SETTLE[form.longVenue]}）
               <select value={form.longVenue} onChange={event => set('longVenue', event.target.value as Venue)}>
-                {VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} ({VENUE_SETTLE[venue]}){state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}
+                {VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]}{state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}
               </select>
             </label>
             <button type="button" className="button secondary ns-swap" title="互换多空交易所方向" aria-label="互换多空交易所方向" onClick={swapVenues}><ArrowLeftRight size={15} aria-hidden="true" /></button>
             <label className="execution-choice">做空交易所（{VENUE_SETTLE[form.shortVenue]}）
               <select value={form.shortVenue} onChange={event => set('shortVenue', event.target.value as Venue)}>
-                {VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]} ({VENUE_SETTLE[venue]}){state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}
+                {VENUES.map(venue => <option key={venue} value={venue}>{VENUE_NAMES[venue]}{state.venues.includes(venue) ? '' : '（未绑定）'}</option>)}
               </select>
             </label>
           </div>
@@ -1278,6 +1288,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
   const symbolsRes = useLiveResource<SymbolCatalog>('/api/native-spread/symbols', { intervalMs: 60_000, onExpired: sessionExpired });
 
   const [details, setDetails] = useState<DetailsView | null>(null);
+  const { screen, setScreen, navigate } = useNativeScreen();
   const [form, setForm] = useTicketDraft(pair, desk.data, desk.error);
   const setFormSynced: typeof setForm = useCallback(updater => {
     setForm(prev => {
@@ -1328,11 +1339,20 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
 
   const triggerPrefill = useCallback((target: NativeSpreadPositionPair, action: 'increase' | 'close') => {
     if (formLocked || nativeCloseIssue(portfolio, target, staleStatus) || (action === 'increase' && !target.increaseBaselineId)) return;
+    setScreen('trade');
     setFormSynced(prev => action === 'increase' ? prefillNativeIncrease(prev, target) : prefillNativeClose(prev, target));
     setPrefillNonce(n => n + 1);
-  }, [formLocked, portfolio, staleStatus, setFormSynced]);
+  }, [formLocked, portfolio, staleStatus, setFormSynced, setScreen]);
 
   const rates = useNativePairRates(desk.data?.portfolio?.pairs ?? emptyPortfolio.pairs, sessionExpired);
+  const symbol = form && normalizeNativeSymbol(form.symbol);
+  const legQuantity = !form || (form.mode === 'auto' && form.sizingMode === 'ladder') ? '' : form.timed?.maxQuantity ?? form.quantity;
+  const compareQuantity = form?.openAmount === undefined ? legQuantity
+    : nativeOpenAmount(form, staleStatus ? null : details, portfolio.now).quantity;
+  useDeskSelection(form && symbol ? {
+    channel: 'native-spread', pair: { symbol, longVenue: form.longVenue, shortVenue: form.shortVenue },
+    quantity: compareQuantity || undefined,
+  } : null);
   if (!desk.data || !form) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = { ...desk.data, portfolio }, stale = staleStatus;
   const ruleControls = { stale, refresh, sessionExpired, notify: setError };
@@ -1388,26 +1408,30 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
   }
 
   async function stop(rule: RuleView, closeOnly = false) {
+    const origin = location.hash;
+    const here = () => dialog.isAlive() && location.hash === origin;
     const timed = rule.ticket.automation?.timed;
     const label = closeOnly ? '只平不开' : timed ? '停止计划' : '停止规则';
     const message = closeOnly ? '停止新增加仓。在途任务继续结清，已有仓位等原减仓条件达标后分批平仓，清零后结束。切换后无法恢复加仓。'
       : timed ? `${rule.ticket.symbol} · ${VENUE_NAMES[rule.ticket.longVenue]} 多 / ${VENUE_NAMES[rule.ticket.shortVenue]} 空。停止后不再发起新批次，已受理的批次继续结清。剩余仓位交由手动管理。`
       : '停止新的开平仓触发，在途任务继续结清。剩余仓位交由手动管理。';
     const title = closeOnly ? '切换为只平不开' : timed ? '停止' + timedName(rule.ticket) : '停止这条自动规则';
-    if (!await dialog.confirm(message, { title, confirmLabel: label, tone: 'danger' }) || !dialog.isAlive()) return;
+    if (!await dialog.confirm(message, { title, confirmLabel: label, tone: 'danger' }) || !here()) return;
     try {
       await tradeRequests.submit({ slot: (closeOnly ? 'native-close-only:' : 'native-stop:') + rule.id, label: closeOnly ? '原生规则只平不开' : '停止原生规则', domain: 'execution', operation: 'native-stop' }, async requestId => {
-        const result = await writeTradeRequest<RuleView>('/api/native-spread/stop', { id: rule.id, requestId, ...(closeOnly ? { closeOnly: true } : {}) });
+        const result = await writeTradeRequest<RuleView>('/api/native-spread/stop', { id: rule.id, requestId, ...(closeOnly ? { closeOnly: true } : {}) },
+          { canReplay: here });
         if (result?.id !== rule.id || (closeOnly && !result.closeOnly && result.phase !== 'ended')) throw new Error('应答未确认原规则状态');
         return result;
       }, {
         allowUnstoredStop: true,
+        beforeNewRequest() { if (!here()) throw new Error('已离开原生工作台，请重新核对规则'); },
         replacePending: original => confirmPendingStop(dialog, original, async () => {
           const current = (await api<Desk>('/api/native-spread/state')).rules.find(item => item.id === rule.id);
           return !!current && current.phase !== 'ended' && !current.stopping && (!closeOnly || !current.closeOnly);
         }, closeOnly ? '只平不开' : '停止'),
       });
-      setError(''); void desk.refresh();
+      if (here()) { setError(''); void desk.refresh(); }
     }
     catch (e) {
       if (!dialog.isAlive()) return;
@@ -1420,12 +1444,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
   const activeRules = state.rules.filter(rule => rule.phase !== 'ended');
   return <div className="trading-page oil-page spread-desk ns-desk">
     <header className="ns-top">
-      <h1 className="spread-title"><SpreadMark />原生跨所套利</h1>
+      <h1 className="spread-title" aria-label="原生跨所套利"><SpreadMark />原生跨所</h1>
       <span className="execution-badge" data-live={state.transport === 'live'}>{state.transport === 'live' ? '实盘' : '模拟'}</span>
-      <div className="ns-links">
-        {hasVarScreener && <a href="#/var-screener">Var 标的筛选</a>}
-        <a href="#/perpetual">合约价差机会</a>
-      </div>
       <section className="ns-var-panel" aria-label="交易账户概览">
         <span className="ns-sync" data-ready={synced}>
           {!state.venues.length ? '未绑定账户' : !synced ? '持仓待同步'
@@ -1445,8 +1465,6 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
         </button>
       </section>
     </header>
-    <NativeWorkspaceNav pairs={portfolio.pairs.length} rules={activeRules.length} jobs={jobs.length}
-      adl={!!state.adl?.incidents.length} attention={attentionTotal} />
     {stale && <p className="notice" role="status">执行状态可能已过期 · {desk.error?.message ?? '等待读取恢复'}</p>}
     {refreshError && <p className="execution-message warning" role="alert">刷新持仓与资产失败：{refreshError}</p>}
     {!state.venues.length && <p className="notice">尚未绑定执行账户。<a href="#/native-accounts">前往交易账户配置</a></p>}
@@ -1470,20 +1488,32 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
       </div>
     </section> : null}
 
-    <div className="ns-workspace-box"><div className="ns-workspace">
-      <NativePositionIndex portfolio={portfolio} selected={form} stale={stale}
-        rules={activeRules.map(rule => ({ id: rule.id, ticket: rule.ticket, status: ruleStatus(rule), review: rule.phase === 'review' }))} />
-      <NativeHistoryProvider quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
-        hasPerpetualMonitor={hasPerpetualMonitor} details={details} symbol={form.symbol} longVenue={form.longVenue} shortVenue={form.shortVenue} onExpired={sessionExpired}>
-      <NativeSpreadDetails
-        symbol={form.symbol}
-        longVenue={form.longVenue}
-        shortVenue={form.shortVenue}
-        quantity={form.mode === 'auto' && form.sizingMode === 'ladder' ? '' : form.timed?.maxQuantity ?? form.quantity}
-        refreshTrigger={0}
-        onDetails={setDetails}
-        onExpired={sessionExpired}
-      />
+    <NativeHistoryProvider quantity={legQuantity} hasPerpetualMonitor={hasPerpetualMonitor} details={details}
+      symbol={form.symbol} longVenue={form.longVenue} shortVenue={form.shortVenue} onExpired={sessionExpired}>
+      <NativeWorkspace portfolio={portfolio} selected={form} stale={stale} jobs={jobs}
+        screen={screen} navigate={navigate} locked={formLocked}
+        records={<NativeWorkspaceNav navigate={navigate} pairs={portfolio.pairs.length} rules={activeRules.length}
+          jobs={jobs.length} adl={!!state.adl?.incidents.length} attention={attentionTotal} />}
+        choose={next => {
+          if (formLocked || stale) return;
+          setForm(defaultForm(next, state.venues));
+          setScreen('trade');
+          setPrefillNonce(n => n + 1);
+        }}
+        rules={activeRules.map(rule => ({ id: rule.id, ticket: rule.ticket, status: ruleStatus(rule), review: rule.phase === 'review' }))}
+        market={<NativeSpreadDetails
+          hasVarScreener={hasVarScreener}
+          symbol={form.symbol}
+          longVenue={form.longVenue}
+          shortVenue={form.shortVenue}
+          quantity={legQuantity}
+          portfolio={portfolio}
+          stalePortfolio={stale}
+          showTicket={() => navigate('trade')}
+          refreshTrigger={0}
+          onDetails={setDetails}
+          onExpired={sessionExpired}
+        />}>
       <Ticket
         form={form}
         details={details}
@@ -1497,8 +1527,8 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
         onExpired={sessionExpired}
         onAccepted={accepted}
       />
-      </NativeHistoryProvider>
-    </div></div>
+      </NativeWorkspace>
+    </NativeHistoryProvider>
 
     {state.adl && state.adl.incidents.length > 0 ? <section className="trading-panel execution-panel ns-adl-panel" id="native-adl" tabIndex={-1} aria-labelledby="native-adl-title">
       <header className="trading-panel-heading">
@@ -1567,6 +1597,7 @@ export default function NativeSpreadPage({ pair, hasVarScreener = true, hasPerpe
           {spec && !rule.ticket.increase && <button type="button" className="button secondary" disabled={formLocked || stale}
             title="只填入参数，循环重置为单轮，需重新预览并确认" onClick={() => {
               if (stale || formLocked) return;
+              setScreen('trade');
               setForm(copyRule(rule.ticket));
               setPrefillNonce(n => n + 1);
             }}>复制为新规则</button>}

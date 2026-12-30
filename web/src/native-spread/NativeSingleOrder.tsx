@@ -49,11 +49,14 @@ export function NativeSingleOrder({ draft, portfolio, stale, live, onClose, onRe
   }
   const source = `${VENUE_NAMES[row.venue]} ${row.accountId} · ${row.quoteCurrency} 结算 · ${row.side === 'long' ? '多仓' : '空仓'}未配平 ${row.quantity} ${row.base}`;
   async function confirm(preview: SinglePreview) {
+    const origin = location.hash;
     await executeOrderConfirm({
       previewId: preview.id, confirmTitle: '确认' + title, confirmText: (live ? '实盘账户。' : '模拟账户。') + source + '。\n' + singleDescription(preview, row),
       dialog, slot: 'native-single-confirm', label: title, operation: 'confirm', isBusy: () => controller.current.busy,
       setBusy(value) { controller.current.busy = value; setBusy(value); }, currentPreviewId: () => current.current,
-      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: preview.id, requestId, confirmLive: true }),
+      send: requestId => writeTradeRequest<OilConfirmResult>('/api/confirm', { previewId: preview.id, requestId, confirmLive: true }, {
+        canReplay: () => dialog.isAlive() && location.hash === origin && current.current === preview.id && Date.now() < preview.expiresAt,
+      }),
       formatAccepted: result => acceptedJobText(result, title, '下方'), onAccepted: () => {}, clearPreview: () => setPlan(null),
       setUnanswered, setMessage,
     });

@@ -29,7 +29,7 @@ function portfolio(quantity, rules) {
 function details() {
   const leg = i => ({
     ...books[i], side: i ? 'short' : 'long', venue: venues[i], venueName: i ? 'Bybit' : 'Binance',
-    venueSymbol: symbol, settleAsset: 'USDT', bound: true, quoteTime: Date.now(), quoteSource: '模拟盘口',
+    venueSymbol: symbol, settleAsset: 'USDT', bound: true, quoteTime: Date.now(), quoteSource: '模拟盘口', depthKind: 'clob', quoteStale: false,
     mid: i ? '60060.5' : '59999.5', markPrice: '60000', bidAskDiff: '1', bidAskPct: 0.0017, bidAskBps: 0.17,
     funding: { intervalHours: 8, rate: null, rate8h: null, annualized: null, nextAt: null },
     spec: { contractSize: '1', quantityStep: '0.001', minQuantity: '0.001' }, warnings: [], impacts: [],
@@ -274,15 +274,17 @@ test('原生跨所切换站内标签保留草稿，关闭标签或显式带入�
   await page.route('**/api/native-spread/details*', route => {
     const params = new URL(route.request().url()).searchParams;
     const data = details();
+    data.symbol = params.get('symbol');
     data.base = params.get('symbol').replace(/USDT$/, '');
     for (const side of ['long', 'short']) {
       const venue = params.get(side + 'Venue');
+      data[side + 'Venue'] = venue;
       Object.assign(data[side], { venue, venueName: venue === 'bybit' ? 'Bybit' : 'Binance', venueSymbol: params.get('symbol') });
     }
     return json(route, data);
   });
   const tabs = page.locator('.open-pages');
-  const nativeTab = tabs.getByRole('link', { name: '原生跨所套利' });
+  const nativeTab = tabs.getByRole('link', { name: '跨所套利', exact: true });
   const logs = tabs.locator('a[href="#/logs"]');
   const quantity = page.getByLabel('每腿数量');
   const long = page.getByLabel('做多交易所');
@@ -339,7 +341,7 @@ test('原生跨所切换站内标签保留草稿，关闭标签或显式带入�
   assert.equal(await quantity.inputValue(), '', '同一带腿地址重新导入也以新组合为准');
   assert.equal(await long.inputValue(), 'binance');
   await quantity.fill('0.013');
-  await button('关闭标签 原生跨所套利').click();
+  await button('关闭标签 跨所套利').click();
   await nativeTab.waitFor({ state: 'detached' });
   await page.locator('.ns-ticket').waitFor({ state: 'detached' });
   await hash(page, '#/native-spread');
@@ -390,7 +392,7 @@ test('原生跨所等账户返回再恢复，晚到的外壳状态不重置输�
     await hash(page, '#/logs');
     await page.locator('.ns-ticket').waitFor({ state: 'detached' });
   };
-  const back = () => page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' }).click();
+  const back = () => page.locator('.open-pages').getByRole('link', { name: '跨所套利', exact: true }).click();
   await leave();
   const delayed = await nextRequest(page, '**/api/native-spread/state');
   await back();
@@ -419,6 +421,55 @@ test('原生跨所等账户返回再恢复，晚到的外壳状态不重置输�
   await leave();
   await back();
   assert.equal(await quantity.inputValue(), '', '执行服务变化后旧参数不能写回');
+});
+
+test('原生确认等待二次校验时切换通道，迟到的校验结果不能重发，返回只按原号核对', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  const writes = [], reads = [];
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules: [], portfolio: portfolio('0', []), jobs: [], transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.route('**/api/native-spread/preview', route => {
+    const native = route.request().postDataJSON();
+    return json(route, { id: randomUUID(), expiresAt: Date.now() + 60_000, intent: { native }, notional: '600',
+      legs: venues.map((venue, i) => ({ venue, symbol, side: i ? 'short' : 'long', accountId: '***1234',
+        orderSide: i ? 'sell' : 'buy', reduceOnly: false, quantity: native.quantity,
+        instrument: { contractSize: '1' }, priceBound: i ? '59999' : '60060', quote: { ...books[i], receivedAt: Date.now() } })) });
+  });
+  await page.route('**/api/trade-requests/v1/write/**', route => {
+    writes.push(route.request().postDataJSON());
+    return json(route, { code: 'step_up_required', scope: 'trade', methods: ['password'] }, 403);
+  });
+  await page.route('**/api/trade-requests/v1/status?*', route => {
+    const query = Object.fromEntries(new URL(route.request().url()).searchParams);
+    reads.push(query.requestId);
+    return json(route, { version: 1, ...query, state: 'unknown' });
+  });
+  const verify = await nextRequest(page, '**/api/security/step-up');
+  await page.goto(site.origin + '/#/native-spread');
+  await page.getByLabel('每腿数量（BTC）').fill('0.01');
+  await page.getByRole('button', { name: '预览双腿委托' }).click();
+  await page.getByRole('button', { name: '确认双腿委托' }).click();
+  await page.getByRole('button', { name: '确定发送' }).click();
+  const modal = page.locator('[data-stepup-modal]');
+  await modal.locator('[data-trading-mode]').uncheck();
+  await modal.locator('[data-stepup-modal-input]').fill('fixture');
+  await modal.locator('[data-stepup-modal-submit]').click();
+  const reply = await verify.taken;
+  await hash(page, '#/crossex');
+  await page.locator('.ns-desk').waitFor({ state: 'detached' });
+  await json(reply, { token: 'fixture-trade', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 });
+  await modal.waitFor({ state: 'hidden' });
+  await hash(page, '#/native-spread');
+  await page.locator('#native-ticket').getByText(/当前登录无法确认原请求/).waitFor();
+  assert.equal(await page.locator('#native-preview').count(), 0);
+  assert.equal(writes.length, 1);
+  assert.deepEqual(reads, [writes[0].requestId]);
 });
 
 test('原生跨所工作区定位保留委托草稿，盘口缺档与切换标的不会借用旧报价', async t => {
@@ -473,8 +524,8 @@ test('原生跨所工作区定位保留委托草稿，盘口缺档与切换标�
   await page.getByRole('button', { name: '盘口深度' }).click();
   assert.equal(await page.evaluate(() => document.activeElement.id), 'native-depth');
   await page.getByRole('button', { name: 'ETH', exact: true }).click();
-  await page.locator('#native-details h2').getByText('双边标的详情').waitFor();
-  assert.match(await page.locator('#native-details h2').innerText(), /ETHUSDT/);
+  await page.getByRole('button', { name: '持仓与规则 · 切换组合 · ETHUSDT' }).waitFor();
+  assert.match(await page.locator('#native-details h2').textContent(), /ETHUSDT.*双边标的详情/);
   assert.equal(await legs.count(), 0);
   await page.getByText(/读取标的详情失败/).waitFor();
   assert.equal(await legs.count(), 0);
@@ -511,14 +562,27 @@ test('原生工作台按合约与交易所速查配对、单腿和规则，定�
   const qty = page.getByLabel('每腿数量（BTC）');
   const market = page.locator('#native-details');
   await market.locator('.ns-books-top').waitFor();
+  const depth = market.getByRole('combobox', { name: '双腿订单簿档位' });
+  const ladder = market.getByRole('table', { name: 'Binance BTC 多普通盘订单簿' });
+  await depth.selectOption('3');
+  assert.deepEqual(await ladder.locator('tbody th').allTextContents(), ['卖3', '卖2', '卖1', '买1', '买2', '买3']);
+  assert.deepEqual(await ladder.locator('tr[data-side="asks"]').last().locator('td').allTextContents(), ['60000', '1']);
+  assert.equal(await market.locator('.cxl-book progress').count(), 4);
+  await market.getByText('多腿开仓均价').waitFor();
+  const inspector = page.getByRole('navigation', { name: '所选组合' });
+  await inspector.getByRole('button', { name: '风险' }).click();
+  await page.getByRole('heading', { name: '持仓风险' }).waitFor();
+  await inspector.getByRole('button', { name: '任务' }).click();
+  await page.getByRole('button', { name: '全部任务与历史' }).waitFor();
+  await inspector.getByRole('button', { name: '委托' }).click();
   const ticket = await page.locator('#native-ticket').elementHandle();
   await qty.fill('0.0370');
   assert.equal(await page.locator('.ns-workspace').evaluate(el => {
-    const [list, market, form] = ['.ns-index', '#native-details', '#native-ticket'].map(sel => el.querySelector(sel).getBoundingClientRect());
+    const [list, market, form] = ['.ns-index', '#native-details', '.cxw-inspector'].map(sel => el.querySelector(sel).getBoundingClientRect());
     return list.right <= market.left && market.right <= form.left && market.top === form.top;
   }), true);
   await search.fill('ByBIT');
-  assert.equal(await index.locator('.ns-index-items button').count(), 2);
+  assert.equal(await index.locator('.ns-index-items .cxw-summary').count(), 2);
   await index.getByRole('button', { name: '配对', exact: true }).click();
   await index.getByRole('button', { name: /BTCUSDT/ }).click();
   assert.ok(await page.locator('.native-pairs-table tr:focus').isVisible());
@@ -545,6 +609,20 @@ test('原生工作台按合约与交易所速查配对、单腿和规则，定�
   assert.equal(await qty.inputValue(), '0.0370');
   assert.equal(await page.getByLabel('做多交易所').inputValue(), 'binance');
   assert.equal(await page.getByLabel('做空交易所').inputValue(), 'bybit');
+  const mobileNav = page.getByRole('navigation', { name: '工作台快捷入口' });
+  await mobileNav.getByRole('button', { name: '任务' }).click();
+  await page.locator('#native-task:focus').waitFor();
+  await mobileNav.getByRole('button', { name: '风险' }).click();
+  await page.locator('#native-risk:focus').waitFor();
+  await mobileNav.getByRole('button', { name: '总览' }).click();
+  await page.locator('#native-details:focus').waitFor();
+  await index.getByRole('button', { name: '切换至此组合' }).click();
+  await page.getByLabel('每腿数量（SOL）').waitFor();
+  assert.equal(await page.getByLabel('每腿数量（SOL）').inputValue(), '');
+  assert.equal(await page.getByLabel('做多交易所').inputValue(), 'bybit');
+  assert.equal(await page.getByLabel('做空交易所').inputValue(), 'binance');
+  await market.getByText('行情返回的合约与所选组合不符，请刷新详情。').waitFor();
+  assert.equal(await market.locator('.cxl-book').count(), 0);
   assert.equal(await page.locator('.ns-desk [style]').count(), 0);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   assert.deepEqual(writes, []);

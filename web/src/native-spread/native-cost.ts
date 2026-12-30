@@ -66,7 +66,7 @@ function currentRate(leg: NativeLegDetail | undefined, now: number) {
   return decimal((f.rate8h! * 100).toFixed(14));
 }
 
-function feeValue(leg: NativeLegDetail | undefined, now: number) {
+export function feeValue(leg: NativeLegDetail | undefined, now: number) {
   const fee = leg?.takerFee;
   if (leg && fee?.checkedAt === publicFeeCheckedAt && (leg.assetClass === 'equity' || verifiedEquityBase(leg.venue, leg.venueSymbol))) return '';
   if (!fee || fee.basis !== 'public' || !Number.isFinite(fee.percent) || fee.percent! < 0 || fee.percent! > 10

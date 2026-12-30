@@ -19,7 +19,9 @@ function useAction({ stale, refresh, notify, sessionExpired }: ControlProps) {
   const locked = useRef(false), disabled = useRef(stale);
   disabled.current = stale;
   const [busy, setBusy] = useState(false);
-  const available = () => dialog.isAlive() && !disabled.current;
+  const origin = location.hash;
+  const here = () => dialog.isAlive() && location.hash === origin;
+  const available = () => here() && !disabled.current;
   const run = async (task: () => Promise<void>) => {
     if (locked.current || !available()) return;
     locked.current = true;
@@ -27,12 +29,15 @@ function useAction({ stale, refresh, notify, sessionExpired }: ControlProps) {
     notify('');
     try { await task(); }
     catch (error) {
+      if (!here()) return;
       if (error instanceof ApiError && error.status === 401) sessionExpired();
       else notify(error instanceof Error ? error.message : '规则操作未收到应答，请核对原请求');
     } finally {
       locked.current = false;
-      setBusy(false);
-      void refresh();
+      if (here()) {
+        setBusy(false);
+        void refresh();
+      }
     }
   };
   return { busy, run, dialog, available };
@@ -52,12 +57,12 @@ export function PauseRules({ rules, batch, ...props }: ControlProps & { rules: R
       domain: 'execution', label, operation: 'native-pause', slot: 'native-pause:' + (batch ? 'opening' : candidates[0]!.id),
     }, async requestId => {
       const reply = await writeTradeRequest<{ requestId: string; ids: string[] }>('/api/native-spread/pause',
-        { requestId, mode: batch ? 'open' : 'all', rules: candidates.map(ruleRef) });
+        { requestId, mode: batch ? 'open' : 'all', rules: candidates.map(ruleRef) }, { canReplay: available });
       if (reply.requestId !== requestId || reply.ids?.length !== candidates.length ||
         candidates.some((r, i) => reply.ids[i] !== r.id)) throw new Error('暂停应答与原规则不一致');
       return reply;
-    });
-    if (result.state === 'recovered') props.notify(tradeAcceptanceText(result.acceptance) + '请核对当前规则。');
+    }, { beforeNewRequest() { if (!available()) throw new Error('规则状态已变化，请刷新后重新核对'); } });
+    if (available() && result.state === 'recovered') props.notify(tradeAcceptanceText(result.acceptance) + '请核对当前规则。');
   };
   return <button className="button secondary" type="button" disabled={busy || props.stale}
     onClick={() => void run(pause)}>{label}{batch && `（${candidates.length}）`}</button>;
@@ -72,6 +77,7 @@ export function RuleMaintenance({ rule, base, ...props }: ControlProps & { rule:
     const edit = action === 'edit';
     const preview = await api<RulePreview>('/api/native-spread/rule-preview', {
       body: { ...ruleRef(rule), action, ...(edit && { changes: editChanges(rule.ticket, draft!) }) },
+      canReplay: available,
     });
     if (!available()) return;
     const message = previewMessage(rule, action, preview, base);
@@ -81,10 +87,11 @@ export function RuleMaintenance({ rule, base, ...props }: ControlProps & { rule:
       domain: 'execution', label, operation: 'native-rule-control', slot: 'native-rule-control:' + rule.id,
     }, async requestId => {
       const reply = await writeTradeRequest<{ previewId: string; accepted: boolean }>('/api/native-spread/rule-control',
-        { requestId, previewId: preview.previewId, confirmLive: true });
+        { requestId, previewId: preview.previewId, confirmLive: true }, { canReplay: available });
       if (!reply.accepted || reply.previewId !== preview.previewId) throw new Error('应答未确认原维护预览');
       return reply;
     }, { beforeNewRequest() { if (!available()) throw new Error('规则状态已变化，请刷新后重新预览'); } });
+    if (!dialog.isAlive()) return;
     if (result.state === 'recovered') props.notify(tradeAcceptanceText(result.acceptance) + '请核对当前规则。');
     setDraft(null);
   };

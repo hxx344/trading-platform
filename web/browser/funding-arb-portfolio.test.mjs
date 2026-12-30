@@ -144,7 +144,7 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   const tabs = page.locator('.open-pages');
   await tabs.locator('a[href="#/funding-arb"]').click();
   await review.waitFor({ state: 'detached' });
-  await tabs.getByRole('link', { name: '原生跨所套利' }).click();
+  await tabs.getByRole('link', { name: '跨所套利', exact: true }).click();
   await preview.waitFor();
   assert.equal(await page.getByLabel('开仓年化费差').inputValue(), '100.00');
   assert.equal(await review.count(), 0, '返回保留输入，不能沿用之前的预览');
@@ -158,6 +158,6 @@ test('持仓收益、预算和原生资金费规则草稿分开读取，预览�
   await hidden(page, false);
   await json(await denied.taken, { message: '原生状态权限已撤销' }, 403);
   await panel.getByText(/原生账户 · 待核实/).waitFor();
-  await tabs.getByRole('link', { name: '原生跨所套利' }).click();
+  await tabs.getByRole('link', { name: '跨所套利', exact: true }).click();
   assert.equal(await page.getByLabel('每腿数量').inputValue(), '', '持仓与分配页失权也要丢弃原生草稿');
 });

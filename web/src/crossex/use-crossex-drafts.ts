@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CrossTabContext, RestoreCrossInputs } from '../arbitrage/cross-tab.ts';
+import { readAccessDenied } from '../live-resource.ts';
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BalancePreview, PairConfig, PortfolioRow, Preview, RebalancePreview, ShortVenue,
 } from '../../../src/crossex/types.ts';
 import { isMakerMode } from '../../../src/crossex/types.ts';
@@ -49,25 +51,68 @@ export function useCrossExDrafts(inputs: ReturnType<typeof useCrossExInputs>, re
   } = read;
   const rebalanceDrafts = useMemo(() => new Map<string, RebalanceDraftEnvelope>(), [sessionScope, state?.bindingVersion]);
   const pausedDrafts = useMemo(() => new Map<string, { key: string; values: PausedDraft }>(), [sessionScope, state?.bindingVersion]);
+  const tab = useContext(CrossTabContext);
+  const restore = useContext(RestoreCrossInputs);
   const previousScope = useRef(sessionScope);
   const previousBinding = useRef(state?.bindingVersion);
+  const previousAccount = useRef(accountId);
+  const firstRead = useRef(true);
+  const denied = readAccessDenied(resource.error);
+  const accountScope = state && validSessionScope(sessionScope) && state.bindingVersion && accountId
+    ? JSON.stringify([sessionScope, state.bindingVersion, accountId]) : '';
+  // An import always starts with a clean ticket. A returning tab may restore plain
+  // opening fields only after the selected account, session and both legs match.
   useLayoutEffect(() => {
-    if (!sessionScope || (sessionScope === previousScope.current && state?.bindingVersion === previousBinding.current)) return;
+    if (denied || retired) {
+      firstRead.current = false;
+      drafts.current.clear();
+      updateDraft(entryDraft(activePair));
+      revision.current++;
+      setPreview(null);
+      setBalancePreview(null);
+      setRebalancePreview(null);
+    }
+  }, [denied, retired]);
+  useLayoutEffect(() => {
+    if (!tab || denied || retired || !state || switchingShort || resource.status !== 'ready') return;
+    if (tab.scope && (tab.scope !== accountScope && (accountScope || !state.configured)
+      || previousScope.current && previousScope.current !== sessionScope
+      || previousBinding.current && previousBinding.current !== state.bindingVersion)) tab.clear();
+    if (!accountScope || unavailable) return;
+    if (firstRead.current) {
+      firstRead.current = false;
+      const saved = restore && revision.current === 0 && tab.scope === accountScope && tab.inputs.get(activeKey);
+      if (saved && samePair(activePairOfDraft(saved), activePair)) {
+        updateDraft({ ...saved, pair: activePair });
+        return;
+      }
+    }
+    tab.scope = accountScope;
+    tab.lastPair = activePair;
+    if (busy) return;
+    if (draft.action === 'open' && !draft.addition && !draft.closeBasis) {
+      tab.inputs.set(activeKey, draft);
+    } else tab.inputs.delete(activeKey);
+  }, [tab, restore, denied, retired, state, switchingShort, resource.status, accountScope, unavailable, busy, activeKey, draft]);
+  useLayoutEffect(() => {
+    const accountChanged = previousAccount.current && accountId && previousAccount.current !== accountId;
+    if (accountId) previousAccount.current = accountId;
+    if (!sessionScope || (!accountChanged && sessionScope === previousScope.current && state?.bindingVersion === previousBinding.current)) return;
     // 账户或会话已切换时，仅保留所选双腿。单组快照也不能沿用旧账户的输入。
     if (previousScope.current) {
       drafts.current.clear();
       updateDraft(entryDraft(activePair));
     }
     previousBinding.current = state?.bindingVersion;
-    const sessionChanged = sessionScope !== previousScope.current;
+    const sessionChanged = previousScope.current !== sessionScope;
     previousScope.current = sessionScope;
     setBanner(null);
-    if (!sessionChanged) return;
-    revision.current++;
+    // 同一会话内换绑时保留原确认的失效提示。预览与旧账户输入仍立即清除。
+    if (sessionChanged) revision.current++;
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);
-  }, [sessionScope, state?.bindingVersion]);
+  }, [sessionScope, state?.bindingVersion, accountId]);
   useEffect(() => {
     setPreview(null);
     setBalancePreview(null);

@@ -33,6 +33,14 @@ export default defineConfig({
     rolldownOptions: { output: { codeSplitting: { groups: [
       { name: 'vendor-react', test: /[\\/]node_modules[\\/](?:react|react-dom|scheduler)[\\/]/ },
       { name: 'vendor-icons', test: /[\\/]node_modules[\\/]lucide-react[\\/]/ },
+      // Keep the desk's shared UI and read-only pricing dependencies together. Do not
+      // pull either execution screen into the other channel or the shell.
+      { name: 'desk-ui', includeDependenciesRecursively: false,
+        test: /[\\/]web[\\/]src[\\/](?:SpreadDesk|arbitrage[\\/](?:active|selection)|crossex[\\/](?:desk-navigation|VenueMark))\.tsx?$/ },
+      { name: 'desk-entry', includeDependenciesRecursively: false,
+        test: /[\\/]web[\\/]src[\\/]crossex[\\/](?:use-)?crossex-entry\.ts$/ },
+      { name: 'desk-market', includeDependenciesRecursively: false,
+        test: /[\\/]web[\\/]src[\\/]crossex[\\/](?:use-crossex-read|CrossExMarket|OpeningMargin|PairLeverage|portfolio-form|crossex-write|CrossExMakerAdvice|maker-advice|entry-costs)\.tsx?$/ },
       // Keep the HTML entry's static dependencies together when another feature adds a lazy import.
       { name: 'index', test: /[\\/]web[\\/]index\.html$/ },
     ] } } },

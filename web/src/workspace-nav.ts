@@ -40,8 +40,8 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   hynix: { workspace: 'trading', text: '海力士', href: '#/hynix' },
   // 金油（docs/goldoil.md）：与原油共用执行账户，与海力士同条件显示。
   goldoil: { workspace: 'trading', text: '金油', href: '#/goldoil' },
-  'native-spread': { workspace: 'trading', text: '原生跨所套利', href: '#/native-spread' },
-  crossex: { workspace: 'trading', text: 'CrossEx', href: '#/crossex' },
+  'native-spread': { workspace: 'trading', text: '跨所套利', href: '#/native-spread' },
+  crossex: { workspace: 'trading', text: '跨所套利', href: '#/crossex' },
   // 交易账户（docs/native-spread.md）：集中管理原生跨所 11 所下单账户与静态 CEX 托管状态；总是显示。
   'native-accounts': { workspace: 'trading', text: '交易账户', href: '#/native-accounts' },
   // DEX 价差（原 Var/Lighter 价差回归，docs/varlighter.md、docs/dexspread.md）：config.json 写了 "varLighter": false 时没有。
@@ -73,17 +73,25 @@ export const navEntries: Record<NavEntry, { workspace: WorkspaceId; text: string
   settings: { workspace: 'system', text: '设置', href: '#/settings' },
 };
 
-/** The entry a route belongs to: every page is its own entry (every options tab sits under 期权). The default page for
- * `#/` and unknown addresses is 总览驾驶舱 (route-parse.ts). */
+/** Keep each engine's route for deep links. Both routes share one open tab. */
+export function tabPage(page: NavEntry): NavEntry {
+  return page === 'crossex' ? 'native-spread' : page;
+}
+
 export function entryOf(route: Route): NavEntry {
-  return route.page;
+  return tabPage(route.page);
+}
+
+export function visibleEntries(available: ReadonlySet<NavEntry>): NavEntry[] {
+  return (Object.keys(navEntries) as NavEntry[]).filter(entry => available.has(entry)
+    && !(entry === 'crossex' && available.has('native-spread')));
 }
 
 export type WorkspaceGroup = { id: WorkspaceId; label: string; entries: NavEntry[] };
 
 /** The groups to show for the entries this service has; a workspace with no entry is left out, as in the workbench. */
 export function workspaceGroups(available: ReadonlySet<NavEntry>): WorkspaceGroup[] {
-  const entries = (Object.keys(navEntries) as NavEntry[]).filter(entry => available.has(entry));
+  const entries = visibleEntries(available);
   return workspaceOrder
     .map(id => ({ id, label: workspaceLabels[id], entries: entries.filter(entry => navEntries[entry].workspace === id) }))
     .filter(group => group.entries.length > 0);

@@ -1,4 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { CrossTabContext } from '../arbitrage/cross-tab.ts';
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Job, PairConfig, PortfolioRow, Receipt } from '../../../src/crossex/types.ts';
 import { isMakerMode } from '../../../src/crossex/types.ts';
 import { canRepriceContinuously, canRestoreClose, resolvePair, samePair } from '../../../src/crossex/pair.ts';
@@ -73,6 +74,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
   // 两处平仓估算沿用盘口组件的订阅，逐档推送不引起整个工作区重绘。
   const [boardExitHost, setBoardExitHost] = useState<HTMLDivElement | null>(null);
   const [earningsExitHost, setEarningsExitHost] = useState<HTMLDivElement | null>(null);
+  const tab = useContext(CrossTabContext);
   const inputs = useCrossExInputs(initialPair);
   const {
     draft, updateDraft, setBanner, busy, halting, setWriting, setHalting, lock, stopLock, revision,
@@ -192,7 +194,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     const canReplay = revoking ? () => {
       if (!dialog.isAlive() || token !== revision.current) return false;
       try { checkScope(); return true; } catch { return false; }
-    } : needsAccount ? () => currentDraft() && freshAccount() : undefined;
+    } : needsAccount ? () => currentDraft() && freshAccount() : () => dialog.isAlive() && token === revision.current;
     setPreview(null);
     setBalancePreview(null);
     setRebalancePreview(null);
@@ -201,6 +203,8 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
       // 依赖现场的操作和撤权已在 beforeSend 同步复查。停发沿用原有目标复核和原号保护。
       if (!beforeSend) checkScope();
       sent = requestId;
+      if (operation === 'setup') tab?.clear();
+      if (operation === 'start') tab?.inputs.delete(activeKey);
       readFence.current.bump();
       try {
         return await writeTradeRequest<Receipt>(`/api/crossex/${operation}`, {

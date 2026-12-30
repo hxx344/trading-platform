@@ -114,7 +114,7 @@ describe('standalone native accounts module & streamlined native spread page', {
       await mountMockApi(page);
       await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/' + venue);
       const quantity = page.getByLabel('每腿数量');
-      const tab = page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' });
+      const tab = page.locator('.open-pages').getByRole('link', { name: '跨所套利', exact: true });
       await quantity.fill('0.075');
       await hash(page, '#/native-accounts/' + venue);
       const isVar = venue === 'variational';
@@ -154,7 +154,7 @@ describe('standalone native accounts module & streamlined native spread page', {
       }));
       await page.goto(site.origin + '/#/native-spread/BTCUSDT/binance/' + venue);
       const quantity = page.getByLabel('每腿数量');
-      const tab = page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' });
+      const tab = page.locator('.open-pages').getByRole('link', { name: '跨所套利', exact: true });
       const remove = page.getByRole('button', { name: isVar ? '移除 token' : '移除账户', exact: true });
       await quantity.fill('0.082');
       await hash(page, '#/native-accounts/' + venue);
@@ -282,7 +282,7 @@ describe('standalone native accounts module & streamlined native spread page', {
     }));
     assert.equal(layout.overflow, 0, '1280 视口下交易账户页不应横向溢出');
     assert.equal(layout.inlineStyles, 0, '交易账户页不应包含内联 style=');
-    await page.locator('.open-pages').getByRole('link', { name: '原生跨所套利' }).click();
+    await page.locator('.open-pages').getByRole('link', { name: '跨所套利', exact: true }).click();
     assert.equal(await page.getByLabel('每腿数量').inputValue(), '', '保存或移除交易账户后不恢复旧草稿');
   });
 

@@ -232,19 +232,20 @@ function revokeGate(book: Book) {
 }
 
 // 只允许已入账成交对应的首次建仓或归零。换号只能发生在空转非空的第一条回报内。
-function changed(rt: Observer, v: LegacyVenue, origin: Origin, source: Basis | undefined) {
+function positionIssue(rt: Observer, v: LegacyVenue, origin: Origin, source: Basis | undefined) {
   const symbol = legacyKoruSymbol(v);
   const state = rt.positionStateEpoch?.(symbol) ?? 0, epoch = rt.positionEpoch?.(symbol) ?? 0;
   const entry = source?.action === 'open' && !origin.held && (v === 'GATE' ? source.flatGate && source.gateAt : source.flatShort && source.shortAt);
   const exit = origin.held && new D(rt.book.state.owned[v]).isZero() && (v === 'GATE' ? source?.gateAt : source?.shortAt);
-  if (state !== origin.state && (state !== origin.state + 1 || !(entry || exit))) return true;
+  if (state !== origin.state && (state !== origin.state + 1 || !(entry || exit))) return 'changed';
   if (entry && rt.positionSegment) {
     const first = rt.positionSegment(symbol);
     // 重启后首读可能直接非空，转换次数仍为零。缺证不能靠之后读数补齐。
-    if (first && (!first.complete || first.epoch !== epoch)) return true;
-    if (state !== origin.state) return !first;
+    if (first && first.epoch !== epoch) return 'changed';
+    if (first && !first.complete) return 'missing';
+    if (state !== origin.state) return first ? undefined : 'missing';
   }
-  return epoch !== origin.epoch;
+  if (epoch !== origin.epoch) return 'changed';
 }
 
 // 计划与自动修复共同核对实际合约和全户数量。私有快速对冲已有推送守卫，全户读数只可否决。
@@ -261,11 +262,12 @@ export function koruDispatchGuard(rt: Observer, revoke: (reason: string) => void
       if (closeReduction && v === 'GATE' && source?.gateRevoked) continue;
       const held = !new D(s.owned[v]).isZero() || (v === 'GATE' ? source?.flatGate === false : source?.flatShort === false);
       const other = held && latest && koruPositionStatus(s, latest, v) === 'changed';
-      if (other || changed(rt, v, window.legs.get(v)!, source)) {
-        const reason = v + ' 持仓编号或创建时间已变化';
+      const issue = other ? 'changed' : positionIssue(rt, v, window.legs.get(v)!, source);
+      if (issue) {
+        const reason = v + ' 持仓编号或创建时间' + (issue === 'missing' ? '缺失或变化' : '已变化');
         if (closeReduction && v === 'GATE') revokeGate(book);
         else revoke(reason);
-        throw conflict(reason);
+        throw issue === 'missing' ? missing(v) : conflict(reason);
       }
     }
     if (!account || !rt.latestAccount) return;

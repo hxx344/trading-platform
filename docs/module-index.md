@@ -94,6 +94,7 @@
 | 原油双腿 | [docs/oil.md](oil.md) |
 | 海力士双腿交易 | [docs/hynix.md](hynix.md) |
 | 金油双腿交易（XAU 对 CL / BZ） | [docs/goldoil.md](goldoil.md) |
+| 原生跨所交易工作台、持仓与规则速查、手机行情与委托导航 | [工作台](native-spread.md#原生跨所交易工作台2026-12-31r2) · [审查与验收](reviews/2026-12-31-native-workbench.md) |
 | 合约价差原生跨所套利（交易账户 Bitget 经典与统一账户 UTA、双腿工作区、站内标签切换保留委托草稿、动态限价、深度与步长保护、快速推进、手动、自动规则与持仓归属、Binance 开仓持仓限额与 -2027 自动降杠杆） | [docs/native-spread.md](native-spread.md) |
 | 原生跨所配对加仓与默认双向 ADL 自动平衡（R3） | [docs/native-spread.md](native-spread.md#配对加仓与默认双向-adl-自动平衡2026-12-29r3) |
 | 原生跨所配对分时加仓、挂单首腿与已实现资金费率（R3） | [docs/native-spread.md](native-spread.md#配对分时加仓挂单首腿与已结算费率2026-12-29r3) |

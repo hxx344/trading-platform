@@ -1105,8 +1105,15 @@ test('缩量子单普通撤单结算等待别组历史，零成或部成低于�
     if (extra) continue;
     f.flags.onPlace = () => {};
     f.restart();
-    await f.recover();
+    if (autoResumeAt(f.a.book.state) !== null) await f.recover();
+    else {
+      assert.equal(f.a.book.state.pendingConflict, true, mode);
+      assert.equal(f.a.book.state.job!.autoResume, undefined, mode);
+      await assert.rejects(reconcileGenericPending(f.a.runtime), /冲突/);
+    }
     assert.equal(f.a.book.state.job!.pending?.text, o.text);
+    assert.equal(f.a.book.state.job!.genericRepair?.hedged, '0');
+    assert.equal(f.a.book.currentMakerExecution('text', o.text), undefined);
     assert.deepEqual(f.orders.map(v => v.qty), ['0.1', '0.1', '0.05']);
   }
 });

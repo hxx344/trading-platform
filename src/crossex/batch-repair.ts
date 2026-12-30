@@ -266,7 +266,7 @@ function repairGuard(
       throw conflict('单腿修复条件已变化');
     }
     requireJobWindow(cur.job, now());
-    verifyBatchPositions(book, account, now(), 'repair');
+    verifyBatchPositions(runtime, account, 'repair');
     requireOwned(cur, account, now());
   };
 }
@@ -290,7 +290,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
   const account = await api.account();
   authorize();
   if (book.revision !== revision) throw conflict('自动修复期间账本已变化');
-  verifyBatchPositions(book, account, now(), 'repair');
+  verifyBatchPositions(runtime, account, 'repair');
   requireOwned(s, account, now());
   const price = priceRepair(now, repair, quotes);
   if (!price) return;
@@ -307,7 +307,7 @@ export async function repairGenericResidual(runtime: Runtime, authorize: () => v
     const after = await readAccountAfterGenericSettled(runtime, api, [{ order, settledAt: now() }],
       ownedSymbolMap(s.owned, s.ownedBySymbol));
     authorize();
-    const proof = verifyBatchPositions(book, after, now(), 'repair', order);
+    const proof = verifyBatchPositions(runtime, after, 'repair', order);
     requireOwned(book.state, after, now());
     book.update(d => {
       if (proof) d.job!.genericRepair!.positions = proof;

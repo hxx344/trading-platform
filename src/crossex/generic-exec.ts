@@ -181,7 +181,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
       quotes, readAccountAfterGenericSettled(runtime, api, [settledFirst], first.preOwnedMap, undefined, undefined, positionHint),
     ]);
     if (owner.status === 'rejected') throw owner.reason;
-    const proof = verifyBatchPositions(book, owner.value, now(), 'initial', orderFirst);
+    const proof = verifyBatchPositions(runtime, owner.value, 'initial', orderFirst);
     if (proof) book.update(s => { s.job!.genericRepair!.positions = proof; });
     if (prices.status === 'rejected') throw prices.reason;
     const snapshot = hedgeSnapshot(runtime, api, control, first, monitor, hedgeGuardCtx, prices.value, owner.value);
@@ -223,7 +223,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const fence = hedgeCloseFence(book, job.autoResume?.generic);
     if (fence && hasPrivateRead(book)) await runtime.reads.settleJob(fence.jobId, fence.check);
     const afterAcc = await readAccountAfterGenericSettled(runtime, api, [settledFirst, settledSecond], dispatch.beforeSecondOwned);
-    const afterProof = verifyBatchPositions(book, afterAcc, now(), 'initial', orderSecond);
+    const afterProof = verifyBatchPositions(runtime, afterAcc, 'initial', orderSecond);
     requireOwned(book.state, afterAcc, now());
     if (conditional) requireRemainingIdentity(book.state, pair, account, afterAcc);
     const positions = closePositions(book, control);

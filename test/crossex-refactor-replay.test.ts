@@ -6,17 +6,19 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { createClient, OrderRejected } from '../src/crossex/client.ts';
-import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
+import { capturePush, checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executeAcceptedGenericBalance, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
 import { requirePairBalanceReady } from '../src/crossex/guards.ts';
 import { emptyEvidence, flat, ledgerStore, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
-import { ownedQtyFor } from '../src/crossex/pair.ts';
+import { ownedQtyFor, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { pricePairBalance } from '../src/crossex/pair-pricing.ts';
 import { projectAccount } from '../src/crossex/portfolio-account.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
 import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
+import { executionConfirmation } from '../src/crossex/service-command.ts';
+import { prepareJobTransition } from '../src/crossex/service-control.ts';
 import type { Account, Intent, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
 
 const pair: PairConfig = {
@@ -64,6 +66,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
   peer.job!.id = randomUUID();
   peer.job!.plan.pair = shared;
   const positions: Record<string, string> = { [a]: '0', [b]: '0' };
+  const identities: Record<string, [string, string]> = {};
   const orders = new Map<string, Order>();
   const sends: Intent[] = [], cancels: [string, string][] = [], queries: string[] = [];
   const atSend: { pending: Intent | null; done: string; settled: string[] }[] = [];
@@ -81,7 +84,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
   function report(i: Intent, id: string, filled: string, terminal: boolean) {
     const delta = Number(filled) - Number(orders.get(i.text)?.filled ?? 0);
     positions[i.symbol!] = String(Number(positions[i.symbol!]) + (i.side === 'BUY' ? delta : -delta));
-    orders.set(i.text, { ...i, id, at, filled, average: i.price, terminal,
+    orders.set(i.text, { ...i, id, at, filled, average: filled === '0' ? null : i.price, terminal,
       status: !terminal ? 'OPEN' : filled === i.qty ? 'FILLED' : 'CANCELLED' });
   }
   const receivedVia: ('WS' | 'REST')[] = [];
@@ -117,7 +120,7 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
       missingAfterCancel = true;
     },
     client: guard => ({
-      async account() { return projectAccount(await withPositionEvidence(rawAccount()), scope); },
+      async account() { return projectAccount(await withPositionEvidence(rawAccount(), identities), scope); },
       async place(i, watch, ws) {
         if (!transport) {
           // 自定义适配器未将守卫错误分类为明确未发，执行器须按结果未知处理。
@@ -171,8 +174,121 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     return [job.status, job.done, job.batches, ownedQtyFor(book.state, a), ownedQtyFor(book.state, b)];
   }
   return { get book() { return book; }, get job() { return book.state.job!; }, get store() { return store; },
-    runtime, restart, resume, progress, now, account, peer, positions, orders, sends, receivedVia, atSend, cancels, queries, hedgeFills, fault };
+    runtime, restart, resume, progress, now, account, peer, positions, identities, orders, sends, receivedVia, atSend, cancels, queries, hedgeFills, fault };
 }
+
+// 由真实查单解析器核实撤余原号及逐笔，区分成交、建仓与撤余终态的时刻。
+async function timedOpening(t: TestContext, created: number, times: number[], mode: 'normal' | 'late' | 'missing-id' = 'normal') {
+  const r = replay(t), runtime = r.runtime(), client = runtime.client, start = r.now();
+  r.identities[a] = [mode === 'missing-id' ? '' : '71', String(start + created)];
+  r.hedgeFills.push('0');
+  runtime.client = guard => {
+    const api = client(guard), lookup = api.lookup;
+    api.lookup = async (i, id, watch) => {
+      if (i.symbol !== a) return lookup(i, id, watch);
+      const o = r.orders.get(i.text)!;
+      const base = { user_id: uid, symbol: a, text: i.text, order_id: o.id, side: i.side, exchange_type: i.venue };
+      if (!o.terminal) {
+        await runtime.pause(500);
+        r.positions[a] = '4';
+        Object.assign(o, { terminal: true, status: 'CANCELLED', filled: '4', at: start + 400 });
+        if (mode !== 'late') capturePush(r.book, times.map((at, n) => ({ ...base, transaction_id: String(81 + n),
+          create_time: String(start + at), qty: String(4 / times.length), price: i.price })), true);
+      }
+      const detail = { ...base, type: 'LIMIT', time_in_force: i.tif, reduce_only: 'false', position_side: 'NONE',
+        position_mode: 'SINGLE', attribute: 'COMMON', business_type: 'FUTURE', qty: i.qty, price: i.price,
+        executed_qty: o.filled, executed_avg_price: o.average, executed_amount: String(4 * Number(o.average)),
+        state: o.status, update_time: String(o.at) };
+      return createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json(detail), undefined, uid)
+        .lookup(i, id, watch);
+    };
+    return api;
+  };
+  await executePairBatch(runtime);
+  assert.equal(r.job.genericRepair?.first?.at, start + 400, r.job.message);
+  if (mode === 'late') {
+    assert.equal(r.sends.length, 2);
+    const first = r.job.genericRepair!.first!;
+    checkLateRouterEvidence(r.book, { user_id: uid, symbol: a, text: first.text, order_id: first.id, side: first.side,
+      exchange_type: first.venue, transaction_id: '81', create_time: String(start + times[0]), qty: '4',
+      price: first.price }, true, r.now());
+    assert.ok(r.job.autoResume);
+  }
+  assert.equal(r.book.state.hedgeVeto?.trades?.[r.sends[0].text]['trade-81'].at, start + times[0]);
+  assert.equal(r.job.done, '4');
+  assert.equal(r.job.pending, null);
+  r.restart();
+  if (autoResumeAt(r.book.state) !== null) await r.resume();
+  return r;
+}
+
+test('CX-POS-FILL-TIME 完整逐笔早于新仓即拒绝首轮及重启后补单，不能以撤余时间追认', async t => {
+  for (const times of [[200], [350, 200]]) {
+    const original = await timedOpening(t, 200, times);
+    assert.deepEqual(original.sends.map(o => o.qty), ['6', '4', '4'], original.job.message);
+    assert.equal(original.positions[b], '-4');
+    const replaced = await timedOpening(t, 300, times);
+    assert.deepEqual(replaced.sends.map(o => o.qty), ['6'], replaced.job.message);
+    assert.equal(replaced.job.autoResume, undefined);
+    assert.equal(replaced.job.genericRepair?.hedged, '0');
+    assert.equal(replaced.positions[b], '0');
+  }
+  const missing = await timedOpening(t, 300, [200], 'missing-id');
+  assert.deepEqual(missing.sends.map(o => o.qty), ['6']);
+  assert.equal(missing.job.autoResume, undefined);
+  const late = await timedOpening(t, 300, [200], 'late');
+  assert.deepEqual(late.sends.map(o => o.qty), ['6', '4']);
+  assert.equal(late.job.autoResume, undefined);
+  assert.equal(late.job.genericRepair?.hedged, '0');
+});
+
+test('CX-POS-SKEW 可信撤余查单早逐笔一毫秒仍可核实新仓，超过逐笔则拒绝', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_000_500 });
+  for (const created of [401, 402]) {
+    const r = await timedOpening(t, created, [401]);
+    assert.deepEqual(r.sends.map(o => o.qty), created === 401 ? ['6', '4', '4'] : ['6'], r.job.message);
+    assert.equal(r.positions[b], created === 401 ? '-4' : '0');
+    if (created === 402) assert.equal(r.job.autoResume, undefined);
+  }
+});
+
+test('CX-POS-REVOKE 暂停或停止后只对原持仓及时减险，同量换号不得发送首轮只减单', async t => {
+  for (const action of ['pause', 'stop'] as const) for (const replace of [false, true]) {
+    const r = replay(t), runtime = r.runtime(), client = runtime.client;
+    Object.assign(r.positions, { [a]: '12', [b]: '-12' });
+    r.book.update(s => {
+      setOwnedSymbol(s, a, '12');
+      setOwnedSymbol(s, b, '-12');
+      Object.assign(s.job!.plan, { action: 'close', spreadBps: '-300' });
+    });
+    runtime.client = guard => {
+      const api = client(guard), read = api.account;
+      api.account = async (...args) => {
+        if (r.sends.length === 1 && r.job.autoResume) {
+          prepareJobTransition({ book: r.book, now: r.now, body: {}, s: r.book.state, job: r.job,
+            working: true, confirmation: executionConfirmation({}), assertNotPreempted() {}, guardL205Open() {},
+            accept(receipt, change) { r.book.update(s => change(s, r.now())); return receipt; },
+          }, action, assert.fail, assert.fail).apply();
+          runtime.stopMaker!();
+          if (replace) r.identities[b] = ['799', String(r.now())];
+        }
+        return read(...args);
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    assert.equal(r.job.autoResume, undefined, r.job.message);
+    assert.equal(r.cancels.length, 1);
+    assert.equal(r.job.done, '4');
+    assert.equal(r.job.pending, null);
+    assert.deepEqual(r.sends.map(o => [o.side, o.qty, o.reduceOnly]),
+      replace ? [['SELL', '6', true]] : [['SELL', '6', true], ['BUY', '4', true]], r.job.message);
+    if (replace) assert.match(r.job.message, /持仓身份/);
+    r.restart();
+    assert.equal(autoResumeAt(r.book.state), null);
+    assert.equal(ownedQtyFor(r.book.state, b), replace ? '-12' : '-8');
+  }
+});
 
 function firstGuard(t: TestContext, transport?: 'WS' | 'REST', current = false) {
   const r = replay(t), runtime = r.runtime(transport);

@@ -76,7 +76,7 @@ export function firstSubmission(
       },
       start: job.autoResume?.generic === true && job.autoResume.until === job.validUntil && canAutoResume(plan) ? {
         batch: batchId, binding: book.state.bindingVersion, until: job.validUntil, pair: pairKey(pair),
-        positions: batchPositions(account, job, batchId, book.state.bindingVersion),
+        positions: batchPositions(account, job, batchId, book.state.bindingVersion, runtime),
         beforeA: ownedMap[legA.symbol] ?? '0', beforeB: ownedMap[legB.symbol] ?? '0', beforeDone: job.done,
         maxA: pricing.next, maxB: pricing.nextB!, hedged: '0', reduced: '0', reductions: 0,
         priorReductions: job.autoResume.done === job.done ? job.autoResume.reduces ?? 0 : 0,

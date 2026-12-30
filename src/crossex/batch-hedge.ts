@@ -81,7 +81,7 @@ export function hedgeSnapshot(
     const watching = observing();
     if (version !== verifiedChanges) throw conflict('对冲前账户或风险条件变化，请复核持仓');
     const next = await api.account(undefined, openReadCheck(runtime));
-    verifyBatchPositions(book, next, now(), 'initial');
+    verifyBatchPositions(runtime, next, 'initial');
     const nextMeta = makerBase(next);
     const legCheckChanged = [firstLeg.symbol, secondLeg.symbol].some(key =>
       accountLevFor(next, key) !== accountLevFor(hedgeAcc, key)
@@ -167,7 +167,7 @@ export function hedgeSubmission(
     if (abortReason) {
       throw conflict(`对冲前行情或账户已过期（${abortReason}），${recoveryHint}`);
     }
-    verifyBatchPositions(book, snapshot.account, now(), 'initial');
+    verifyBatchPositions(runtime, snapshot.account, 'initial');
   }
   return { beforeSecondOwned, needsRecheck, expired, repriceRisk, requireUndisputedFirst, guard };
 }

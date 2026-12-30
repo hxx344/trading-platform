@@ -1,10 +1,12 @@
-import { batchBelongsTo, type GenericRepair } from './batch-rules.ts';
+import { sameBatchScope, type GenericRepair } from './batch-rules.ts';
+import { timedReport } from './evidence-facts.ts';
+import type { Runtime } from './execution.ts';
 import { D, requireOwned } from './guards.ts';
-import { conflict, digest, type Book } from './ledger.ts';
+import { conflict, digest, type Book, type Ledger } from './ledger.ts';
 import { isGenericFirstOfBatch, isGenericHedgeText } from './order-identity.ts';
 import { intentSymbol, openOrderSide, ownedQtyFor, pairKey, resolveMakerLeg, resolvePair } from './pair.ts';
 import { positionIdentityFor } from './portfolio-account.ts';
-import type { Account, Job, LegSpec, Order } from './types.ts';
+import type { Account, Job, LegSpec, Order, PairConfig } from './types.ts';
 
 export const POSITION_REVIEW = '本批持仓身份已变化或缺失，已停止自动恢复，请人工核对原单与持仓';
 
@@ -16,11 +18,52 @@ function position(account: Account, { symbol }: LegSpec) {
   return digest(JSON.stringify([symbol, row[0], row[1]]));
 }
 
-export function batchPositions(account: Account, job: Job, batch: string, binding: string) {
+// 代次与全户观察同寿命，不能把上次进程的计数拿到重启后比较。每个账本只留当前一批。
+type Observation = { epoch: number; seen: boolean };
+const epochs = new WeakMap<Book, { scope: string; a: Observation; b: Observation }>();
+
+function observed(runtime: Runtime, symbol: string): Observation {
+  return { epoch: runtime.positionEpoch?.(symbol) ?? 0, seen: runtime.positionSeen?.(symbol) ?? false };
+}
+
+export function batchPositions(account: Account, job: Job, batch: string, binding: string, runtime?: Runtime) {
   const pair = resolvePair(job.plan);
   const scope = digest(JSON.stringify([account.uid, binding, job.id, job.validUntil, batch, pairKey(pair),
     job.plan.action, resolveMakerLeg(job.plan)]));
+  if (runtime?.positionEpoch) epochs.set(runtime.book, {
+    scope, a: observed(runtime, pair.legA.symbol), b: observed(runtime, pair.legB.symbol),
+  });
   return { scope, a: position(account, pair.legA), b: position(account, pair.legB) };
+}
+
+// 仅由已通过 validateReport 的正成交终态在清理原号证据前调用。撤余晚于成交，
+// 不能把两者之间新建的仓位追认为本单。只有逐笔完整核清的 1ms 特例才用末笔时钟。
+export function recordOpeningTime(s: Ledger, batch: GenericRepair, order: Order, pair: PairConfig) {
+  const key = intentSymbol(order) === pair.legA.symbol ? 'a' : 'b';
+  if (batch.positions?.[key] !== null ||
+      !(isGenericFirstOfBatch(order.text, batch.batch) || isGenericHedgeText(order.text, batch.batch))) return;
+  const skew = order.status === 'CANCELLED' && s.pendingUpdate === order.at + 1;
+  let earliest = skew ? s.pendingUpdate : order.at;
+  for (const [qty, report] of Object.entries(s.pendingPartialAmounts ?? {})) {
+    if (qty !== '0' && timedReport(report) && report.firstAt < order.at) earliest = Math.min(earliest, report.firstAt);
+  }
+  for (const trade of Object.values(s.pendingTrades)) {
+    if (trade.at && trade.filled && new D(trade.filled).gt(0)) earliest = Math.min(earliest, trade.at);
+  }
+  const times = batch.openingAt ??= {};
+  times[key] = Math.min(earliest, times[key] ?? earliest);
+}
+
+// 迟到逐笔可以收紧已记时间，也能否决缺少 openingAt 的旧批次。它不能建立身份。
+function createdAfterFill(s: Ledger, batch: GenericRepair, key: 'a' | 'b', leg: LegSpec, created: number) {
+  const at = batch.openingAt?.[key];
+  if (at !== undefined && (!Number.isSafeInteger(at) || created > at)) return true;
+  const veto = s.hedgeVeto;
+  if (!batch.first || veto?.batch !== batch.batch) return false;
+  const first = intentSymbol(batch.first) === leg.symbol;
+  return Object.entries(veto.trades ?? {}).some(([text, trades]) =>
+    (first ? text === batch.first!.text : isGenericHedgeText(text, batch.batch)) &&
+    Object.values(trades).some(t => t.at !== undefined && created > t.at && t.filled && new D(t.filled).gt(0)));
 }
 
 // 只允许原发送栈用刚结清的开仓单，为期初全户空仓的合约建立一次身份。
@@ -33,10 +76,12 @@ function openedHere(order: Order, leg: LegSpec, batch: GenericRepair, held: stri
 }
 
 export function verifyBatchPositions(
-  book: Book, account: Account, now: number, phase: 'initial' | 'repair' | 'lag', settled?: Order,
+  runtime: Runtime, account: Account, phase: 'initial' | 'repair' | 'lag', settled?: Order,
 ) {
+  const { book } = runtime, now = runtime.now();
   const s = book.state, job = s.job, batch = job?.genericRepair;
-  if (!job?.autoResume?.generic || !batch?.first) return;
+  // 暂停、停止只撤销后续自动恢复。已经成交的首腿仍须核实原仓后才可即时减险。
+  if (!job || !batch?.first || (phase === 'repair' && !job.autoResume?.generic)) return;
   if (settled && (job.lastOrders[0]?.text !== settled.text || job.lastOrders[0].id !== settled.id)) {
     throw conflict('核仓时原单或任务已变化，请重新核对');
   }
@@ -54,13 +99,30 @@ export function verifyBatchPositions(
     });
     throw conflict(POSITION_REVIEW);
   };
-  if (!saved || saved.scope !== current.scope || !batchBelongsTo(s, job, batch) || batch.pair !== pairKey(pair)) return stop();
+  if (!saved || saved.scope !== current.scope || !sameBatchScope(s, job, batch) || batch.pair !== pairKey(pair) ||
+      (job.autoResume && job.autoResume.until !== batch.until)) return stop();
+  const previous = epochs.get(book);
+  const unseen = { epoch: 0, seen: false };
+  const start = previous?.scope === saved.scope ? { ...previous } : { scope: saved.scope, a: unseen, b: unseen };
+  const latest = runtime.latestAccount?.();
   const next = { ...saved };
   for (const key of ['a', 'b'] as const) {
     const leg = key === 'a' ? pair.legA : pair.legB;
     const held = ownedQtyFor(s, leg.symbol);
     const before = saved[key], actual = current[key];
     if (phase === 'repair' && before !== null && !before) return stop();
+    // 先返回的异号即使采样更早或同毫秒，也不能被迟到的旧账户覆盖。全户快照只可否决。
+    const seen = observed(runtime, leg.symbol), prior = start[key];
+    // 初次见仓号不换代。曾有旧仓且本批起点已平，合法新开才允许在空仓基础上换代一次。
+    const opening = before === null && job.plan.action === 'open' && !new D(held).isZero() &&
+      (phase === 'lag' || (actual !== null && settled && openedHere(settled, leg, batch, held)));
+    if (seen.epoch !== prior.epoch && !(opening && prior.seen && seen.epoch === prior.epoch + 1)) return stop();
+    if (before === null && !opening && !prior.seen && seen.seen) return stop();
+    if (phase !== 'lag' && latest && latest.uid === account.uid && latest.at >= account.at &&
+        position(latest, leg) !== actual) return stop();
+    const created = Number(positionIdentityFor(account, leg.symbol)?.[1]);
+    // 编号缺失时仍保留已知的创建时间反证。
+    if (actual !== null && job.plan.action === 'open' && createdAfterFill(s, batch, key, leg, created)) return stop();
     // 只减可以把本组合约清零。仍有同向共享份额时 actual 非空，照常比对全户身份。
     if (actual === null && new D(held).isZero() &&
         (before === null || job.plan.action === 'close' || new D(batch.reduced).gt(0))) continue;
@@ -69,11 +131,11 @@ export function verifyBatchPositions(
       if (before && before !== actual) return stop();
       continue;
     }
-    if (before === null && actual !== null && settled && openedHere(settled, leg, batch, held)) {
-      const created = Number(positionIdentityFor(account, leg.symbol)?.[1]);
+    if (opening && actual !== null) {
       if ((!actual && phase === 'repair') || account.peerPositionsBySymbol?.[leg.symbol] ||
-          !Number.isSafeInteger(settled.at) || created > settled.at || created >= batch.until) return stop();
+          !Number.isSafeInteger(batch.openingAt?.[key]) || created >= batch.until) return stop();
       next[key] = actual;
+      start[key] = seen;
       continue;
     }
     // 首轮成交的即时对冲沿用原风控。来源不提供身份时不能授予后续自动补差或回退。
@@ -82,6 +144,7 @@ export function verifyBatchPositions(
   }
   if (saved.a !== next.a || saved.b !== next.b) {
     requireOwned(s, account, now);
+    epochs.set(book, start);
     return next;
   }
 }

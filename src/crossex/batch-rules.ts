@@ -21,6 +21,8 @@ export interface GenericRepair {
   beforeDone: string;
   /** null 是已核实的全户空仓，空字符串是非零仓缺证。旧账缺字段，不从重启后的实仓补造。 */
   positions?: { scope: string; a: string | null; b: string | null };
+  /** 本批从全户空仓开出的仓位，创建时间不得晚于最早已核实的成交。 */
+  openingAt?: { a?: number; b?: number };
   maxA: string;
   maxB: string;
   first?: Order;
@@ -80,9 +82,13 @@ export function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?:
   return true;
 }
 
-export function batchBelongsTo(s: Ledger, job: Job, batch: GenericRepair) {
+export function sameBatchScope(s: Ledger, job: Job, batch: GenericRepair) {
   return batch.binding === s.bindingVersion && batch.until === job.validUntil &&
-    job.autoResume?.until === batch.until && !!s.activePair && batch.pair === pairKey(s.activePair);
+    !!s.activePair && batch.pair === pairKey(s.activePair);
+}
+
+export function batchBelongsTo(s: Ledger, job: Job, batch: GenericRepair) {
+  return sameBatchScope(s, job, batch) && job.autoResume?.until === batch.until;
 }
 
 export function matchesBatchLead(plan: Plan, batch: GenericRepair, first: Order, lead: LegSpec) {

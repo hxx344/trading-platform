@@ -305,6 +305,83 @@ test('CX-POS-REPAIR 平仓残腿同量换号后重启不得只减新空仓或共
   }
 });
 
+test('CX-POS-EPOCH 并发读到共享腿换号后旧快照不得批准首轮或修复，对其他合约换号不误拦', async t => {
+  for (const initial of [false, true]) for (const delta of [200, 0, -1, null]) {
+    const { f, position, job } = initial ? await exitFixture(t) : await splitResidual(t, 'close', true);
+    if (initial) {
+      f.a.leverageBySymbol![peerB.legA.symbol] = '5';
+      await f.launch(peerB);
+      await f.svc.tick();
+      await f.launch(btc, 'close', splitBatch);
+    } else f.restart();
+    f.a.at += 5000;
+    const calls = f.flags.calls + Number(initial), read = f.flags.readAccount!;
+    let quoted = false, observed = false;
+    f.flags.onMarket = async p => { if (pairKey(p) === pairKey(btc) && f.flags.calls === calls) quoted = true; };
+    f.flags.readAccount = async (...args) => {
+      const prior = await read(...args);
+      if (observed || !quoted || f.flags.calls !== calls) return prior;
+      observed = true;
+      f.a.at += Math.max(delta ?? 200, 0);
+      if (delta === null) position.other++;
+      else position.idB = '799';
+      // 另一条读取先返回。其快照可以与迟到快照同毫秒，甚至采样更早。
+      f.flags.readAccount = async (...params) => {
+        const concurrent = await read(...params);
+        if (delta === -1) concurrent.at--;
+        return concurrent;
+      };
+      await f.state(btc);
+      position.idB = '702';
+      return prior;
+    };
+    await f.svc.tick();
+    const after = await job();
+    assert.ok(observed, after.message);
+    assert.equal(f.flags.calls, calls + Number(delta === null), JSON.stringify({ initial, delta, msg: after.message }));
+    assert.equal(f.a.positionsBySymbol![btc.legB.symbol], delta === null ? '-15' : '-20');
+    if (delta !== null) {
+      assert.equal(after.autoResume, undefined);
+      assert.equal(after.genericRepair?.hedged, '0');
+      f.restart();
+      f.a.at += 5000;
+      await f.svc.tick();
+      assert.equal(f.flags.calls, calls);
+    }
+  }
+});
+
+test('CX-POS-EPOCH 全平后合法新开只认首次仓号，核仓先见异号再读回原号不得增空', async t => {
+  for (const restart of [false, true]) for (const changed of [false, true]) {
+    const { f, position, job } = await exitFixture(t);
+    await f.launch(btc, 'close');
+    await f.svc.tick();
+    if (restart) f.restart();
+    f.a.at += 2000;
+    await f.launch(btc, 'open', splitBatch);
+    const calls = f.flags.calls, read = f.flags.readAccount!;
+    position.id = '731';
+    position.idB = '732';
+    position.from = f.a.at;
+    let seen = false;
+    f.flags.readAccount = async (...args) => {
+      const prior = await read(...args);
+      if (seen || f.flags.calls !== calls + 1) return prior;
+      seen = true;
+      if (changed) position.id = '733';
+      await f.state(btc);
+      position.id = '731';
+      return prior;
+    };
+    await f.svc.tick();
+    const after = await job();
+    assert.ok(seen);
+    assert.equal(f.flags.calls, calls + (changed ? 1 : 2), JSON.stringify({ restart, changed, msg: after.message }));
+    assert.equal(f.a.positionsBySymbol![btc.legB.symbol], changed ? '0' : '-5');
+    if (changed) assert.equal(after.autoResume, undefined);
+  }
+});
+
 test('CX-POS-REPAIR 新开首腿换号或部分对冲腿换创建时间后重启不得再增空', async t => {
   for (const partial of [false, true]) {
     const { f, position, calls, recover } = await splitResidual(t, 'open', false, partial ? '2' : '0');

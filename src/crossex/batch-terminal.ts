@@ -1,3 +1,4 @@
+import { recordOpeningTime } from './batch-positions.ts';
 import { MAX_GENERIC_REPRICES, netProgress } from './batch-rules.ts';
 import { recordRollback, settleBatchOrder } from './batch-budget.ts';
 import { recordFirstLegResult } from './entry-rejects.ts';
@@ -74,6 +75,7 @@ function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = 
   }
   const { repair, rollback } = settleBatchOrder(s, order, now, filled, confirmedRouterFailure(order));
   if (filled.gt(0)) {
+    if (repair && !order.reduceOnly) recordOpeningTime(s, repair, order, pair);
     const prev = new D(ownedQtyFor(s, sym));
     const delta = order.side === 'BUY' ? filled : filled.neg();
     setOwnedSymbol(s, sym, prev.plus(delta).toFixed());

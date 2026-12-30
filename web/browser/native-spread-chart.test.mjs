@@ -136,6 +136,7 @@ test('Var 股票认证探测量、输入防抖与双向报价只显示当前量�
       quoteSource: publicOnly ? 'Variational 公开 OLP ($1k 档位)'
         : data.quantity ? `Variational 认证询价 (${data.quantity} AAPL)` : 'Variational 认证探测询价 (1 AAPL)',
       warnings: publicOnly ? ['Variational 实时询价失败'] : [],
+      olpTiers: [{ tier: '1k', label: '$1k 档位', bid: '99', ask: '100', mid: '99.5', spreadBps: 100 }],
       indicative: publicOnly ? null : { qty: data.quantity ?? '1', bid: '99', ask: '100', mid: '99.5', markPrice: '99.5', spreadBps: 100, receivedAt: data.fetchedAt } });
     Object.assign(peer, { venueName: 'OKX', venueSymbol: 'AAPL-USDT-SWAP', assetClass: 'equity' });
     return json(route, data);
@@ -156,10 +157,13 @@ test('Var 股票认证探测量、输入防抖与双向报价只显示当前量�
   // 会话已绑定，但本次认证询价失败，仍有新鲜公开档位。
   publicOnly = true;
   await page.getByRole('button', { name: '刷新详情' }).click();
+  await page.locator('#native-legs').getByText('Variational 实时询价失败').waitFor();
   await chart.getByText('等待两腿同步有效报价').waitFor();
   assert.match(await quote.innerText(), /公开 OLP \(\$1k 档位\).*仅供参考/);
   assert.match(await quote.innerText(), /买价[\s\S]*卖价/);
   assert.doesNotMatch(await quote.innerText(), /买一|卖一|认证询价|未绑定/);
+  const tiers = page.locator('#native-depth table').filter({ hasText: '$1k 档位' });
+  assert.deepEqual(await tiers.getByRole('columnheader').allTextContents(), ['档位', '买价 (USDC)', '卖价 (USDC)', '中间价', '点差']);
   assert.match(await page.locator('.ns-book-top').filter({ hasText: 'OKX' }).innerText(), /买一[\s\S]*卖一/);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   await chart.getByRole('button', { name: '7 天' }).click();

@@ -1562,23 +1562,29 @@ export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
   return (Array.isArray(data) ? data : [data]).filter(isRecord).map(row => ({ row, trade }));
 }
 
-// 通用首腿按原号查询时，只有有效的其他 UID 才能排除该行。未知身份只可否决。
-function foreignUid(row: Row, watch: EvidenceWatch, kind?: 'detail' | 'exact') {
-  return row.user_id != null && row.user_id !== watch.uid &&
-    (kind !== 'detail' || !isGenericFirstText(watch.intent.text) || usable(() => id(row.user_id)) !== undefined);
+type EvidenceSource = 'detail' | 'history' | 'exact';
+const genericOrder = (intent: Intent) => isGenericFirstText(intent.text) || isGenericChildOrder(intent.text);
+
+// 按原号查单的两种来源必须核户。写回执与已核户的列表投影允许省略 UID，
+// 但通用批次的显式坏身份只能否决，不能当成另一有效账户直接排除。
+export function orderUid(row: Row, expected: string, intent: Intent, source?: EvidenceSource) {
+  if (row.user_id == null) {
+    return source === 'detail' || (source === 'history' && genericOrder(intent)) ? 'invalid' : 'ok';
+  }
+  if (genericOrder(intent) && !usable(() => id(row.user_id))) return 'invalid';
+  return row.user_id === expected ? 'ok' : 'other';
 }
 
 // The identity of an order and the plausibility of its executions are different checks.
 // Both parsed reads and partially malformed exchange pages go through these two passes.
-export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'detail' | 'exact', fallbackId: string | null = null) {
+export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource, fallbackId: string | null = null) {
   const { uid, orderId, intent } = watch;
   const seen: Observation[] = [];
   let other = false, conflict = false;
   const byText = (row: Row) => row.text === intent.text || row.client_order_id === intent.text;
   const candidates = new Set<string>();
   if (!orderId) for (const { row, trade } of lines) {
-    if (foreignUid(row, watch, kind) || !byText(row) || (kind === 'detail' && row.user_id !== uid) ||
-        paramConflict(row, intent, trade)) continue;
+    if (!byText(row) || orderUid(row, uid, intent, kind) !== 'ok' || paramConflict(row, intent, trade)) continue;
     const candidate = usable(() => id(row.order_id));
     if (candidate) candidates.add(candidate);
   }
@@ -1587,7 +1593,8 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
   const first = isGenericFirstText(intent.text);
   const strict = isIncrementalOrder(intent) || child || first;
   for (const { row, trade } of lines) {
-    if (foreignUid(row, watch, kind)) { other = true; continue; }
+    const owner = orderUid(row, uid, intent, kind);
+    if (owner === 'other') { other = true; continue; }
     if (!byText(row) && (!known || row.order_id !== known)) {
       if (kind && (row.text || row.client_order_id || row.order_id)) other = true;
       continue;
@@ -1602,7 +1609,7 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
           (row.exchange_type == null || row.exchange_type === otherContract.venue) &&
           (row.business_type == null || row.business_type === 'FUTURE')) continue;
     }
-    if ((kind === 'detail' && row.user_id !== uid) || paramConflict(row, intent, trade)) {
+    if (owner === 'invalid' || paramConflict(row, intent, trade)) {
       seen.push(strict ? { conflict: true, identityConflict: true } : {});
       conflict = true;
       continue;
@@ -1673,17 +1680,17 @@ export function classify(watch: EvidenceWatch, lines: readonly EvidenceRow[], ki
 // Retain only normalized facts. Incremental orders also keep mismatched texts to
 // veto auto-cancel on ID collisions; FOK keeps only textless rows whose identity
 // parameters match the intent. Neither claims a fill until the ID binds.
-export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
+export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource) {
   const aliases: Observation[] = [];
-  const inc = isIncrementalOrder(watch.intent) || watch.intent.text.startsWith('cx-h-') || isGenericFirstText(watch.intent.text);
+  const inc = isIncrementalOrder(watch.intent) || genericOrder(watch.intent);
   for (const line of lines) {
     const { row, trade } = line;
-    if (foreignUid(row, watch, kind) ||
-        row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
+    const owner = orderUid(row, watch.uid, watch.intent, kind);
+    if (owner === 'other' || row.text === watch.intent.text || row.client_order_id === watch.intent.text) continue;
     const orderId = usable(() => id(row.order_id));
     if (!orderId) continue;
     if (!inc && (!absent(row.text) || !absent(row.client_order_id) ||
-        (kind === 'detail' && row.user_id == null) || paramConflict(row, watch.intent, trade))) continue;
+        owner === 'invalid' || paramConflict(row, watch.intent, trade))) continue;
     for (const fact of classify({ ...watch, orderId }, [line], kind).seen) {
       // Broad history pages contain unrelated older fills. Never age out an exact ID or text match.
       if (!kind && absent(row.text) && absent(row.client_order_id) && beforeRebalanceWindow(fact.at, watch.rebalanceSentAt)) continue;
@@ -1695,7 +1702,7 @@ export function candidateAliases(watch: EvidenceWatch, lines: readonly EvidenceR
   return aliases;
 }
 
-export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: 'exact' | 'detail') {
+export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?: EvidenceSource) {
   // Rebalance history is account-wide. An exchange order ID can be reused on
   // another contract. Exact POST/lookup replies still require a full match.
   if (!kind && isRebalanceOrderText(watch.intent.text)) {
@@ -1711,11 +1718,11 @@ export function collectEvidence(watch: EvidenceWatch, lines: readonly EvidenceRo
   return result;
 }
 
-function observe(watch: ReadWatch | undefined, data: unknown, kind: 'exact' | 'detail' | 'orders' | 'trades') {
+function observe(watch: ReadWatch | undefined, data: unknown, kind: EvidenceSource | 'orders' | 'trades') {
   if (!watch) return;
   if ('capture' in watch) return watch.capture(data, kind === 'trades');
   const { seen, conflict, other } = collectEvidence(watch, evidenceRows(data, kind === 'trades'),
-    kind === 'exact' || kind === 'detail' ? kind : undefined);
+    kind === 'orders' || kind === 'trades' ? undefined : kind);
   if (conflict || other) throw new OrderEvidence(!seen.length);
 }
 
@@ -1917,7 +1924,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
 
   async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch, timeoutMs?: number) {
     const reply = await request('GET', path, query, undefined, timeoutMs);
-    observe(watch, reply.data, path === 'history_orders' ? 'exact' : 'trades');
+    observe(watch, reply.data, path === 'history_orders' ? 'history' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
       throw new OrderEvidence();
     }
@@ -2568,6 +2575,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         data = history[0];
       }
       try {
+        if (genericOrder(intent)) {
+          check(isRecord(data) && orderUid(data, id(uid ?? watch?.uid), intent, reply ? 'detail' : 'history') === 'ok');
+        }
         const order = matchOrder(data, intent, uid, orderId);
         if (uid && isRecord(data) && /^cx-[ih]-/.test(intent.text) && order.terminal && order.filled === '0' &&
             data.type === 'LIMIT' && (data.time_in_force === 'IOC' || data.time_in_force === 'FOK') &&

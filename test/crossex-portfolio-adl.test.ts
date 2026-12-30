@@ -8,7 +8,9 @@ import { test, type TestContext } from 'node:test';
 import { confirmedRouterFailure, createClient, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderEvidence, OrderRejected, pushedOrder } from '../src/crossex/client.ts';
 import { adlReduction, applyAdlRestart, createAdlMonitor } from '../src/crossex/adl.ts';
 import { autoResumeAt, checkLateMakerClosePush, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
-import { capturePush, checkLateRouterEvidence, hasPrivateRead, privateReads } from '../src/crossex/evidence.ts';
+import { capturePush, checkLateRouterEvidence, hasPrivateRead, privateReads, watchEvidence } from '../src/crossex/evidence.ts';
+import { saveCredentials } from '../src/crossex/credentials.ts';
+import { openCrossEx } from '../src/crossex/service.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, MAX_GENERIC_REPAIR_SLICES, reconcileGenericPending, repairGenericResidual } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
@@ -18,7 +20,7 @@ import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair, ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { portfolioClient } from '../src/crossex/portfolio-account.ts';
 import { adlPeerOwned, portfolioAdlHistory, registerPortfolioAdl } from '../src/crossex/portfolio-adl.ts';
-import type { Account, AdlOrder, CrossExClient, Job, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
+import type { Account, AdlOrder, CrossExClient, Intent, Job, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
 
 const left: PairConfig = {
   id: 'a', ratioMode: 'qty', ratio: '1',
@@ -178,7 +180,7 @@ function fixture(t: TestContext, left = defaultPair) {
   t.after(() => { session.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
     get a() { return session.a; }, get b() { return session.b; }, get interrupts() { return session.interrupts; },
-    orders, events, positions, flags, lookups, reservations, purposes, writer(ok: boolean) { writer = ok; },
+    dir, account, orders, events, positions, flags, lookups, reservations, purposes, writer(ok: boolean) { writer = ok; },
     restart() { session.close(); session = connect(false); },
     fire(qty: string) {
       events.push({ id: String(events.length + 900), symbol: hit, side: 'SELL', filled: qty, created: time - 5, at: time });
@@ -2368,6 +2370,250 @@ test('双 FOK 首腿定向回报缺账户或同号错向纳入持久冲突，后
       assert.equal(f.a.book.currentExecutions(10).length, 0);
     }
     assert.equal(f.orders.length, 1);
+  }
+});
+
+test('服务重启首次自动核对二腿仍保留首腿争议，普通待核保留原有提示', async t => {
+  for (const disputed of [true, false]) {
+    const f = fixture(t);
+    const creds = { key: 'fixture-key', secret: 'fixture-secret' };
+    saveCredentials(f.dir, creds);
+    f.a.book.updateAll(groups => {
+      for (const s of Object.values(groups)) {
+        s.binding!.fingerprint = digest(JSON.stringify([creds.key, creds.secret]));
+        delete s.adl;
+      }
+    });
+    f.generic('A');
+    f.flags.fill = () => '2';
+    f.flags.onPlace = () => { if (f.orders.length === 2) f.flags.hidden = true; };
+    await executePairBatch(f.a.runtime);
+    const [first, second] = f.orders;
+    assert.ok(first && second);
+    if (disputed) f.b.runtime.reads.routerVeto({ ...orderFrame(first), state: 'FILLED', executed_qty: '10' }, false);
+    else f.a.book.update(s => { delete s.job!.autoResume; });
+    f.b.book.close();
+    f.a.book.close();
+    let lookups = 0;
+    const svc = openCrossEx({
+      dir: f.dir, now: f.a.runtime.now, pause: f.a.runtime.pause, market: f.a.runtime.market,
+      assertWriter() {}, holdLocks: async () => ({ release() {} }),
+      clientFactory: () => ({
+        account: async () => f.account(), history: async () => ({ orders: [], trades: [] }),
+        async lookup(intent) {
+          assert.equal(intent.text, second.text);
+          lookups++;
+          return disputed ? second : null;
+        },
+        async place() { assert.fail('不得发新单'); },
+        async proveMissing() { assert.fail(); }, async setLeverage() { assert.fail(); },
+      }),
+    });
+    try {
+      if (disputed) assert.match(svc.readonlyState().job!.message, /首腿.*人工核对/);
+      await svc.tick();
+      const job = svc.readonlyState().job!;
+      assert.ok(lookups > 0);
+      assert.equal(job.status, 'review');
+      assert.equal(job.autoResume, undefined);
+      if (disputed) {
+        assert.equal(job.pending, null);
+        assert.match(job.message, /首腿.*人工核对/);
+      } else {
+        assert.equal(job.pending?.text, second.text);
+        assert.match(job.message, /重启后未能结清/);
+      }
+    } finally { svc.close(); }
+  }
+});
+
+function byTextHistory(rows: Record<string, unknown>[], urls: URL[]) {
+  return createClient({ key: 'fixture', secret: 'fixture' }, async input => {
+    const url = new URL(String(input));
+    urls.push(url);
+    if (url.pathname.includes('/orders/')) {
+      return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR' }, { status: 404 });
+    }
+    assert.ok(url.pathname.endsWith('/history_orders'));
+    return Response.json(rows);
+  }, undefined, uid);
+}
+
+test('详情查无后定向历史严核首腿账户，丢回执、同行和重启后少报均按原号处理', async t => {
+  for (const mode of ['empty', 'missing', 'lost', 'alias', 'other-id', 'sibling', 'foreign', 'own'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    const { book, runtime } = f.a;
+    book.update(s => { s.job!.plan.mode = 'fok'; });
+    f.flags.fill = () => '2';
+    const lost = ['lost', 'alias', 'other-id', 'sibling'].includes(mode);
+    const alias = mode === 'alias' || mode === 'other-id';
+    f.flags.onPlace = () => { if (lost) throw new Error('lost'); };
+    const urls: URL[] = [];
+    const client = runtime.client;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup.bind(api);
+      api.lookup = async (intent, id, watch) => {
+        if (intent.text !== f.orders[0]?.text) return lookup(intent, id, watch);
+        const row = orderFrame(f.orders[0]!);
+        const bad = { ...row, state: 'FILLED', executed_qty: undefined, last_executed_qty: '2',
+          user_id: mode === 'foreign' ? '888' : mode === 'missing' ? undefined : '',
+          ...(alias && { text: undefined }), ...(mode === 'other-id' && { order_id: '999' }) };
+        return byTextHistory(mode === 'own' ? [row] : mode === 'sibling' ? [bad, row] : [bad], urls)
+          .lookup(intent, id, watch);
+      };
+      return api;
+    };
+    await executePairBatch(runtime);
+    const first = f.orders[0]!;
+    assert.ok(urls[0]!.pathname.endsWith('/orders/' + (lost ? first.text : first.id)));
+    assert.ok(urls[1]!.pathname.endsWith('/history_orders'));
+    assert.equal(urls[1]!.search, '?text=' + first.text + (lost ? '' : '&order_id=' + first.id));
+    if (mode === 'own') {
+      assert.equal(book.currentMakerExecution('text', first.text)?.filled, '2');
+      assert.equal(f.orders.length, 2);
+      continue;
+    }
+    assert.equal(book.state.job!.pending?.text, first.text);
+    assert.equal(book.state.pendingId, lost && mode !== 'sibling' ? null : first.id);
+    assert.equal(book.state.pendingFill, mode === 'sibling' ? '2' : '0', mode);
+    assert.equal(book.state.pendingIdentityConflict, !alias && mode !== 'foreign', mode);
+    if (alias) {
+      const [candidate] = book.state.pendingAliases!;
+      assert.deepEqual(candidate, { conflict: true, identityConflict: true, orderId: mode === 'alias' ? first.id : '999' });
+    }
+    f.restart();
+    f.flags.detail = orderFrame;
+    if (mode === 'foreign' || mode === 'other-id') {
+      await reconcileGenericPending(f.a.runtime);
+      assert.equal(f.a.book.currentMakerExecution('text', first.text)?.filled, '2');
+    } else {
+      await assert.rejects(reconcileGenericPending(f.a.runtime));
+      assert.equal(f.a.book.state.pendingIdentityConflict, true);
+      assert.equal(f.a.book.state.pendingConflict, true);
+      assert.equal(f.a.book.currentExecutions(10).length, 0);
+    }
+    assert.equal(f.orders.length, 1);
+  }
+});
+
+function directedFixture(t: TestContext, prefix: 'm' | 'r' | 'f' | 'i' | 'h' | 'br') {
+  const f = fixture(t);
+  f.generic('A');
+  const batch = '11111111-2222-3333-4444-555555555555';
+  const child = prefix === 'i' || prefix === 'h' || prefix === 'br';
+  const intent: Intent = {
+    text: 'cx-' + prefix + '-' + batch + (child ? '-0123456789abcdef' : ''),
+    tif: prefix === 'm' ? 'POC' : prefix === 'r' ? 'RPI' : prefix === 'f' || prefix === 'h' ? 'FOK' : 'IOC',
+    symbol: hit, venue: 'GATE', side: prefix === 'br' ? 'SELL' : 'BUY', reduceOnly: prefix === 'br',
+    qty: '10', price: '100',
+  };
+  f.a.book.update(s => { s.job!.pending = intent; s.pendingAt = f.a.runtime.now(); s.inBatch = true; });
+  const row = orderFrame({ ...intent, id: '77', at: f.a.runtime.now(), filled: '10',
+    average: '100', status: 'FILLED', terminal: true });
+  return { f, intent, row, watch: watchEvidence(f.a.book)! };
+}
+
+test('通用三种首腿和自动子单的定向详情与历史统一核户，坏 UID 不记量也不能认零', async t => {
+  for (const prefix of ['i', 'h', 'br', 'm', 'r', 'f'] as const) for (const history of [false, true]) {
+    const { f, intent, row, watch } = directedFixture(t, prefix);
+    const invalid = history ? undefined : '00';
+    const zero = prefix === 'br' || prefix === 'h';
+    const bad = { ...row, user_id: invalid,
+      ...(zero && { state: 'CANCELLED', executed_qty: '0', executed_avg_price: '0' }) };
+    const read = (data: Record<string, unknown>) => history ? byTextHistory([data], [])
+      : createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json(data), undefined, uid);
+    const match = await read(row).lookup(intent, row.order_id);
+    assert.equal(match?.filled, '10');
+    await assert.rejects(read(bad).lookup(intent, null, watch), OrderEvidence);
+    assert.equal(watch.orderId, null);
+    assert.equal(f.a.book.state.pendingFill, '0');
+    assert.equal(f.a.book.state.pendingPositive, false);
+    assert.equal(f.a.book.state.pendingIdentityConflict, true, prefix);
+    f.restart();
+    assert.equal(f.a.book.state.pendingConflict, true);
+    assert.equal(f.a.book.state.pendingIdentityConflict, true);
+  }
+});
+
+test('通用双 FOK 查无归档的定向历史保留坏身份反证，不授予受理号', async t => {
+  for (const prefix of ['f', 'h'] as const) {
+    const { f, intent, row, watch } = directedFixture(t, prefix);
+    const urls: URL[] = [];
+    const client = byTextHistory([{ ...row, user_id: 456 }], urls);
+    await assert.rejects(client.proveMissing(intent, Date.now() - 180_000, watch), OrderEvidence);
+    assert.equal(urls.length, 2);
+    assert.equal(urls[1]!.searchParams.get('text'), intent.text);
+    assert.equal(urls[1]!.searchParams.has('order_id'), false);
+    assert.equal(watch.orderId, null);
+    assert.equal(f.a.book.state.pendingFill, '0');
+    f.restart();
+    assert.equal(f.a.book.state.pendingIdentityConflict, true);
+    assert.equal(f.a.book.state.pendingConflict, true);
+  }
+});
+
+test('通用回执和非定向投影允许省略账户，显式坏身份不得认领，同号异合约与异户仍隔离', async t => {
+  const { f, intent, row, watch } = directedFixture(t, 'm');
+  const client = createClient({ key: 'fixture', secret: 'fixture' },
+    async () => Response.json({ text: intent.text, order_id: row.order_id }), () => {}, uid);
+  assert.equal(await client.place(intent, watch), row.order_id);
+  await client.cancel!(intent, row.order_id, watch);
+  assert.equal(watch.orderId, row.order_id);
+  for (const echo of [{ text: intent.text, order_id: row.order_id },
+    { ...row, user_id: '999' }, { ...row, text: 'other', symbol: 'GATE_FUTURE_BTC_USDT', user_id: '' }]) {
+    capturePush(f.a.book, echo, false);
+  }
+  assert.equal(f.a.book.state.pendingConflict, false);
+  assert.equal(f.a.book.state.pendingFill, '0');
+  capturePush(f.a.book, { ...row, user_id: ' ' }, false);
+  assert.equal(f.a.book.state.pendingIdentityConflict, true);
+  assert.equal(f.a.book.state.pendingFill, '0');
+});
+
+test('迟到首腿反证区分无效身份与有效异户，同号跨合约不影响本批', async t => {
+  const f = fixture(t);
+  f.generic('A');
+  f.flags.fill = () => f.orders.length ? '1' : '2';
+  await executePairBatch(f.a.runtime);
+  const first = f.orders[0]!;
+  const row = { ...orderFrame(first), state: 'FILLED', executed_qty: first.qty };
+  f.b.runtime.reads.routerVeto([{ ...row, user_id: '999' },
+    { ...row, text: '', user_id: '00', symbol: 'GATE_FUTURE_BTC_USDT' }], false);
+  assert.equal(f.a.book.hedgeDisputed(first.text), false);
+  assert.ok(f.a.book.state.job!.autoResume);
+  f.b.runtime.reads.routerVeto({ ...row, user_id: '00' }, false);
+  assert.equal(f.a.book.hedgeDisputed(first.text), true);
+  assert.equal(f.a.book.state.job!.autoResume, undefined);
+});
+
+test('普通挂单推送与原号查单出现 REJECT 和 FAIL 两种零成终态，重启后仍待核且不重挂', async t => {
+  for (const push of ['REJECT', 'FAIL'] as const) {
+    const f = fixture(t);
+    f.generic('A');
+    f.flags.fill = () => '0';
+    const row = (o: Order, state: string) => ({ ...orderFrame(o), state, executed_avg_price: '0',
+      reason: state === 'REJECT' ? 'ORDER_POC_IMMEDIATE' : '' });
+    f.flags.onPlace = o => capturePush(f.a.book, row(o, push), false);
+    f.flags.detail = o => row(o, push === 'FAIL' ? 'REJECT' : 'FAIL');
+    await executePairBatch(f.a.runtime);
+    const first = f.orders[0]!;
+    assert.deepEqual(f.lookups, [first.text]);
+    for (const restart of [false, true]) {
+      if (restart) {
+        f.restart();
+        markRestart(f.a.book, f.a.runtime.now());
+        await f.recover();
+      }
+      const { book } = f.a;
+      assert.equal(book.state.pendingId, first.id);
+      assert.equal(book.state.pendingConflict, true);
+      assert.equal(book.state.job!.pending?.text, first.text);
+      assert.equal(book.state.job!.status, 'review');
+      assert.equal(book.currentExecutions(10).length, 0);
+      assert.equal(autoResumeAt(book.state), null);
+      assert.equal(f.orders.length, 1);
+    }
   }
 });
 

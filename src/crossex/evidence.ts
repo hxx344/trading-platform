@@ -1,4 +1,4 @@
-import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, evidenceRows, pushedOrder, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, collectEvidence, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
 import { D } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -291,7 +291,7 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   const { binding, job, hedgeVeto } = book.state;
   const batch = job?.genericRepair;
   const first = settledFirst(book.state);
-  if (!binding || !job || !first || (row.user_id != null && row.user_id !== binding.uid)) return;
+  if (!binding || !job || !first || orderUid(row, binding.uid, first) === 'other') return;
   const matches = (text: string) => row.text === text || row.client_order_id === text;
   const refused = batch && hedgeVeto?.batch === batch.batch && hedgeVeto.refused?.some(matches);
   const firstConflict = (matches(first.text) || row.order_id === first.id) &&

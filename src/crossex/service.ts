@@ -22,7 +22,7 @@ import { AccountDataError, createClient, makerBase, OrderRejected, ReadFailure }
 import { createCatalog, type CatalogQuery } from './catalog.ts';
 import { readCredentials, saveCredentials, validateCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, executeAcceptedBalance, executeBatch, executeHedgeTick, inferPendingHedge, markRestart, reconcile, transition, verifyHandoff, verifyHandoffConflict, verifyMissing, verifyLeverage, verifyReconcile, verifyResolveConflict, type Runtime } from './execution.ts';
-import { capturePush, checkLateRouterEvidence, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
+import { capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { computePairPricing, estimatePairBatchUsd, executeAcceptedGenericBalance, isPairCleanlyMatched, pickTierForNotional, reconcileGenericPending } from './generic-exec.ts';
 import { pricePairBalance } from './pair-pricing.ts';
 import { currentAsterQuote, hasAsterLeg } from './aster-rules.ts';
@@ -2410,7 +2410,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const current = book.state.job;
           const rejected = current && rejectPause(current);
           recordRecoveryFailure(rejected ? '连续拒单后核对' : '重启后核对', error);
-          book.update(s => transition(s, 'review', rejected ? REJECT_REVIEW : '重启后未能结清，请核对委托和残腿', now()));
+          const message = disputedFirstMessage(book) ?? (rejected ? REJECT_REVIEW : '重启后未能结清，请核对委托和残腿');
+          book.update(s => transition(s, 'review', message, now()));
         }
       } else if ((autoResumeAt(book.state) ?? Infinity) <= now()) {
         const autoFence = killFence;

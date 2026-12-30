@@ -1753,7 +1753,10 @@ test('拒因仅在私有推送出现时，原号、状态、时间与账户核�
       update_time: kind === '异时' ? String(Number(stamp) + 1) : stamp };
     const result = await fixture({ [byId]: reply }, () => {}, '19').client.lookup(pending, row.order_id);
     assert.ok(result);
-    validateReport(book, result);
+    if (kind === '异状态') {
+      assert.throws(() => validateReport(book, result), /终态不一致/);
+      assert.equal(book.evidence.pendingId, row.order_id);
+    } else validateReport(book, result);
     assert.equal(result.rejectionReason, kind === '匹配' || kind === '迟到旧帧' ? push.reason : kind === '原号已有' ? reply.reason :
       kind === '明确标签' ? 'ORDER_POC_IMMEDIATE · ' + POST_ONLY_REJECTION : '交易所未提供拒单原因', kind);
     assert.equal(result.rejection, undefined);

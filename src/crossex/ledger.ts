@@ -72,6 +72,8 @@ export interface Ledger extends PendingEvidence {
     batch: string; refused?: string[];
     trades?: Record<string, Record<string, { filled: string; at?: number; tradePrice?: string }>>;
   };
+  /** 仅在本次开仓残腿核清前有效。拒单原号不构成成交、核零或重试授权。 */
+  koruRefusals?: { intent: NonNullable<Job['pending']>; at: number; reservation?: Ledger['reservation']; disputed?: PendingEvidence }[];
   /** 独立于交易请求和授权。只给同一原号的本地执行记录补充参考价。 */
   hedgeReference?: { text: string; px: string };
   costs?: PortfolioCost;
@@ -114,6 +116,38 @@ export function rememberCloseZero(s: Ledger, order?: Order, key?: string) {
   // 同进度至多 40 次只减复查和 3 次回补，显示用的 20 条成交记录不能覆盖全部原号。
   s.closeZeros = [{ intent, at: s.pendingAt, id: order?.id, key, reservation: s.reservation },
     ...(s.closeZeros ?? [])].slice(0, 48);
+}
+
+// 旧拒单的反证可在新单派发后才到。先保留在途单的全部证据，待它核清后再交回争议原号。
+function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
+  const job = s.job, prior = s.koruRefusals;
+  if (!prior) return;
+  if (!job || job.id !== before.job?.id || s.bindingVersion !== before.bindingVersion ||
+      s.binding?.uid !== before.binding?.uid) {
+    delete s.koruRefusals;
+    return;
+  }
+  // 争议原号只能由原号终态人工结清或整批外部全平交接清除。
+  const pending = prior.filter(r => r.intent.text !== settled?.text);
+  const held = pending.find(r => r.disputed);
+  if (!pending.length || (!s.inBatch && !held)) {
+    delete s.koruRefusals;
+    return;
+  }
+  s.koruRefusals = pending;
+  if (!held) return;
+  s.inBatch = true;
+  delete job.autoResume;
+  job.status = 'review';
+  job.nextAt = null;
+  job.message = '开仓对冲原号 ' + held.intent.text + ' 的拒绝与已见证据冲突，已停发，请人工核对原单及持仓';
+  if (!job.pending && !job.ioc && !s.rebalance?.pending) {
+    job.pending = held.intent;
+    s.pendingAt = held.at;
+    if (held.reservation) s.reservation = held.reservation;
+    Object.assign(s, held.disputed);
+  }
+  if (job.pending?.text === held.intent.text) s.pendingConflict = s.orderEvidence = true;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
 type StoredExecution = Order & { _performanceBinding?: string; _scope?: string; _hedgeConflict?: 1 };
@@ -204,7 +238,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   let unsavedIoc: PendingEvidence | undefined;
   let unsavedRebalance: PendingEvidence | undefined;
   let unsavedCloseReview: string | undefined;
-  const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance || unsavedCloseReview);
+  const unsavedKoru = new Set<string>();
+  const blocked = () => !!(unsaved || unsavedIoc || unsavedRebalance || unsavedCloseReview || unsavedKoru.size);
   let closed = false;
   let commits = 0;
   let managedDb: ManagedSqlite | null = null;
@@ -385,6 +420,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const previous = state;
     const draft = structuredClone(state);
     change(draft);
+    applyKoruDispute(draft, previous, order);
     if (draft.hedgeReference && draft.hedgeReference.text !== draft.job?.pending?.text) delete draft.hedgeReference;
     if (draft.hedgeVeto) {
       const { batch } = draft.hedgeVeto;
@@ -433,6 +469,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           if (other.rebalance) other.rebalance.config.enabled = false;
           disarmAdl(other, '账户连接已变化，请重新核实');
         }
+        applyKoruDispute(other, old.state);
         if (forceRevisions || JSON.stringify(old.state) !== JSON.stringify(other)) {
           if (store.blocked.get(key)?.()) throw conflict('委托证据尚未落盘，暂停变更');
           trackCosts(old.state, other);
@@ -678,11 +715,30 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       throw error;
     }
   }
+  function disputeKoruRefusal(text: string, at: number, evidence: PendingEvidence) {
+    const prior = state.koruRefusals?.find(r => r.intent.text === text);
+    if (!prior) return;
+    try {
+      update(s => {
+        s.koruRefusals!.find(r => r.intent.text === text)!.disputed = evidence;
+        s.job!.updatedAt = at;
+      });
+    } catch (error) {
+      const firstBlock = !blocked();
+      unsavedKoru.add(text);
+      try {
+        assertWriter();
+        writeFileSync(marker(text), '', { flag: 'wx', mode: 0o600, flush: true });
+      } catch { /* 无法写入时仍阻止运行中实例继续结算。 */ }
+      if (firstBlock) onBlock?.();
+      throw error;
+    }
+  }
   function recover(change: (draft: Ledger) => void) {
     const adlStop = adlMarker();
     const closeStop = unsavedCloseReview && closeMarker();
     const texts = [unsaved && state.job?.pending?.text, unsavedIoc && state.job?.ioc?.text,
-      unsavedRebalance && state.rebalance?.pending?.intent.text];
+      unsavedRebalance && state.rebalance?.pending?.intent.text, ...unsavedKoru];
     commit(draft => {
       if (unsaved) Object.assign(draft, unsaved);
       if (unsavedIoc) draft.iocEvidence = unsavedIoc;
@@ -690,6 +746,13 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       if (unsavedCloseReview) {
         draft.closeReview = unsavedCloseReview;
         draft.job!.updatedAt = now();
+      }
+      for (const r of draft.koruRefusals ?? []) {
+        if (unsavedKoru.has(r.intent.text)) {
+          r.disputed ??= emptyEvidence();
+          r.disputed.pendingIdentityConflict = true;
+          draft.job!.updatedAt = now();
+        }
       }
       change(draft);
     });
@@ -703,6 +766,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       try { unlinkSync(closeStop); } catch { /* A surviving marker keeps the job in review. */ }
     }
     unsavedCloseReview = undefined;
+    unsavedKoru.clear();
     unsaved = undefined;
     unsavedIoc = undefined;
     unsavedRebalance = undefined;
@@ -782,6 +846,12 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }
       }
       if (primary || store.rows.has(id)) store.rows.set(id, { state, revision });
+      for (const { intent, disputed } of state.koruRefusals ?? []) {
+        // 平衡单先存拒单索引，原调用方再清意图。其间若重启，仍须保留原号交人工。
+        if ((!disputed && state.job?.pending?.text === intent.text) ||
+            lstatSync(marker(intent.text), { throwIfNoEntry: false })) unsavedKoru.add(intent.text);
+      }
+      if (unsavedKoru.size) recover(() => {});
       if (state.job?.plan?.action === 'close' && isMakerMode(state.job.plan.mode)) {
         const path = closeMarker();
         const file = lstatSync(path, { throwIfNoEntry: false });
@@ -972,7 +1042,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     get evidence() { return unsaved ?? state; }, get iocEvidence() { return unsavedIoc ?? state.iocEvidence; },
     get rebalanceEvidence() { return rebalanceEvidence(); },
     get blocked() { return blocked(); },
-    saveEvidence, recover, rejectAccepted, progressLeverage, holdCloseReview, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
+    saveEvidence, disputeKoruRefusal, recover, rejectAccepted, progressLeverage, holdCloseReview, holdAdlRestart, holdPortfolioStop, clearPortfolioStop,
     replay, status, decision, refuse, update, close,
   };
 }

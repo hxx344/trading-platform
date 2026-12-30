@@ -19,7 +19,7 @@ function fixture(pair = koru, makerLeg = 'A', action = 'open') {
   const pricing = { next: '30', nextB: pair === pepe ? '30000' : undefined, gateLimit: '100.0', shortLimit: '100.13',
     errors: [], expiresAt: now + 1500 };
   const vm = { activePair: pair, estimate: { plan, pricing }, busyJob: false, now };
-  const quote = leg => ({ ...leg, rule: { tick: '0.01', step: '1' }, ruleAt: now });
+  const quote = leg => ({ ...leg, rule: { tick: '0.01', step: '1', min: '1', maxMarket: '1000000' }, ruleAt: now });
   const ownedA = action === 'close' ? '150' : '0', ownedB = action === 'close' ? (pair === pepe ? '-150000' : '-150') : '0';
   const state = { configured: true, activePair: pair, revision: 2, orders: [], trades: [],
     owned: pair === pepe ? { GATE: '0', BINANCE: '0' } : { GATE: ownedA, BINANCE: ownedB },
@@ -59,7 +59,8 @@ test('KORU 试算按首批而非总量，活动单优先，部分成交只扣一
 });
 
 test('确认期间只取同组有效预览，不借后续草稿和过期快照；平仓反向吃卖盘', () => {
-  const { vm, pricing, plan, view } = fixture(koru, 'A', 'close');
+  const { vm, state, pricing, plan, view } = fixture(koru, 'A', 'close');
+  state.market.gate.rule.step = state.market.short.rule.step = '0.1';
   vm.preview = { plan, pricing: { ...pricing, next: '11.1', gateLimit: '100.01' }, expiresAt: now + 500 };
   assert.equal(view().maker.side, 'SELL');
   assert.equal(view().sweep.side, 'BUY');
@@ -132,6 +133,35 @@ test('部分成交全成试算按累计待对冲量，通用首腿保留已成�
     row.ownedB = '0';
     assert.equal(view().sweep, undefined);
   }
+});
+
+test('持仓尾量不合对冲步长、超过市价上限或组合任务已有修复证据时撤下市价估算', () => {
+  const { state, plan, start, view } = fixture(pepe, 'B', 'close');
+  plan.hedgeOrderType = 'market';
+  start('1100');
+  const row = state.portfolio.pairs[0], rule = state.market.gate.rule;
+  state.ownedBySymbol[pepe.legA.symbol] = row.ownedA = '29';
+  state.ownedBySymbol[pepe.legB.symbol] = row.ownedB = '-30000';
+  assert.equal(view().sweep.qty, '29');
+  rule.step = '2';
+  assert.equal(view().maker.qty, '28900');
+  assert.equal(view().sweep, undefined);
+  rule.step = '1';
+  rule.maxMarket = '28';
+  assert.equal(view().sweep, undefined);
+  rule.maxMarket = '30';
+  row.job.genericRepair = { first: {}, hedged: '10', reduced: '0' };
+  assert.equal(view().sweep, undefined);
+  const other = fixture(pepe, 'A', 'close');
+  other.plan.hedgeOrderType = 'market';
+  other.start();
+  const group = other.state.portfolio.pairs[0];
+  other.state.ownedBySymbol[pepe.legA.symbol] = group.ownedA = '30';
+  other.state.ownedBySymbol[pepe.legB.symbol] = group.ownedB = '-29999';
+  assert.equal(other.view().sweep.qty, '29999');
+  other.state.market.short.rule.step = '2';
+  assert.equal(other.view().note, '对冲量待核');
+  assert.equal(other.view().sweep, undefined);
 });
 
 test('同价无归属、错原号、回报冲突、持仓组错版或撤单中均不显示挂单和推算', () => {

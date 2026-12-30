@@ -67,6 +67,9 @@ function resting(state: State, plan: Plan, now: number) {
         !new D(row.ownedA).eq(ownedQtyFor(state, pair.legA.symbol)) || !new D(row.ownedB).eq(ownedQtyFor(state, pair.legB.symbol)) ||
         !peer?.pending || peer.id !== job.id || peer.status !== job.status || peer.updatedAt !== job.updatedAt ||
         peer.validUntil !== job.validUntil || peer.makerFilled !== job.makerFilled || peer.done !== job.done ||
+        peer.genericRepair?.batch !== job.genericRepair?.batch || peer.genericRepair?.maxA !== job.genericRepair?.maxA ||
+        peer.genericRepair?.first || peer.genericRepair?.target || peer.genericRepair?.pendingReduction ||
+        peer.genericRepair?.hedged !== job.genericRepair?.hedged || peer.genericRepair?.reduced !== job.genericRepair?.reduced ||
         peer.stopRequested || peer.ioc || peer.pendingHedge || peer.hedgeCheck || !sameMaker(pending, peer.pending) ||
         !samePair(resolvePair(peer.plan), pair) || resolveMakerLeg(peer.plan) !== resolveMakerLeg(plan) ||
         peer.plan.action !== plan.action || peer.plan.mode !== plan.mode ||
@@ -172,9 +175,13 @@ function overlay(state: State, vm: Input, books: MakerBooks): BookOverlay {
   const maker: Marker = { ...order, live, leg, side: side(makerSpec.side), rpi: plan.mode === 'rpi' };
   if (!usesAnyMarketHedge(plan)) return { maker, note: '限价 IOC 对冲' };
   if (!valid) return { maker, note: synced ? '规则待刷新' : '盘口待同步' };
-  const qty = live ? liveHedgeQty(state, (onA ? short : gate).rule!.step)
+  const rule = (onA ? short : gate).rule!;
+  const qty = live ? liveHedgeQty(state, rule.step)
     : isLegacyExecution(plan) ? order.qty : onA ? pricing?.nextB : pricing?.next;
-  if (!qty || !new D(qty).gt(0)) return { maker, note: '对冲量待核' };
+  // 尾批平仓可能直接取本组持仓。当前步长或市价上下限不允许时，不能把尾量画成可扫的档位。
+  const target = new D(qty ?? '0');
+  if (!qty || !target.gt(0) || !target.mod(rule.step).isZero() || !rule.min || !target.gte(rule.min) ||
+      !rule.maxMarket || !target.lte(rule.maxMarket)) return { maker, note: '对冲量待核' };
   return { maker, sweep: marketSweep(onA ? b : a, side(hedgeSpec.side), qty) };
 }
 

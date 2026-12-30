@@ -4399,6 +4399,7 @@ async function realClientFixture(t: TestContext) {
     postCalls: 0,
     markAge: 0, onReserve: () => {},
     positions: { GATE: '0', BINANCE: '0', OKX: '0' } as Record<Venue, string>,
+    gateIdentity: undefined as { position_id: string; create_time: string; update_time: string } | undefined,
     openOrders: [] as unknown[],
     historyOrders: [] as unknown[],
     historyTrades: [] as unknown[],
@@ -4435,6 +4436,7 @@ async function realClientFixture(t: TestContext) {
         .map(v => ({
           user_id: '42', symbol: v + '_FUTURE_KORU_USDT', position_side: 'NONE',
           position_qty: state.positions[v], margin_mode: 'CROSS',
+          ...(v === 'GATE' && state.gateIdentity),
           leverage: v === 'GATE' ? '25' : v === 'BINANCE' ? '20' : '12',
         }));
       return Response.json(rows);
@@ -4555,12 +4557,12 @@ test('KORU 分批开仓并行历史无 text 成交与同步拒单相遇时保留
 });
 
 test('CrossEx 双 FOK 真实接线：回号前已结束读取的无 text 成交阻断矛盾 0/1 终态清未决，仅新鲜足量终态可结清', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   for (const badFill of ['0', '1'] as const) for (const textField of [undefined, ''] as const) {
     const f = await realClientFixture(t);
     await f.start();
     const postEntered = signal(), releasePost = signal();
     let gateText = '', gatePrice = '';
-    const tradeAt = Date.now();
     let detailRow: Record<string, unknown> | null = null;
 
     f.state.onPost = async body => {
@@ -4579,6 +4581,8 @@ test('CrossEx 双 FOK 真实接线：回号前已结束读取的无 text 成交�
     await postEntered.ready;
 
     // Completed private read BEFORE POST returns order_id=11 sees textless positive fill (order_id=11, tx=101, qty=3)
+    t.mock.timers.tick(1);
+    const tradeAt = Date.now();
     f.state.historyTrades = [{
       user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
       transaction_id: '101', qty: '3', price: '10', create_time: String(tradeAt),
@@ -4601,7 +4605,8 @@ test('CrossEx 双 FOK 真实接线：回号前已结束读取的无 text 成交�
       qty: '15', price: gatePrice, executed_qty: filled, executed_avg_price: filled === '0' ? '' : '10',
       state: 'CANCELLED', update_time: String(at),
     });
-    detailRow = mkTerminal(badFill, tradeAt + 100);
+    t.mock.timers.tick(100);
+    detailRow = mkTerminal(badFill, Date.now());
     releasePost.release();
     await ticking;
 
@@ -4625,8 +4630,10 @@ test('CrossEx 双 FOK 真实接线：回号前已结束读取的无 text 成交�
     assert.equal(f.state.postCalls, 1);
 
     // Fresh terminal with filled >= 3 settles the pending order accurately (remaining residual keeps review without resending)
-    detailRow = mkTerminal('3', tradeAt + 200);
+    t.mock.timers.tick(100);
+    detailRow = mkTerminal('3', Date.now());
     f.state.positions.GATE = '3';
+    f.state.gateIdentity = { position_id: '301', create_time: String(tradeAt), update_time: String(detailRow.update_time) };
     await assert.rejects(f.control('reconcile'), /残腿/);
     const settled = await f.read();
     assert.equal(settled.job?.pending, null);
@@ -4702,12 +4709,11 @@ test('CrossEx 双 FOK 真实接线：回号先于读取结束、回号前重启�
 
   // 2. Completed reads + duplicate trade dedup + POST disconnect + restart -> lookup binds ID and enforces deduped floor
   {
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const f = await realClientFixture(t);
     await f.start();
     const postEntered = signal(), releasePost = signal();
     let gateText = '', gatePrice = '';
-    const tradeAt = Date.now();
-
     f.state.onPost = async body => {
       gateText = String(body.text);
       gatePrice = String(body.price);
@@ -4718,13 +4724,15 @@ test('CrossEx 双 FOK 真实接线：回号先于读取结束、回号前重启�
     const ticking = f.tick();
     await postEntered.ready;
 
+    const tradeAt = Date.now();
     const tx101 = {
       user_id: '42', symbol: 'GATE_FUTURE_KORU_USDT', side: 'BUY', order_id: '11',
       transaction_id: '101', qty: '3', price: '10', create_time: String(tradeAt), text: '',
     };
-    const tx102 = { ...tx101, transaction_id: '102', qty: '2', create_time: String(tradeAt + 50) };
     f.state.historyTrades = [tx101];
     await f.read();
+    t.mock.timers.tick(50);
+    const tx102 = { ...tx101, transaction_id: '102', qty: '2', create_time: String(Date.now()) };
     f.state.historyTrades = [tx101, tx102]; // duplicate tx101 + new tx102 -> deduped floor must be 5, not 8
     await f.read();
     f.state.historyTrades = [];
@@ -4740,6 +4748,8 @@ test('CrossEx 双 FOK 真实接线：回号先于读取结束、回号前重启�
     assert.equal(afterRestart.job?.pending?.text, gateText);
 
     // Lookup returns order_id=11 with CANCELLED/4 (< 5) -> rejected, floor 5 persisted
+    t.mock.timers.tick(50);
+    const terminalAt = String(Date.now());
     let detailFill = '4';
     f.state.onDetail = key => {
       if (key === gateText || key === '11') {
@@ -4747,7 +4757,7 @@ test('CrossEx 双 FOK 真实接线：回号先于读取结束、回号前重启�
           user_id: '42', order_id: '11', text: gateText, symbol: 'GATE_FUTURE_KORU_USDT',
           type: 'LIMIT', time_in_force: 'FOK', reduce_only: 'false', position_side: 'NONE', side: 'BUY',
           qty: '15', price: gatePrice, executed_qty: detailFill, executed_avg_price: '10',
-          state: 'CANCELLED', update_time: String(tradeAt + 100),
+          state: 'CANCELLED', update_time: terminalAt,
         });
       }
       return Response.json({ label: 'TRADE_ORDER_NOT_FOUND_ERROR', message: 'not found' }, { status: 404 });
@@ -4763,11 +4773,13 @@ test('CrossEx 双 FOK 真实接线：回号先于读取结束、回号前重启�
     // Fresh terminal with filled=5 settles cleanly
     detailFill = '5';
     f.state.positions.GATE = '5';
+    f.state.gateIdentity = { position_id: '302', create_time: tx101.create_time, update_time: terminalAt };
     await assert.rejects(f.control('reconcile'), /残腿/);
     const settled = await f.read();
     assert.equal(settled.job?.pending, null);
     assert.equal(settled.owned.GATE, '5');
     assert.equal(f.state.postCalls, 1);
+    t.mock.timers.reset();
   }
 
   // 3. Candidate overflow (>2048 unique textless candidates across completed reads) fails closed across restart

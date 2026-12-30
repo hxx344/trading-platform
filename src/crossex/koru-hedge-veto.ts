@@ -5,7 +5,7 @@ import { peerVeto } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { logCheck } from './open-retry.ts';
-import { confirmedOtherContract } from './order-contract.ts';
+import { confirmedOtherContract, sameOrderContract } from './order-contract.ts';
 import { koruBalanceKind, koruFokBatch, makerBatch, mentionsOrderText } from './order-identity.ts';
 import type { EvidenceWatch, Order } from './types.ts';
 
@@ -19,11 +19,19 @@ export function isKoruRepair(s: Ledger, intent = s.job?.pending) {
 
 // 旧库的手动平衡没有自动重试次数。仅查本批首腿之后的记录，不能拿上批已核清的零成交阻断新批。
 export function hasUnindexedKoruZero(s: Ledger) {
-  const orders = s.job!.lastOrders;
+  const { lastOrders: orders, pendingHedge, plan } = s.job!;
   const first = orders.findIndex(o => o.venue === 'GATE' && o.filled !== '0' &&
     (koruFokBatch(o.text) || makerBatch(o.text, o.tif)?.prefix === 'koru'));
+  // 查单落账省略 FOK，重试计次在下一事务。仅用本批对冲原号和对应腿识别这个旧库窗口。
+  const gate = orders[first];
+  const batch = pendingHedge?.batchId ?? (gate && (koruFokBatch(gate.text) ?? makerBatch(gate.text, gate.tif)?.id));
+  const prefix = batch && 'koru-h-' + batch + '-';
+  const closing = plan.action === 'close';
+  const omittedFok = (o: Order) => prefix && o.tif === undefined && (o.orderType ?? 'LIMIT') === 'LIMIT' &&
+    o.text.startsWith(prefix) && /^[0-9a-f]{16}$/.test(o.text.slice(prefix.length)) &&
+    sameOrderContract(o, { venue: plan.short }) && o.side === (closing ? 'BUY' : 'SELL') && o.reduceOnly === closing;
   if (orders.some((o, i) => (first < 0 || i < first) && o.terminal && o.filled === '0' &&
-      (koruBalanceKind(o.text) || isKoruRepair(s, o)))) return true;
+      (koruBalanceKind(o.text) || isKoruRepair(s, o) || omittedFok(o)))) return true;
   return s.closeZeros?.some(r => koruBalanceKind(r.intent.text) && (first < 0 || r.at >= orders[first].at));
 }
 

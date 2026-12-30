@@ -515,6 +515,58 @@ test('KORU 已核零的原样回声和其他合约同号成交不妨碍正常补
   });
 });
 
+test('CX-VETO-LEGACY-H 旧库对冲核零后尚未记次且查单省略 FOK 时重启停止补发', async t => {
+  const missing = ['缺索引', '首腿已移出显示记录', '仅有首腿批号'];
+  for (const kind of [...missing, '完整索引', '异批', '异合约', '非 FOK', '上批记录']) await t.test(kind, async t => {
+    const f = fixture(t, 'koru-h-');
+    f.hooks.zero = true;
+    // 在真实查单终态写账的边界截取任务。下一事务才会登记拒绝原因及次数。
+    const settled: (typeof f.book.state.job)[] = [];
+    const update = f.book.update;
+    f.book.update = (change, result, order) => {
+      update(change, result, order);
+      if (order?.text.startsWith('koru-h-')) settled.push(structuredClone(f.book.state.job));
+    };
+    await f.first();
+    f.book.update = update;
+    const job = settled[0]!;
+    const zero = job.lastOrders[0];
+    assert.equal(zero.text, f.sends[1]);
+    assert.equal(zero.tif, undefined);
+    assert.equal(zero.terminal, true);
+    assert.equal(zero.filled, '0');
+    assert.equal(job.pendingHedge?.attempts, 0);
+    assert.equal(job.pendingHedge?.consecutiveRejects, 0);
+    if (kind === '首腿已移出显示记录') job.lastOrders = [zero];
+    if (kind === '仅有首腿批号') job.pendingHedge = null;
+    if (kind === '异批') zero.text = zero.text.replace(job.pendingHedge!.batchId, '00000000-0000-4000-8000-000000000001');
+    if (kind === '异合约') zero.symbol = 'BINANCE_FUTURE_BTC_USDT';
+    if (kind === '非 FOK') zero.tif = 'IOC';
+    if (kind === '上批记录') job.lastOrders.reverse();
+    f.book.update(s => {
+      s.job = job;
+      if (kind !== '完整索引') delete s.koruRefusals;
+    });
+    f.restart();
+    f.hooks.zero = f.hooks.reject = false;
+    if (missing.includes(kind)) f.recent({ ...f.trade(), order_id: '2' });
+    await f.retry(4000);
+    if (!missing.includes(kind)) {
+      assert.equal(f.book.state.koruHistoryMissing, undefined);
+      assert.equal(f.sends.length, 3, f.book.state.job?.message);
+      assert.equal(f.book.state.job?.done, '10');
+      return;
+    }
+    assert.equal(f.sends.length, 2);
+    assert.equal(f.book.state.koruHistoryMissing, true);
+    assert.equal(f.book.state.job?.status, 'review');
+    assert.equal(f.book.state.job?.autoResume, undefined);
+    assert.equal(f.book.state.job?.done, '0');
+    assert.equal(f.book.state.owned.BINANCE, '0');
+    assert.match(f.book.state.job!.message, /原号记录缺失/);
+  });
+});
+
 test('KORU 旧账本仅有拒单或补齐次数，丢失原号索引时重启不得按旧仓恢复', async t => {
   for (const route of ['koru-h-', 'koru-bh-'] as const) await t.test(route, async t => {
     const f = fixture(t, route);

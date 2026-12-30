@@ -282,7 +282,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     ['solana_rpc', { key: 'solana_rpc', label: 'Solana RPC 供给/LST', ok: true, at: null, cooldownUntil: null, error: null }],
   ]);
 
-  let topCoinsCache: { at: number; items: TopMarketCoin[]; hasDirectory: boolean } | null = null;
+  let topCoinsCache: { marketsAt: number; directoryAt: number | null; items: TopMarketCoin[] } | null = null;
   let platformDirectoryCache: { at: number; byId: Map<string, Partial<Record<OnchainDiscountChainId, string>>> } | null = null;
   let lastDirectoryAttemptAt = 0;
 
@@ -410,22 +410,37 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
   }
 
   /** 拉取 CoinGecko Top 150 市值榜与各链合约目录（30m / 24h 缓存，内置高市值合约容错目录避免目录限流锁死）。 */
-  async function fetchTopMarkets(signal?: AbortSignal): Promise<{ coins: TopMarketCoin[]; updatedAt: number | null; fresh: boolean }> {
+  async function fetchTopMarkets(
+    signal?: AbortSignal,
+  ): Promise<{ coins: TopMarketCoin[]; updatedAt: number | null; directoryUpdatedAt?: number | null; fresh: boolean }> {
     const now = clock();
+    const marketsFresh = topCoinsCache !== null && (now - topCoinsCache.marketsAt < ONCHAIN_DISCOUNT_TOP100_TTL_MS);
     const needDirectoryRetry = !platformDirectoryCache && (now - lastDirectoryAttemptAt >= COINGECKO_DIRECTORY_RETRY_MS);
-    if (topCoinsCache && now - topCoinsCache.at < ONCHAIN_DISCOUNT_TOP100_TTL_MS && !needDirectoryRetry) {
-      return { coins: topCoinsCache.items, updatedAt: topCoinsCache.at, fresh: true };
+    if (marketsFresh && !needDirectoryRetry) {
+      return {
+        coins: topCoinsCache!.items,
+        updatedAt: topCoinsCache!.marketsAt,
+        directoryUpdatedAt: topCoinsCache!.directoryAt,
+        fresh: true,
+      };
     }
     if (isCooling('coingecko')) {
-      return { coins: topCoinsCache?.items ?? [], updatedAt: topCoinsCache?.at ?? null, fresh: false };
+      return {
+        coins: topCoinsCache?.items ?? [],
+        updatedAt: topCoinsCache?.marketsAt ?? null,
+        directoryUpdatedAt: topCoinsCache?.directoryAt ?? null,
+        fresh: false,
+      };
     }
     const headers: Record<string, string> = { Accept: 'application/json' };
     if (options.coingeckoApiKey) headers['x-cg-demo-api-key'] = options.coingeckoApiKey;
 
     try {
       // 1. 先拉取轻量的 Top 150 市值榜（~60KB），避免被 3.8MB 平台目录挤占或触发连发 429
+      // 仅在实际拉取 /coins/markets 成功时推进 marketsAt，目录重试绝不伪造市值与兜底价时效（L049/L228）
       let rawMarkets: Array<Record<string, unknown>> | null = null;
-      if (!topCoinsCache || now - topCoinsCache.at >= ONCHAIN_DISCOUNT_TOP100_TTL_MS) {
+      let marketsAt = topCoinsCache?.marketsAt ?? null;
+      if (!marketsFresh) {
         const markets = await requestJson<Array<Record<string, unknown>>>(
           'https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=150&page=1&sparkline=false',
           { headers },
@@ -434,6 +449,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
         );
         if (!Array.isArray(markets)) throw new Error('CoinGecko 市值数据格式无效');
         rawMarkets = markets;
+        marketsAt = clock();
       }
 
       // 2. 确保完整平台合约目录（24h 缓存；首次失败 3 分钟后自动重试，期间由 BUILTIN_TOP100_PLATFORMS 兜底）
@@ -502,16 +518,24 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
           platforms: resolvePlatforms(item.coinId),
         }));
 
-      const at = clock();
-      topCoinsCache = { at, items, hasDirectory: platformDirectoryCache !== null };
+      const directoryAt = platformDirectoryCache?.at ?? null;
+      if (marketsAt !== null) {
+        topCoinsCache = { marketsAt, directoryAt, items };
+      }
+      const fresh = marketsAt !== null && (clock() - marketsAt < ONCHAIN_DISCOUNT_TOP100_TTL_MS);
       setHealth('coingecko', true);
-      return { coins: items, updatedAt: at, fresh: true };
+      return { coins: items, updatedAt: marketsAt, directoryUpdatedAt: directoryAt, fresh };
     } catch (error) {
       if (error instanceof HttpStatusError && (error.status === 429 || error.status === 403)) {
         setCooldown('coingecko', error.retryAfterMs ?? COINGECKO_COOLDOWN_MS);
       }
       setHealth('coingecko', false, sanitizeOnchainDiscountError(error, 'CoinGecko 拉取失败'));
-      return { coins: topCoinsCache?.items ?? [], updatedAt: topCoinsCache?.at ?? null, fresh: false };
+      return {
+        coins: topCoinsCache?.items ?? [],
+        updatedAt: topCoinsCache?.marketsAt ?? null,
+        directoryUpdatedAt: topCoinsCache?.directoryAt ?? null,
+        fresh: false,
+      };
     }
   }
 
@@ -642,10 +666,7 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
   ): Promise<Map<string, DexMarketSnapshot>> {
     const out = new Map<string, DexMarketSnapshot>();
     if (targets.length === 0) return out;
-    if (isCooling('dexscreener')) {
-      setHealth('dexscreener', false, 'DexScreener 处于 429 冷却期');
-      return out;
-    }
+    const dexCooling = isCooling('dexscreener');
 
     // 按 DexScreener 链分组分批（避免不同链同地址如 cbBTC(ETH/Base) 互挤及 30 对全局上限截断）
     const addrsByChain = new Map<string, string[]>();
@@ -667,8 +688,8 @@ export function createOnchainDiscountClients(options: OnchainDiscountClientsOpti
     const byChainAndAddr = new Map<string, DexPoolQuote[]>();
     let batchSuccess = 0;
     let failedBatches = 0;
-    let rateLimited = false;
-    let lastError: string | null = null;
+    let rateLimited = dexCooling;
+    let lastError: string | null = dexCooling ? 'DexScreener 处于 429 冷却期' : null;
 
     function ingestDexPairs(pairs: readonly Record<string, unknown>[], fallbackChainKey: string): void {
       for (const p of pairs) {

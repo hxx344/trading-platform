@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { buildCuratedTargets } from '../src/onchain-discount/registry.ts';
 import { openOnchainDiscountStore } from '../src/onchain-discount/store.ts';
+import type { AlertHysteresisSnapshot } from '../src/core/alert-hysteresis.ts';
 import type { OnchainDiscountSnapshotRow } from '../src/onchain-discount/types.ts';
 
 function makeSnapshot(targetId: string, ts: number, supplyRaw: string, discountPct: number): OnchainDiscountSnapshotRow {
@@ -234,5 +235,116 @@ test('v0.431.1: ensureCuratedTargets 在内置合约地址修正后原地更新�
   store.ensureCuratedTargets(buildCuratedTargets(now + 10_000));
   assert.equal(store.getTarget('curated:1:wtao')?.tokenAddress, '0x77e06c9eccf2e797fd462a92b6d7642ef85b0a44');
   assert.equal(store.latestSnapshotsMap().has('curated:1:wtao'), false, '地址修正后应清除旧错址残留快照');
+  store.close();
+});
+
+test('v0.432.2-P1-2: ensureCuratedTargets 换址时清理 snapshots/mint_events/alert_state 并平滑吸收同地址 custom 与 auto_top100 冲突不崩溃', () => {
+  const store = openOnchainDiscountStore(':memory:');
+  const now = 1_767_500_000_000;
+  const realWtaoAddr = '0x77e06c9eccf2e797fd462a92b6d7642ef85b0a44';
+  const wrongWtaoAddr = '0x77e06c9eccf2e797fd462a92b6d7642ef89b0a44';
+
+  // 1) 模拟 v0.431.0 旧库：curated:1:wtao 存着错地址，且已有快照、Mint 事件和活跃告警状态
+  const seedsOld = buildCuratedTargets(now).map(t => (
+    t.id === 'curated:1:wtao' ? { ...t, tokenAddress: wrongWtaoAddr } : t
+  ));
+  store.ensureCuratedTargets(seedsOld);
+  store.insertSnapshots([makeSnapshot('curated:1:wtao', now - 60_000, '0', 5.0)]);
+  store.upsertMintEvents([{
+    targetId: 'curated:1:wtao',
+    chainId: 1,
+    txHash: `0x${'a'.repeat(64)}`,
+    logIndex: 0,
+    blockNumber: 21_500_000,
+    blockTimestampMs: now - 30_000,
+    recipient: `0x${'b'.repeat(40)}`,
+    amountRaw: '1000',
+    amountFormatted: 1,
+    amountUsd: 150,
+    transferredOutRatio: 0.5,
+    observedAt: now - 30_000,
+  }]);
+  const sampleHysteresis: AlertHysteresisSnapshot = {
+    version: 1,
+    active: true,
+    activeSince: now - 60_000,
+    triggeredValue: 5.0,
+    triggeredSourceId: null,
+    lastNotifiedAt: now - 60_000,
+    lastRecoveredAt: null,
+    lastTransitionAt: now - 60_000,
+    lastTransitionAction: 'triggered',
+    lastFreshSnapshotTs: now - 60_000,
+    lastObservedAt: now - 60_000,
+    lastValue: 5.0,
+    triggerStreak: 2,
+    firstTriggerHitAt: now - 90_000,
+    recoverStreak: 0,
+    firstRecoverHitAt: null,
+    consecutiveStaleCount: 0,
+    lastStaleAt: null,
+    lastStaleReason: null,
+    triggerCount: 1,
+    remindCount: 0,
+    recoverCount: 0,
+    staleIgnoredCount: 0,
+  };
+  store.saveAlertState({
+    targetId: 'curated:1:wtao',
+    hysteresis: sampleHysteresis,
+    lastVerdict: 'dump',
+    lastAlertedVerdict: 'dump',
+    updatedAt: now - 60_000,
+  });
+
+  // 2) 升级前用户手动补录了正确 wTAO 地址作为 custom 标的（也带有快照与 alert_state）
+  const manualWtao = store.saveTarget({
+    anchorSymbol: 'TAO',
+    tokenSymbol: 'wTAO',
+    chainId: 1,
+    tokenAddress: realWtaoAddr,
+    decimals: 9,
+    category: 'bridged',
+    notes: '用户手工补录正确 wTAO',
+  }, now);
+  store.insertSnapshots([makeSnapshot(manualWtao.id, now - 10_000, '216992820000000', 2.0)]);
+  store.saveAlertState({
+    targetId: manualWtao.id,
+    hysteresis: sampleHysteresis,
+    lastVerdict: 'dump',
+    lastAlertedVerdict: 'dump',
+    updatedAt: now - 10_000,
+  });
+
+  // 3) 升级启动调用 ensureCuratedTargets：绝不抛出 UNIQUE 约束异常，合并备注并清理旧址与冲突行全部关联状态
+  store.ensureCuratedTargets(buildCuratedTargets(now + 10_000));
+  const healed = store.getTarget('curated:1:wtao');
+  assert.ok(healed);
+  assert.equal(healed.tokenAddress, realWtaoAddr);
+  assert.equal(healed.notes, '用户手工补录正确 wTAO');
+  assert.equal(store.getTarget(manualWtao.id), null, '冲突 custom 标的应被平滑移除');
+  assert.equal(store.latestSnapshotsMap().has('curated:1:wtao'), false);
+  assert.equal(store.latestSnapshotsMap().has(manualWtao.id), false);
+  assert.equal(store.listMintEvents('curated:1:wtao', 10).length, 0, '旧址 mint_events 必须清空');
+  assert.equal(store.loadAlertStates().has('curated:1:wtao'), false, '旧址 alert_state 必须清空以防误恢复/抑制');
+  assert.equal(store.loadAlertStates().has(manualWtao.id), false, '冲突行 alert_state 必须清空');
+
+  // 4) 同样验证 auto_top100 占用新地址时的换址升级兼容
+  const autoAddr = '0x9999999999999999999999999999999999999999';
+  store.syncDiscoveredTop100([{
+    ...healed,
+    id: `auto:1:${autoAddr}`,
+    tokenAddress: autoAddr,
+    origin: 'auto_top100',
+    category: 'canonical_onchain',
+  }], new Map(), now + 20_000);
+  assert.ok(store.getTarget(`auto:1:${autoAddr}`));
+  const seedsMigrated = buildCuratedTargets(now + 30_000).map(t => (
+    t.id === 'curated:1:wtao' ? { ...t, tokenAddress: autoAddr } : t
+  ));
+  store.ensureCuratedTargets(seedsMigrated);
+  assert.equal(store.getTarget('curated:1:wtao')?.tokenAddress, autoAddr);
+  assert.equal(store.getTarget(`auto:1:${autoAddr}`), null);
+
   store.close();
 });

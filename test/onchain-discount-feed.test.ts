@@ -355,3 +355,67 @@ test('P1-1 / P1-3 / L049: 后台主循环同步回写 auto_top100 链上真实�
 
   feed.close();
 });
+
+test('v0.432.2-P1-1-feed: feed 区分 marketsAt 与 directoryUpdatedAt，目录补拉成功即触发 Top100 同步而不篡改现货兜底时钟', async () => {
+  const t0 = 1_767_400_000_000;
+  let now = t0;
+  let dirReady = false;
+  const observedCgUpdatedAt: Array<number | null | undefined> = [];
+
+  const clients: OnchainDiscountClients = {
+    fetchTopMarkets: async () => ({
+      coins: [{
+        coinId: 'custom-new-top',
+        symbol: 'NEWTOP',
+        name: 'NewTop',
+        marketCapRank: 66,
+        marketCapUsd: 900_000_000,
+        circulatingSupply: 100_000_000,
+        currentPriceUsd: 9,
+        platforms: dirReady ? { 1: '0x7777777777777777777777777777777777777777' } : {},
+      }],
+      updatedAt: t0,
+      directoryUpdatedAt: dirReady ? now : null,
+      fresh: true,
+    }),
+    fetchSpotReferences: async (syms, _cgPrices, _signal, cgUpdatedAt) => {
+      observedCgUpdatedAt.push(cgUpdatedAt);
+      return new Map(syms.map(s => [s, {
+        anchorSymbol: s,
+        priceUsd: 10,
+        quorum: 'multi_venue',
+        venueCount: 2,
+        dispersionPct: 0.1,
+        venues: [],
+        updatedAt: now,
+      }]));
+    },
+    fetchDexSnapshots: async () => new Map(),
+    fetchSupplySnapshots: async () => new Map(),
+    scanEvmMintForensics: async () => ({
+      summary: {
+        status: 'ok', scannedFromBlock: 1, scannedToBlock: 1,
+        mintEventCount1h: 0, mintAmount1h: 0, mintUsd1h: 0, burnAmount1h: 0, netMintAmount1h: 0,
+        mintPctOfSupply1h: 0, mintToLiquidityRatio: 0, maxRecipientSoldRatio: null,
+        topRecipients: [], scannedAt: now, error: null,
+      },
+      events: [],
+    }),
+    getSourceHealth: () => [],
+    close: async () => undefined,
+  };
+
+  const feed = createOnchainDiscountFeed({ dir: ':memory:', clock: () => now, clients });
+  await feed.refreshNow(null);
+  assert.equal(feed.stateView().items.some(i => i.target.tokenSymbol === 'NEWTOP'), false);
+  assert.equal(observedCgUpdatedAt[0], t0);
+
+  // 4 分钟后目录补拉成功：updatedAt 仍是 t0，directoryUpdatedAt 为 t0+4m -> feed 同步入库 NEWTOP，但透传给现货兜底的 cgUpdatedAt 仍严格是 t0
+  now = t0 + 4 * 60_000;
+  dirReady = true;
+  await feed.refreshNow(null);
+  assert.equal(feed.stateView().items.some(i => i.target.tokenSymbol === 'NEWTOP'), true, '目录补拉成功后必须立刻触发 Top100 入库');
+  assert.equal(observedCgUpdatedAt[1], t0, '目录补拉不得篡改传给现货兜底的 coingeckoUpdatedAt');
+
+  feed.close();
+});

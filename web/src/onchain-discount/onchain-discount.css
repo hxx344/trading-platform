@@ -75,7 +75,8 @@
 }
 
 .od-kpi-value.od-danger { color: var(--error); }
-.od-kpi-value.od-warn { color: var(--warning); }
+.od-kpi-value.od-warn,
+.od-warn { color: var(--warning); }
 .od-kpi-value.od-ok { color: var(--emerald); }
 
 .od-kpi-sub {
@@ -110,9 +111,13 @@
   line-height: 1.3;
 }
 
-.od-page .od-filter-field input:not([type='checkbox']):not([type='radio']) {
+.od-page .od-filter-field input:not([type='checkbox']):not([type='radio']),
+.od-page .od-filter-field select,
+.aster-desk .aster-module .od-page .od-filter-field input:not([type='checkbox']):not([type='radio']),
+.aster-desk .aster-module .od-page .od-filter-field select {
   margin: 0;
   height: var(--control-height);
+  min-height: var(--control-height);
 }
 
 .od-page .od-filter-field.od-search {
@@ -287,11 +292,11 @@
   .od-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .od-filter-field {
+  .od-page .od-filter-field {
     flex: 1 1 46%;
     min-width: 130px;
   }
-  .od-filter-field.od-search {
+  .od-page .od-filter-field.od-search {
     flex: 1 1 100%;
   }
 }

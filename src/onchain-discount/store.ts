@@ -458,14 +458,24 @@ export function openOnchainDiscountStore(dir: string) {
   function ensureCuratedTargets(seeds: readonly OnchainDiscountTarget[]): void {
     managed.withImmediateTransaction(() => {
       for (const seed of seeds) {
-        const existing = queryOne(stmtGetTarget, decodeTarget, seed.id)
-          ?? queryOne(stmtGetTargetByAddr, decodeTarget, String(seed.chainId), seed.tokenAddress);
-        if (existing) {
+        const existingById = queryOne(stmtGetTarget, decodeTarget, seed.id);
+        const existingByAddr = queryOne(stmtGetTargetByAddr, decodeTarget, String(seed.chainId), seed.tokenAddress);
+        if (existingById) {
           // 保留用户启停与备注，仅刷新代码里修正过的精选元数据（如 tokenAddress / rateSpec / protocol / decimals）
-          if (existing.origin === 'curated') {
-            const addrChanged = existing.chainId !== seed.chainId || existing.tokenAddress !== seed.tokenAddress;
+          if (existingById.origin === 'curated') {
+            const addrChanged = existingById.chainId !== seed.chainId || existingById.tokenAddress !== seed.tokenAddress;
+            let mergedNotes = existingById.notes;
+            // 若新地址已被用户手动添加的 custom 或自动发现的 auto_top100 占用，先合并备注并移除冲突行，避免 UNIQUE(chain_id, token_address) 导致升级初始化崩溃
+            if (existingByAddr && existingByAddr.id !== existingById.id) {
+              if (existingByAddr.origin === 'curated') continue;
+              if (!mergedNotes && existingByAddr.notes) mergedNotes = existingByAddr.notes;
+              db.prepare('DELETE FROM targets WHERE id = ?').run(existingByAddr.id);
+              db.prepare('DELETE FROM snapshots WHERE target_id = ?').run(existingByAddr.id);
+              db.prepare('DELETE FROM mint_events WHERE target_id = ?').run(existingByAddr.id);
+              db.prepare('DELETE FROM alert_state WHERE target_id = ?').run(existingByAddr.id);
+            }
             stmtUpsertTarget.run(
-              existing.id,
+              existingById.id,
               seed.anchorSymbol,
               seed.tokenSymbol,
               seed.displayName,
@@ -475,23 +485,27 @@ export function openOnchainDiscountStore(dir: string) {
               seed.category,
               'curated',
               seed.coinId,
-              existing.marketCapRank,
-              existing.marketCapUsd,
-              existing.circulatingSupply,
+              existingById.marketCapRank,
+              existingById.marketCapUsd,
+              existingById.circulatingSupply,
               seed.protocol,
               seed.fixedCap ? 1 : 0,
               seed.rateSpec ? JSON.stringify(seed.rateSpec) : null,
               seed.checkPaused ? 1 : 0,
-              existing.enabled ? 1 : 0,
-              existing.notes,
-              existing.createdAt,
+              existingById.enabled ? 1 : 0,
+              mergedNotes,
+              existingById.createdAt,
               seed.updatedAt,
             );
             if (addrChanged) {
-              db.prepare('DELETE FROM snapshots WHERE target_id = ?').run(existing.id);
-              db.prepare('DELETE FROM mint_events WHERE target_id = ?').run(existing.id);
+              db.prepare('DELETE FROM snapshots WHERE target_id = ?').run(existingById.id);
+              db.prepare('DELETE FROM mint_events WHERE target_id = ?').run(existingById.id);
+              db.prepare('DELETE FROM alert_state WHERE target_id = ?').run(existingById.id);
             }
           }
+          continue;
+        }
+        if (existingByAddr) {
           continue;
         }
         stmtUpsertTarget.run(

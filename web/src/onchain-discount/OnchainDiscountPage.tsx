@@ -451,16 +451,26 @@ export function OnchainDiscountPage({
                           ) : null}
                         </td>
                         <td className="od-num">
-                          {l?.mintUsd1h !== null && l?.mintUsd1h !== undefined ? (
+                          {l?.evidence.mintStatus === 'error' ? (
+                            <span className="od-warn">日志失败</span>
+                          ) : l?.evidence.mintStatus === 'truncated' ? (
+                            l.mintUsd1h !== null && l.mintUsd1h > 0 ? (
+                              <>
+                                <div>
+                                  {formatUsdCompact(l.mintUsd1h)}
+                                  {l.mintToLiquidityRatio !== null ? ` (${(l.mintToLiquidityRatio * 100).toFixed(0)}%)` : ''}
+                                </div>
+                                <div className="od-token-meta od-warn">扫描截断</div>
+                              </>
+                            ) : (
+                              <span className="od-warn">扫描截断</span>
+                            )
+                          ) : l?.mintUsd1h !== null && l?.mintUsd1h !== undefined ? (
                             `${formatUsdCompact(l.mintUsd1h)}${l.mintToLiquidityRatio !== null ? ` (${(l.mintToLiquidityRatio * 100).toFixed(0)}%)` : ''}`
                           ) : l?.evidence.mintStatus === 'not_needed' ? (
                             <span className="muted" title="仅在折价 ≥1.5% 或供给跳变时按需扫描 EVM Mint 日志">未触发</span>
                           ) : l?.evidence.mintStatus === 'unsupported' ? (
                             <span className="muted" title="Solana 按 SPL Mint 实时总供给变化判定超发">Solana 仅供给</span>
-                          ) : l?.evidence.mintStatus === 'truncated' ? (
-                            <span className="od-warn">扫描截断</span>
-                          ) : l?.evidence.mintStatus === 'error' ? (
-                            <span className="od-warn">日志失败</span>
                           ) : (
                             '—'
                           )}

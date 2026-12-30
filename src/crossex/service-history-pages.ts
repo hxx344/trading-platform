@@ -108,8 +108,10 @@ function applyPage(stream: Stream, reply: HistoryPageReply, pageNum: number, cou
   const expectedOffset = (pageNum - 1) * HISTORY_PAGE_SIZE;
   const badOffset = headers.offset !== null && headers.offset !== expectedOffset;
   const badLimit = headers.limit !== null && (headers.limit < rawCount || (rawCount < HISTORY_PAGE_SIZE && headers.limit <= rawCount));
-  const totalTooSmall = headers.total !== null && headers.total < expectedOffset + rawCount;
-  if (headers.headerInvalid || headers.hasContentRange || badOffset || badLimit || totalTooSmall) {
+  // 同一合约、同一类历史沿用首个有效总数，缺头不能撤销它，后页也不能改写它。
+  const total = stream.reportedTotal ?? headers.total;
+  const badTotal = total !== null && (total < expectedOffset + rawCount || (headers.total !== null && headers.total !== total));
+  if (headers.headerInvalid || headers.hasContentRange || badOffset || badLimit || badTotal) {
     insertUpToCap(reply.rows);
     stream.loadedPages = Math.max(stream.loadedPages, pageNum);
     stream.nextPage = pageNum + 1;
@@ -118,28 +120,14 @@ function applyPage(stream: Stream, reply: HistoryPageReply, pageNum: number, cou
     stream.truncatedReason = 'pagination-mismatch';
     return false;
   }
-  if (headers.total !== null) stream.reportedTotal = headers.total;
-  if (rawCount === 0) {
-    stream.loadedPages = Math.max(stream.loadedPages, pageNum);
-    stream.nextPage = pageNum + 1;
-    if (headers.total === null || headers.total <= expectedOffset) {
-      stream.complete = true;
-      stream.hasMore = false;
-      stream.truncatedReason = null;
-    } else {
-      stream.complete = false;
-      stream.hasMore = false;
-      stream.truncatedReason = 'pagination-mismatch';
-    }
-    return false;
-  }
+  stream.reportedTotal = total;
   const newItems: (Order | Trade)[] = [];
   let overlapped = 0;
   for (const item of reply.rows) {
     if (rowsMap.has(historyRowKey(item))) overlapped++;
     else newItems.push(item);
   }
-  if (newItems.length === 0) {
+  if (rawCount > 0 && newItems.length === 0) {
     stream.overlapDetected = true;
     stream.loadedPages = Math.max(stream.loadedPages, pageNum);
     stream.nextPage = pageNum + 1;
@@ -161,15 +149,10 @@ function applyPage(stream: Stream, reply: HistoryPageReply, pageNum: number, cou
   stream.loadedPages = Math.max(stream.loadedPages, pageNum);
   stream.nextPage = pageNum + 1;
   if (rawCount < HISTORY_PAGE_SIZE) {
-    if (headers.total === null || headers.total <= expectedOffset + rawCount) {
-      stream.complete = true;
-      stream.hasMore = false;
-      stream.truncatedReason = null;
-    } else {
-      stream.complete = false;
-      stream.hasMore = false;
-      stream.truncatedReason = 'pagination-mismatch';
-    }
+    // 空页与短页都按去重后的实收条数核对，避免跨页重叠填平缺口。
+    stream.complete = total === null || rowsMap.size === total;
+    stream.hasMore = false;
+    stream.truncatedReason = stream.complete ? null : 'pagination-mismatch';
     return false;
   }
   return true;

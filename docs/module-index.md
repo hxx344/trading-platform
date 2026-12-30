@@ -8,7 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| 全平台说明精简、实盘委托预览、行情与盈亏口径 | [前端说明](frontend.md#全平台说明精简2026-12-31r2) · [CrossEx](crossex.md#实盘委托预览) |
+| 全平台说明精简、实盘委托预览、行情与盈亏口径 | [前端说明](frontend.md#全平台说明精简2026-12-31r2) · [CrossEx](crossex.md#实盘委托预览) · [审查与验收](reviews/2026-12-31-concise-ui.md) |
 | 开发质量、共享能力、架构决策、测试选择、审查和候选发布 | [质量治理](quality.md) · [CI 与验收](ci.md) · [审查](code-review.md) · [发布](release.md) |
 | CrossEx 历史已实现资金费、跨组合查询、同号冲突隔离与待核期间的账单刷新 | [配对历史资金费](crossex.md#配对历史资金费) · [审查与验证](reviews/2026-12-30-crossex-settled-bills.md) |
 | CrossEx 残腿与一键平衡的持仓身份、逐笔金额、KORU 拒后核单及只减冷却、调度、历史分页与工作台时效 | [维护入口与联合验收](crossex.md#残腿持仓身份成交核对与工作台时效2026-12-30r3) · [原号核对与暂停撤权](crossex.md#koru-原号核对与暂停撤权) · [手动核平交接](crossex.md#手动只减核平后的人工交接p1cx-flat-balance) |

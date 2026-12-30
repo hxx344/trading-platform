@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
-import { OrderRejected } from '../src/crossex/client.ts';
+import { createClient, OrderRejected } from '../src/crossex/client.ts';
 import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, type Runtime } from '../src/crossex/execution.ts';
 import { executeAcceptedGenericBalance, executePairBatch, reconcileGenericPending } from '../src/crossex/generic-exec.ts';
@@ -81,7 +81,20 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     orders.set(i.text, { ...i, id, at, filled, average: i.price, terminal,
       status: !terminal ? 'OPEN' : filled === i.qty ? 'FILLED' : 'CANCELLED' });
   }
-  const runtime = (): Runtime => ({
+  const receivedVia: ('WS' | 'REST')[] = [];
+  function receive(i: Intent) {
+    sends.push(i);
+    const job = book.state.job!;
+    atSend.push({ pending: job.pending, done: job.done, settled: book.currentExecutions(10).map(o => o.text) });
+    const id = String(100 + sends.length);
+    if (i.tif === 'POC' || i.tif === 'RPI') report(i, id, '2', false);
+    else {
+      report(i, id, hedgeFills.shift() ?? i.qty, true);
+      if (fault.timeout) throw new Error('成交后回执丢失');
+    }
+    return id;
+  }
+  const runtime = (transport?: 'WS' | 'REST'): Runtime => ({
     book, now, reads: privateReads(book, now), market: { read, readPair: read },
     link: {
       job: book.state.job!.id, binding: book.state.bindingVersion, version: 1, reconnects: 0, lastGroup: [], close() {},
@@ -102,18 +115,26 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     },
     client: guard => ({
       async account() { return account(); },
-      async place(i) {
-        guard!();
-        sends.push(i);
-        const job = book.state.job!;
-        atSend.push({ pending: job.pending, done: job.done, settled: book.currentExecutions(10).map(o => o.text) });
-        const id = String(100 + sends.length);
-        if (i.tif === 'POC' || i.tif === 'RPI') report(i, id, '2', false);
-        else {
-          report(i, id, hedgeFills.shift() ?? i.qty, true);
-          if (fault.timeout) throw new Error('成交后回执丢失');
+      async place(i, watch, ws) {
+        if (!transport) {
+          // 普通异常不提供未发证明，执行器须按结果未知处理。
+          guard!();
+          return receive(i);
         }
-        return id;
+        // 复用生产客户端的拒绝分类，仅替换网络。WS 不可写时由客户端回退 REST。
+        const ack = (via: 'WS' | 'REST') => {
+          receivedVia.push(via);
+          return { text: i.text, order_id: receive(i) };
+        };
+        const api = createClient({ key: 'fixture', secret: 'fixture' }, async () => Response.json(ack('REST')), guard, uid);
+        return api.place(i, watch, ws && {
+          ...ws,
+          request(_channel, _payload, beforeSend) {
+            if (transport === 'REST') return;
+            beforeSend();
+            return Promise.resolve({ result: { code: '100000' }, payload: ack('WS') });
+          },
+        });
       },
       async lookup(i) {
         queries.push(i.text);
@@ -144,13 +165,68 @@ function replay(t: TestContext, mode: 'maker' | 'rpi' = 'maker') {
     return [job.status, job.done, job.batches, ownedQtyFor(book.state, a), ownedQtyFor(book.state, b)];
   }
   return { get book() { return book; }, get job() { return book.state.job!; }, get store() { return store; },
-    runtime, restart, resume, progress, now, account, peer, positions, orders, sends, atSend, cancels, queries, hedgeFills, fault };
+    runtime, restart, resume, progress, now, account, peer, positions, orders, sends, receivedVia, atSend, cancels, queries, hedgeFills, fault };
 }
 
+function firstGuard(t: TestContext, transport?: 'WS' | 'REST', current = false) {
+  const r = replay(t), runtime = r.runtime(transport);
+  // 同标的的 6 份 ETH 按两腿较高的标记价 101 预留 606 美元。
+  const quota: (number | null | 'released')[] = [], checks: (string | null)[] = [];
+  runtime.checkL205BeforeOpen = (_plan, usd, reserve) => {
+    if (!reserve) return;
+    quota.push(usd);
+    return () => { quota.push('released'); };
+  };
+  // 只让首腿 A 的盘口在落盘后失效，记录预检、临发检查与模拟交易所收单的顺序。
+  runtime.market.isBookCurrent = q => {
+    if (q.symbol !== a || r.sends.length) return true;
+    checks.push(r.job.pending?.text ?? null);
+    return current || !r.job.pending;
+  };
+  return { r, runtime, quota, checks };
+}
+
+test('首腿意图落盘后临发盘口失效，WS 和 REST 明确未发时暂停并释放本批预扣', async t => {
+  for (const transport of ['WS', 'REST'] as const) {
+    const { r, runtime, quota, checks } = firstGuard(t, transport);
+    await executePairBatch(runtime);
+    assert.deepEqual(r.progress(), ['paused', '0', 0, '0', '0'], r.job.message);
+    assert.match(r.job.message, transport === 'WS' ? /临发校验失效，委托未发送/ : /发送前检查未通过，请求未发出/);
+    assert.equal(checks.length, 2);
+    assert.equal(checks[0], null);
+    assert.match(checks[1] ?? '', /^cx-m-/);
+    assert.deepEqual(quota, [606, 'released']);
+    assert.equal(r.job.pending, null);
+    assert.equal(r.job.genericRepair, undefined);
+    assert.equal(r.book.state.pendingAt, null);
+    assert.equal(r.book.state.inBatch, false);
+    r.restart();
+    assert.equal(r.job.pending, null);
+    assert.equal(r.job.status, 'paused');
+    assert.deepEqual(r.receivedVia, []);
+    assert.deepEqual(r.sends, []);
+    assert.deepEqual(r.atSend, []);
+    assert.equal(r.orders.size, 0);
+    assert.deepEqual(r.queries, []);
+    assert.deepEqual(r.book.currentExecutions(10), []);
+  }
+});
+
+test('首腿临发盘口仍有效，WS 和 REST 均在意图落盘后收单并只对冲实际成交量', async t => {
+  for (const transport of ['WS', 'REST'] as const) {
+    const { r, runtime, quota, checks } = firstGuard(t, transport, true);
+    await executePairBatch(runtime);
+    assert.deepEqual(r.progress(), ['running', '4', 1, '4', '-4'], r.job.message);
+    assert.deepEqual(r.sends.map(i => [i.symbol, i.qty]), [[a, '6'], [b, '4']]);
+    assert.deepEqual(r.receivedVia, [transport, transport]);
+    assert.deepEqual(checks, [null, r.sends[0].text]);
+    assert.deepEqual(r.atSend.map(s => s.pending), r.sends);
+    assert.deepEqual(quota, [606, 'released']);
+  }
+});
+
 test('首腿意图落盘后临发盘口失效，模拟交易所收单为零，重启仍能核对原号', async t => {
-  const r = replay(t), runtime = r.runtime();
-  // 预检通过，只有在本批意图写入之后才让临发检查失败。
-  runtime.market.isBookCurrent = () => !r.job.pending;
+  const { r, runtime, quota, checks } = firstGuard(t);
   await executePairBatch(runtime);
   assert.equal(r.sends.length, 0);
   assert.equal(r.orders.size, 0);
@@ -158,9 +234,23 @@ test('首腿意图落盘后临发盘口失效，模拟交易所收单为零，�
   const pending = r.job.pending;
   assert.ok(pending);
   assert.match(pending.text, /^cx-m-/);
+  assert.deepEqual(checks, [null, pending.text]);
+  assert.deepEqual(r.progress(), ['review', '0', 0, '0', '0']);
+  assert.deepEqual(quota, [606]);
+  const batch = pending.text.slice(5);
+  assert.equal(r.job.genericRepair?.batch, batch);
   assert.ok(r.queries.length && r.queries.every(text => text === pending.text));
   r.restart();
   assert.deepEqual(r.job.pending, pending);
+  assert.deepEqual(r.book.currentExecutions(10), []);
+  const previous = r.queries.length;
+  await r.resume();
+  assert.ok(r.queries.length > previous && r.queries.slice(previous).every(text => text === pending.text));
+  assert.deepEqual(r.job.pending, pending);
+  assert.equal(r.job.genericRepair?.batch, batch);
+  assert.deepEqual(r.progress(), ['review', '0', 0, '0', '0']);
+  assert.equal(r.sends.length, 0);
+  assert.deepEqual(r.cancels, []);
   assert.deepEqual(r.book.currentExecutions(10), []);
 });
 

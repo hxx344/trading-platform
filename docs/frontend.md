@@ -2,10 +2,10 @@
 
 2026-11-12 定稿。当时的页面是 `src/page.ts` 里手写的单个 HTML 字符串，功能少、难扩展（它现在只在发布包缺少页面构建产物时兜底显示）。改为 React + Vite：在 CI 里预构建成静态文件，随发布包分发，服务器运行时仍然不需要任何依赖。
 
-## 2026-12-31 资产账本 Bitget 总资产估值同步与跨所一键复用（R3，回滚 v0.433.1）
+## 2026-12-31 资产账本 Bitget 总资产估值同步与跨所一键复用（R3，回滚 v0.435.0）
 
 - 资产页交易所连接（`#/asset/connections`，`web/src/asset/AssetConnections.tsx`、`AssetPage.tsx`、`asset-format.ts`、`asset.css`）的 Bitget 卡片现统一展示账户模式与总资产同步状态；当未配置独立连接、复用配置正常且原生跨所 Bitget 可用时，卡片直接展示来源模式/脱敏 UID 与「一键复用原生跨所账户」按钮（点击弹出 Bitget 专属只读二次确认弹窗，经 `/api/credential-reuse` 触发 Step-Up/2FA 防护并同步失效资产与总览视图缓存）。
-- 设置页「跨模块兼容 API 复用」（`#/settings`，`CredentialReusePanel.tsx`、`credential-reuse-form.ts`）纳入 `native-spread:bitget` 来源与 `asset:bitget` 消费端，动态按本次启用的 Gate / Bitget 目标展示对应只读二次确认文案；`web/browser/credential-reuse.test.mjs` 在 1280×800 与 390×844 双视口下完成一键复用与资产明细入账验收（0 横向溢出、0 内联样式、0 CSP 报错）。详见 [docs/asset.md](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04331)。
+- 设置页「跨模块兼容 API 复用」（`#/settings`，`CredentialReusePanel.tsx`、`credential-reuse-form.ts`）纳入 `native-spread:bitget` 来源与 `asset:bitget` 消费端，动态按本次启用的 Gate / Bitget 目标展示对应只读二次确认文案；`web/browser/credential-reuse.test.mjs` 在 1280×800 与 390×844 双视口下完成一键复用与资产明细入账验收（0 横向溢出、0 内联样式、0 CSP 报错）。详见 [docs/asset.md](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04350) 与 [审查与验收](reviews/2026-12-31-asset-bitget-reuse.md)。
 
 ## 全平台说明精简（2026-12-31，R2）
 

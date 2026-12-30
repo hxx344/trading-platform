@@ -194,7 +194,7 @@
      - `overview:gate-crossex`（默认 `auto`：`crossex` → `asset:gate`，可选 `off` / `crossex` / `asset:gate`）
      - `asset:gate`（默认 `off`，可选 `off` / `crossex` / `native-spread:gate`，须弹窗二次风险确认 `confirmTradeKeyRead: true`；资产账本独立连接始终优先）
      - `asset:hyperliquid`（默认 `off`，可选 `off` / `native-spread:hyperliquid` / `native-spread:hl-xyz`，仅读取公开 `0x` 交易账户地址，绝不接触私钥；资产账本独立连接始终优先）
-     - `asset:bitget`（2026-12-31 R3 扩展，回滚 `v0.433.1`：默认 `off`，可选 `off` / `native-spread:bitget`，须弹窗二次风险确认 `confirmTradeKeyRead: true`；复用原生跨所 Bitget 账户仅发只读 GET 用于资产估值同步与链上折价充值核验，资产账本独立连接始终优先，且可在 `#/asset/connections` Bitget 卡片一键触发开启；详细设计见 [docs/asset.md](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04331)）
+     - `asset:bitget`（2026-12-31 R3 扩展，回滚 `v0.435.0`：默认 `off`，可选 `off` / `native-spread:bitget`，须弹窗二次风险确认 `confirmTradeKeyRead: true`；复用原生跨所 Bitget 账户仅发只读 GET 用于资产估值同步与链上折价充值核验，资产账本独立连接始终优先，且可在 `#/asset/connections` Bitget 卡片一键触发开启；详细设计见 [docs/asset.md](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04350) 与 [审查与验收](reviews/2026-12-31-asset-bitget-reuse.md)）
    - 面板只读展示平台内置静态复用关系（原油配置共享、全局共享 Variational 会话）及策略间交易密钥隔离说明。
 3. **资产连接页（`#/asset`）提示互通状态**：
    - 当 Gate、Hyperliquid 或 Bitget 启用了跨模块复用且未保存独立连接时，连接卡片清晰标注「已互通」并在说明中标明复用来源，隐藏无关的断开独立连接按钮，提供直达 `#/settings` 的调整链接；未连接时提供前往设置页配置复用的引导（Bitget 在原生跨所可用时另提供卡片内一键复用按钮）。

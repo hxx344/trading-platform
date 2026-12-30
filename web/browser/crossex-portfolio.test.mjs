@@ -2259,7 +2259,7 @@ test('CrossEx 工作台通知关闭后轮询不重现，再次向替身提交同
   assert.equal(await blue.count(), 0);
 });
 
-test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版本变化作废，二次验证后按原号提交，1280 / 390', async t => {
+async function checkFlatHandoff(t, balance) {
   const { page, button, confirm, open, orders } = await desk(t);
   const text = 'koru-br-11111111-1111-4111-8111-111111111111';
   const attempts = [];
@@ -2269,11 +2269,12 @@ test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版�
     const at = s.now - 90000;
     s.activePair = s.ownedPair = binance;
     s.flatKoruHandoff = eligible || undefined;
+    s.flatKoruBalance = (eligible && balance) || undefined;
     s.job = { id: 'legacy-flat', status: 'review', done: '0', batches: 0, nextAt: null, pending: null,
       validUntil: s.now + 60000, createdAt: at - 60000, updatedAt: at, message: '重启后未能结清，请核对委托和残腿',
       lastOrders: [{ text, id: '7', venue: 'GATE', side: 'SELL', qty: '15', filled: '15', average: '10',
         price: '10', terminal: true, status: 'FILLED', tif: 'FOK', reduceOnly: true, at }],
-      plan: { action: 'open', short: 'BINANCE', qty: '45', slice: '15', intervalSec: 1,
+      plan: { action: 'open', short: 'BINANCE', qty: balance ? '15' : '45', slice: '15', intervalSec: 1,
         capital: '100000', gateLeverage: '25', shortLeverage: '20', spreadBps: '80', slippageBps: '10', feeBps: '5', dividend: '0' } };
     s.portfolio = { ...s.portfolio, handoffVersion: version, pairs: [
       { pair: binance, key: pairKey(binance), job: s.job, pending: true, revision: s.revision, ownedA: '0', ownedB: '0',
@@ -2303,8 +2304,11 @@ test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版�
   assert.equal(await apply.count(), 0);
   eligible = true;
   await apply.click();
-  await page.getByRole('dialog').getByText(/缺少拒单原号记录.*koru-br-.*不会下单或重复入账/).waitFor();
-  await layout(page, 'flat-koru-1280');
+  if (balance) {
+    await page.getByRole('dialog').getByText(/原仓身份仍需人工核对.*koru-br-.*不会下单或重复入账/).waitFor();
+    assert.doesNotMatch(await page.getByRole('dialog').innerText(), /缺少拒单原号记录|旧批次/);
+  } else await page.getByRole('dialog').getByText(/缺少拒单原号记录.*koru-br-.*不会下单或重复入账/).waitFor();
+  await layout(page, balance ? 'flat-balance-1280' : 'flat-koru-1280');
   version++;
   await page.waitForResponse(async r => r.url().includes('/api/crossex/state?') && (await r.json()).portfolio.handoffVersion === version);
   await confirm('确认全平并永久停止');
@@ -2313,7 +2317,7 @@ test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版�
   await page.setViewportSize(mobile);
   await cxTask(page);
   await apply.click();
-  await layout(page, 'flat-koru-390');
+  await layout(page, balance ? 'flat-balance-390' : 'flat-koru-390');
   await confirm('取消');
   assert.equal(attempts.length, 0);
   await apply.click();
@@ -2330,4 +2334,10 @@ test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版�
     portfolioKey: pairKey(binance), version });
   assert.ok(attempts[1].bindingVersion && attempts[1].requestId && attempts[1].sessionScope && attempts[1].revision);
   assert.deepEqual(orders, []);
-});
+}
+
+test('CX-FLAT-HANDOFF 已平旧批次逐组交接，普通空仓无入口，版本变化作废，二次验证后按原号提交，1280 / 390',
+  t => checkFlatHandoff(t, false));
+
+test('CX-FLAT-BALANCE 只减核平待核提示原仓身份，版本变化或取消不提交，二次验证后单独终止，1280 / 390',
+  t => checkFlatHandoff(t, true));

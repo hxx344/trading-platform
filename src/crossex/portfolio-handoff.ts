@@ -4,7 +4,7 @@ import { completeOpenOrderList } from './client.ts';
 import { hasPrivateRead, hasSubmissionEvidence } from './evidence.ts';
 import { transition } from './execution.ts';
 import { requireCurrent, residualInfo } from './guards.ts';
-import { conflict, flat, venues, type Book, type Ledger } from './ledger.ts';
+import { conflict, digest, flat, venues, type Book, type Ledger } from './ledger.ts';
 import { isJobFok, koruBalanceKind } from './order-identity.ts';
 import { intentSymbol, isLegacyExecution, isValidCrossExSymbol, legacyKoruSymbol, pairKey, resolvePair } from './pair.ts';
 import { portfolioErrors } from './portfolio-policy.ts';
@@ -50,16 +50,35 @@ function stoppedHedge(s: Ledger) {
       o.reduceOnly === !open && qty(o.filled).gt(0) && o.average !== null && qty(o.average).eq(hedge.gateAvgPrice));
 }
 
-// 旧批次的拒单原号不能重建。最后一笔必须确为本绑定、本任务已入账的只减终态。
+// 只减原号前缀与自动回退共用。缺少手动依据时，只接受不分批且有本任务平衡受理回执的旧账。
+function manualFlatBalance(book: Book) {
+  const job = book.state.job!, order = job.lastOrders[0]!;
+  const proof = job.manualBalance, prior = job.manualResidual;
+  if (!proof) {
+    return !prior && qty(job.plan.qty).gt(0) && qty(job.plan.qty).eq(job.plan.slice) && book.settledBalanceTail(order.text, true);
+  }
+  if (proof.text !== order.text || proof.transition !== 'flat' || (proof.conflict !== true && proof.identities)) return false;
+  const intent = digest(JSON.stringify([order.text, order.venue, order.side, qty(order.qty).toFixed(), order.reduceOnly]));
+  if (proof.intent !== intent) return false;
+  if (prior) {
+    const previous = book.currentMakerExecution('text', prior.text);
+    if (prior.text === order.text || !previous || previous.text !== prior.text || !previous.id || !previous.terminal ||
+        previous.status !== 'FILLED' || !qty(previous.filled).gt(0) || !qty(previous.filled).eq(previous.qty)) return false;
+  }
+  return book.settledBalanceTail(order.text, false);
+}
+
+// 最后一笔必须确为本绑定、本任务已入账的只减终态。
 // 此处只确定是否可申请人工交接，不据此认定其他委托核零或恢复自动权限。
 export function canHandoffFlatKoru(book: Book) {
   const s = book.state, job = s.job, order = job?.lastOrders[0];
-  if (!s.koruHistoryMissing || !s.inBatch || s.koruRefusals !== undefined || s.closeReview || s.hedgeVeto ||
+  if (!s.inBatch || s.koruRefusals !== undefined || s.closeReview || s.hedgeVeto ||
       !s.binding || book.blocked || job?.status !== 'review' || job.plan.action !== 'open' || !isLegacyExecution(job.plan) ||
       job.nextAt !== null || job.autoResume || job.genericRepair || job.conditionalExit || job.pending || job.ioc ||
       job.pendingHedge || job.hedgeCheck || s.rebalance?.pending || s.rebalance?.config.enabled || s.adl?.arm || s.leverage ||
       s.pendingAt != null || s.pendingReads || hasSubmissionEvidence(book.evidence) || s.iocEvidence || s.pendingOrderRegressed ||
-      s.pendingFill !== '0' || s.pendingAliases?.length || Object.keys(s.pendingTrades).length || s.pendingVetoId ||
+      s.pendingFill !== '0' || (s.pendingOrderFill ?? '0') !== '0' || s.pendingAliases?.length ||
+      Object.keys(s.pendingTrades).length || s.pendingVetoId ||
       !order?.terminal || !order.id || order.status !== 'FILLED' || !order.reduceOnly || order.side !== 'SELL' ||
       order.venue !== 'GATE' || intentSymbol(order) !== legacyKoruSymbol('GATE') || !isJobFok(job.plan.mode, order) ||
       koruBalanceKind(order.text) !== 'reduce' || !qty(order.filled).gt(0) || !qty(order.filled).eq(order.qty) ||
@@ -67,7 +86,7 @@ export function canHandoffFlatKoru(book: Book) {
   // 按客户原号查执行账时同时限定任务、绑定和分组。显示用的最近 20 笔不能独自证明入账。
   const settled = book.currentMakerExecution('text', order.text);
   return !!settled && JSON.stringify(settled) === JSON.stringify(order) &&
-    !job.lastOrders.some(o => book.hedgeDisputed(o.text));
+    (s.koruHistoryMissing ? !job.lastOrders.some(o => book.hedgeDisputed(o.text)) : manualFlatBalance(book));
 }
 
 function ownership(before: Map<string, Ledger>, target: string | undefined, at: number, conflictRead: boolean, flatKoru?: string) {
@@ -216,9 +235,11 @@ export async function verifyPortfolioHandoff(input: {
   unchanged(states());
   return groups => {
     unchanged(new Map(Object.entries(groups)));
+    if (flatKoru) check(targetBook && canHandoffFlatKoru(targetBook));
     const end = now();
     check(end >= second.at && end - second.at < 6000, '交接前第二次空仓读数已过期，请重新核对');
-    const message = (flatKoru ? '旧批次拒单原号记录缺失，已人工核对并确认全平，终止原计划'
+    const message = (flatKoru ? (groups[flatKoru]!.koruHistoryMissing ? '旧批次拒单原号记录缺失' : '只减成交后的持仓身份待核') +
+      '，已人工核对并确认全平，终止原计划'
       : target === undefined ? '整户已在外部全平' : '本组已在外部平仓，保留其他组合归属') +
       '，两次全户实仓复核 ' + first.at + ' / ' + second.at;
     for (const id of clearing) {

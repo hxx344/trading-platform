@@ -1039,6 +1039,16 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       return Boolean(db && state.job && db.prepare(`SELECT 1 FROM executions
         WHERE text=? AND jobId=? AND json_extract(payload, '$._hedgeConflict') = 1`).get(text, state.job.id));
     },
+    // 只读核对手动只减交接。旧命令只关联任务，不能据此把分批计划的自动回退认作手动委托。
+    settledBalanceTail(text: string, requireReceipt: boolean) {
+      assertOpen();
+      const job = state.job;
+      if (!db || !job?.id || db.prepare('SELECT text FROM executions WHERE jobId=? ORDER BY rowid DESC LIMIT 1')
+        .get(job.id)?.text !== text) return false;
+      if (db.prepare(`SELECT 1 FROM executions WHERE jobId=? AND json_extract(payload, '$._hedgeConflict') = 1`).get(job.id)) return false;
+      return !requireReceipt || !!db.prepare(`SELECT 1 FROM commands WHERE operation='balance' AND rejection IS NULL
+        AND json_extract(receipt, '$.jobId')=?`).get(job.id);
+    },
     // The executions index retains this job across pruning. Never use the 20-row display tail as a ledger.
     currentMakerExecution(key: 'text' | 'id', value: string): Order | undefined {
       assertOpen();

@@ -2,11 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { createClient } from '../src/crossex/client.ts';
-import { flat, openLedger, type Book } from '../src/crossex/ledger.ts';
+import { digest, flat, ledgerStore, openLedger, type Book, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
-import { legacyKoruPair, legacyKoruSymbol } from '../src/crossex/pair.ts';
+import { legacyKoruPair, legacyKoruSymbol, pairKey } from '../src/crossex/pair.ts';
 import { projectAccount } from '../src/crossex/portfolio-account.ts';
 import { openCrossEx, type ServiceOptions } from '../src/crossex/service.ts';
 import { watchManualBalance } from '../src/crossex/service-balance-position.ts';
@@ -144,12 +145,20 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     assert.ok(reply.account, reply.accountError ?? '其他会话读账失败');
     return reply.account;
   };
-  const restart = async (legacy = false) => {
+  const restart = async (legacy = false, edit?: (s: Ledger) => void, editPeer?: (s: Ledger) => void) => {
     service.close();
-    if (legacy) {
-      const previous = openLedger(dir, () => {});
-      try { previous.update(s => { delete s.job!.manualBalance; }); }
-      finally { previous.close(); }
+    if (legacy || edit || editPeer) {
+      const store = ledgerStore();
+      const previous = openLedger(dir, () => {}, undefined, Date.now, undefined, store);
+      try {
+        if (legacy) previous.update(s => { delete s.job!.manualBalance; });
+        if (edit) previous.update(edit);
+        if (editPeer) {
+          const pair = legacyKoruPair('OKX');
+          const peer = openLedger(dir, () => {}, undefined, Date.now, undefined, store, digest(pairKey(pair)), pair);
+          try { peer.update(editPeer); } finally { peer.close(); }
+        }
+      } finally { previous.close(); }
     }
     service = openCrossEx(opts);
     await service.tick();
@@ -180,7 +189,8 @@ async function fixture(t: TestContext, empty = false, makerB = false) {
     try { check(current, await createClient(credentials, http).account(undefined, undefined, { requireComplete: true })); }
     finally { current.close(); }
   };
-  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending, inspect };
+  return { flags, orders, ids, created, preview, send, reconcile, state, observe, restart, reopen, before, positions, notSent, pending, inspect,
+    get service() { return service; }, dir };
 }
 
 test('CX-BALANCE-FLAT 空腿曾建仓或原仓曾归零，迟到旧读数不能恢复补齐和只减授权', async t => {
@@ -755,4 +765,202 @@ test('手动补齐查单期间其他组合已有相同数量空仓，不得用�
     assert.equal(book.state.job!.pending?.text, f.orders[0].text);
     assert.deepEqual(book.state.owned, f.before);
   });
+});
+
+async function flatBalance(t: TestContext, legacy: boolean) {
+  const f = await fixture(t, true);
+  const view = () => f.service.state('BINANCE', subject);
+  const request = async () => {
+    const s = await view();
+    return { action: 'handoff', confirm: true, jobId: s.job!.id, revision: s.revision, bindingVersion: s.bindingVersion,
+      portfolioKey: pairKey(s.activePair!), version: s.portfolio!.handoffVersion! };
+  };
+  const handoff = async (requestId: string, body: object) => f.service.command('control', { ...body, requestId }, subject);
+  if (legacy) {
+    f.flags.hideOrder = true;
+    await f.send((await f.preview('reduce')).previewId);
+    assert.equal(f.state().job!.pending?.text, f.orders[0].text);
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    t.mock.timers.tick(10000);
+    await assert.rejects(handoff('original-pending', await request()));
+    f.flags.hideOrder = false;
+    await f.restart(true);
+    assert.equal(f.state().job!.manualBalance, undefined);
+  } else {
+    f.flags.max = '3';
+    await f.send((await f.preview('reduce')).previewId);
+    assert.equal(f.state().job!.manualResidual!.text, f.orders[0].text);
+    f.flags.afterOrder = () => {
+      f.flags.snapshot = { ...flat(), GATE: '2' };
+      f.ids.GATE = '99';
+    };
+    await f.send((await f.preview('reduce')).previewId, 'reduce-two');
+    assert.equal(f.state().job!.manualBalance!.text, f.orders[1].text);
+    assert.equal(f.state().job!.manualBalance!.conflict, true);
+    assert.equal(f.state().job!.manualResidual!.text, f.orders[0].text);
+    f.flags.snapshot = undefined;
+  }
+  assert.deepEqual(f.orders.map(o => o.filled), legacy ? ['5'] : ['3', '2']);
+  assert.deepEqual(f.positions, flat());
+  assert.deepEqual(f.state().owned, flat());
+  assert.equal(f.state().job!.pending, null);
+  assert.equal(f.state().job!.status, 'review');
+  assert.equal(f.state().inBatch, true);
+  await assert.rejects(f.reconcile('ordinary-check'), /持仓身份/);
+  return { f, view, request, handoff };
+}
+
+test('CX-FLAT-BALANCE 手动只减核平后缺旧仓依据或已见换仓，只能按本组版本双读交接并保留原号', async t => {
+  for (const legacy of [true, false]) await t.test(legacy ? '原号迟到且旧库缺依据' : '第二次只减见异号后全平', async t => {
+    const { f, view, request, handoff } = await flatBalance(t, legacy);
+    await f.restart();
+    t.mock.timers.tick(10000);
+    const s = await view();
+    assert.equal(s.job!.status, 'review');
+    assert.equal(s.job!.autoResume, undefined);
+    await assert.rejects(handoff('no-version', { action: 'handoff', confirm: true, jobId: s.job!.id }));
+    const body = await request(), before = Date.now(), reads = f.flags.reads;
+    const receipt = await handoff('confirmed', body);
+    assert.equal(s.flatKoruHandoff, true);
+    assert.equal(s.flatKoruBalance, true);
+    assert.equal(f.flags.reads - reads, 2);
+    assert.equal(Date.now() - before, 3000);
+    assert.deepEqual(await handoff('confirmed', body), receipt);
+    assert.equal(f.flags.reads - reads, 2);
+    const closed = f.state();
+    assert.equal(closed.inBatch, false);
+    assert.equal(closed.job!.status, 'stopped');
+    assert.equal(closed.job!.stopRequested, true);
+    assert.deepEqual(closed.job!.lastOrders, s.job!.lastOrders);
+    assert.deepEqual(closed.job!.manualBalance, s.job!.manualBalance);
+    assert.deepEqual(closed.job!.manualResidual, s.job!.manualResidual);
+    assert.doesNotMatch(closed.job!.message, /拒单原号记录缺失/);
+    assert.match(closed.job!.message, new RegExp('人工.*全平.*' + before + ' / ' + (before + 3000)));
+    await f.restart();
+    t.mock.timers.tick(90000);
+    await f.service.tick();
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    assert.equal(f.state().job!.status, 'stopped');
+    assert.deepEqual(f.orders.map(o => o.filled), legacy ? ['5'] : ['3', '2']);
+  });
+});
+
+test('CX-FLAT-BALANCE 旧账分批无直接依据、异任务回执、末笔不符、原号缺失或有成交反证均不能交接', async t => {
+  const { f, view, request, handoff } = await flatBalance(t, true);
+  let index = 0;
+  const denied = async () => {
+    t.mock.timers.tick(10000);
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    await assert.rejects(handoff('evidence-' + index++, await request()));
+    assert.equal(f.state().job!.status, 'review');
+    assert.equal(f.state().inBatch, true);
+    assert.deepEqual(f.orders.map(o => o.filled), ['5']);
+  };
+  await f.restart(false, s => { s.job!.plan.qty = '10'; });
+  await denied();
+  await f.restart(false, s => { s.job!.plan.qty = '5'; });
+  assert.equal((await view()).flatKoruBalance, true);
+  const db = new DatabaseSync(join(f.dir, 'crossex-koru.sqlite'));
+  try {
+    const change = (sql: string) => assert.equal(db.prepare(sql).run().changes, 1);
+    change("UPDATE commands SET receipt=json_set(receipt, '$.jobId', 'other') WHERE operation='balance'");
+    await denied();
+    change("UPDATE commands SET receipt=json_set(receipt, '$.jobId', 'residual') WHERE operation='balance'");
+    assert.equal((await view()).flatKoruBalance, true);
+    change("INSERT INTO executions SELECT 'other', jobId, json_set(payload, '$.text', 'other') FROM executions");
+    await denied();
+    change("DELETE FROM executions WHERE text='other'");
+    change("UPDATE executions SET payload=json_set(payload, '$._hedgeConflict', 1)");
+    await denied();
+    change("UPDATE executions SET payload=json_remove(payload, '$._hedgeConflict')");
+    assert.equal((await view()).flatKoruBalance, true);
+    change("UPDATE executions SET payload=json_set(payload, '$._scope', 'other')");
+    await denied();
+    change("DELETE FROM executions");
+    await denied();
+  } finally { db.close(); }
+});
+
+test('CX-FLAT-BALANCE 分次只减的本次原号、意图及上次余仓原号须对应执行账，缺仓号只准人工交接', async t => {
+  const { f, view, request, handoff } = await flatBalance(t, false);
+  const original = structuredClone(f.state().job!);
+  let index = 0;
+  for (const edit of [
+    (s: Ledger) => { s.job!.manualBalance!.text = f.orders[0].text; },
+    (s: Ledger) => { s.job!.manualBalance!.intent = 'other'; },
+    (s: Ledger) => { s.job!.manualResidual!.text = 'other'; },
+    (s: Ledger) => { delete s.job!.manualBalance; },
+    (s: Ledger) => { s.job!.lastOrders[0].id = 'other'; },
+    (s: Ledger) => { s.pendingPositive = true; },
+  ]) {
+    await f.restart(false, s => { s.job = structuredClone(original); edit(s); });
+    t.mock.timers.tick(10000);
+    assert.equal((await view()).flatKoruHandoff, undefined);
+    await assert.rejects(handoff('proof-' + index++, await request()));
+    assert.equal(f.state().inBatch, true, '原号或成交争议 ' + index);
+  }
+  await f.restart(false, s => {
+    s.pendingPositive = false;
+    s.job = structuredClone(original);
+    delete s.job.manualBalance!.conflict;
+    delete s.job.manualBalance!.identities;
+  });
+  await assert.rejects(f.reconcile('identity-missing'), /持仓身份/);
+  t.mock.timers.tick(10000);
+  assert.equal((await view()).flatKoruBalance, true);
+  await handoff('manual-only', await request());
+  assert.equal(f.state().job!.status, 'stopped');
+  assert.equal(f.state().job!.manualBalance!.identities, undefined);
+  assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
+});
+
+test('CX-FLAT-BALANCE 单组确认须等满、验证版本和同户范围，二读异户、挂单、截断或有仓均保持待核', async t => {
+  const { f, view, request, handoff } = await flatBalance(t, false);
+  const body = await request();
+  t.mock.timers.tick(9999);
+  await assert.rejects(handoff('too-soon', body), /10 秒/);
+  t.mock.timers.tick(1);
+  let index = 0;
+  for (const patch of [{ version: body.version + 1 }, { revision: body.revision - 1 }, { confirm: false },
+    { bindingVersion: 'other' }, { portfolioKey: 'other' }, { jobId: 'other' }, { flatKoruBalance: true }]) {
+    await assert.rejects(handoff('changed-' + index++, { ...body, ...patch }));
+  }
+  await assert.rejects(f.service.command('portfolio', { action: 'handoff-flat', confirm: true, requestId: 'all-groups',
+    version: body.version, bindingVersion: body.bindingVersion }, subject));
+  const clean = { accountUid: uid, live: false, truncated: '', snapshot: undefined };
+  for (const patch of [{ live: true }, { truncated: 'positions' }, { truncated: 'open_orders' },
+    { snapshot: { ...flat(), GATE: '1' } }, { accountUid: '99' }]) {
+    const reads = f.flags.reads;
+    f.flags.delay = async () => { Object.assign(f.flags, patch); };
+    await assert.rejects(handoff('read-' + index++, body));
+    Object.assign(f.flags, clean);
+    f.flags.delay = async () => {};
+    assert.equal(f.flags.reads - reads, 2);
+    assert.equal(f.state().inBatch, true);
+    assert.equal(f.state().job!.manualBalance!.conflict, true);
+  }
+  const job = f.state().job!;
+  await f.restart(false, undefined, s => {
+    s.job = { ...job, id: 'peer', plan: { ...job.plan, short: 'OKX' }, status: 'stopped', stopRequested: true,
+      manualBalance: undefined, manualResidual: undefined, lastOrders: [] };
+    s.owned = { ...flat(), GATE: '1', OKX: '-1' };
+  });
+  t.mock.timers.tick(10000);
+  const held = await request();
+  assert.notEqual(held.version, body.version);
+  await assert.rejects(handoff('stale-groups', body));
+  await assert.rejects(handoff('peer-held', held), /全户实仓/);
+  await f.restart(false, undefined, s => { s.owned = flat(); s.ownedBySymbol = {}; });
+  t.mock.timers.tick(10000);
+  const peer = async () => (await view()).portfolio!.pairs.find(row => row.job?.id === 'peer')!;
+  const current = await request(), before = await peer();
+  assert.ok(before.job?.stopRequested);
+  assert.notEqual(current.version, held.version);
+  await assert.rejects(handoff('stale-peer', held));
+  await handoff('peer-flat', current);
+  const after = await peer();
+  assert.deepEqual(after.job, before.job);
+  assert.equal(after.revision, before.revision);
+  assert.equal(f.state().job!.status, 'stopped');
+  assert.deepEqual(f.orders.map(o => o.filled), ['3', '2']);
 });

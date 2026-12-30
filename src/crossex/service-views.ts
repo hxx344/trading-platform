@@ -247,7 +247,9 @@ export function createServiceViews(options: ViewOptions) {
       adl: adlView(account, quotes),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
-      ...(!blocked() && canHandoffFlatKoru(book) && { flatKoruHandoff: true as const }),
+      ...(!blocked() && canHandoffFlatKoru(book) && {
+        flatKoruHandoff: true as const, ...(!s.koruHistoryMissing && { flatKoruBalance: true as const }),
+      }),
       ...(makerCloseReview(s.closeReview) && { balanceCloseReview: true }),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对' : s.notice,
     };

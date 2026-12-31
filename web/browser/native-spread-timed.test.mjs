@@ -619,6 +619,11 @@ test('原生工作台按合约与交易所速查配对、单腿和规则，定�
     const [list, market, form] = ['.ns-index', '#native-details', '.cxw-inspector'].map(sel => el.querySelector(sel).getBoundingClientRect());
     return list.right <= market.left && market.right <= form.left && market.top === form.top;
   }), true);
+  assert.ok(await page.locator('#native-legs .ns-leg-head').first().evaluate(head => {
+    head.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const rect = head.getBoundingClientRect();
+    return head.contains(document.elementFromPoint(rect.left + 8, rect.top + rect.height / 2));
+  }), '向下滚动后组合栏不遮挡第一条腿的合约标题');
   await search.fill('ByBIT');
   assert.equal(await index.locator('.ns-index-items .cxw-summary').count(), 2);
   await index.getByRole('button', { name: '配对', exact: true }).click();

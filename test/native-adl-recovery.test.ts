@@ -464,6 +464,42 @@ test('ADL 待核仓逐项解释未同步、第三所失败、多腿、数量及�
   assert.equal(h.long.state.placed.length + h.short.state.placed.length, 0);
 });
 
+test('ADL 原账户只减成交等回写时换绑，不向新账户提示旧成交或旧仓量', async t => {
+  const h = portfolioCase('long');
+  t.after(() => h.db.close());
+  await h.inspect();
+  const rebind = () => h.snapshot('8').map((slot, i) => i ? slot :
+    { ...slot, binding: { ...slot.binding, accountId: 'new-owner' } });
+  assert.match(h.describe(rebind()).adlWaitReason!, /账户绑定/);
+  h.position('8');
+  await h.inspect();
+  assert.match(h.describe().adlWaitReason!, /只减仓已成交/);
+  const next = h.describe(rebind());
+  assert.equal(next.adlStatus, 'waiting');
+  assert.match(next.adlWaitReason!, /账户绑定/);
+  assert.doesNotMatch(next.adlWaitReason!, /已成交|仓数量已变化|new-owner/);
+  assert.equal(next.increaseBaselineId, undefined);
+  assert.equal(h.target.placed.length, 1);
+});
+
+test('ADL 人工确认后复用同一快照不再提示事件未核清，重新巡检才恢复监控', async t => {
+  const h = portfolioCase('long');
+  t.after(() => h.db.close());
+  const slots = h.snapshot();
+  const item = h.incident({ status: 'manual_review' });
+  h.put(item);
+  await h.guard.inspectPortfolio(slots);
+  assert.equal(h.describe(slots).adlStatus, 'pending');
+  h.guard.acknowledge({ id: item.id, requestId: 'exec-v1-' + randomUUID() });
+  assert.equal(h.guard.view().pendingReviewCount, 0);
+  const after = h.describe(slots);
+  assert.equal(after.adlStatus, 'waiting');
+  assert.equal(after.increaseBaselineId, undefined);
+  assert.match(after.adlWaitReason!, /尚未建立/);
+  await h.inspect();
+  assert.equal(h.describe().adlStatus, 'monitoring');
+});
+
 test('ADL 合约锁阻止建基线时说明本轮原因，新快照不得沿用，重新巡检后恢复监控', async t => {
   const h = portfolioCase('short');
   t.after(() => h.db.close());
@@ -472,6 +508,7 @@ test('ADL 合约锁阻止建基线时说明本轮原因，新快照不得沿用�
   await h.guard.inspectPortfolio(slots);
   assert.match(h.describe(slots).adlWaitReason!, /锁定/);
   h.db.exec('DELETE FROM locks');
+  assert.match(h.describe(slots).adlWaitReason!, /上次核仓时.*锁定/);
   assert.match(h.describe().adlWaitReason!, /尚未建立/);
   await h.inspect();
   assert.equal(h.describe().adlStatus, 'monitoring');

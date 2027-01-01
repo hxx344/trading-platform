@@ -1798,7 +1798,8 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         skip('双腿账户绑定或连接状态未通过核对。');
         continue;
       }
-      if (open.some(item => sameNativePair(item, pair))) { skip('上一笔 ADL 事件尚未核清。'); continue; }
+      // 人工确认后会复用本轮持仓。未决状态只依据 describePairs 当时的事件列表。
+      if (open.some(item => sameNativePair(item, pair))) { baselines.delete(key); continue; }
       if (l && r && (l.row.assetClass ?? 'crypto') !== (r.row.assetClass ?? 'crypto')) {
         skip('多空两腿的资产类别不一致。');
         continue;
@@ -1867,7 +1868,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   function missingBaselineReason(pair: NativeSpreadPositionPair, bound: readonly NativeBoundPositionsSlot[], key: string) {
     const last = skipped.get(key);
     if (last && bound.some(s => s.binding.venue === pair.longVenue && s.positions === last.long)
-      && bound.some(s => s.binding.venue === pair.shortVenue && s.positions === last.short)) return last.reason;
+      && bound.some(s => s.binding.venue === pair.shortVenue && s.positions === last.short)) return `上次核仓时，${last.reason}`;
     // 同币多腿首次出现就不会成为自然配对候选，表格仍可按数量拆成多行。
     if (!pair.ruleId && bound.reduce((count, slot) => count + (slot.positions.data?.filter(
       row => row.symbol === pair.symbol && cmp(row.quantity, '0') > 0).length ?? 0), 0) > 2) return ambiguous;
@@ -1875,9 +1876,19 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
   }
 
   function baselineIssue(pair: NativeSpreadPositionPair, prev: BaselineSlot, bound: readonly NativeBoundPositionsSlot[]) {
-    if (prev.awaitingReflection) {
-      const side = prev.awaitingReflection.side;
-      return `只减仓已成交，需等双腿持仓更新并确认 ${VENUE_NAMES[pair[side].venue]} ${side === 'long' ? '多' : '空'}仓已减少。`;
+    // 配对键不含账户。先核对两腿身份，再解释上一轮成交与仓量变化。
+    const slots = {
+      long: bound.find(item => item.binding.venue === pair.long.venue),
+      short: bound.find(item => item.binding.venue === pair.short.venue),
+    };
+    for (const side of ['long', 'short'] as const) {
+      const slot = slots[side];
+      const name = VENUE_NAMES[pair[side].venue];
+      if (!slot) return `未找到 ${name} 的绑定账户。`;
+      if (accountKey(slot.binding) !== prev[`${side}AccountKey`] || slot.binding.accountMode !== prev[`${side}AccountMode`]
+        || slot.binding.credentialVersion !== prev[`${side}CredentialVersion`]) {
+        return `${name} 账户绑定或模式已变化，需重新核仓。`;
+      }
     }
     if (!fresh(prev.observedAt, portfolioTtl)) return '上次核实的双腿持仓已过期，需重新核仓。';
     if (pair.assetClass !== prev.assetClass) return '配对的资产类别已变化，需重新核仓。';
@@ -1885,17 +1896,16 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     if (pair.long.venueSymbol !== prev.longVenueSymbol || pair.short.venueSymbol !== prev.shortVenueSymbol) {
       return '交易所合约与上次核仓时不一致，需重新确认配对。';
     }
+    if (prev.awaitingReflection) {
+      const side = prev.awaitingReflection.side;
+      return `只减仓已成交，需等双腿持仓更新并确认 ${VENUE_NAMES[pair[side].venue]} ${side === 'long' ? '多' : '空'}仓已减少。`;
+    }
     if (cmp(pair.long.totalQuantity, prev.rawLongQuantity) !== 0) return `${VENUE_NAMES[pair.longVenue]} 多仓数量已变化，需重新核仓。`;
     if (cmp(pair.short.totalQuantity, prev.rawShortQuantity) !== 0) return `${VENUE_NAMES[pair.shortVenue]} 空仓数量已变化，需重新核仓。`;
-    for (const side of ['long', 'short'] as const) {
-      const slot = bound.find(item => item.binding.venue === pair[side].venue);
-      const name = VENUE_NAMES[pair[side].venue];
-      if (!slot) return `未找到 ${name} 的绑定账户。`;
+    for (const slot of [slots.long!, slots.short!]) {
+      const name = VENUE_NAMES[slot.binding.venue];
       if (slot.positions.receivedAt === null || slot.positions.receivedAt < prev.observedAt) return `${name} 持仓早于上次核仓，需等新数据。`;
-      if (accountKey(slot.binding) !== prev[`${side}AccountKey`] || slot.binding.accountMode !== prev[`${side}AccountMode`]
-        || slot.binding.credentialVersion !== prev[`${side}CredentialVersion`] || !sameBinding(slot.binding)) {
-        return `${name} 账户绑定、模式或连接状态未通过核对。`;
-      }
+      if (!sameBinding(slot.binding)) return `${name} 账户绑定或连接状态未通过核对。`;
     }
     if (!prev.owner && !uniquePair(pair, bound)) return '当前持仓未通过唯一配对核对，需确认同合约的多空仓位及账户。';
     const local = hasLocalExecutorActivity(pair.symbol, prev.shortAccountKey, prev.longAccountKey);

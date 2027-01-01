@@ -49,8 +49,10 @@ function Overlay({ title, onClose, children }: { title: string; onClose: () => v
 export default function ArbitrageDesk({ route, native, nativeWritable, cross, onExpired, retired, hasPerpetualMonitor, hasVarScreener }: Props) {
   const [desk, publish] = useState<DeskStatus | null>(null);
   const selection = desk?.selection ?? null;
-  // A denied directory read revokes draft revisions. Keep it out of an in-flight CrossEx command.
-  const wait = route.page === 'crossex' && desk?.busy ? 'CrossEx 请求处理中，请稍后再切换或对比' : undefined;
+  // A denied directory read revokes draft revisions. Keep side panels and navigation out of any in-flight command.
+  const wait = desk?.busy
+    ? (route.page === 'crossex' ? 'CrossEx 请求处理中，请稍后再切换或对比' : '原生跨所请求处理中，请稍后再切换或对比')
+    : undefined;
   const [panel, show] = useState<keyof typeof titles | null>(null);
   const [revision, reset] = useState(0);
   const nativeTab = useContext(NativeTabContext);
@@ -83,6 +85,7 @@ export default function ArbitrageDesk({ route, native, nativeWritable, cross, on
     show('transfer');
   }
   function open(item: Selection) {
+    if (wait) return;
     if (item.channel === 'native-spread' && native) {
       if (nativeTab) nativeTab.resumeHref = null;
       go(nativeSpreadHref(item.pair));
@@ -102,7 +105,7 @@ export default function ArbitrageDesk({ route, native, nativeWritable, cross, on
     }
   }
   const dialog = !retired && panel && <Overlay title={titles[panel]} onClose={close}>
-    {panel === 'overview' ? <Overview native={native} cross={cross} onExpired={onExpired} onOpen={open} />
+    {panel === 'overview' ? <Overview native={native} cross={cross} busyReason={wait} onExpired={onExpired} onOpen={open} />
       : !both ? <p role="status">两通道均启用后可核对组合。</p>
       : wait ? <p role="status">{wait}</p>
       : panel === 'transfer' ? <Transfer selection={selection} target={target} onExpired={onExpired} go={go} />

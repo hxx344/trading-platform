@@ -110,6 +110,13 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
     return key;
   }
 
+  const assertReadKey = (binding: AccountBinding, key: HyperliquidKey, signal: AbortSignal) => (): void => {
+    const current = credentialsOf(binding, false);
+    if (current.privateKey !== key.privateKey || current.address !== key.address || signal.aborted) {
+      throw new VenueError('read-failed', `${profile.label} 读取期间账户已更换、移除或请求已取消`);
+    }
+  };
+
   async function reading<T>(work: () => Promise<T>): Promise<T> {
     try { return await work(); }
     catch (error) {
@@ -205,16 +212,19 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
    * 按交易所编号（没有时按自编号）读原单。null 只在交易所答 `unknownOid` 时返回。成交量取「委托量 − 剩余量」，并要求与逐笔成交
    * 的合计一致：两头对不上（含成交索引滞后）按读取失败，等下一次再读，不采信任何一边。
    */
-  async function findOrder(key: HyperliquidKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
+  async function findOrder(binding: AccountBinding, key: HyperliquidKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
     const cloid = toCloid(request.clientOrderId), resolved = requireContract(request.symbol);
     if (!cloid) throw new VenueError('read-failed', `${profile.label} 查单：客户订单号格式无效`);
     const byId = remoteId != null && /^[1-9]\d{0,15}$/.test(remoteId) && Number.isSafeInteger(Number(remoteId));
+    const beforeRead = assertReadKey(binding, key, signal);
     try {
+      beforeRead();
       const body = record(await market.info({ type: 'orderStatus', user: key.address, oid: byId ? Number(remoteId) : cloid }, signal, 64 * 1024), '查单应答');
       if (body.status === 'unknownOid') {
         if (Object.keys(body).some(key => key !== 'status' && !(key === 'order' && body.order === null))) {
           throw new ShapeError('查无委托的应答带有其他信息，无法确认结果');
         }
+        beforeRead();
         return null;
       }
       if (body.status !== 'order') throw new ShapeError('查单应答状态无法识别');
@@ -242,7 +252,9 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       if (!terminal && !WORKING.has(state)) throw new ShapeError(`委托状态 ${state.slice(0, 32) || '缺失'} 无法识别`);
       const placedAt = millis(inner.timestamp, '委托时间'), updatedAt = millis(wrapper.statusTimestamp, '委托状态时间');
       const filledQuantity = sub(quantity, remaining);
+      beforeRead();
       const fills = await fillsOf(key, resolved.coin, id, { from: placedAt - FILL_WINDOW_MARGIN_MS, to: Math.max(placedAt, updatedAt) + FILL_WINDOW_MARGIN_MS }, signal);
+      beforeRead();
       if (cmp(fills.quantity, filledQuantity) !== 0) throw new ShapeError('委托的成交量与逐笔成交合计不一致，稍后重读');
       let status: OrderStatus;
       if (!terminal) status = isZero(filledQuantity) ? 'new' : 'partially-filled';
@@ -308,12 +320,14 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       const startedAt = now();
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       if (symbols.length === 0) throw new VenueError('read-failed', '账户快照的合约无效');
       const wanted = new Map(symbols.map(symbol => [requireContract(symbol).coin, symbol]));
       const dexes = [...new Set(symbols.map(symbol => requireContract(symbol).dex))];
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, 'one-way'> = {};
       for (const symbol of symbols) positionModes[symbol] = 'one-way';
       for (const dex of dexes) {
+        beforeRead();
         // 先委托后持仓：两次读取之间成交的委托，仍会出现在后读的持仓里。
         const orders = list(await market.info({ type: 'frontendOpenOrders', user: key.address, ...(dex ? { dex } : {}) }, signal), '活动委托');
         const seenOrders = new Set<string>();
@@ -328,6 +342,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
           const cloid = typeof row.cloid === 'string' && CLOID.test(row.cloid) ? row.cloid : null;
           openOrders.push({ symbol, clientOrderId: cloid === null ? null : fromCloid(cloid) ?? cloid, remoteId: id });
         }
+        beforeRead();
         for (const position of (await clearinghouse(key, dex, signal)).positions) {
           const symbol = wanted.get(position.coin as string);
           if (symbol === undefined) continue;
@@ -335,6 +350,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
           if (!isZero(size)) positions.push({ symbol, side: cmp(size, '0') > 0 ? 'long' : 'short', quantity: absolute(size) });
         }
       }
+      beforeRead();
       return { venue: profile.venue, accountId: key.address, positionModes, positions, openOrders, receivedAt: startedAt };
     }),
 
@@ -412,7 +428,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
-      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
+      return findOrder(binding, credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
@@ -429,7 +445,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       const refused = isRecord(status) && typeof status.error === 'string' ? scrub(status.error) : null;
       if (refused === null && status !== 'success') throw new VenueError('uncertain', `${profile.label} 撤单应答读不懂`);
       let report: OrderReport | null;
-      try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }
+      try { report = await findOrder(binding, key, request, signal, 'uncertain', remoteId); }
       catch (error) {
         if (error instanceof OrderOwnerConflict) throw error;
         throw new VenueError('uncertain', `${profile.label} 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);
@@ -441,6 +457,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       let wanted: Set<string> | null = null;
       if (symbols !== undefined) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
@@ -448,6 +465,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
       }
       const positions: NativePositionRow[] = [];
       for (const dex of profile.dexes) {
+        beforeRead();
         const [{ positions: rows }, universe] = await Promise.all([clearinghouse(key, dex, signal), profile.loadUniverse(market, dex, signal, 10_000)]);
         for (const row of rows) {
           const coin = row.coin as string, size = cashAmount(row.szi, '持仓数量');
@@ -468,13 +486,16 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
           });
         }
       }
+      beforeRead();
       return { venue: profile.venue, accountId: key.address, positions, receivedAt: now() };
     }),
 
     accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       let equity = '0', unrealizedPnl = '0', initialMargin: string | null = '0', maintMargin: string | null = '0', available: string | null = null;
       for (const dex of profile.dexes) {
+        beforeRead();
         const { state, positions } = await clearinghouse(key, dex, signal);
         const summary = record(state.marginSummary, '保证金汇总');
         equity = add(equity, cashAmount(summary.accountValue, '账户权益'));
@@ -485,6 +506,7 @@ function buildHyperliquidConnector(options: HyperliquidConnectorOptions, profile
         for (const position of positions) unrealizedPnl = add(unrealizedPnl, optionalCash(position.unrealizedPnl, '未实现盈亏') ?? '0');
         if (profile.includeWithdrawable(dex)) available = optionalCash(state.withdrawable, '可提金额');
       }
+      beforeRead();
       return { venue: profile.venue, accountId: key.address, currency: 'USDC', equity, available, walletBalance: null, unrealizedPnl, initialMargin, maintMargin, usdt: null, receivedAt: now() };
     }),
   };

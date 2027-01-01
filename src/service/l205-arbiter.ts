@@ -378,18 +378,21 @@ export function normalizeL205Symbol(rawSymbol: string, venue?: string): string {
   const noSuffix = unprefixed.replace(/(?:[-_/](?:SWAP|PERP|FUTURE))+$/, '');
   const v = venue ? normalizeL205Venue(venue) : '';
   if ((v === 'binance' || (!v && trimmed.startsWith('BINANCE_FUTURE_'))) && /^1000PEPE(?:[-_/]?USDT)?$/.test(noSuffix)) return 'PEPEUSDT';
-  const sepMatch = /^([A-Z0-9]+)[-_/](USDT|USDC|USD)$/.exec(noSuffix);
+  const sepMatch = /^([A-Z0-9]+)[-_/](USDT|USDC|USDG|USD)$/.exec(noSuffix);
   if (sepMatch) {
     const [, base, quote] = sepMatch;
     if (quote === 'USDT') return `${base}USDT`;
-    if (quote === 'USD' || (quote === 'USDC' && USD_PERP_NORMALIZE_VENUES.has(v))) {
+    if (quote === 'USD' || (quote === 'USDC' && USD_PERP_NORMALIZE_VENUES.has(v)) || (quote === 'USDG' && v === 'rh-lighter')) {
       return `${base}USDT`;
     }
     return `${base}${quote}`;
   }
   if (/^[A-Z0-9]+$/.test(noSuffix)) {
-    if ((noSuffix.endsWith('USDT') || noSuffix.endsWith('USDC')) && noSuffix.length > 4) {
-      if (noSuffix.endsWith('USDC') && USD_PERP_NORMALIZE_VENUES.has(v)) {
+    if ((noSuffix.endsWith('USDT') || noSuffix.endsWith('USDC') || noSuffix.endsWith('USDG')) && noSuffix.length > 4) {
+      if (
+        (noSuffix.endsWith('USDC') && USD_PERP_NORMALIZE_VENUES.has(v))
+        || (noSuffix.endsWith('USDG') && v === 'rh-lighter')
+      ) {
         return `${noSuffix.slice(0, -4)}USDT`;
       }
       return noSuffix;

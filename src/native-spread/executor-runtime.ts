@@ -30,13 +30,68 @@ export function createNativeExecution({ db, connectors, environment, executor, p
   db: Store['db'];
   connectors: readonly VenueConnector[];
   environment: Environment;
-  executor: Pick<Core['executor'], 'assertWriter' | 'budgets' | 'confirmedJob' | 'generation' | 'jobView' | 'publicPreview' | 'recentJobs' | 'recentJobStatuses' | 'retired'>;
+  executor: Pick<Core['executor'], 'assertWriter' | 'budgets' | 'confirmedJob' | 'generation' | 'jobView' | 'publicPreview' | 'recentJobs' | 'recentJobStatuses' | 'retired' | 'unregisterAccount'>;
   pairExecution: Core['pairExecution'];
   createNativeRules?: typeof CreateNativeRules;
   checkExternalNativeConflict?: (symbol: string, venues: readonly Venue[], action?: Action) => void;
 }) {
-  const { assertWriter, confirmedJob, jobView, publicPreview } = executor;
+  const { assertWriter, confirmedJob, jobView, publicPreview, unregisterAccount: rawUnregisterAccount } = executor;
   const { now, currentPreview, confirmInTransaction, planPair, storePreview, readPairQuotes, checkPairBooks } = pairExecution;
+  const pendingHandoffBySymbolStmt = db.prepare(`SELECT 1 FROM operations o JOIN jobs j ON j.id = o.job_id
+    WHERE j.status = 'attention'
+      AND (
+        NOT json_valid(j.json)
+        OR NOT json_valid(o.json)
+        OR (
+          json_extract(j.json, '$.market') = 'native'
+          AND json_extract(j.json, '$.acknowledgedAt') IS NOT NULL
+          AND json_extract(o.json, '$.nativeManualAt') IS NULL
+          AND (o.settled = 0 OR json_extract(o.json, '$.nativePositionPending') = 1)
+          AND json_extract(j.json, '$.legs[' || o.leg || '].accountKey') = ?
+          AND json_extract(j.json, '$.legs[' || o.leg || '].symbol') = ?
+        )
+      )
+    LIMIT 1`);
+  const pendingHandoffByAccountStmt = db.prepare(`SELECT 1 FROM operations o JOIN jobs j ON j.id = o.job_id
+    WHERE j.status = 'attention'
+      AND (
+        NOT json_valid(j.json)
+        OR NOT json_valid(o.json)
+        OR (
+          json_extract(j.json, '$.market') = 'native'
+          AND json_extract(j.json, '$.acknowledgedAt') IS NOT NULL
+          AND json_extract(o.json, '$.nativeManualAt') IS NULL
+          AND (o.settled = 0 OR json_extract(o.json, '$.nativePositionPending') = 1)
+          AND EXISTS (
+            SELECT 1 FROM json_each(j.json, '$.legs') l
+            WHERE (
+              json_extract(l.value, '$.index') = o.leg
+              OR (json_extract(l.value, '$.index') IS NULL AND l.key = o.leg)
+            )
+            AND (
+              json_extract(l.value, '$.accountKey') = ?
+              OR (json_extract(l.value, '$.accountKey') IS NULL AND json_extract(l.value, '$.venue') = ?)
+            )
+          )
+        )
+      )
+    LIMIT 1`);
+  const hasPendingHandoffForLeg = (accKey: string, symbol: string): boolean => {
+    try { return Boolean(pendingHandoffBySymbolStmt.get(accKey, symbol)); }
+    catch { return true; }
+  };
+  const hasPendingHandoffForAccount = (accKey: string, venue: Venue): boolean => {
+    try { return Boolean(pendingHandoffByAccountStmt.get(accKey, venue)); }
+    catch { return true; }
+  };
+  const guardPendingHandoff = (symbol: string, venues: readonly Venue[]): void => {
+    for (const venue of venues) {
+      const binding = pairExecution.boundAccount(venue);
+      if (binding && hasPendingHandoffForLeg(accountKey(binding), symbol)) {
+        reject('native_order_pending', '前次人工接管仍有待核对的原委托或持仓，请先刷新核实或确认人工处理后再发起新委托', 409);
+      }
+    }
+  };
   const nativeSpreads = !!createNativeRules;
   let nativePortfolioDirty = false;
   const rulesWake = mailbox(), jobsWake = mailbox();
@@ -57,6 +112,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     if (pairExecution.draining) reject('shutting_down', '服务正在停止', 503);
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
+    guardPendingHandoff(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     requireNative().guard(ticket, session);
     if (!pairExecution.venueAvailable(ticket.longVenue) || !pairExecution.venueAvailable(ticket.shortVenue)) {
       reject('account_missing', '请先配置并连接两家交易所的执行账户', 409);
@@ -157,6 +213,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     }
     checkExternalNativeConflict?.(ticket.symbol, [ticket.longVenue, ticket.shortVenue], ticket.action);
     adlGuard?.guardPair(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
+    guardPendingHandoff(ticket.symbol, [ticket.longVenue, ticket.shortVenue]);
     const owner = requireNative().guard(ticket, session);
     checkPepeManual(ticket);
     checkIncrease(pair.plan, owner);
@@ -182,6 +239,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
           const venues = [ticket.longVenue, ticket.shortVenue];
           checkExternalNativeConflict?.(ticket.symbol, venues, ticket.action);
           adlGuard?.guardPair(ticket.symbol, venues);
+          guardPendingHandoff(ticket.symbol, venues);
           checkPepeManual(ticket);
           if (nativeMakerLeadIsShort(ticket)) venues.reverse();
           for (const [index, venue] of venues.entries()) {
@@ -411,6 +469,7 @@ export function createNativeExecution({ db, connectors, environment, executor, p
       if (plan.rebalance || plan.intent.market !== 'native' || !plan.intent.native?.automation) return reject('native_preview', '请先预览自动规则', 409);
       checkExternalNativeConflict?.(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue], plan.intent.action);
       adlGuard?.guardPair(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue]);
+      guardPendingHandoff(plan.intent.native.symbol, [plan.intent.native.longVenue, plan.intent.native.shortVenue]);
       pairExecution.checkPreviewLegs(plan.legs);
       checkPepeManual(plan.intent.native);
       checkIncrease(plan);
@@ -455,6 +514,15 @@ export function createNativeExecution({ db, connectors, environment, executor, p
     return commandResolution(prior, 'native-rule', () => nativeRules?.readPublic(prior.job_id));
   }
   const api = {
+    unregisterAccount(venue: Venue): boolean {
+      const blocked = pairExecution.fence(() => {
+        const current = db.prepare('SELECT account_key FROM accounts WHERE venue = ? AND environment = ?')
+          .get(venue, environment) as { account_key: string } | undefined;
+        return Boolean(current && hasPendingHandoffForAccount(current.account_key, venue));
+      });
+      if (blocked) return false;
+      return rawUnregisterAccount(venue);
+    },
     nativeTradeRequestStatus,
     nativeConfigured: () => nativeSpreads,
     nativeRequestStatus,

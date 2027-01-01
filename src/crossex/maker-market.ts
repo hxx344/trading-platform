@@ -209,7 +209,7 @@ export function executionPrices(
       const opening = plan.action === 'open';
       const pair = resolvePair(plan);
       return !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
-        Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500));
+        !q.rule || !!q.error || Date.now() - q.ruleAt >= 15_000 || (opening && (!!q.capacityError || Date.now() - q.capacityAt >= 2500)));
     },
     // Refresh only protection metadata (rules, specs, opening capacity) in place
     // while keeping independent live WS depth and mark streams intact.
@@ -280,7 +280,7 @@ export function executionPrices(
       let refreshed: Market | undefined;
       if (protectFn && !coldBatch) {
         if (forceProtection || !protection || keyOf(protection.gate) !== pair.legA.symbol || keyOf(protection.short) !== pair.legB.symbol || [protection.gate, protection.short].some(q =>
-          Date.now() - q.ruleAt >= 15_000 || (opening && Date.now() - q.capacityAt >= 2500))) {
+          !q.rule || !!q.error || Date.now() - q.ruleAt >= 15_000 || (opening && (!!q.capacityError || Date.now() - q.capacityAt >= 2500)))) {
           refreshed = await protectFn().catch(error => {
             if (error instanceof InvalidOpenProtection && splitOpenPlan(plan)) throw error;
             return undefined;
@@ -311,7 +311,10 @@ export function executionPrices(
         gate: restrictFallback(full.gate, refreshed.gate, pair.legA.symbol),
         short: restrictFallback(full.short, refreshed.short, pair.legB.symbol),
       } : full;
-      if (ticket === generation) protection = snapshot;
+      if (ticket === generation && !snapshot.gate.error && !snapshot.short.error &&
+          (!opening || (!snapshot.gate.capacityError && !snapshot.short.capacityError))) {
+        protection = snapshot;
+      }
       return snapshot;
     },
     hedge(plan: Plan) {

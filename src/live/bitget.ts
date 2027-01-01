@@ -264,13 +264,18 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     }
     throw new VenueError('read-failed', `Bitget 读取失败（${failureText(reply)}）`);
   }
-  async function read(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
-    return (await readReply(key, path, params, signal, { allowNotFound })).data;
+  async function read(key: BitgetKey, path: string, params: Record<string, string>, signal: AbortSignal, allowNotFound = false, beforeRead?: () => void): Promise<unknown> {
+    return (await readReply(key, path, params, signal, { allowNotFound, beforeRead })).data;
   }
+  const sameBitgetKey = (a: BitgetKey, b: BitgetKey): boolean =>
+    Boolean(a.uta) === Boolean(b.uta)
+    && a.apiKey === b.apiKey
+    && a.apiSecret === b.apiSecret
+    && a.passphrase === b.passphrase;
   /** 发送前最后一刻再核对一次凭据文件（L207），再交给执行器的守卫。 */
   const guard = (binding: AccountBinding, key: BitgetKey, beforeSend: () => void) => (): void => {
     const current = credentialsOf(binding, true);
-    if (current.uta !== key.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret || current.passphrase !== key.passphrase) throw new Error('Bitget 凭据已更换');
+    if (!sameBitgetKey(current, key)) throw new Error('Bitget 凭据已更换');
     beforeSend();
   };
 
@@ -284,7 +289,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
   /** 一笔委托的全部成交：按 endId 翻页，合计数量与按最小单位加权的均价；游标不前进或超过页数上限都按读取失败。 */
   async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, clientOid: string, request: OrderRequest, signal: AbortSignal, expected: string,
-    getPage: (params: Record<string, string>) => Promise<unknown>, first?: PromiseSettledResult<unknown>): Promise<{ quantity: string; averagePrice: string | null }> {
+    getPage: (params: Record<string, string>) => Promise<unknown>, first?: PromiseSettledResult<unknown>, beforeRead?: () => void): Promise<{ quantity: string; averagePrice: string | null }> {
     let size = 0n, value = 0n, cursor: string | undefined;
     const seen = new Set<string>();
     const checkCursor = createPageCursorGuard('成交明细翻页不前进');
@@ -299,7 +304,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         byOrderOnly = true;
         uta = orderFillPage(await getPage({ orderId }), 1);
       }
-      const data = uta ? { fillList: uta.rows, endId: uta.next } : record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '成交明细');
+      const data = uta ? { fillList: uta.rows, endId: uta.next } : record(await read(key, '/api/v2/mix/order/fills', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, orderId, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal, false, beforeRead), '成交明细');
       const rows = data.fillList === null || data.fillList === undefined ? [] : list(data.fillList, '成交明细', PAGE_SIZE);
       for (const item of rows) {
         const row = record(item, '成交明细');
@@ -336,8 +341,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const lookup: Record<string, string> = byId ? { orderId: remoteId! } : { clientOid };
       const beforeRead = () => {
         const current = credentialsOf(binding, false);
-        if (!current.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret
-          || current.passphrase !== key.passphrase || signal.aborted) throw new VenueError('read-failed', 'Bitget 核单中账户已更换或请求已取消');
+        if (!sameBitgetKey(current, key) || signal.aborted) throw new VenueError('read-failed', 'Bitget 核单中账户已更换或请求已取消');
       };
       const seenFills = new Set<string>();
       const getPage = async (params: Record<string, string>) => {
@@ -363,7 +367,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         return page;
       };
       const detail = key.uta ? readReply(key, UTA.detail, lookup, signal, { allowNotFound: true, beforeRead }).then(r => r.data)
-        : read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...lookup }, signal, true);
+        : read(key, '/api/v2/mix/order/detail', { symbol: spec.venueSymbol, productType: BITGET_PRODUCT_TYPE, ...lookup }, signal, true, beforeRead);
       // Overlap one read for an exact exchange ID only. Let ownership conflicts take precedence over page errors.
       let data: unknown, first: PromiseSettledResult<unknown> | undefined;
       if (key.uta && byId) {
@@ -376,7 +380,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       if (data === NOT_FOUND) {
         if (first?.status === 'rejected') throw first.reason;
         if (first && orderFillPage(first.value, 1).rows.length) throw new ShapeError('委托查无但存在成交明细，稍后重读');
-        if (key.uta) beforeRead();
+        beforeRead();
         return null;
       }
       // 同号异主必须先于品种、状态和持仓模式判定，否则普通读错可能触发对异单的撤单。
@@ -407,16 +411,16 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const updatedAt = millis(firstTimestamp(row.uTime, row.cTime), '委托更新时间');
       observedAt = updatedAt;
       claimed = units(filled);
-      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request, signal, filled, getPage, first);
+      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request, signal, filled, getPage, first, beforeRead);
+      beforeRead();
       if (key.uta) {
-        beforeRead();
         // Preserve the verified ID's timestamp and positive quantity even if tradeSide conflicts.
         checkUtaCloseSide(row.tradeSide, request);
       }
       if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
       const listed = row.priceAvg === undefined || row.priceAvg === null || row.priceAvg === '' ? null : bitgetDecimal(row.priceAvg, '成交均价', 'nonnegative');
       const averagePrice = fills.averagePrice;
-      if (key.uta && averagePrice === null && listed !== null && !isZero(listed)) throw new ShapeError('零成交委托有非零均价，稍后重读');
+      if (averagePrice === null && listed !== null && !isZero(listed)) throw new ShapeError('零成交委托有非零均价，稍后重读');
       if (averagePrice !== null && listed !== null && !isZero(listed) && cmp(absolute(sub(averagePrice, listed)), spec.tickSize) > 0) throw new ShapeError('委托的成交均价与成交明细不一致');
       let status: OrderStatus = ORDER_STATES[state]!;
       if (!terminal) status = isZero(filled) ? 'new' : 'partially-filled';
@@ -438,22 +442,24 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
   const readUtaPositions = createUtaPositionReader(rest, monotonic, TIMESTAMP_WINDOW_MS);
 
+  const assertCurrentKey = (binding: AccountBinding, key: BitgetKey, signal: AbortSignal) => (): void => {
+    const current = credentialsOf(binding, false);
+    if (!sameBitgetKey(current, key) || deniedFor(key) || signal.aborted) {
+      throw new VenueError('read-failed', 'Bitget 持仓复核中止，账户已更换、不可用或请求已取消');
+    }
+  };
+
   /** 全部 USDT 保证金持仓（该接口不分页，一次给全）。 */
   async function allPositions(key: BitgetKey, signal: AbortSignal, binding: AccountBinding) {
-    const assertCurrent = () => {
-      const current = credentialsOf(binding, false);
-      if (!current.uta || current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret
-        || current.passphrase !== key.passphrase || deniedFor(key) || signal.aborted) {
-        throw new VenueError('read-failed', 'Bitget 持仓复核中止，账户已更换、不可用或请求已取消');
-      }
-    };
+    const assertCurrent = assertCurrentKey(binding, key, signal);
     const uta = key.uta ? await readUtaPositions({
       binding: key.userId + ':' + key.credentialVersion,
       assertCurrent,
       get: (path, params) => readReply(key, path, params, signal, { beforeRead: assertCurrent }),
     }) : null;
     const rows = uta ? uta.rows
-      : list(await read(key, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '持仓列表', 2_000);
+      : list(await read(key, '/api/v2/mix/position/all-position', { productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal, false, assertCurrent), '持仓列表', 2_000);
+    if (!uta) assertCurrent();
     const lines = rows.map((item): PositionLine => {
       const row = record(item, '持仓');
       if (typeof row.symbol !== 'string' || (!key.uta && !/^[A-Z0-9]{1,40}$/.test(row.symbol))) throw new ShapeError('持仓合约名无效');
@@ -502,13 +508,14 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       // 快照的时效从开始取样算：之后读到的每一项都不早于这一刻。
       const startedAt = now(), key = credentialsOf(binding, false);
+      const assertCurrent = assertCurrentKey(binding, key, signal);
       if (symbols.length === 0 || symbols.some(symbol => !bitgetSymbolOf(symbol))) throw new VenueError('read-failed', '账户快照的合约无效');
       const wanted = new Map(symbols.map(symbol => [bitgetSymbolOf(symbol)!.venueSymbol, symbol]));
       const positions: Position[] = [], openOrders: OpenOrder[] = [], positionModes: Record<string, 'one-way'> = {};
       if (key.uta) {
-        checkUtaSettings(await read(key, UTA.settings, {}, signal), key.userId, [...wanted.keys()]);
+        checkUtaSettings(await read(key, UTA.settings, {}, signal, false, assertCurrent), key.userId, [...wanted.keys()]);
         for (const symbol of wanted.values()) positionModes[symbol] = 'one-way';
-        const { orders, plans } = await utaActiveOrders((path, params) => read(key, path, params, signal));
+        const { orders, plans } = await utaActiveOrders((path, params) => read(key, path, params, signal, false, assertCurrent));
         const seen = new Set<string>();
         for (const [rows, plan] of [[orders, false], [plans, true]] as const) {
           for (const row of rows) {
@@ -522,7 +529,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
           }
         }
       } else for (const [venueSymbol, symbol] of wanted) {
-        const settings = record(await read(key, '/api/v2/mix/account/account', { symbol: venueSymbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal), '合约账户');
+        const settings = record(await read(key, '/api/v2/mix/account/account', { symbol: venueSymbol, productType: BITGET_PRODUCT_TYPE, marginCoin: 'USDT' }, signal, false, assertCurrent), '合约账户');
         if (settings.posMode !== 'one_way_mode') throw new VenueError('read-failed', settings.posMode === 'hedge_mode' ? 'Bitget 合约账户是双向持仓，只支持单向持仓' : 'Bitget 持仓模式无法确认');
         if (settings.marginMode !== 'crossed') throw new VenueError('read-failed', settings.marginMode === 'isolated' ? `Bitget ${venueSymbol} 是逐仓模式，只支持全仓` : `Bitget ${venueSymbol} 的保证金模式无法确认`);
         positionModes[symbol] = 'one-way';
@@ -532,7 +539,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         let cursor: string | undefined;
         for (let page = 0; ; page++) {
           if (page >= MAX_ORDER_PAGES) throw new ShapeError(`活动委托超过 ${MAX_ORDER_PAGES} 页`);
-          const data = record(await read(key, '/api/v2/mix/order/orders-pending', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal), '活动委托');
+          const data = record(await read(key, '/api/v2/mix/order/orders-pending', { productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}) }, signal, false, assertCurrent), '活动委托');
           const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, '活动委托', PAGE_SIZE);
           for (const item of rows) {
             const row = record(item, '活动委托');
@@ -561,7 +568,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
             if (page >= MAX_ORDER_PAGES) throw new ShapeError(`计划委托超过 ${MAX_ORDER_PAGES} 页`);
             const data = record(await read(key, '/api/v2/mix/order/orders-plan-pending', {
               productType: BITGET_PRODUCT_TYPE, symbol: venueSymbol, planType, limit: String(PAGE_SIZE), ...(planCursor ? { idLessThan: planCursor } : {}),
-            }, signal), '计划委托');
+            }, signal, false, assertCurrent), '计划委托');
             const rows = data.entrustedList === null || data.entrustedList === undefined ? [] : list(data.entrustedList, '计划委托', PAGE_SIZE);
             for (const item of rows) {
               const row = record(item, '计划委托');
@@ -583,6 +590,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const seen = new Set<string>();
       const { lines, confirm } = await allPositions(key, signal, binding);
       confirm?.();
+      assertCurrent();
       for (const line of lines) {
         const symbol = wanted.get(line.venueSymbol);
         if (symbol === undefined || isZero(line.quantity)) continue;
@@ -699,6 +707,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       const startedAt = now(), key = credentialsOf(binding, false);
+      const assertCurrent = assertCurrentKey(binding, key, signal);
       let wanted: Set<string> | null = null;
       if (symbols !== undefined) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
@@ -706,6 +715,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       }
       const [{ lines, confirm }, catalog] = await Promise.all([allPositions(key, signal, binding), market.catalog(signal)]);
       confirm?.();
+      assertCurrent();
       const positions: NativePositionRow[] = [], seen = new Set<string>();
       for (const line of lines) {
         if (isZero(line.quantity)) continue;
@@ -740,8 +750,10 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
 
     accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
       const startedAt = now(), key = credentialsOf(binding, false);
+      const assertCurrent = assertCurrentKey(binding, key, signal);
       if (key.uta) {
-        const data = record(await read(key, UTA.assets, {}, signal), '统一账户资产');
+        const data = record(await read(key, UTA.assets, {}, signal, false, assertCurrent), '统一账户资产');
+        assertCurrent();
         const usdt = list(data.assets, '统一账户币种').map(row => record(row, '账户资产')).filter(row => row.coin === 'USDT');
         if (usdt.length > 1) throw new ShapeError('Bitget 统一账户 USDT 资产重复');
         const coin = usdt[0], available = optionalCash(coin?.available, 'USDT 可用余额');
@@ -753,7 +765,8 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
           usdt: { equity: optionalCash(coin?.equity, 'USDT 权益'), walletBalance: optionalCash(coin?.balance, 'USDT 余额'), available, unrealizedPnl: null },
         };
       }
-      const rows = list(await read(key, '/api/v2/mix/account/accounts', { productType: BITGET_PRODUCT_TYPE }, signal), '合约账户', 50).map(item => record(item, '合约账户'));
+      const rows = list(await read(key, '/api/v2/mix/account/accounts', { productType: BITGET_PRODUCT_TYPE }, signal, false, assertCurrent), '合约账户', 50).map(item => record(item, '合约账户'));
+      assertCurrent();
       const usdt = rows.filter(row => typeof row.marginCoin === 'string' && row.marginCoin.toUpperCase() === 'USDT');
       if (usdt.length !== 1) throw new ShapeError('没有唯一的 USDT 保证金账户');
       const row = usdt[0]!;

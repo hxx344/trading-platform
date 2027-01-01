@@ -278,8 +278,17 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     return token;
   }
 
-  async function authedGet(key: LighterKey, path: string, signal: AbortSignal, maxBytes = 2 * 1024 * 1024): Promise<Record<string, unknown>> {
+  const assertReadKey = (binding: AccountBinding, key: LighterKey, signal: AbortSignal) => (): void => {
+    const current = credentialsOf(binding, false);
+    if (!sameKey(current, key) || signal.aborted) {
+      throw new VenueError('read-failed', `${config.name} 读取期间账户已更换、移除或请求已取消`);
+    }
+  };
+
+  async function authedGet(key: LighterKey, path: string, signal: AbortSignal, maxBytes = 2 * 1024 * 1024, beforeRead?: () => void): Promise<Record<string, unknown>> {
+    beforeRead?.();
     const token = await getAuthToken(key);
+    beforeRead?.();
     const reply = await exchange(fetchImpl, timeoutMs, {
       url: `${config.host}${path}`,
       method: 'GET',
@@ -299,7 +308,8 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     return body;
   }
 
-  async function fetchAccountRaw(key: LighterKey, signal: AbortSignal): Promise<Record<string, unknown>> {
+  async function fetchAccountRaw(key: LighterKey, signal: AbortSignal, beforeRead?: () => void): Promise<Record<string, unknown>> {
+    beforeRead?.();
     const reply = await exchange(fetchImpl, timeoutMs, {
       url: `${config.host}/api/v1/account?by=index&value=${key.accountIndex}`,
       method: 'GET',
@@ -341,6 +351,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     side: 'buy' | 'sell',
     orderAnchorMs: number | null,
     signal: AbortSignal,
+    beforeRead?: () => void,
   ): Promise<{ filledQuantity: string; averagePrice: string | null }> {
     let cursor = '';
     const checkCursor = createPageCursorGuard('成交分页游标循环，无法确认读全', '成交分页游标循环或空页仍有下一页，无法确认读全');
@@ -354,7 +365,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
 
     for (let page = 0; page < MAX_TRADE_PAGES; page++) {
       const qs = `account_index=${key.accountIndex}&market_id=${marketId}&sort_by=timestamp&sort_dir=desc&limit=${PAGE_LIMIT}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-      const body = await authedGet(key, `/api/v1/trades?${qs}`, signal, 2 * 1024 * 1024);
+      const body = await authedGet(key, `/api/v1/trades?${qs}`, signal, 2 * 1024 * 1024, beforeRead);
       const trades = list(body.trades, '成交列表', 1_000);
       for (const item of trades) {
         const row = record(item, '成交记录');
@@ -365,6 +376,8 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
             else if (tradeMs < prevTradeMs) sawStrictDescent = true;
           }
           prevTradeMs = tradeMs;
+        } else {
+          descending = false;
         }
         const tradeMarket = row.market_id === undefined ? marketId : exactInt(row.market_id);
         if (tradeMarket !== marketId) continue;
@@ -395,6 +408,9 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         totalSizeUnits += sizeUnits;
         totalNotionalUnits += sizeUnits * units(priceStr);
       }
+      if (body.next_cursor !== undefined && body.next_cursor !== null && typeof body.next_cursor !== 'string') {
+        throw new ShapeError('成交分页游标格式无效');
+      }
       const nextCursor = typeof body.next_cursor === 'string' ? body.next_cursor.trim() : '';
       if (!nextCursor || (descending && sawStrictDescent && stopBeforeMs !== null && prevTradeMs !== null && prevTradeMs < stopBeforeMs)) {
         return {
@@ -413,12 +429,14 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     key: LighterKey,
     clientOrderIndex: number,
     signal: AbortSignal,
+    beforeRead?: () => void,
   ): Promise<Record<string, unknown> | null> {
     const body = await authedGet(
       key,
       `/api/v1/accountOrders?account_index=${key.accountIndex}&client_order_indexes=${clientOrderIndex}`,
       signal,
       1024 * 1024,
+      beforeRead,
     );
     if (hasNonEmptyCursor(body.next_cursor)) {
       throw new ShapeError('委托查询被分页截断，无法确认唯一性');
@@ -511,6 +529,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       const startedAt = now();
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       if (symbols.length === 0) throw new VenueError('read-failed', '账户快照的合约无效');
       const specs = await Promise.all(symbols.map(symbol => market.contract(symbol, signal)));
       const byMarketId = new Map<number, LighterContract>();
@@ -530,6 +549,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
           `/api/v1/accountActiveOrders?account_index=${key.accountIndex}&market_id=${spec.marketId}`,
           signal,
           1024 * 1024,
+          beforeRead,
         );
         if (hasNonEmptyCursor(activeBody.next_cursor)) {
           throw new ShapeError('活动委托列表被分页截断，无法确认读全');
@@ -553,7 +573,8 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         }
       }
 
-      const acct = await fetchAccountRaw(key, signal);
+      const acct = await fetchAccountRaw(key, signal, beforeRead);
+      beforeRead();
       const rawPositions = list(acct.positions, '持仓列表', 2_000);
       const positions: Position[] = [];
       const seenPositions = new Set<string>();
@@ -724,6 +745,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
 
     query: (binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions) => reading(async (): Promise<OrderReport | null> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       requireContractSymbol(request.symbol);
       const spec = await market.contract(request.symbol, signal);
       const clientOrderIndex = clientOrderIndexOf(request.clientOrderId);
@@ -733,8 +755,11 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       }
       rememberClientOrderId(clientOrderIndex, request.clientOrderId);
 
-      const row = await findRawOrder(key, clientOrderIndex, signal);
-      if (!row) return null;
+      const row = await findRawOrder(key, clientOrderIndex, signal, beforeRead);
+      if (!row) {
+        beforeRead();
+        return null;
+      }
 
       if (exactInt(row.market_index) !== spec.marketId) throw new ShapeError('委托市场与请求不一致');
       if (row.owner_account_index !== undefined && exactInt(row.owner_account_index) !== key.accountIndex) {
@@ -799,7 +824,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
       let averagePrice: string | null = null;
       if (!isZero(filledQuantity)) {
         // L093：有成交时按 market_id 倒序翻页核对 trades 中归属本委托的逐笔成交，成交量不一致时按 read-failed 拒绝采信。
-        const fills = await fillsForOrder(key, spec.marketId, orderId, clientOrderIndex, request.side, orderAnchorMs, signal);
+        const fills = await fillsForOrder(key, spec.marketId, orderId, clientOrderIndex, request.side, orderAnchorMs, signal, beforeRead);
         if (cmp(fills.filledQuantity, filledQuantity) !== 0) {
           throw new ShapeError('委托成交量与逐笔成交合计不一致，稍后重读');
         }
@@ -808,6 +833,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         }
         averagePrice = fills.averagePrice;
       }
+      beforeRead();
 
       const updatedAt = normalizeLighterMillis(row.timestamp ?? row.updated_at ?? row.created_at) ?? now();
       // 滑点/普通 IOC 未成交撤单以外的 canceled-*（如保证金不足、只减仓冲突、自成交、风控）按 non_ioc 归因（P2-16）。
@@ -836,6 +862,7 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       let wanted: Set<string> | null = null;
       if (symbols !== undefined) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) {
@@ -843,7 +870,8 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
         }
         wanted = new Set(symbols);
       }
-      const [acct, catalog] = await Promise.all([fetchAccountRaw(key, signal), market.catalog(signal, 10_000)]);
+      const [acct, catalog] = await Promise.all([fetchAccountRaw(key, signal, beforeRead), market.catalog(signal, 10_000)]);
+      beforeRead();
       const receivedAt = now();
       const rawPositions = list(acct.positions, '持仓列表', 2_000);
       const positions: NativePositionRow[] = [];
@@ -900,7 +928,9 @@ export function createLighterConnector(options: LighterConnectorOptions): VenueC
 
     accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
       const key = credentialsOf(binding, false);
-      const acct = await fetchAccountRaw(key, signal);
+      const beforeRead = assertReadKey(binding, key, signal);
+      const acct = await fetchAccountRaw(key, signal, beforeRead);
+      beforeRead();
       const walletBalance = lighterDecimal(acct.collateral, '保证金', 'any');
       const available = optionalCash(acct.available_balance, '可用余额');
       const rawPositions = list(acct.positions, '持仓列表', 2_000);

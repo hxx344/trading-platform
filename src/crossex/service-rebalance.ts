@@ -109,7 +109,8 @@ export function prepareManualRebalance(
       positionVersion: item.positionVersion,
       onDispatched: () => { dispatched = true; },
       assertCanSend: assertNotPreempted,
-      checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n),
+      checkL205: (n, reserve, p, singleMargin) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p,
+        singleMargin ?? (n !== null ? String(n) : undefined),
         item.view.metrics.repair === 'hedge' ? 'hedge' : 'new-risk'),
     });
   };

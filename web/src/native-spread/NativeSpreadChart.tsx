@@ -1,4 +1,4 @@
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Venue } from '../../../src/core/venues.ts';
 import { normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import type { NativeSpreadDetails } from '../../../src/native-spread/details.ts';
@@ -10,6 +10,7 @@ import { SvgPlot, type PlotLayer } from '../svg-plot.tsx';
 import { niceAxis } from '../svg-plot-geometry.ts';
 import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import { nativeBookNow } from './native-book.ts';
+import { advanceServerNow } from './native-spread-form.ts';
 import {
   appendNativeSample, matchesNativeDetails, nativeHistoryWindow, nativePercentiles, nativePricePair,
   nativeSample, readNativeHistory, type NativePoint, type NativeTrail,
@@ -41,6 +42,9 @@ function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, has
   const now = useCoarseNow(1_000, current?.fetchedAt);
   const receivedAt = useMemo(() => current && Date.now(), [current]);
   const liveNow = nativeBookNow(serverNow, current?.fetchedAt, receivedAt, now);
+  const clockNow = Number.isFinite(liveNow) ? liveNow : now;
+  const clockRef = useRef({ base: clockNow, localAt: Date.now() });
+  clockRef.current = { base: clockNow, localAt: Date.now() };
   const [stream, setStream] = useState({ key, trail: empty });
   const valid = pair && current && [current.long, current.short].every(leg =>
     !leg.assetClass || (leg.assetClass === 'equity') === pair.base.startsWith('EQUITY:'));
@@ -54,7 +58,8 @@ function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, has
   const supported = ![longVenue, shortVenue].some(v => ['variational', 'lighter', 'rh-lighter', 'hl-xyz'].includes(v));
   const read = useCallback(async (signal: AbortSignal) => {
     const raw = await api<unknown>(path, { body: { pair, days: 30 }, signal, timeoutMs: 12_000 });
-    const report = pair && readNativeHistory(raw, pair, Date.now());
+    const readAt = advanceServerNow(clockRef.current.base, clockRef.current.localAt, Date.now());
+    const report = pair && readNativeHistory(raw, pair, readAt);
     if (!report) throw new ApiError('两腿历史行情与当前合约不符', 409);
     return report;
   }, [pair]);
@@ -66,12 +71,12 @@ function useNativeSeries({ details, symbol, longVenue, shortVenue, quantity, has
   const pending = legs.some(leg => leg.status === 'pending');
   const failed = !!error || legs.some(leg => leg.status === 'error');
   const unsupported = !supported || legs.some(leg => leg.status === 'unsupported');
-  const hour = Math.floor(now / PRICE_HOUR_MS) * PRICE_HOUR_MS;
+  const hour = Math.floor(clockNow / PRICE_HOUR_MS) * PRICE_HOUR_MS;
   const windows = useMemo(() => data && pair ? {
     7: nativeHistoryWindow(data, pair, 7, hour), 30: nativeHistoryWindow(data, pair, 30, hour),
   } : null, [data, pair, hour]);
   const last = windows?.[30].last;
-  const stale = priceHistoryIsStale(data, now) || !!last && now - last.time > PRICE_HISTORY_STALE_MS;
+  const stale = priceHistoryIsStale(data, clockNow) || !!last && clockNow - last.time > PRICE_HISTORY_STALE_MS;
   useEffect(() => {
     setIntervalMs(unsupported || error ? null : pending ? 5_000 : 60_000);
   }, [unsupported, pending, error]);

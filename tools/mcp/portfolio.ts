@@ -149,6 +149,20 @@ function guardian(raw: Row, now: number) {
 }
 
 // Mirrors matchedPairPositions for the two active legs. No prices are available for a notional ratio.
+function legImbalance(sideA: string, sideB: string, ratioMode: unknown, ratioRaw: unknown, x: string | null, y: string | null) {
+  const ratio = amount(ratioRaw);
+  if (ratioMode !== 'qty' && ratioMode !== 'notional') return undefined;
+  let imbalance: string | null = null;
+  if (x !== null && y !== null) {
+    if ((x === '0') !== (y === '0')) imbalance = 'single_leg';
+    else if (x !== '0' && ((x.startsWith('-') !== (sideA === 'SHORT')) || (y.startsWith('-') !== (sideB === 'SHORT')))) imbalance = 'direction';
+    else if (ratioMode === 'qty' && ratio !== null && compare(ratio, '0') > 0) {
+      imbalance = compare(multiply(magnitude(x), ratio), magnitude(y)) ? 'quantity' : 'matched';
+    }
+  }
+  return { ratio, ratioMode, imbalance };
+}
+
 function pairEvidence(data: Row) {
   const pair = object(data.activePair), owned = object(data.ownedBySymbol);
   const leg = (raw: Row) => {
@@ -156,21 +170,57 @@ function pairEvidence(data: Row) {
     if (!symbol || (raw.side !== 'LONG' && raw.side !== 'SHORT')) return null;
     return { symbol, side: raw.side, signedQuantity: amount(owned[symbol]) };
   };
-  const a = leg(object(pair.legA)), b = leg(object(pair.legB)), ratio = amount(pair.ratio);
-  if (!a || !b || (pair.ratioMode !== 'qty' && pair.ratioMode !== 'notional')) return null;
-  let imbalance: string | null = null;
-  const x = a.signedQuantity, y = b.signedQuantity;
-  if (x !== null && y !== null) {
-    if ((x === '0') !== (y === '0')) imbalance = 'single_leg';
-    else if (x !== '0' && ((x.startsWith('-') !== (a.side === 'SHORT')) || (y.startsWith('-') !== (b.side === 'SHORT')))) imbalance = 'direction';
-    else if (pair.ratioMode === 'qty' && ratio !== null && compare(ratio, '0') > 0) {
-      imbalance = compare(multiply(magnitude(x), ratio), magnitude(y)) ? 'quantity' : 'matched';
+  const a = leg(object(pair.legA)), b = leg(object(pair.legB));
+  if (!a || !b) return null;
+  const active = legImbalance(a.side, b.side, pair.ratioMode, pair.ratio, a.signedQuantity, b.signedQuantity);
+  if (!active) return null;
+  let { imbalance } = active;
+  let nonTarget: boolean | null;
+  const rawPortfolio = object(data.portfolio);
+  if (Array.isArray(rawPortfolio.pairs)) {
+    const rows = list(rawPortfolio.pairs);
+    const assigned = new Map<string, string>();
+    let invalidRow = false;
+    let peerImbalance: string | null = null;
+    for (const row of rows) {
+      const symA = code(row.legA), symB = code(row.legB);
+      const sideA = row.sideA, sideB = row.sideB;
+      const qtyA = amount(row.ownedA), qtyB = amount(row.ownedB);
+      const check = symA && symB && (sideA === 'LONG' || sideA === 'SHORT') && (sideB === 'LONG' || sideB === 'SHORT')
+        ? legImbalance(sideA, sideB, row.ratioMode, row.ratio, qtyA, qtyB) : undefined;
+      if (!symA || !symB || qtyA === null || qtyB === null || !check) { invalidRow = true; continue; }
+      assigned.set(symA, add(assigned.get(symA) ?? '0', qtyA));
+      assigned.set(symB, add(assigned.get(symB) ?? '0', qtyB));
+      if (symA === a.symbol && symB === b.symbol && sideA === a.side && sideB === b.side &&
+          row.ratioMode === active.ratioMode && check.ratio === active.ratio) {
+        a.signedQuantity = qtyA;
+        b.signedQuantity = qtyB;
+        imbalance = check.imbalance;
+        if (imbalance === null && row.residual === true && !(qtyA === '0' && qtyB === '0')) {
+          imbalance = 'quantity';
+        }
+      } else if (check.imbalance && check.imbalance !== 'matched') {
+        peerImbalance ??= check.imbalance;
+      } else if (row.residual === true && check.imbalance === null && !(qtyA === '0' && qtyB === '0')) {
+        peerImbalance ??= 'quantity';
+      }
     }
+    const allSyms = new Set([...Object.keys(owned), ...assigned.keys()]);
+    let mismatch = false;
+    for (const sym of allSyms) {
+      const actual = sym in owned ? amount(owned[sym]) : '0';
+      if (actual === null) { invalidRow = true; break; }
+      if (compare(actual, assigned.get(sym) ?? '0') !== 0) mismatch = true;
+    }
+    nonTarget = mismatch ? true : invalidRow ? null : false;
+    if ((imbalance === 'matched' || imbalance === null) && peerImbalance) imbalance = peerImbalance;
+  } else {
+    const extra = Object.entries(owned).filter(([symbol]) => symbol !== a.symbol && symbol !== b.symbol).map(([, qty]) => amount(qty));
+    nonTarget = extra.some(qty => qty !== null && qty !== '0') ? true : extra.includes(null) ? null : false;
   }
-  const extra = Object.entries(owned).filter(([symbol]) => symbol !== a.symbol && symbol !== b.symbol).map(([, qty]) => amount(qty));
-  const nonTarget = extra.some(qty => qty !== null && qty !== '0') ? true : extra.includes(null) ? null : false;
-  if (nonTarget !== false && imbalance === 'matched') imbalance = nonTarget ? 'non_target' : null;
-  return { a, b, ratio, ratioMode: pair.ratioMode, imbalance, nonTarget };
+  if (nonTarget === true && (imbalance === 'matched' || imbalance === null)) imbalance = 'non_target';
+  else if (nonTarget === null && imbalance === 'matched') imbalance = null;
+  return { a, b, ratio: active.ratio, ratioMode: active.ratioMode, imbalance, nonTarget };
 }
 
 function crossEx(data: Row, now: number) {
@@ -183,11 +233,18 @@ function crossEx(data: Row, now: number) {
   };
   const status = ['running', 'paused', 'review', 'stopped', 'completed'].find(v => v === job.status) ?? null;
   const pair = pairEvidence(data);
+  const rebPending = object(data.rebalance).pending;
+  const portfolioPairs = Array.isArray(object(data.portfolio).pairs) ? list(object(data.portfolio).pairs) : [];
+  const pendingIoc = Boolean(job.ioc || data.iocId);
+  const pendingRebalance = Boolean(rebPending);
   const flags = {
     ledgerBlocked: data.ledgerBlocked === true, leverageBlocked: Boolean(data.leverageBlocked), pendingLeverage: Boolean(data.pendingLeverage),
-    pendingOrder: Boolean(job.pending || data.pendingId), pendingIoc: Boolean(job.ioc || data.iocId),
-    conflict: data.pendingConflict === true || data.iocConflict === true, pendingRebalance: Boolean(object(data.rebalance).pending),
-    review: status === 'review', pendingHedge: pendingHedge !== null, nonTargetPosition: pair?.nonTarget === true,
+    pendingOrder: Boolean(job.pending || data.pendingId || (!pendingIoc && !pendingRebalance && portfolioPairs.some(r => r.pending === true))),
+    pendingIoc,
+    conflict: data.pendingConflict === true || data.iocConflict === true || object(rebPending).conflict === true,
+    pendingRebalance,
+    review: status === 'review' || portfolioPairs.some(r => r.status === 'review'),
+    pendingHedge: pendingHedge !== null, nonTargetPosition: pair?.nonTarget === true,
   };
   const current = fresh(now, asOf, 90_000);
   return { asOf, current, configured: data.configured, accountId, status, pair, pendingHedge,

@@ -4,7 +4,8 @@ import { requireExitWindow } from './conditional-exit.ts';
 import { rejectPause } from './entry-rejects.ts';
 import { ContractError } from '../contracts.ts';
 import {
-  isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, OrderRejected, POST_ONLY_REJECTION,
+  isFatalOrderRejection, LIGHTER_ORDER_LIMIT, LIGHTER_ORDER_LIMIT_MESSAGE, NON_FATAL_REJECTION, OrderRejected,
+  POST_ONLY_REJECTION,
 } from './client.ts';
 import { executionReason, logCheck } from './open-retry.ts';
 import type { Market } from './market.ts';
@@ -175,18 +176,21 @@ export function finishEmptyFirst(
   if (confirmed && orderFirst.status === 'REJECT' && orderFirst.makerZero === 'touch' &&
       waitForMarket(POST_ONLY_REJECTION, true)) return;
   const normalCancel = confirmedMakerCancel(orderFirst, receipts);
+  const rejectedFirst = (orderFirst.status === 'REJECT' || orderFirst.status === 'FAIL') &&
+    orderFirst.rejection !== NON_FATAL_REJECTION;
   book.update(s => {
     const stopped = wantStopped();
     const paused = s.job!.status === 'paused' || control.stopSignal || state.streamLost ||
-      (!!receipts && !normalCancel);
+      rejectedFirst || isFatalOrderRejection(orderFirst.rejection) || (!!receipts && !normalCancel);
     if (korea) delete s.job!.hedgeCheck;
     if ((korea || link) && !state.reprice) s.job!.chaseCount = 0;
     const nextStatus = stopped ? 'stopped' : paused ? 'paused' : 'running';
+    const detail = orderFirst.rejection && nextStatus !== 'running' ? orderFirst.rejection : orderFirst.status;
     s.inBatch = false;
     s.job!.status = nextStatus;
     s.job!.message = nextStatus === 'running'
       ? `${firstLabel} 未成交（${orderFirst.status}），等待下一批`
-      : `${firstLabel} 未成交（${orderFirst.status}），任务已${nextStatus === 'stopped' ? '停止' : '暂停'}`;
+      : `${firstLabel} 未成交（${detail}），任务已${nextStatus === 'stopped' ? '停止' : '暂停'}`;
     if (orderFirst.rejectionCode === LIGHTER_ORDER_LIMIT) s.job!.message = LIGHTER_ORDER_LIMIT_MESSAGE;
     else if (state.streamLost) s.job!.message = 'WS 中断，已核清撤单，请重新确认';
     else if (state.reprice && nextStatus === 'running') s.job!.message = '盘口变化，已核清撤单，等待重挂';

@@ -7,6 +7,7 @@ import { requireExitBalance } from './conditional-exit.ts';
 import { conflict, emptyEvidence, type Command, type Ledger } from './ledger.ts';
 import { accountLevFor, fxRateForCoin, hasNonLegacyOwned, isLegacyKoruPair, ownedSymbolMap, pairKey, quoteCoinOf, resolvePair } from './pair.ts';
 import { priceBalance } from './pricing.ts';
+import { rebalancePositionVersion } from './rebalance.ts';
 import type { Account, BalancePreview, Intent, PairConfig, Receipt } from './types.ts';
 import type { GuardL205 } from './service-access.ts';
 import type { CommandJournal } from './service-command.ts';
@@ -62,9 +63,11 @@ function genericBalance(options: BalanceOptions, s: Ledger, item: BalanceItem, j
   const price = (targetQuote: Quote, account: Account) => {
     assertNotPreempted();
     if (book.revision !== item.revision) throw conflict('账户或任务已变化，请重新预览');
-    if (view.account.positionVersion !== account.positionVersion) {
+    if (!view.account.positionVersion || view.account.positionVersion !== rebalancePositionVersion(account, view.pair!)) {
       throw conflict('持仓身份已变化，请重新预览一键平衡');
     }
+    const pairSymbols = [view.pair!.legA.symbol, view.pair!.legB.symbol] as const;
+    const startEpochs = pairSymbols.map(sym => [runtime.positionEpoch?.(sym), runtime.positionStateEpoch?.(sym)] as const);
     const info = requirePairBalanceReady(book.state, account, now(), view.strategy, view.pair!);
     requireExitBalance(book.state, view.pair!, account);
     const spec = view.strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;
@@ -72,15 +75,17 @@ function genericBalance(options: BalanceOptions, s: Ledger, item: BalanceItem, j
       || spec.reduceOnly !== view.reduceOnly || info.residualQty !== view.residualQty) {
       throw conflict('残腿持仓已变化，请重新预览一键平衡');
     }
-    if (!view.reduceOnly && !new D(accountLevFor(account, view.symbol) ?? '0').eq(accountLevFor(view.account, view.symbol) ?? '-1')) {
-      throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
-    }
     const feeBps = book.state.job!.plan.feeBps;
-    const priceNow = () => pricePairBalance(targetQuote, {
-      leg: targetLeg, strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly,
-      qty: spec.qty, slippageBps: view.slippageBps, feeBps, tif: view.tif,
-    }, now(), account);
-    const freshPricing = priceNow();
+    const priceNow = (snapshot: Account = account) => {
+      if (!view.reduceOnly && !new D(accountLevFor(snapshot, view.symbol!) ?? '0').eq(accountLevFor(view.account, view.symbol!) ?? '-1')) {
+        throw conflict('目标腿杠杆已变化，请重新预览一键平衡');
+      }
+      return pricePairBalance(targetQuote, {
+        leg: targetLeg, strategy: view.strategy, side: view.side, reduceOnly: view.reduceOnly,
+        qty: spec.qty, slippageBps: view.slippageBps, feeBps, tif: view.tif,
+      }, now(), snapshot);
+    };
+    const freshPricing = priceNow(account);
     if (freshPricing.errors.length || freshPricing.qty !== view.qty || !freshPricing.worstPrice || !freshPricing.limitPrice) {
       throw conflict(freshPricing.errors.join('；') || '盘口条件已变化，请重新预览一键平衡');
     }
@@ -135,13 +140,28 @@ function genericBalance(options: BalanceOptions, s: Ledger, item: BalanceItem, j
     const beforeOwnedMap = ownedSymbolMap(book.state.owned, book.state.ownedBySymbol);
     balancePreviews.delete(view.previewId);
     const guardDispatch = () => {
+      if (view.expiresAt <= now()) throw conflict('一键平衡预览失效，请重新预览');
+      if (pairSymbols.some((sym, i) => runtime.positionEpoch?.(sym) !== startEpochs[i]![0]
+        || runtime.positionStateEpoch?.(sym) !== startEpochs[i]![1])) {
+        throw conflict('持仓身份已变化，请重新预览一键平衡');
+      }
+      const rawLatest = runtime.latestAccount?.();
+      const latest = rawLatest && rawLatest.uid === account.uid && rawLatest.at >= account.at
+        ? item.project(rawLatest) : undefined;
+      if (latest && latest.positionVersion !== account.positionVersion) {
+        throw conflict('持仓身份已变化，请重新预览一键平衡');
+      }
       requireBalanceDirection(book.state, intent.reduceOnly === true);
-      requireExitBalance(book.state, view.pair!, account);
+      requireExitBalance(book.state, view.pair!, latest ?? account);
       requireOwned(book.state, account, now());
-      const current = priceNow();
-      if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
-        || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice) {
-        throw conflict('盘口条件已变化，请重新预览一键平衡');
+      if (latest) requireOwned(book.state, latest, now());
+      for (const snapshot of latest ? new Set([account, latest]) : [account]) {
+        const current = priceNow(snapshot);
+        if (market.isBookCurrent?.(targetQuote) === false || current.errors.length
+          || current.qty !== freshPricing.qty || current.limitPrice !== freshPricing.limitPrice
+          || new D(current.requiredMargin ?? '0').gt(freshPricing.requiredMargin ?? '0')) {
+          throw conflict('盘口条件已变化，请重新预览一键平衡');
+        }
       }
     };
     return pendingBalance(options, {

@@ -301,6 +301,13 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     beforeSend();
   };
 
+  const assertReadKey = (binding: AccountBinding, key: GateKey, signal: AbortSignal, checkDenied = false) => (): void => {
+    const current = credentialsOf(binding, false);
+    if (current.apiKey !== key.apiKey || current.apiSecret !== key.apiSecret || (checkDenied && deniedFor(key)) || signal.aborted) {
+      throw new VenueError('read-failed', 'Gate 读取期间账户已更换、不可用或请求已取消');
+    }
+  };
+
   async function call(
     key: GateKey,
     method: 'GET' | 'POST' | 'DELETE',
@@ -309,10 +316,12 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     bodyObj: unknown,
     signal: AbortSignal,
     beforeSend?: () => void,
+    beforeRead?: () => void,
   ): Promise<{ reply: ParsedReply; outcome: Outcome }> {
     const mutation = beforeSend !== undefined;
     const fail = (message: string): VenueError => new VenueError(mutation ? 'not-sent' : 'read-failed', message);
     if (signal.aborted) throw fail('请求已取消，未发送');
+    beforeRead?.();
     const body = bodyObj === undefined ? '' : JSON.stringify(bodyObj);
     let headers: Record<string, string>;
     try {
@@ -341,8 +350,8 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     return { reply, outcome };
   }
 
-  async function read(key: GateKey, path: string, query: string, signal: AbortSignal, allowNotFound = false): Promise<unknown> {
-    const { reply, outcome } = await call(key, 'GET', path, query, undefined, signal);
+  async function read(key: GateKey, path: string, query: string, signal: AbortSignal, allowNotFound = false, beforeRead?: () => void): Promise<unknown> {
+    const { reply, outcome } = await call(key, 'GET', path, query, undefined, signal, undefined, beforeRead);
     if (outcome === 'ok') return reply.data;
     if (outcome === 'not-found' && allowNotFound && isGateWriteRefusal(reply.data)) return NOT_FOUND;
     throw new VenueError('read-failed', `Gate 读取失败（${failureText(reply)}）`);
@@ -366,6 +375,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     orderId: string,
     side: 'buy' | 'sell',
     signal: AbortSignal,
+    beforeRead?: () => void,
   ): Promise<{ contracts: bigint; averagePrice: string | null }> {
     let totalContracts = 0n;
     let totalValue = 0n;
@@ -373,7 +383,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     for (let page = 0; page < MAX_FILL_PAGES; page++) {
       const offset = page * PAGE_SIZE;
       const query = `contract=${encodeURIComponent(venueSymbol)}&order_id=${encodeURIComponent(orderId)}&limit=${PAGE_SIZE}&offset=${offset}`;
-      const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/my_trades`, query, signal), '成交明细', PAGE_SIZE);
+      const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/my_trades`, query, signal, false, beforeRead), '成交明细', PAGE_SIZE);
       for (const item of rows) {
         const row = record(item, '成交明细');
         if (row.contract !== venueSymbol) throw new ShapeError('成交明细的合约与请求不一致');
@@ -406,6 +416,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
    * 累计成交张数（`size - left`）须与 `/my_trades` 汇总一致，不一致按读取失败稍后重读（L093）。
    */
   async function findOrder(
+    binding: AccountBinding,
     key: GateKey,
     request: OrderRequest,
     signal: AbortSignal,
@@ -420,12 +431,16 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     if (!resolved) throw new VenueError('read-failed', 'Gate 查单：合约无效');
     const byId = remoteId != null && /^\d{1,30}$/.test(remoteId);
     const lookupKey = byId ? remoteId! : encodedText;
+    const beforeRead = assertReadKey(binding, key, signal);
     try {
       // Both generations stored request.quantity in base units and quantityStep
       // as the original multiplier. A replacement catalog must not reprice fills.
       const spec = original ?? await market.spec(request.symbol, signal);
-      const data = await read(key, `${GATE_FUTURES_PREFIX}/orders/${encodeURIComponent(lookupKey)}`, '', signal, true);
-      if (data === NOT_FOUND) return null;
+      const data = await read(key, `${GATE_FUTURES_PREFIX}/orders/${encodeURIComponent(lookupKey)}`, '', signal, true, beforeRead);
+      if (data === NOT_FOUND) {
+        beforeRead();
+        return null;
+      }
       const row = record(data, '委托详情');
       if (row.contract !== resolved.venueSymbol) throw new ShapeError('委托合约与请求不一致');
       const id = checkedOrderId(row.id, byId ? remoteId : null);
@@ -485,7 +500,8 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         throw new ShapeError(`委托状态 ${rawStatus.slice(0, 32) || '缺失'} 无法识别`);
       }
 
-      const fills = await fillsOf(key, resolved.venueSymbol, id, request.side, signal);
+      const fills = await fillsOf(key, resolved.venueSymbol, id, request.side, signal, beforeRead);
+      beforeRead();
       if (fills.contracts !== filledContracts) {
         throw new ShapeError('委托的成交张数与成交明细合计不一致，稍后重读');
       }
@@ -595,12 +611,13 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       reading(async (): Promise<AccountSnapshot> => {
         const startedAt = now();
         const key = credentialsOf(binding, false);
+        const beforeRead = assertReadKey(binding, key, signal, true);
         if (symbols.length === 0 || symbols.some(symbol => !gateSymbolOf(symbol))) {
           throw new VenueError('read-failed', '账户快照的合约无效');
         }
         const wanted = new Map(symbols.map(symbol => [gateSymbolOf(symbol)!.venueSymbol, symbol]));
 
-        const accountRow = record(await read(key, `${GATE_FUTURES_PREFIX}/accounts`, '', signal), '合约账户');
+        const accountRow = record(await read(key, `${GATE_FUTURES_PREFIX}/accounts`, '', signal, false, beforeRead), '合约账户');
         if (accountRow.in_dual_mode === true) {
           throw new VenueError('read-failed', 'Gate 合约账户是双向持仓，只支持单向持仓');
         }
@@ -623,7 +640,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           for (let page = 0; ; page++) {
             if (page >= MAX_ORDER_PAGES) throw new ShapeError(`活动委托超过 ${MAX_ORDER_PAGES} 页`);
             const query = `contract=${encodeURIComponent(venueSymbol)}&status=open&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`;
-            const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/orders`, query, signal), '活动委托', PAGE_SIZE);
+            const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/orders`, query, signal, false, beforeRead), '活动委托', PAGE_SIZE);
             for (const item of rows) {
               const row = record(item, '活动委托');
               if (row.contract !== venueSymbol) throw new ShapeError('活动委托合约与请求不一致');
@@ -645,7 +662,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
           for (let page = 0; ; page++) {
             if (page >= MAX_ORDER_PAGES) throw new ShapeError(`条件委托超过 ${MAX_ORDER_PAGES} 页`);
             const query = `contract=${encodeURIComponent(venueSymbol)}&status=open&limit=${PAGE_SIZE}&offset=${page * PAGE_SIZE}`;
-            const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/price_orders`, query, signal), '条件委托', PAGE_SIZE);
+            const rows = list(await read(key, `${GATE_FUTURES_PREFIX}/price_orders`, query, signal, false, beforeRead), '条件委托', PAGE_SIZE);
             for (const item of rows) {
               const row = record(item, '条件委托');
               const initial = isRecord(row.initial) ? row.initial : null;
@@ -662,9 +679,10 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         }
 
         const [rawPositions, catalog] = await Promise.all([
-          read(key, `${GATE_FUTURES_PREFIX}/positions`, '', signal),
+          read(key, `${GATE_FUTURES_PREFIX}/positions`, '', signal, false, beforeRead),
           market.catalog(signal),
         ]);
+        beforeRead();
         const posRows = list(rawPositions, '持仓列表', 2_000);
         const positions: Position[] = [];
         const seenPositions = new Set<string>();
@@ -791,7 +809,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       // 成交量与均价一律由查单及分页成交明细两头核对确认，不直接采信下单回执（同 Bitget）。
       let report: OrderReport | null;
       try {
-        report = await findOrder(key, request, signal, 'read-failed', orderId, spec);
+        report = await findOrder(binding, key, request, signal, 'read-failed', orderId, spec);
       } catch (error) {
         if (error instanceof OrderOwnerConflict) throw new OrderOwnerConflict('uncertain', error.message);
         if (error instanceof VenueError && error.kind === 'read-failed') return ack;
@@ -801,7 +819,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
     },
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId, expectedGateSpec }: OrderLookupOptions): Promise<OrderReport | null> {
-      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId, expectedGateSpec);
+      return findOrder(binding, credentialsOf(binding, false), request, signal, 'read-failed', remoteId, expectedGateSpec);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, expectedGateSpec }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
@@ -844,7 +862,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
 
       let report: OrderReport | null;
       try {
-        report = await findOrder(key, request, signal, 'uncertain', remoteId, expectedGateSpec);
+        report = await findOrder(binding, key, request, signal, 'uncertain', remoteId, expectedGateSpec);
       } catch (error) {
         if (error instanceof OrderOwnerConflict) throw error;
         throw new VenueError('uncertain', `Gate 撤单${refused === null ? '已受理' : '被拒'}，委托回报读取失败：${describe(error)}`);
@@ -862,6 +880,7 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       reading(async (): Promise<NativePositionsSnapshot> => {
         const startedAt = now();
         const key = credentialsOf(binding, false);
+        const beforeRead = assertReadKey(binding, key, signal, true);
         let wanted: Set<string> | null = null;
         if (symbols !== undefined) {
           if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) {
@@ -871,9 +890,10 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
         }
 
         const [rawPositions, catalog] = await Promise.all([
-          read(key, `${GATE_FUTURES_PREFIX}/positions`, '', signal),
+          read(key, `${GATE_FUTURES_PREFIX}/positions`, '', signal, false, beforeRead),
           market.catalog(signal),
         ]);
+        beforeRead();
         const rows = list(rawPositions, '持仓列表', 2_000);
         const positions: NativePositionRow[] = [];
         const seen = new Set<string>();
@@ -963,7 +983,9 @@ export function createGateConnector(options: GateConnectorOptions): VenueConnect
       reading(async (): Promise<AccountBalanceSnapshot> => {
         const startedAt = now();
         const key = credentialsOf(binding, false);
-        const row = record(await read(key, `${GATE_FUTURES_PREFIX}/accounts`, '', signal), '合约账户');
+        const beforeRead = assertReadKey(binding, key, signal, true);
+        const row = record(await read(key, `${GATE_FUTURES_PREFIX}/accounts`, '', signal, false, beforeRead), '合约账户');
+        beforeRead();
         if (row.in_dual_mode === true) {
           throw new VenueError('read-failed', 'Gate 合约账户是双向持仓，只支持单向持仓');
         }

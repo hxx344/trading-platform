@@ -56,7 +56,7 @@ export function lighterOrderIssue(q: Quote, qty: string, price: string, reduceOn
   if (!reduceOnly && limits.reduceOnly) return 'Lighter 当前仅允许减仓';
   const px = new D(price), size = new D(qty);
   if (!px.gt(0) || px.gt(limits.maxPrice) || !px.mod(q.rule.tick).isZero() ||
-      !size.gt(0) || size.gt(q.rule.maxLimit) || !size.mod(q.rule.step).isZero()) {
+      !size.gt(0) || size.lt(q.rule.min) || size.gt(q.rule.maxLimit) || !size.mod(q.rule.step).isZero()) {
     return 'Lighter 限价或数量超出合约规格';
   }
   if (px.times(size).gt(limits.maxQuote)) return 'Lighter 超过单笔名义上限 ' + limits.maxQuote + ' USDC';

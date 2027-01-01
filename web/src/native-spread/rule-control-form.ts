@@ -18,6 +18,32 @@ export const canPauseOpening = (rule: RuleControlView) => canPauseRule(rule) && 
 export const ruleLabel = ({ ticket }: RuleControlView) =>
   `${ticket.symbol} · ${VENUE_NAMES[ticket.longVenue]} 多 / ${VENUE_NAMES[ticket.shortVenue]} 空`;
 
+export function canReplayPauseTargets(
+  latestRules: readonly RuleControlView[],
+  targetRefs: readonly { id: string; revision?: number }[],
+  batch?: boolean,
+): boolean {
+  if (!targetRefs.length) return false;
+  return targetRefs.every(ref => {
+    const current = latestRules.find(item => item.id === ref.id);
+    return !!current && current.revision === ref.revision
+      && (batch ? canPauseOpening(current) : canPauseRule(current));
+  });
+}
+
+export function canReplayRuleMaintenance(
+  current: RuleControlView | null | undefined,
+  action: RulePreview['action'],
+  expected: { id: string; revision?: number; held: string; completed: number },
+): boolean {
+  return !!current && current.id === expected.id && !!current.paused
+    && (action !== 'edit' || current.paused === 'all')
+    && !current.stopping && !!current.positionVerified
+    && current.phase !== 'working' && current.phase !== 'review' && current.phase !== 'ended'
+    && current.revision === expected.revision
+    && current.held === expected.held && current.completed === expected.completed;
+}
+
 export function editFields(ticket: NativeTicket) {
   const { timed, ladder, funding, openPercent, closePercent, maxLegUsdt } = ticket.automation!;
   const fields: { key: string; label: string; value: string }[] = [];

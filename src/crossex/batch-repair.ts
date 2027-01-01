@@ -219,7 +219,8 @@ function checkRepairRisk(
   const needed = requiredMarginForGenericLeg({
     side, shares: qty, markUsd, limitUsd: limit.times(fx), held, leverage, tiers, feeBps: plan.feeBps,
   });
-  singleMargin = needed?.toFixed() ?? String(reserve);
+  if (!needed) throw conflict('自动补齐无法核实保证金档位');
+  singleMargin = needed.toFixed();
   if (new D(account.available).lt(singleMargin)) throw conflict('自动补齐可用保证金不足');
   expires = Math.min(expires, q.at + 6000, q.ruleAt + 30_000, q.markAt + 12_000, q.capacityAt + 6000,
     leadQuote.at + 6000, leadQuote.ruleAt + 30_000, leadQuote.markAt + 12_000);

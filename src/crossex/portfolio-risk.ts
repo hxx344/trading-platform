@@ -334,7 +334,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     });
   }
   function settledMargin(id: string, amount: string) {
-    if (!new D(amount).gt(0) || !peers(id).length) return;
+    if (!new D(amount).gt(0)) return;
     const prior = settled.get(id);
     settled.set(id, { at: now(), amount: new D(amount).plus(prior && fresh(prior.at, now()) ? prior.amount : 0) });
   }
@@ -364,8 +364,6 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     }
   }
   function reserve(id: string, pair: PairConfig, amount: number | null, take: boolean, acquire: () => Release | void, singleMargin?: string) {
-    if (!take) return acquire();
-    if (!amount || !Number.isFinite(amount) || amount <= 0) throw conflict(error.unknown);
     const s = store.rows.get(id)?.state;
     const peersNow = peers(id);
     canShare(id, pair, Boolean(s?.job?.plan.dividendMandate));
@@ -373,6 +371,8 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
         (unsettled(state) && !reservation(key) && !state.rebalance?.pending?.intent.reduceOnly && state.job?.plan.action !== 'close'))) {
       throw conflict(error.unknown);
     }
+    if (!take) return acquire();
+    if (!amount || !Number.isFinite(amount) || amount <= 0) throw conflict(error.unknown);
     const quote = quotes.get(id);
     const known = quote && fresh(quote.at, now()) ? quote : undefined;
     const single = singleMargin !== undefined;

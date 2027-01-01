@@ -3,7 +3,7 @@ import { isMarketSupportedVenue, isTradingVenue } from '../../../src/crossex/typ
 import { verifiedPepePair } from '../../../src/live/pepe-units.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { crossExContract } from '../../../src/crossex/entry-identity.ts';
-import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { isQuoteReduceOnly, normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/native-spread-form.ts';
 
 type Options = Omit<NativeSpreadImportOptions, 'connected'>;
@@ -23,8 +23,9 @@ export function prepareCrossExImport(row: Pick<PerpetualSpread, 'base' | 'long' 
   for (const [side, leg, action] of [['多腿', long, 'buy'], ['空腿', short, 'sell']] as const) {
     const venue = leg.exchange.toUpperCase();
     if (!isMarketSupportedVenue(venue) || venue.toLowerCase() !== leg.exchange) return unavailable(side + '场所未接入');
-    if ((!pepe && leg.multiplier !== 1) || leg.contractKind === 'quanto' || leg.comparable === false || !leg.identitySource?.trim()) return unavailable(side + '非已核对的等量合约');
+    if ((!pepe && leg.multiplier !== 1) || leg.contractKind === 'quanto' || leg.comparable === false || leg.identityVerified === false || !leg.identitySource?.trim()) return unavailable(side + '非已核对的等量合约');
     if (leg.delisting || (leg.delistingAt ?? 0) > 0) return unavailable(side + '已公告下架');
+    if (isQuoteReduceOnly(leg, options.now)) return unavailable(side + '当前仅限减仓');
     const symbol = pepe ? (venue === 'BINANCE' ? BN_PEPE_CONTRACT : OK_PEPE_CONTRACT) : crossExContract(leg, base, venue);
     if (!symbol) return unavailable(side + '合约不匹配');
     const sourceAt = options.priceMode === 'book' ? leg.bidAskAt : leg.markAt;

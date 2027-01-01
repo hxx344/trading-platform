@@ -170,10 +170,12 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
         return;
       }
       const { rows, headers: h } = reply;
+      const pageLimit = h.limit ?? 1000;
+      const expectedTotal = total ?? h.total;
       if (h.headerInvalid || h.hasContentRange || (h.offset !== null && h.offset !== received) ||
           (h.limit !== null && (h.limit > 1000 || rows.length > h.limit)) ||
           (page > 1 && total !== h.total)) result.complete = false;
-      total = h.total;
+      if (page === 1) total = h.total;
       let added = 0;
       for (const r of rows) {
         if (display && symbol && r.user_id == null) {
@@ -185,8 +187,10 @@ export async function readFundingHistory(s: Source, mode?: 'display'): Promise<F
         if (accept(r)) added++;
       }
       received += rows.length;
-      if (rows.length !== added || (total !== null && total < received)) result.complete = false;
-      if (total === received || (total === null && rows.length < (h.limit ?? 1000))) return;
+      if (rows.length !== added || (expectedTotal !== null && (expectedTotal < received || (rows.length < pageLimit && expectedTotal > received)))) {
+        result.complete = false;
+      }
+      if ((total !== null && total === received) || rows.length < pageLimit) return;
       if (!added) break;
     }
     result.complete = false;

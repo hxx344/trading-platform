@@ -17,6 +17,7 @@ interface CachedL205Stmts {
   hasNative: ReturnType<LocalL205Db['prepare']>;
   nativeTableKnownTrue?: boolean;
   rules?: ReturnType<LocalL205Db['prepare']>;
+  pendingHandoffs?: ReturnType<LocalL205Db['prepare']> | false;
 }
 
 interface ParsedRuleMeta {
@@ -137,6 +138,47 @@ export function readLocalVenueL205(
   for (const claim of nativeAdlClaims(db)) {
     if (claim.venue !== venue || (targetKey !== '*' && normalizeL205AccountKey(venue, claim.accountKey) !== targetKey)) continue;
     blocked.set(normalizeL205Symbol(claim.symbol, venue), '原生跨所 ADL 未结清，双腿合约占用');
+  }
+  if (stmts.pendingHandoffs === undefined) {
+    const jobCols = new Set((db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+    const opCols = new Set((db.prepare('PRAGMA table_info(operations)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+    stmts.pendingHandoffs = jobCols.has('id') && jobCols.has('status') && jobCols.has('json')
+      && opCols.has('job_id') && opCols.has('leg') && opCols.has('settled') && opCols.has('json')
+      ? db.prepare(`SELECT o.leg AS leg, o.settled AS settled, o.json AS opJson, j.json AS jobJson
+          FROM operations o JOIN jobs j ON j.id = o.job_id
+          WHERE j.status = 'attention'`)
+      : false;
+  }
+  if (stmts.pendingHandoffs !== false) {
+    const rows = stmts.pendingHandoffs.all() as Array<{ leg?: unknown; settled?: unknown; opJson?: unknown; jobJson?: unknown }>;
+    for (const row of rows) {
+      if (typeof row?.jobJson !== 'string' || typeof row?.opJson !== 'string' || typeof row?.leg !== 'number' || !Number.isSafeInteger(row.leg)) {
+        throw new Error('attention 任务记录字段异常，按 L205 fail-closed 拒绝放行');
+      }
+      const job = JSON.parse(row.jobJson) as {
+        market?: unknown;
+        acknowledgedAt?: unknown;
+        legs?: readonly { index?: unknown; venue?: unknown; accountKey?: unknown; symbol?: unknown }[];
+      };
+      if (job.market !== 'native' || job.acknowledgedAt == null) continue;
+      const op = JSON.parse(row.opJson) as { nativeManualAt?: unknown; nativePositionPending?: unknown };
+      if (op.nativeManualAt != null) continue;
+      if (Number(row.settled) !== 0 && op.nativePositionPending !== true && op.nativePositionPending !== 1) continue;
+      const legs = Array.isArray(job.legs) ? job.legs : null;
+      const leg = legs?.find(item => item?.index === row.leg) ?? legs?.[row.leg];
+      if (!leg || typeof leg.venue !== 'string' || typeof leg.accountKey !== 'string' || typeof leg.symbol !== 'string') {
+        throw new Error('原生跨所人工接管后待核实委托缺少账户或合约归属，按 L205 fail-closed 拒绝放行');
+      }
+      const legVenue = normalizeL205Venue(leg.venue);
+      if (legVenue !== venue) continue;
+      const legAccKey = normalizeL205AccountKey(venue, leg.accountKey);
+      if (targetKey !== '*' && legAccKey !== '*' && legAccKey !== targetKey) continue;
+      const normSym = normalizeL205Symbol(leg.symbol, venue);
+      if (!normSym) {
+        throw new Error('原生跨所人工接管后待核实委托标的无法解析，按 L205 fail-closed 拒绝放行');
+      }
+      blocked.set(normSym, '原生跨所人工接管后原委托或持仓仍待核实');
+    }
   }
   const hasNativeTable = stmts.nativeTableKnownTrue || Boolean(stmts.hasNative.get());
   if (hasNativeTable) {

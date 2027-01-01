@@ -431,7 +431,7 @@ node --test --test-concurrency=2 --test-timeout=90000 --test-reporter=spec web/b
     {"id":"CX-RETRY-LATE-ZERO","severity":"P1","cause":"koru-late-zero-count","file":"test/crossex-auto-resume.test.ts","title":"CX-RETRY-LATE-ZERO 自动补空同步或跨重启核零均按原号计一次，连续三次后只减"},
     {"id":"CX-PREVIEW-ORDER","severity":"P1","cause":"balance-preview-race","file":"test/crossex-balance-identity.test.ts","title":"CX-PREVIEW-ORDER 同会话旧平衡预览晚返回不能顶掉新预览，其他会话互不覆盖"},
     {"id":"CX-BALANCE-COMPLETE","severity":"P1","cause":"balance-settlement-completeness","file":"test/crossex-balance-identity.test.ts","title":"CX-BALANCE-COMPLETE 一键平衡成交后首次、延迟、人工和重启核仓均拒绝截断的持仓或挂单"},
-    {"id":"CX-FRESH-CONFIRM","severity":"P1","cause":"account-age-at-dispatch","file":"web/browser/crossex-portfolio.test.mjs","title":"CX-FRESH-CONFIRM 二次验证通过时账户已过期不得重放，现场新鲜才沿用原号启动，1280 / 390"},
+    {"id":"CX-FRESH-CONFIRM","severity":"P1","cause":"account-age-at-dispatch","file":"web/browser/crossex-portfolio-confirm.test.mjs","title":"CX-FRESH-CONFIRM 二次验证通过时账户已过期不得重放，现场新鲜才沿用原号启动，1280 / 390"},
     {"id":"CX-POS-INITIAL","severity":"P0","cause":"first-order-position-window","file":"test/crossex-portfolio.test.ts","title":"CX-POS-INITIAL 首腿取价前锁定目标腿，迟到旧快照不能批准同量换仓后的首单"},
     {"id":"CX-POS-PARTIAL","severity":"P0","cause":"partial-shared-position-veto","file":"test/crossex-portfolio.test.ts","title":"CX-POS-PARTIAL 共享腿异号缺建仓时间或时间变化缺编号，旧读数不能授权首轮只减"},
     {"id":"CX-KORU-GUARD-PLAN","severity":"P0","cause":"koru-plan-position-guard","file":"test/crossex-koru-lifecycle.test.ts","title":"CX-KORU-GUARD 首腿、双 FOK 对冲与挂单 IOC 临发遇换号均停发，独立于自动续跑"},

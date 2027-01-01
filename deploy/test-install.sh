@@ -1277,8 +1277,18 @@ run_revocation_batch() {
     check '完成或重跑后清除持久标记' '[[ ! -e "$TP_APP_DIR/.revoking-read-tokens" && ! -e "$TP_DATA_DIR/read-token.json" && ! -e "$TP_DATA_DIR/.read-token-start-pending" ]]'
   done
 }
+check_listen_hosts() {
+  local status
+  "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
+  run --package "$tmp/b" && status=0 || status=$?
+  check '配置 host 后直接给出页面地址' '[[ $status -eq 0 ]] && grep -q "监听 127.0.0.1 与 100.64.0.5，登录密码已设置" "$tmp/out" && grep -q "注意：100.64.0.5 现在不在本机网卡上" "$tmp/out" && grep -q "页面：http://100.64.0.5:4720/ ，用登录密码登录" "$tmp/out"'
+  "$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "0.0.0.0"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
+  run --package "$tmp/b" && status=0 || status=$?
+  check '通配监听地址被配置检查拒绝' '[[ $status -ne 0 ]] && grep -q "不能是 0.0.0.0" "$tmp/out"'
+}
 if [[ $part == all ]]; then
   run_revocation_batch "$revocation" ok fallback unconfirmed final-error missing-candidate missing-fallback receipt-sync
+  check_listen_hosts
 else
   # Balance the 7 independent outcomes by installer invocations (including recovery) across isolated sandboxes.
   rev_sandbox() {
@@ -1321,20 +1331,20 @@ else
     local TP_APP_DIR="$sb/opt" TP_CONF_DIR="$sb/etc" TP_DATA_DIR="$sb/var" TP_UNIT_FILE="$sb/unit.service" TP_IMPORT_DIR="$sb/import" TP_UPDATE_DIR="$sb/update" TP_DEX_CONF_DIR="$sb/etc-dex"
     local tmp="$sb"
     local -x TMPDIR="$sb" NODE_COMPILE_CACHE="$sb/node-compile-cache"
-    run_revocation_batch "$sb/rev" "$@"
+    if [[ $1 == listen ]]; then
+      ln -s "$orig_tmp/b" "$sb/b"
+      check_listen_hosts
+    else
+      run_revocation_batch "$sb/rev" "$@"
+    fi
   }
   start_install_batch "$tmp/rev-a" rev_sandbox ok unconfirmed
   start_install_batch "$tmp/rev-b" rev_sandbox final-error missing-candidate
   start_install_batch "$tmp/rev-c" rev_sandbox missing-fallback fallback
   start_install_batch "$tmp/rev-d" rev_sandbox receipt-sync
+  start_install_batch "$tmp/listen" rev_sandbox listen
   wait_install_batches
 fi
-"$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "100.64.0.5"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
-run --package "$tmp/b" && status=0 || status=$?
-check '配置 host 后直接给出页面地址' '[[ $status -eq 0 ]] && grep -q "监听 127.0.0.1 与 100.64.0.5，登录密码已设置" "$tmp/out" && grep -q "注意：100.64.0.5 现在不在本机网卡上" "$tmp/out" && grep -q "页面：http://100.64.0.5:4720/ ，用登录密码登录" "$tmp/out"'
-"$TP_NODE_BIN" -e 'const fs = require("fs"), p = process.argv[1], c = JSON.parse(fs.readFileSync(p, "utf8")); c.host = "0.0.0.0"; fs.writeFileSync(p, JSON.stringify(c, null, 2));' "$TP_CONF_DIR/config.json"
-run --package "$tmp/b" && status=0 || status=$?
-check '通配监听地址被配置检查拒绝' '[[ $status -ne 0 ]] && grep -q "不能是 0.0.0.0" "$tmp/out"'
 fi
 
 if ((failures)); then printf '%d 项失败；最后一次输出：\n' "$failures"; cat "$tmp/out"; exit 1; fi

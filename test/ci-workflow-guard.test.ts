@@ -158,6 +158,9 @@ test('CI 工作流静态防退化守卫：无注入、无默认重型触发、�
   assert.equal(new Set(revocations.map(m => m[1])).size, 4);
   assert.deepEqual(revocations.flatMap(m => m[2].trim().split(/\s+/)).sort(),
     ['fallback', 'final-error', 'missing-candidate', 'missing-fallback', 'ok', 'receipt-sync', 'unconfirmed']);
+  assert.match(installScript, /run_revocation_batch "\$revocation" [^\n]+\s+check_listen_hosts\s+else/);
+  assert.match(installScript, /start_install_batch "\$tmp\/listen" rev_sandbox listen\s+wait_install_batches/);
+  assert.match(installScript, /ln -s "\$orig_tmp\/b" "\$sb\/b"\s+check_listen_hosts/);
   assert.doesNotMatch(ci, /(?:install|test)-xyz-lab\.sh/, '独立原型安装由自己的仓库验收');
   assert.match(installBlock, /matrix\.part == 'all'\s+run: bash deploy\/test-install\.sh\s/);
   const shardCount = (block: string) => {

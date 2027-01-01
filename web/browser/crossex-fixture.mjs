@@ -341,3 +341,32 @@ export async function cxDefaultPair(page) {
   await page.locator('.cx-preset-row').getByRole('button', { name: /^Gate KORU 多 \+ BN KORU 空/ }).click();
   await page.locator('.cxw-title').getByText('Binance', { exact: true }).waitFor();
 }
+
+export async function desk(t, leverage) {
+  // 清理钩子按注册顺序运行。先等待在途的轮询路由读完响应，再关闭替身服务和浏览器。
+  let page;
+  t.after(async () => {
+    if (!page || page.isClosed()) return;
+    await page.unrouteAll({ behavior: 'wait' });
+    await page.close();
+  });
+  const { site, service, orders, changes, flags, books } = await tradingSite(t, leverage);
+  await service.command('setup', {
+    confirm: true, requestId: 'portfolio-setup', bindingVersion: (await service.state('BINANCE')).bindingVersion,
+    credentials: { key: 'fixture-key', secret: 'fixture-secret' },
+  }, 'fixture');
+  const browser = await launchBrowser();
+  t.after(async () => browser.close());
+  page = await openPage(t, browser, site, viewport);
+  const panel = page.getByRole('region', { name: '组合对比' });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const confirm = name => page.locator('dialog.tp-dialog[open]').getByRole('button', { name, exact: true }).click();
+  return { site, service, orders, changes, flags, books, page, panel, button, confirm, open: () => page.goto(site.origin + '/#/crossex'),
+    openWorkbench: () => page.goto(site.origin + '/#/crossex') };
+}
+
+export async function expectVenues(page, long, short) {
+  const legs = page.locator('.cxw-title .cxw-venues > span');
+  await legs.nth(0).filter({ hasText: long }).getByText('多', { exact: true }).waitFor();
+  await legs.nth(1).filter({ hasText: short }).getByText('空', { exact: true }).waitFor();
+}

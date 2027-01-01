@@ -153,7 +153,9 @@ test('MEV 以太坊主网远端 Worker 双平面页：五页签渲染、PBS 参�
       review.getByRole('button', { name: '下载待核交接记录' }).click(),
     ]);
     assert.equal(response.status(), 200);
-    const raw = readFileSync(await download.path(), 'utf8'), report = JSON.parse(raw);
+    const target = join(dir, label + '-review.json');
+    await download.saveAs(target);
+    const raw = readFileSync(target, 'utf8'), report = JSON.parse(raw);
     assert.ok(response.url().endsWith(`/api/mev/transactions/${report.reviewId}/review`));
     assert.equal(report.hash, pendingHash);
     assert.equal(report.status, 'unresolved');

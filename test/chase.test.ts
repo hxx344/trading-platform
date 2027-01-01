@@ -823,9 +823,10 @@ test('追价认领停止后的二次查单途中接管，冲突事件回滚不�
   const refused = 'exec-v1-' + randomUUID();
   let stopped = false, handedOff = false;
   h.bybit.stopStrategy = async (...args) => {
+    const result = await stop(...args);
+    assert.equal(h.bybit.arrived['strategy-stop'], 1);
     assert.throws(() => h.ex.acknowledge(jobId, refused, SESSION), code('withdrawal_pending'));
     assert.equal(h.ex.jobView(jobId).locked, true);
-    const result = await stop(...args);
     stopped = true;
     return result;
   };

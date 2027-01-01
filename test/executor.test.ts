@@ -2003,19 +2003,46 @@ test('查单途中接管和重复确认固定同一次留证，独立通道中�
   }, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, absentChecks: 2, unresolvedGraceMs: 1_000 } }));
 });
 
-test('人工接管不越过在途撤单，拒绝有原号回执，撤单已见正量重启后不能按零结清', () => withHarness(async h => {
+const withdrawalHarness = { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, unresolvedGraceMs: 1_000, cancelRetryMs: 1_000, cancelAttempts: 3 } };
+
+async function attentionWithdrawal(h: Harness) {
   bindAccounts(h.ex);
   const { jobId } = await previewAndConfirm(h, openIntent({ orderType: 'limit', limitPrice: '69.00' }));
   h.binance.inject({ operation: 'place', mode: 'lost-response' });
   h.binance.inject({ operation: 'query', mode: 'read-fail', times: 9 });
   for (let i = 0; i < 9 && h.ex.jobView(jobId).status !== 'attention'; i++) { await h.ex.tick(); h.advance(1000); }
+  assert.equal(h.ex.jobView(jobId).status, 'attention');
+  return jobId;
+}
+
+test('撤单签名期间可先按原号人工接管，发送前检查拦截撤单且不重试', () => withHarness(async h => {
+  const jobId = await attentionWithdrawal(h);
+  const rid = 'exec-v1-' + randomUUID();
+  const cancel = h.binance.cancel.bind(h.binance);
+  h.binance.cancel = (binding, request, options) => cancel(binding, request, { ...options, beforeSend() {
+    h.ex.acknowledge(jobId, rid, SESSION);
+    options.beforeSend();
+  } });
+  for (let i = 0; i < 6; i++) { await h.ex.tickJobs(); h.advance(1000); }
+  assert.equal(h.ex.jobRequestStatus('acknowledge', rid, SESSION).state, 'accepted');
+  assert.equal(h.ex.acknowledge(jobId, rid, SESSION).locked, false);
+  assert.equal(h.binance.calls.cancel, 1);
+  assert.equal(h.binance.arrived.cancel, 0);
+  assert.equal(h.bybit.calls.place, 0);
+}, withdrawalHarness));
+
+test('人工接管不越过在途撤单，拒绝有原号回执，撤单已见正量重启后不能按零结清', () => withHarness(async h => {
+  const jobId = await attentionWithdrawal(h);
   const rid = 'exec-v1-' + randomUUID();
   const cancel = h.binance.cancel.bind(h.binance);
   let callback = false;
+  let lateGuard: (() => void) | undefined;
   h.binance.cancel = async (binding, request, options) => {
+    lateGuard = options.beforeSend;
+    const result = await cancel(binding, request, options);
+    assert.equal(h.binance.arrived.cancel, 1);
     assert.throws(() => h.ex.acknowledge(jobId, rid, SESSION), { code: 'withdrawal_pending' });
     assert.equal(h.ex.jobView(jobId).locked, true);
-    const result = await cancel(binding, request, options);
     options.onCancelEvidence!({ ...result, filledQuantity: '0.4', averagePrice: '69' });
     callback = true;
     return result;
@@ -2024,6 +2051,7 @@ test('人工接管不越过在途撤单，拒绝有原号回执，撤单已见�
   assert.equal(callback, true);
   assert.equal(h.ex.jobRequestStatus('acknowledge', rid, SESSION).state, 'rejected');
   assert.throws(() => h.ex.acknowledge(jobId, rid, SESSION), { code: 'withdrawal_pending' });
+  assert.throws(() => lateGuard!(), code('withdrawal_changed'));
   h.ex.acknowledge(jobId, randomUUID(), SESSION);
   h.ex.close();
   assert.equal(h.restart().acquire(), true);
@@ -2032,4 +2060,4 @@ test('人工接管不越过在途撤单，拒绝有原号回执，撤单已见�
   assert.equal(h.binance.calls.cancel, 1);
   assert.equal(h.bybit.calls.place, 0);
   assert.ok(h.ex.handoffs().items[0]!.review);
-}, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, unresolvedGraceMs: 1_000, cancelRetryMs: 1_000, cancelAttempts: 3 } }));
+}, withdrawalHarness));

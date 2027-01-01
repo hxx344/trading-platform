@@ -888,11 +888,16 @@ test('二次验证弹窗开启后换登录，旧页面不能为新登录签发�
   const site = await serve(t, () => ({ views: homeViews('nonempty', Date.now()) }));
   const page = await openPage(t, browser, site, viewport);
   await page.goto(site.origin + '/#/status');
-  const scope = await page.evaluate(async () => {
+  await page.evaluate(() => {
     sessionStorage.setItem('tp:pending-trade:v1:/:options',
       JSON.stringify([{ requestId: crypto.randomUUID(), operation: 'task-start', sessionScope: 'f'.repeat(64) }]));
-    return (await fetch('/api/shell')).headers.get('x-pa-trade-session');
   });
+  // 弹窗提交前固定首屏登录，避免后台 shell 轮询先发现新登录并刷新页面。
+  const shell = await page.context().request.get(site.origin + '/api/shell');
+  const scope = shell.headers()['x-pa-trade-session'];
+  assert.match(scope, /^[a-f0-9]{64}$/);
+  const challenges = [];
+  await page.route('**/api/shell', route => challenges.length ? route.continue() : route.fulfill({ response: shell }));
   let attempts = 0;
   await page.route('**/api/jobs/review-login', route => {
     attempts++;
@@ -904,14 +909,18 @@ test('二次验证弹窗开启后换登录，旧页面不能为新登录签发�
   const dialog = page.locator('[data-stepup-modal]');
   await dialog.locator('[data-stepup-modal-input]').fill('123456');
   assert.equal(await dialog.getByRole('checkbox').isChecked(), true);
-  const hold = route => route.abort();
-  await page.route('**/api/shell', hold);
   await site.login(page.context());
-  const challenge = page.waitForResponse(r => r.url().endsWith('/api/security/step-up'));
-  await dialog.locator('[data-stepup-modal-submit]').click();
-  const reply = await challenge;
-  assert.equal(reply.request().headers()['x-pa-trade-session'], scope);
-  assert.equal(reply.status(), 403);
+  // trade_session_changed 会立即刷新旧页面。在 HTTP 替身记录实际响应，避免依赖旧文档的 response 事件。
+  site.server.on('request', (req, res) => {
+    if (req.url !== '/api/security/step-up') return;
+    res.once('finish', () => challenges.push({ method: req.method, scope: req.headers['x-pa-trade-session'], status: res.statusCode }));
+  });
+  await Promise.all([
+    page.waitForEvent('framenavigated', frame => frame === page.mainFrame()),
+    dialog.locator('[data-stepup-modal-submit]').click(),
+  ]);
+  await page.getByRole('button', { name: '核对旧请求' }).waitFor();
   await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(challenges, [{ method: 'POST', scope, status: 403 }]);
   assert.equal(attempts, 1);
 });

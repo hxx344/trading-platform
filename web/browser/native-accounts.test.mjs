@@ -228,7 +228,10 @@ async function delayedVerification(t, action, change) {
     job.reason = '交接依据已更新';
     await page.locator('#native-jobs').getByText(job.reason).waitFor();
   }
+  // The page may already be network-idle before a shared browser delivers the step-up reply.
+  const replay = change === 'unchanged' ? page.waitForResponse(r => new URL(r.url()).pathname === path && r.request().method() === 'POST') : null;
   await json(reply, { token: 'fixture-approved', method: 'password', ttlMs: 300000, expiresAt: Date.now() + 300000 });
+  if (replay) assert.equal((await replay).status(), 200);
   await modal.waitFor({ state: 'hidden' });
   await page.waitForLoadState('networkidle');
   assert.deepEqual(attempts, change === 'unchanged'

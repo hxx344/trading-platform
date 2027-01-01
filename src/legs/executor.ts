@@ -2862,15 +2862,18 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     let stopFailed: string | null = null;
     // Counted before transport so a crash mid-request stays counted; only a provable not-sent gives it back.
     write(() => { const current = readOp(op.id); current.cancelSent += 1; current.cancelRequestedAt = now(); current.cancelNotSentSince = null; saveOp(current); event(job.id, 'cancel-sent', { op: op.id, attempt: current.cancelSent, ...(reason ? { reason } : {}) }); });
+    const guardHandoff = job.status === 'attention' && job.market !== 'native';
+    let withdrawalClosed = false;
     const beforeSend = () => {
       assertWriter();
+      if (withdrawalClosed) reject('withdrawal_changed', '本次撤单或停止已超时或结束', 409);
       const latest = readJob(job.id);
       if (latest.acknowledgedAt != null) reject('already_acknowledged', '已人工接管，停止自动撤单', 409);
       if (FINAL_JOB.has(latest.status) && !guardedWithdrawal) reject('withdrawal_changed', '任务已转入结清或人工核对，本次撤单停止', 409);
       if (guardedWithdrawal) bindingStillValid(leg);
+      // Signing may yield to an operator. Only the final transport fence starts the in-flight guard.
+      if (guardHandoff) attentionWithdrawals.add(job.id);
     };
-    const guardHandoff = job.status === 'attention' && job.market !== 'native';
-    if (guardHandoff) attentionWithdrawals.add(job.id);
     try {
       if (strategyId !== undefined) {
         const ack = parseStrategyAck(await callVenue('write', signal => chaseConnector(op.venue).stopStrategy(binding, strategyId, { signal, beforeSend })));
@@ -2928,6 +2931,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         current.note = note; saveOp(current);
       });
     } finally {
+      withdrawalClosed = true;
       if (guardHandoff) attentionWithdrawals.delete(job.id);
     }
     if (strategyId === undefined) return;

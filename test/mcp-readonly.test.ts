@@ -2338,6 +2338,13 @@ test('MCP module_state(crossex)：按组合查 state、local-history 参数校�
   }) as Get;
 
   const pair = 'BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1';
+  for (const scope of ['portfolio', 'public'] as const) {
+    const list = await handle({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, fakeGet, async () => [scope]) as {
+      result: { tools: { name: string; description: string }[] };
+    };
+    const description = list.result.tools.find(tool => tool.name === 'module_state')!.description;
+    assert.equal(description.includes('job.genericRepair.stopReview'), scope === 'portfolio');
+  }
   // public-only denied
   assert.match((await call(fakeGet, 'module_state', { module: 'crossex', view: 'history' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
   // valid state with pair

@@ -60,6 +60,15 @@ export function reviewBatch(book: Book) {
   }
 }
 
+// 只读诊断允许两份旧记录同时缺累计额。核单仍只用 sameFill，不从片段或早到回报补金额。
+function sameLocalFill(a: Order, b?: Order) {
+  if (!a.id || !a.terminal || a.status !== 'FILLED' || a.qty !== a.filled || a.reduceOnly || !b) return false;
+  if (a.executedAmount != null || b.executedAmount != null) return sameFill(a, b);
+  const keys = ['id', 'text', 'at', 'symbol', 'venue', 'side', 'reduceOnly', 'orderType', 'tif', 'price', 'qty',
+    'terminal', 'status', 'filled', 'average'] as const;
+  return !!a.average && keys.every(k => a[k] === b[k]);
+}
+
 // 仅给选定组的本地只读视图。已出现明确反证时仍能说明现场，不借诊断恢复人工入口。
 export function stopReviewSnapshot(book: Book, pair: string) {
   try {
@@ -70,11 +79,11 @@ export function stopReviewSnapshot(book: Book, pair: string) {
         pairKey(resolvePair(job.plan)) !== pair || !pepeHedge(resolvePair(job.plan)) ||
         maker.symbol !== OK_PEPE_CONTRACT || maker.venue !== 'OKX' ||
         !isGenericFirstOfBatch(maker.text, batch.batch) ||
-        !sameFill(maker, book.currentMakerExecution('text', maker.text))) return;
+        !sameLocalFill(maker, book.currentMakerExecution('text', maker.text))) return;
     const hedges = book.batchHedges(batch.batch), hedge = hedges[0];
     if (hedges.length !== 1 || hedge.symbol !== BN_PEPE_CONTRACT || hedge.venue !== 'BINANCE' ||
-        iocBatch(hedge.text) !== batch.batch || !sameFill(hedge, job.lastOrders[0]) ||
-        !sameFill(maker, job.lastOrders[1])) return;
+        iocBatch(hedge.text) !== batch.batch || !sameLocalFill(hedge, job.lastOrders[0]) ||
+        !sameLocalFill(maker, job.lastOrders[1])) return;
     const leg = (order: Order) => ({
       filled: order.filled, average: order.average, executedAmount: order.executedAmount, at: order.at,
       truncatedPlaces: pepeTruncation(order), disputed: book.hedgeDisputed(order.text),
@@ -136,8 +145,10 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
   const veto = structuredClone(start.hedgeVeto!);
   const additions: { order: Order; fact: Observation }[] = [];
   function watch(order: Order, trade: boolean): EvidenceWatch {
-    function reject(): never {
+    function reject(fact?: Observation): never {
       trace.check = trade ? 'trade-conflict' : 'order-mismatch';
+      const amount = fact?.hedgeTerminal?.executedAmount ?? fact?.orderAmount;
+      if (!trade && fact?.orderId === order.id && amount && amount !== order.executedAmount) trace.check = 'order-amount';
       return contradict(book, start, order);
     }
     return {
@@ -145,13 +156,13 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
       record(facts) {
         for (const fact of facts) {
           if (settlementGap(fact)) trace.check = trade ? 'trade-fields' : 'order-fields';
-          if ((fact.identityConflict || fact.conflict) && !settlementGap(fact)) reject();
+          if ((fact.identityConflict || fact.conflict) && !settlementGap(fact)) reject(fact);
           if (fact.identityConflict) continue;
           if (trade && ((fact.at && (fact.at < start.job!.createdAt - 1000 || fact.at > order.at + FULL_FILL_TIME_SKEW_MS)) ||
               (fact.tradePrice && order.orderType !== 'MARKET' && fact.tradePrice !== order.price))) reject();
           if (trade && (!fact.tradeId || (!fact.filled && !fact.tradePrice))) continue;
           const verdict = lateEvidence(order, fact, fact.hedgeTerminal?.status, trade, start.job?.genericRepair, veto);
-          if (verdict === true) reject();
+          if (verdict === true) reject(fact);
           if (typeof verdict !== 'object' || !verdict.key || fact.orderId !== order.id ||
               (!fact.verifiedTrade && !settlementPart(fact))) continue;
           ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;

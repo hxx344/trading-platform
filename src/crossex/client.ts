@@ -1900,7 +1900,10 @@ function observe(watch: ReadWatch | undefined, data: unknown, kind: EvidenceSour
   if ('capture' in watch) return watch.capture(data, kind === 'trades');
   const { seen, conflict, other } = collectEvidence(watch, evidenceRows(data, kind === 'trades'),
     kind === 'orders' || kind === 'trades' ? undefined : kind);
-  if (conflict || other) throw new OrderEvidence(!seen.length);
+  if (conflict || other) {
+    if (other && watch.stopTrace) watch.stopTrace.check = kind === 'trades' ? 'trade-identity' : 'order-mismatch';
+    throw new OrderEvidence(!seen.length);
+  }
 }
 
 async function collect(reads: Promise<unknown>[]) {
@@ -2102,7 +2105,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number,
     trace?: EvidenceWatch['stopTrace']) {
     const reply = await request('GET', path, query, undefined, timeoutMs);
-    if (trace && Array.isArray(reply.data)) trace.rows = reply.data.length;
+    if (trace && Array.isArray(reply.data)) {
+      trace.rows = reply.data.length;
+      try {
+        const total = reply.headers.get('x-pagination-total');
+        if (total && /^\d{1,15}$/.test(total)) trace.reportedTotal = Number(total);
+      } catch { /* 可选诊断不能遮住后续原始反证 */ }
+    }
     observe(watch, reply.data, path === 'history_orders' ? 'history' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
       throw new OrderEvidence();
@@ -2111,7 +2120,6 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     // Some API v4 responses add pagination headers. A short body must not overrule contrary metadata.
     if (Array.isArray(data)) {
       const total = reply.headers.get('x-pagination-total');
-      if (trace && total && /^\d{1,15}$/.test(total)) trace.reportedTotal = Number(total);
       const limit = reply.headers.get('x-pagination-limit');
       const offset = reply.headers.get('x-pagination-offset');
       if ((total !== null && total !== String(data.length)) || (offset !== null && offset !== '0') ||

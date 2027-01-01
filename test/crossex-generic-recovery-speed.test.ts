@@ -887,6 +887,15 @@ test('CX-PEPE-STOP-MCP 旧批只读诊断不触网，拒绝环节隔离留存且
     return out.job.genericRepair?.stopReview;
   }
   try {
+    const opened = h.state.httpCalls, revision = service.readonlyState().revision;
+    const prefix = review();
+    assert.equal(prefix.hedge.retained.knownQty, '37674');
+    assert.equal(prefix.hedge.retained.fullAmountMatches, null);
+    assert.equal(prefix.maker.retained.knownQty, null);
+    assert.equal(prefix.lastFailure, null);
+    assert.equal(h.state.httpCalls, opened);
+    assert.equal(service.readonlyState().revision, revision);
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='stop_diagnostics'").get(), undefined);
     await service.tick();
     const view = await service.state('OKX', 'tester', { pair: PEPE_PAIR });
     const before = h.state.httpCalls;
@@ -902,12 +911,6 @@ test('CX-PEPE-STOP-MCP 旧批只读诊断不触网，拒绝环节隔离留存且
     assert.equal(first.hedge.retained.fullAmountMatches, true);
     assert.equal(first.maker.filled, '50000000');
     assert.equal(first.maker.retained.knownQty, '50000000');
-    const prefix = service.readonlyStateForPair(key)!;
-    prefix.stopReview!.hedge.fragments.pop();
-    prefix.stopReview!.maker.fragments.length = 0;
-    assert.equal(review(prefix).hedge.retained.knownQty, '37674');
-    assert.equal(review(prefix).hedge.retained.fullAmountMatches, null);
-    assert.equal(review(prefix).maker.retained.knownQty, null);
     assert.equal(first.hedge.filled, '50000');
     assert.equal(first.hedge.executedAmount, '194.7962326');
     assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='stop_diagnostics'").get(), undefined);
@@ -971,6 +974,45 @@ test('CX-PEPE-STOP-MCP 旧批只读诊断不触网，拒绝环节隔离留存且
     assert.equal(h.state.placeCalls, 2);
     assert.equal(h.state.cancelCalls, 0);
   } finally { db.close(); service.close(); }
+});
+
+test('CX-PEPE-STOP-MCP-LEGACY 旧原单缺独立累计额仍只读展示，归属不同或仅一端缺失时隐藏，不降低停止门槛', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = await sixthPlaceBatch(t, true);
+  h.runtime.link?.close();
+  h.book.update(s => {
+    const maker = s.job!.genericRepair!.first!;
+    s.hedgeVeto!.amounts = { [maker.text]: maker.executedAmount! };
+    delete maker.executedAmount;
+    delete s.job!.lastOrders[1].executedAmount;
+  });
+  h.book.close();
+  saveCredentials(h.dir, CREDS);
+  const db = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'));
+  const read = () => {
+    const service = openCrossEx({ dir: h.dir, assertWriter() {}, now: Date.now, pause: h.runtime.pause,
+      holdLocks: async () => ({ release() {} }), market: h.runtime.market,
+      clientFactory: (_creds, _fetch, guard) => h.runtime.client(guard),
+    });
+    try {
+      const snap = service.readonlyStateForPair(pairKey(PEPE_PAIR))!;
+      return (readTokenCrossExStateView(snap) as Record<string, any>).job.genericRepair.stopReview;
+    } finally { service.close(); }
+  };
+  try {
+    const before = h.state.httpCalls;
+    assert.equal(read(), undefined);
+    db.prepare("UPDATE executions SET payload=json_remove(payload, '$.executedAmount') WHERE text=?").run(h.orders[0].text);
+    const review = read();
+    assert.equal(review.localCandidate, false);
+    assert.equal(review.maker.executedAmount, null);
+    assert.equal(review.maker.retained.fullAmountMatches, null);
+    assert.equal(review.hedge.executedAmount, '194.7962326');
+    assert.equal(review.lastFailure, null);
+    db.prepare("UPDATE executions SET payload=json_set(payload, '$._scope','other') WHERE text=?").run(h.orders[0].text);
+    assert.equal(read(), undefined);
+    assert.equal(h.state.httpCalls, before);
+  } finally { db.close(); }
 });
 
 test('CX-PEPE-STOP-RACE 并行全户读取看见同仓号减仓或外部挂单，旧快照不得停止', async t => {
@@ -1172,6 +1214,9 @@ test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核�
     await assert.rejects(verifyPepeStop(runtime, body, () => {}, () => { committed = true; }, trace), mode);
     assert.equal(trace.round, 2, mode);
     if (mode === '分页') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.reportedTotal], ['trade-page', 'maker', 1, 5]);
+    if (mode === '分页反证') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.reportedTotal], ['trade-conflict', 'maker', 1, 5]);
+    if (mode === '首腿改额') assert.deepEqual([trace.check, trace.leg], ['order-amount', 'maker']);
+    if (mode === '换户') assert.deepEqual([trace.check, trace.leg], ['trade-identity', 'hedge']);
     if (mode === '重复') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.matched], ['trade-duplicate', 'hedge', 3, 2]);
     if (mode === '逐笔缺失') assert.deepEqual([trace.check, trace.leg, trace.matched, trace.matchedQty], ['trade-quantity', 'hedge', 1, '37674']);
     if (mode === '账本变化') assert.equal(trace.check, 'scope');

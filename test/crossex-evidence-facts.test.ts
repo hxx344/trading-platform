@@ -237,6 +237,34 @@ test('通用原号按交易单位核算加权均价，允许微小舍入，低�
   assert.ok(reportVerdict({ ...tiny, executedAmount: '0.00000000370370368' }, intent, small, false));
 });
 
+test('CX-PEPE-STOP-PENDING 中途明示金额从在途交接到已结，重复幂等，异额不能被第三次回声覆盖', () => {
+  const hedge: Intent = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'BUY',
+    text: 'cx-i-' + batch + '-123456789abcdeff', orderType: 'MARKET', tif: 'IOC', price: '', qty: '50000', reduceOnly: false };
+  const order: Order = { ...hedge, id: orderId, filled: '50000', average: '0.003895', executedAmount: '194.7962326',
+    at, status: 'FILLED', terminal: true };
+  const observe = (old: PendingEvidence, executed_amount?: string) => {
+    const row = { order_id: orderId, text: hedge.text, user_id: '42', symbol: hedge.symbol, side: hedge.side,
+      state: 'PARTIALLY_FILLED', executed_qty: '37674', executed_avg_price: '0.0038959', executed_amount, update_time: String(at) };
+    const { seen } = classify({ uid: '42', intent: hedge, orderId, record() {} }, [{ row, trade: false }]);
+    return mergeObservations(old, hedge, identifyObservations(old.pendingId, seen), context);
+  };
+  const value = '146.7741366', first = observe(emptyEvidence(), value)!;
+  assert.deepEqual(first.pendingPepeAmounts, { '37674': value });
+  assert.equal(observe(first, value), undefined);
+  assert.equal(observe(emptyEvidence())!.pendingPepeAmounts, undefined);
+  const second = observe(first, '147')!;
+  assert.deepEqual(first.pendingPepeAmounts, { '37674': value });
+  assert.equal(observe(second, value), undefined);
+  for (const pending of [first, second, observe(emptyEvidence(), 'bad')!]) {
+    const ledger: Ledger = { ...pending, owned: flat(), ownedBySymbol: {}, inBatch: true, pendingAt: at - 100,
+      binding: { uid: '42', fingerprint: 'fixture' }, bindingVersion: 'old', leverage: null, notice: null, job: null };
+    retainFillEvidence(ledger, order, batch);
+    Object.assign(ledger, emptyEvidence());
+    assert.equal(ledger.pendingPepeAmounts, undefined);
+    assert.deepEqual(ledger.hedgeVeto?.progressAmounts?.[order.text], { '37674': pending === first ? value : null });
+  }
+});
+
 test('CX-PEPE-AVG 满成市价对冲只按独立累计金额兼容七位截短，逐笔、终态两序仍否决真实冲突', () => {
   const hedge: Intent = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'BUY',
     text: 'cx-i-' + batch + '-123456789abcdeff', orderType: 'MARKET', tif: 'IOC', price: '', qty: '50000', reduceOnly: false };

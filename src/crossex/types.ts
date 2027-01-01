@@ -357,6 +357,8 @@ export interface Observation {
   orderAvg?: string;
   /** 与本行累计量对应的金额，只可核对矛盾，不能作为成交凭证。 */
   orderAmount?: string;
+  /** 同一行明确给出的 PEPE 市价单中途累计额。null 表示明确坏值，不能用最后一笔的数量补齐。 */
+  pepeProgressAmount?: { filled: string; amount: string | null };
   /** 含 UID、合约、方向、委托和成交编号的完整逐笔，供原号撤单核对。 */
   verifiedTrade?: true;
   /** 不完整或同号带错的记录不可用来解释跨通道时间差。 */

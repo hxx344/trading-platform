@@ -45,6 +45,8 @@ export interface PendingEvidence {
   pendingOrderAvg?: string | null;
   /** 按明确的正累计量核对均价。包含无时标回报，只能否决，不补写最新委托进度。 */
   pendingAverages?: Record<string, string>;
+  /** 只保留原行明示的金额，与按均价计算的 pendingPartialAmounts 分开。 */
+  pendingPepeAmounts?: Record<string, string | null>;
   /** 同量回报中其余精度的均价。舍入相容不具传递性，每个精度只保留一个数值。 */
   pendingAverageChecks?: Record<string, string[]>;
   pendingOrderRegressed?: boolean;
@@ -67,7 +69,7 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingHedgeTerminal: undefined,
   pendingVetoId: undefined,
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingNonTradeUpdate: 0, pendingPartialUnsafe: false,
-  pendingPartialAmounts: undefined,
+  pendingPartialAmounts: undefined, pendingPepeAmounts: undefined,
   pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null, pendingAverages: undefined, pendingAverageChecks: undefined,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
@@ -88,6 +90,7 @@ export interface Ledger extends PendingEvidence {
     preciseAverages?: Record<string, string>;
     /** 本批内已结清原号的中间进度反证，键为客户号、累计量。 */
     progressAverages?: Record<string, Record<string, string>>;
+    progressAmounts?: Record<string, Record<string, string | null>>;
     /** 各进度及结清量的其他精度约束，不能改变原单的结算价。 */
     averageChecks?: Record<string, Record<string, string[]>>;
     trades?: Record<string, Record<string, Pick<Observation,

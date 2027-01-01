@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { isPairCleanlyMatched, repairExposure, sameBatchScope } from './batch-rules.ts';
 import { adlPositions, cleanMakerReport, completeAccountLists, ReadFailure, settlementGap, settlementPart } from './client.ts';
-import { Exact, FULL_FILL_TIME_SKEW_MS, lateEvidence, pepeTruncation, samePepeAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
+import { Exact, FULL_FILL_TIME_SKEW_MS, lateEvidence, pepeTruncation, retainProgress, samePepeAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
 import { firstOrderDisputed, hasPrivateRead } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { requireOwned } from './guards.ts';
@@ -88,8 +88,7 @@ export function stopReviewSnapshot(book: Book, pair: string) {
       filled: order.filled, average: order.average, executedAmount: order.executedAmount, at: order.at,
       truncatedPlaces: pepeTruncation(order), disputed: book.hedgeDisputed(order.text),
       strictAmount: veto.strictAmounts?.[order.text] === true, preciseAverage: veto.preciseAverages?.[order.text],
-      progressCount: Object.keys(veto.progressAverages?.[order.text] ?? {}).length,
-      progress: Object.entries(veto.progressAverages?.[order.text] ?? {}).slice(0, 8).map(([filled, average]) => ({ filled, average })),
+      ...progressSnapshot(veto, order),
       averageCheckCount: Object.values(veto.averageChecks?.[order.text] ?? {}).reduce((n, list) => n + list.length, 0),
       fragments: Object.entries(veto.trades?.[order.text] ?? {}).map(([key, t]) => ({
         qty: t.filled, price: t.tradePrice, at: t.at,
@@ -102,6 +101,14 @@ export function stopReviewSnapshot(book: Book, pair: string) {
       maker: leg(maker), hedge: leg(hedge), lastFailure: book.latestStopFailure(),
     };
   } catch { return; } // 损坏的旧证据不影响读取其余本地状态。
+}
+
+function progressSnapshot(veto: NonNullable<Ledger['hedgeVeto']>, order: Order) {
+  const prices = veto.progressAverages?.[order.text] ?? {}, amounts = veto.progressAmounts?.[order.text] ?? {};
+  const keys = new Set([...Object.keys(prices), ...Object.keys(amounts)]);
+  return { progressCount: keys.size, progress: [...keys].slice(0, 8).map(filled => ({
+    filled, average: prices[filled], executedAmount: amounts[filled], amountConflict: amounts[filled] === null,
+  })) };
 }
 
 function requireEvidence(value: unknown, message = ordersError): asserts value {
@@ -151,19 +158,21 @@ function forcedPrefix(sorted: Trade[], filled: string) {
 }
 
 function verifyTiedProgress(order: Order, sorted: Trade[], pending: Set<string>, prices: Record<string, string>,
-  checks: Record<string, string[]>, reject: () => never) {
+  amounts: Record<string, string | null>, checks: Record<string, string[]>, reject: () => never) {
   // 仅限本次原号、全量逐笔及独立累计金额已经逐项相符的旧六位争议。
-  requireEvidence(pepeTruncation(order) === 6 && order.executedAmount && pending.size < sorted.length);
-  const targets = [...pending].map(filled => {
-    requireEvidence(prices[filled] && new Exact(filled).gt(0) && new Exact(filled).toFixed() === filled);
+  requireEvidence(pepeTruncation(order) === 6 && order.executedAmount);
+  let incomplete = false, previous: Set<Trade> | undefined;
+  const targets = [...pending].filter(filled => {
+    if (/^\d{1,30}(?:\.\d{1,36})?$/.test(filled) && new Exact(filled).gt(0) &&
+        new Exact(filled).lt(order.filled) && new Exact(filled).toFixed() === filled) return true;
+    incomplete = true;
+    return false;
+  }).sort((a, b) => new Exact(a).cmp(b));
+  for (const filled of targets) {
     const selected = forcedPrefix(sorted, filled);
-    requireEvidence(selected);
-    return { filled, selected };
-  }).sort((a, b) => new Exact(a.filled).cmp(b.filled));
-  for (let i = 1; i < targets.length; i++) {
-    for (const t of targets[i - 1].selected) requireEvidence(targets[i].selected.has(t));
-  }
-  for (const { filled, selected } of targets) {
+    if (!selected) { incomplete = true; continue; }
+    if (previous) for (const t of previous) if (!selected.has(t)) incomplete = true;
+    previous = selected;
     const trades: PendingEvidence['pendingTrades'] = {};
     let amount = new Exact(0), rest = new Exact(0);
     for (const t of sorted) {
@@ -174,39 +183,51 @@ function verifyTiedProgress(order: Order, sorted: Trade[], pending: Set<string>,
       } else rest = rest.plus(value);
     }
     requireEvidence(new Exact(order.executedAmount).minus(rest).eq(amount));
+    if (amounts[filled] !== undefined && amounts[filled] !== amount.toFixed()) reject();
     const average = prices[filled];
     if (tradeAmountConflict({ filled, averageChecks: checks[filled] }, trades)) reject();
+    if (!average) {
+      if (checks[filled] || amounts[filled] === undefined) incomplete = true;
+      continue;
+    }
     if (!tradeAmountConflict({ filled, average }, trades)) continue;
-    // 只检验原回报能否由这段逐笔精确截短得到。独立的其他精度约束仍须全部通过。
-    const places = new Exact(average).dp();
-    if ((places !== 6 && places !== 7) || !amount.div(filled).toDecimalPlaces(places, Exact.ROUND_DOWN).eq(average)) reject();
+    // 解析时已去掉尾零，不能从小数位数反推原精度。只比较固定六、七位截短值。
+    const unit = amount.div(filled);
+    if (!unit.toDecimalPlaces(7, Exact.ROUND_DOWN).eq(average) &&
+        !unit.toDecimalPlaces(6, Exact.ROUND_DOWN).eq(average)) reject();
   }
+  requireEvidence(!incomplete);
 }
 
 // 先核已知完整时间组的均价，不能让组内缺证遮住整组反证。
 function verifyProgress(order: Order, rows: Trade[], veto: NonNullable<Ledger['hedgeVeto']>, reject: () => never) {
   const prices = veto.progressAverages?.[order.text] ?? {}, checks = veto.averageChecks?.[order.text] ?? {};
-  const pending = new Set([...Object.keys(prices), ...Object.keys(checks).filter(key => key !== order.filled)]);
+  const amounts = veto.progressAmounts?.[order.text] ?? {};
+  const pending = new Set([...Object.keys(prices), ...Object.keys(amounts), ...Object.keys(checks).filter(key => key !== order.filled)]);
   if (!pending.size) return;
+  if (Object.values(amounts).includes(null)) reject();
   const sorted = [...rows].sort((a, b) => a.at - b.at);
   const prefix: PendingEvidence['pendingTrades'] = {};
-  let qty = new Exact(0);
+  let qty = new Exact(0), amount = new Exact(0), incomplete = false;
   for (const [i, trade] of sorted.entries()) {
     qty = qty.plus(trade.qty);
+    amount = amount.plus(new Exact(trade.qty).mul(trade.price));
     prefix['trade-' + trade.id] = { filled: trade.qty, tradePrice: trade.price };
     if (trade.at === sorted[i + 1]?.at) continue;
     const filled = qty.toFixed();
     if (!pending.delete(filled)) continue;
-    requireEvidence(prices[filled] && filled !== order.filled);
+    if (filled === order.filled || (!prices[filled] && (checks[filled] || amounts[filled] === undefined))) incomplete = true;
+    if (amounts[filled] !== undefined && amounts[filled] !== amount.toFixed()) reject();
     if (tradeAmountConflict({ filled, average: prices[filled], averageChecks: checks[filled] }, prefix)) reject();
   }
-  if (pending.size) verifyTiedProgress(order, sorted, pending, prices, checks, reject);
+  if (pending.size) verifyTiedProgress(order, sorted, pending, prices, amounts, checks, reject);
+  requireEvidence(!incomplete);
 }
 
 // 核验中原始回报先于分页、解析和持仓检查。两轮共用逐笔下限，同页重复、换号和改量不能被另一个错误遮住。
 function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
   const veto = structuredClone(start.hedgeVeto!);
-  const additions: { order: Order; fact: Observation }[] = [];
+  const additions: { order: Order; fact: Observation; trade: boolean }[] = [];
   function watch(order: Order, trade: boolean): EvidenceWatch {
     function reject(fact?: Observation): never {
       trace.check = trade ? 'trade-conflict' : 'order-mismatch';
@@ -228,31 +249,38 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
           if (trade && (!fact.tradeId || (!fact.filled && !fact.tradePrice))) continue;
           const verdict = lateEvidence(order, fact, fact.hedgeTerminal?.status, trade, start.job?.genericRepair, veto);
           if (verdict === true) reject(fact);
+          if (!trade && typeof verdict === 'object' && (verdict.progress || verdict.progressAmount)) {
+            retainProgress(veto, order, verdict);
+            additions.push({ order, fact, trade });
+            continue;
+          }
           if (typeof verdict !== 'object' || !verdict.key || fact.orderId !== order.id ||
               (!fact.verifiedTrade && !settlementPart(fact))) continue;
           ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
-          additions.push({ order, fact });
+          additions.push({ order, fact, trade });
         }
       },
     };
   }
-  // 本次未能交接时仍留下新见逐笔供以后否决。它们不授予重发、认领或自动恢复权限。
+  // 本次未能交接时仍留下新见逐笔和分段回报供以后否决。它们不授予重发、认领或自动恢复权限。
   function retain() {
     const s = book.state;
     if (!additions.length || book.blocked || !s.inBatch || s.bindingVersion !== start.bindingVersion ||
         s.job?.id !== start.job?.id || s.hedgeVeto?.batch !== veto.batch || s.hedgeVeto.confirmedConflict) return;
     const saved = structuredClone(s.hedgeVeto);
     let changed = false;
-    for (const { order, fact } of additions) {
-      const verdict = lateEvidence(order, fact, undefined, true, s.job?.genericRepair, saved);
+    for (const { order, fact, trade } of additions) {
+      const verdict = lateEvidence(order, fact, fact.hedgeTerminal?.status, trade, s.job?.genericRepair, saved);
       if (verdict === true) contradict(book, start, order);
-      if (typeof verdict !== 'object' || !verdict.key) continue;
-      ((saved.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
+      if (typeof verdict !== 'object') continue;
+      if (!trade && (verdict.progress || verdict.progressAmount)) retainProgress(saved, order, verdict);
+      else if (verdict.key) ((saved.trades ??= {})[order.text] ??= {})[verdict.key] = verdict.next;
+      else continue;
       changed = true;
     }
     if (changed) book.update(draft => { draft.hedgeVeto = saved; });
   }
-  return { watch, retain, trace };
+  return { watch, retain, trace, veto, newProgress: () => additions.some(a => !a.trade) };
 }
 
 async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: Ledger, orders: Order[],
@@ -320,7 +348,7 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
     trace.check = rows.length ? 'trade-quantity' : 'trade-missing';
     requireEvidence(qty.eq(order.filled) && order.executedAmount);
     trace.check = 'progress';
-    verifyProgress(order, rows, veto, reject);
+    verifyProgress(order, rows, evidence.veto, reject);
     verified.push({ trades, latest, earliest });
   }
   return verified;
@@ -364,7 +392,7 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
       if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
       if (trace.check === 'progress') {
         const leg = trace.leg === 'hedge' ? 'Binance 对冲腿' : 'OKX 挂单腿';
-        throw conflict(leg + '总量与金额已核齐，中间成交进度未通过核验。请核对分段累计量和均价，重复提交相同记录无法消除差异');
+        throw conflict(leg + '总量与金额已核齐，中间成交进度未通过核验。请核对分段累计量、均价和金额，重复提交相同记录无法消除差异');
       }
       throw conflict(ordersError);
     });
@@ -372,6 +400,8 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
       trace.step('two-reads', order.venue === 'OKX' ? 'maker' : 'hedge');
       if (!isDeepStrictEqual(previous[i], verified[i])) contradict(book, start, order);
     }
+    trace.step('scope');
+    requireEvidence(!evidence.newProgress(), changed);
     unchanged();
     const at = now();
     trace.step('account-read');

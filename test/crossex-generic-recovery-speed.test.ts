@@ -10,7 +10,7 @@ import { readTokenCrossExStateView } from '../src/read-projections.ts';
 import { StopTrace } from '../src/crossex/stop-trace.ts';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { createSpecHistory } from '../src/crossex/book-spec.ts';
-import { createClient, OrderEvidence, ReadFailure } from '../src/crossex/client.ts';
+import { classify, createClient, OrderEvidence, ReadFailure } from '../src/crossex/client.ts';
 import { saveCredentials } from '../src/crossex/credentials.ts';
 import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, unknownIocHandoffAfter, verifyHandoffConflict, type Runtime } from '../src/crossex/execution.ts';
@@ -851,9 +851,9 @@ test('CX-PEPE-STOP 旧争议重启后仅明确确认并双读原单逐笔和实�
     assert.equal(view.reviewBatch, 'pepe', view.job!.message);
     const local = service.readonlyStateForPair(pairKey(PEPE_PAIR))!;
     const review = () => (readTokenCrossExStateView(local) as Record<string, any>).job.genericRepair.stopReview;
-    assert.deepEqual(review().hedge.progress, [{ filled: '37674', average: '0.0038959' }]);
-    local.stopReview!.hedge.progress.push({ filled: 'secret', average: 'not-a-number' });
-    assert.deepEqual(review().hedge.progress[1], { filled: null, average: null });
+    assert.deepEqual(review().hedge.progress, [{ filled: '37674', average: '0.0038959', executedAmount: '146.7741366', amountConflict: false }]);
+    local.stopReview!.hedge.progress.push({ filled: 'secret', average: 'not-a-number', executedAmount: 'secret', amountConflict: false });
+    assert.deepEqual(review().hedge.progress[1], { filled: null, average: null, executedAmount: null, amountConflict: false });
     const body = { confirm: true, requestId: 'pepe-reviewed-stop', action: 'stop', jobId: view.job!.id,
       portfolioKey: pairKey(PEPE_PAIR), revision: view.revision, bindingVersion: view.bindingVersion };
     const send = (extra = {}) => service.command('control', { ...body, ...extra }, 'tester');
@@ -1235,6 +1235,91 @@ test('CX-PEPE-STOP-TIED 同毫秒仅认可由整笔数量唯一确定且前后�
     assert.equal(committed, pass, mode);
     assert.equal(state.placeCalls, 2, mode);
     assert.equal(state.cancelCalls, 0, mode);
+  }
+});
+
+test('CX-PEPE-STOP-AMOUNT 独立分段金额只能否决，均价尾零按固定精度核验，缺证不能遮住反证', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['错额', '去尾零', '五位错价', '缺均价异额', '无均价同额', '同量改额', '两轮间改额',
+    '无效额', '缺证及矛盾', '无金额旧批', '先缺后补', '整组错额']) {
+    const tail = mode === '去尾零' || mode === '五位错价';
+    const h = await sixthPlaceBatch(t, true, false, undefined, tail ? [
+      ['1000', '0.0038901', 0], ['2000', '0.0038988', 0], ['34674', '0.0038959', 0], ['12326', '0.003896', 0],
+    ] : sixFills);
+    const { book, orders, runtime, state } = h;
+    const qty = tail ? '1000' : mode === '整组错额' ? '39086' : '37674';
+    const price = mode === '去尾零' ? '0.003890' : mode === '五位错价' ? '0.00388' :
+      mode === '整组错额' ? '0.0038959036' : mode === '缺证及矛盾' ? '0.003894' : '0.0038959';
+    const amount = tail ? '3.8901' : '146.7741366';
+    const report = (value?: string, avg: string | null = price) => {
+      const row: Row = { ...orders[1], state: 'PARTIALLY_FILLED', executed_qty: qty, executed_avg_price: avg, executed_amount: value };
+      if (avg === null) delete row.executed_avg_price;
+      if (value === undefined) delete row.executed_amount;
+      checkLateRouterEvidence(book, row, false, Date.now());
+    };
+    if (mode === '缺证及矛盾') book.update(s => {
+      s.hedgeVeto!.progressAverages = { [orders[1].text]: { '37673': '0.0038959' } };
+    });
+    if (mode === '无金额旧批' || mode === '先缺后补') report();
+    else if (mode === '无均价同额') report(amount, null);
+    else if (mode === '缺均价异额') report('147', null);
+    else report(mode === '错额' || mode === '整组错额' ? '147' : mode === '无效额' ? 'bad' : amount);
+    if (mode === '先缺后补') report(amount);
+    if (mode === '同量改额') report('147');
+    if (mode === '两轮间改额') {
+      const pause = runtime.pause;
+      runtime.pause = async ms => { await pause(ms); report('147'); };
+    }
+    const pass = ['去尾零', '无金额旧批', '先缺后补', '无均价同额'].includes(mode);
+    let accepted = false;
+    const action = verifyPepeStop(runtime, { revision: book.revision, bindingVersion: book.state.bindingVersion,
+      jobId: book.state.job!.id }, () => {}, () => { accepted = true; });
+    if (pass) await action;
+    else {
+      await assert.rejects(action, mode);
+      assert.equal(book.state.hedgeVeto!.confirmedConflict, true, mode);
+      markRestart(book, Date.now());
+      assert.equal(reviewBatch(book), 'unsettled', mode);
+    }
+    assert.equal(accepted, pass, mode);
+    assert.equal(state.placeCalls, 2);
+    assert.equal(state.cancelCalls, 0);
+  }
+});
+
+test('CX-PEPE-STOP-LOOKUP 核单遇到分段回报后断流，新进度留存，重试不能绕过错额', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['断流错额', '断流同额', '新进度']) {
+    const { book, orders, runtime, state } = await sixthPlaceBatch(t, true, false, undefined, sixFills);
+    const client = runtime.client, value = mode === '断流错额' ? '147' : '146.7741366';
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup.bind(api);
+      api.lookup = async (intent, id, watch) => {
+        if (watch && intent.text === orders[1].text) {
+          const row = { ...orders[1], state: 'PARTIALLY_FILLED', executed_qty: '37674',
+            executed_avg_price: '0.0038959', executed_amount: value };
+          watch.record(classify(watch, [{ row, trade: false }]).seen);
+          if (mode !== '新进度') throw new Error('断流');
+        }
+        return lookup(intent, id, watch);
+      };
+      return api;
+    };
+    let stopped = false;
+    const action = () => verifyPepeStop(runtime, { revision: book.revision, bindingVersion: book.state.bindingVersion,
+      jobId: book.state.job!.id }, () => {}, () => { stopped = true; });
+    await assert.rejects(action());
+    assert.equal(stopped, false);
+    assert.equal(book.state.hedgeVeto!.progressAmounts?.[orders[1].text]?.['37674'], value);
+    assert.equal(book.state.hedgeVeto!.progressAverages?.[orders[1].text]?.['37674'], '0.0038959');
+    runtime.client = client;
+    if (mode === '断流错额') {
+      await assert.rejects(action());
+      assert.equal(book.state.hedgeVeto!.confirmedConflict, true);
+    } else await action();
+    assert.equal(stopped, mode !== '断流错额');
+    assert.equal(state.placeCalls, 2);
+    assert.equal(state.cancelCalls, 0);
   }
 });
 

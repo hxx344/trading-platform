@@ -245,6 +245,15 @@ export function hasSubmissionEvidence(current: PendingEvidence): boolean {
     current.pendingIdentityConflict || current.pendingConflict);
 }
 
+export function retainProgress(veto: NonNullable<Ledger['hedgeVeto']>, order: Order,
+  verdict: Exclude<ReturnType<typeof lateEvidence>, boolean>) {
+  const { progress, progressAmount } = verdict;
+  if (progress) ((veto.progressAverages ??= {})[order.text] ??= {})[progress.filled] = progress.average;
+  if (progressAmount) ((veto.progressAmounts ??= {})[order.text] ??= {})[progressAmount.filled] = progressAmount.amount;
+  const checks = progress?.checks ?? verdict.averageChecks;
+  if (checks) ((veto.averageChecks ??= {})[order.text] ??= {})[progress?.filled ?? order.filled] = checks;
+}
+
 // 同批已结单的回声只能否决或补全去重记录，不重新记账。返回 true 代表冲突，
 // false 代表无需动作，新的逐笔事实交给账本在原批次内保存。
 export function lateEvidence(
@@ -288,10 +297,18 @@ export function lateEvidence(
       ? averageUpdate(hedgeVeto?.progressAverages?.[order.text], pair.filled, pair.average,
         hedgeVeto?.averageChecks?.[order.text]?.[pair.filled]) : undefined;
     if (progress === 'conflict') return true;
+    let progressAmount: Observation['pepeProgressAmount'];
+    if (batchId && fact.pepeProgressAmount && pepeTruncation(order) === 6) {
+      const p = fact.pepeProgressAmount, seen = hedgeVeto?.progressAmounts?.[order.text];
+      const previous = seen?.[p.filled];
+      if (p.amount === null || (previous !== undefined && previous !== p.amount) ||
+          (previous === undefined && seen && Object.keys(seen).length >= MAX_ALIASES)) return true;
+      if (previous === undefined) progressAmount = p;
+    }
     const executedAmount = report.executedAmount === undefined ? fact.hedgeTerminal?.executedAmount : undefined;
     const preciseAverage = finerAverage(report.preciseAverage ?? order.average, avg);
-    if (batchId && (executedAmount !== undefined || terminal || progress)) {
-      return { batchId, executedAmount, preciseAverage, progress, averageChecks: terminal?.checks };
+    if (batchId && (executedAmount !== undefined || terminal || progress || progressAmount)) {
+      return { batchId, executedAmount, preciseAverage, progress, progressAmount, averageChecks: terminal?.checks };
     }
     return false;
   }

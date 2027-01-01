@@ -375,6 +375,13 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   const rejected = new Error('原请求 this-id 已被拒绝，未派发。');
   const hint = refusalHint(409, 'precondition_failed', text);
   assert.match(confirmedRefusal('this-id', hint, rejected), /核对最新倍数/);
+  for (const leg of ['Binance 对冲腿', 'OKX 挂单腿']) {
+    const detail = leg + '总量与金额已核齐，中间成交进度未通过核验。请核对分段累计量、均价和金额，重复提交相同记录无法消除差异';
+    const progress = refusalHint(409, 'precondition_failed', detail);
+    assert.equal(confirmedRefusal('this-id', progress, rejected), rejected.message + detail + '。');
+    assert.equal(confirmedRefusal('other', progress, rejected), null);
+    assert.equal(refusalHint(409, 'precondition_failed', detail + ' fixture-secret'), undefined);
+  }
   for (const value of [refusalHint(409, 'precondition_failed', text + ' fixture-secret'),
     refusalHint(409, 'precondition_failed', 'constructor'), refusalHint(400, 'precondition_failed', text),
     refusalHint(409, 'request_reused', text)]) {

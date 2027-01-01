@@ -93,12 +93,13 @@ export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
   const comparison = comparisonReport(order, s);
   const { preciseAverage, averageChecks } = reportAverages(comparison, prices);
   const progress = Object.entries(prices.pendingAverages ?? {}).filter(([qty]) => qty !== order.filled);
-  if (trades.length || amount !== undefined || preciseAverage || progress.length || averageChecks || comparison.strictAmount) {
+  if (trades.length || amount !== undefined || preciseAverage || progress.length || averageChecks || comparison.strictAmount || s.pendingPepeAmounts) {
     const veto = s.hedgeVeto ??= { batch };
     if (comparison.strictAmount) (veto.strictAmounts ??= {})[order.text] = true;
     if (amount !== undefined) (veto.amounts ??= {})[order.text] = amount;
     if (preciseAverage) (veto.preciseAverages ??= {})[order.text] = preciseAverage;
     if (progress.length) (veto.progressAverages ??= {})[order.text] = Object.fromEntries(progress);
+    if (s.pendingPepeAmounts) (veto.progressAmounts ??= {})[order.text] = { ...s.pendingPepeAmounts };
     if (prices.pendingAverageChecks || averageChecks) {
       const checks = { ...prices.pendingAverageChecks };
       if (averageChecks) checks[order.filled] = averageChecks;

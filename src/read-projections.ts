@@ -158,7 +158,7 @@ const stopChecks: Record<import('./crossex/stop-trace.ts').StopCheck, string> = 
   'trade-read': '逐笔读取未通过', 'trade-page': '逐笔分页不完整或达到页上限', 'trade-fields': '逐笔字段缺失或不合规',
   'trade-identity': '逐笔身份或合约未核清', 'trade-duplicate': '页内成交号重复', 'trade-window': '成交时间超出查询区间',
   'trade-missing': '未取得原单逐笔', 'trade-quantity': '逐笔合计与满成数量不同', 'trade-amount': '逐笔金额与均价或累计额不符',
-  'trade-conflict': '逐笔与已知回报冲突', progress: '中间累计量或均价未核清', 'two-reads': '两轮成交证据不同',
+  'trade-conflict': '逐笔与已知回报冲突', progress: '中间累计量、均价或金额未核清', 'two-reads': '两轮成交证据不同',
   scope: '任务或账户状态变化', 'account-read': '账户读取未通过', 'account-positions': '持仓或委托列表未核清',
   'account-identity': '原仓身份未核清', 'position-time': '持仓时间未核清', 'account-version': '账户快照时间或版本未核清',
   'private-reads': '并发读取未结清', commit: '停止交接未完成',
@@ -204,7 +204,8 @@ function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE') {
     truncatedPlaces: leg.truncatedPlaces === 6 || leg.truncatedPlaces === 7 ? leg.truncatedPlaces : null,
     disputed: leg.disputed === true, strictAmount: leg.strictAmount === true, preciseAverage: stopNumber(leg.preciseAverage),
     progressCount: stopCount(leg.progressCount), averageCheckCount: stopCount(leg.averageCheckCount),
-    progress: leg.progress.slice(0, 8).map(p => ({ filled: stopNumber(p.filled), average: stopNumber(p.average) })),
+    progress: leg.progress.slice(0, 8).map(p => ({ filled: stopNumber(p.filled), average: stopNumber(p.average),
+      executedAmount: stopNumber(p.executedAmount), amountConflict: p.amountConflict === true })),
     retained: {
       count: fragments.length, quantified, priced, knownQty: quantified ? qty.toFixed() : null,
       knownAmount: priced ? amount.toFixed() : null,

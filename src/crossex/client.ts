@@ -11,6 +11,7 @@ import { historyRowKey } from './history.ts';
 import { diagnosticLabel, rejectionReason } from './rejection-reason.ts';
 import { HL_MAX_NOTIONAL } from './limit-orders.ts';
 import { parseTiers } from './market.ts';
+import { BN_PEPE_CONTRACT } from './pepe.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { canRestoreClose, intentSymbol, limitOnlyVenue, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
@@ -1758,6 +1759,10 @@ function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?
     }
     // 末笔量也能抬高成交下限，但不能把这一行的均价挂到恰好相等的旧累计量上。
     const cumulative = !trade && !absent(row.executed_qty) ? usable(() => amount(row.executed_qty, 'nonnegative')) : undefined;
+    if (cumulative && cumulative !== '0' && intent.symbol === BN_PEPE_CONTRACT && isMarketOrder(intent) &&
+        isGenericHedgeText(intent.text) && cmp(cumulative, intent.qty) < 0 && !absent(row.executed_amount)) {
+      fact.pepeProgressAmount = { filled: cumulative, amount: usable(() => amount(row.executed_amount, 'positive')) ?? null };
+    }
     // 缺失或无效的时间不能授予结算，但同一行的明确累计量与均价仍可否决。
     const average = !trade && !absent(row.executed_avg_price) ? usable(() => amount(row.executed_avg_price, 'positive')) : undefined;
     if (cumulative && cumulative === fact.filled && average) fact.orderAvg = average;

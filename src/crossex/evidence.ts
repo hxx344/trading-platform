@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
+import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -157,9 +157,7 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
     if (verdict.strictAmount) (veto.strictAmounts ??= {})[order.text] = true;
     if (verdict.preciseAverage) (veto.preciseAverages ??= {})[order.text] = verdict.preciseAverage;
-    if (verdict.progress) ((veto.progressAverages ??= {})[order.text] ??= {})[verdict.progress.filled] = verdict.progress.average;
-    const checks = verdict.progress?.checks ?? verdict.averageChecks;
-    if (checks) ((veto.averageChecks ??= {})[order.text] ??= {})[verdict.progress?.filled ?? order.filled] = checks;
+    retainProgress(veto, order, verdict);
   });
   if (trusted && verdict.key && batch?.first &&
       batch.batch === verdict.batchId && order.terminal && order.status === 'FILLED' && order.filled === order.qty &&

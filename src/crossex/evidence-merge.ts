@@ -86,6 +86,7 @@ export function mergeObservations(
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let nonTrade = old.pendingNonTradeUpdate ?? old.pendingUpdate, partialUnsafe = !!old.pendingPartialUnsafe;
   const partialAmounts = { ...old.pendingPartialAmounts };
+  let pepeAmounts = old.pendingPepeAmounts;
   const trackPartial = slot === 'pending' && isGenericBatchOrder(intent.text);
   const checkAverage = trackPartial || intent.text.startsWith('koru-');
   let partialChanged = false;
@@ -126,6 +127,15 @@ export function mergeObservations(
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
     const own = pendingId && row.orderId === pendingId && !row.vetoId && !row.conflict && !row.identityConflict;
+    if (trackPartial && row.pepeProgressAmount) {
+      const { filled, amount } = row.pepeProgressAmount;
+      const prior = pepeAmounts?.[filled];
+      if (prior === undefined && pepeAmounts && Object.keys(pepeAmounts).length >= MAX_ALIASES) dispute();
+      else if (prior !== null && prior !== amount) {
+        if (pepeAmounts === old.pendingPepeAmounts) pepeAmounts = { ...pepeAmounts };
+        pepeAmounts![filled] = prior === undefined ? amount : null;
+      }
+    }
     if (own && terminal?.pepeOrderId === pendingId && terminal?.average &&
         samePepeAverage(intent, terminal, row.hedgeTerminal)) {
       if (!terminal.strictAmount) terminal = { ...terminal, strictAmount: true };
@@ -221,6 +231,7 @@ export function mergeObservations(
     pendingPartialAmounts: Object.keys(partialAmounts).length ? partialAmounts : undefined,
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
     pendingAverages: averages, pendingAverageChecks: checks,
+    pendingPepeAmounts: pepeAmounts,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
     pendingConflict: disputed, pendingMakerRecheck: recheck, pendingIdentityConflict: identityConflict, pendingTrades: trades,
@@ -229,7 +240,7 @@ export function mergeObservations(
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
   if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged ||
-      averages !== old.pendingAverages || checks !== old.pendingAverageChecks ||
+      averages !== old.pendingAverages || checks !== old.pendingAverageChecks || pepeAmounts !== old.pendingPepeAmounts ||
       routerOutcome !== old.pendingRouterOutcome || terminal !== old.pendingHedgeTerminal ||
       next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||

@@ -1,7 +1,7 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
   fokZeroKey, makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
-import { FULL_FILL_TIME_SKEW_MS, sameFillAverage, sumObservedTrades, tradeAmountConflict, truncation } from './evidence-facts.ts';
+import { FULL_FILL_TIME_SKEW_MS, sameCumulative, sameFillAverage, sumObservedTrades, tradeAmountConflict, truncation } from './evidence-facts.ts';
 import { Exact, forcedPrefix } from './fill-progress.ts';
 import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D, matched } from './guards.ts';
@@ -381,14 +381,6 @@ function stamp(x: unknown) {
 function sameDecimal(a: string | null, b: string | null) {
   return a === b || (a !== null && b !== null && new D(a).eq(b));
 }
-function sameCumulative(a: Order, b: Order) {
-  if (a.executedAmount && b.executedAmount && !new Exact(a.executedAmount).eq(b.executedAmount)) return false;
-  if (sameDecimal(a.average, b.average)) return true;
-  // 两个回报都已通过原意图字段核验。只沿用本单原规格，不能跨单借用累计额。
-  return a.id === b.id && a.text === b.text && sameOrderContract(a, b) &&
-    !(a.fillTick && b.fillTick && a.fillTick !== b.fillTick) && sameFillAverage(a.fillTick ? a : b, a, b);
-}
-
 function matchesSample(order: Order, sample: FillSample) {
   if (sample.id && sample.id !== order.id) return false;
   if (sample.executedAmount && (order.executedAmount !== undefined

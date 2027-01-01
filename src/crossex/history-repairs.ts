@@ -1,4 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
+import { sameCumulative } from './evidence-facts.ts';
 import type { ExecutionRecord } from './ledger.ts';
 import { intentSymbol, legacyKoruSymbol } from './pair.ts';
 import { isMarketOrder, type Order } from './types.ts';
@@ -14,7 +15,7 @@ function sameExecution(local: Order, row: Order | null | undefined) {
     local.side === row.side && local.reduceOnly === row.reduceOnly &&
     (local.tif ?? 'FOK') === (row.tif ?? 'FOK') && isMarketOrder(local) === isMarketOrder(row) &&
     local.qty === row.qty && local.filled === row.filled && local.price === row.price &&
-    local.average && local.average === row.average;
+    local.status === row.status && local.average && sameCumulative(local, row);
 }
 
 // Legacy balance orders have their own UUID. Only the settlement sequence of the

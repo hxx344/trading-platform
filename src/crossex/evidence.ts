@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
+import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, cleanReviewReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
 import { Exact, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
@@ -117,6 +117,9 @@ export function firstOrderDisputed(book: Book, first: Order) {
 export function disputedFirstMessage(book: Book) {
   const first = settledFirst(book.state);
   if (first && firstOrderDisputed(book, first)) return FIRST_DISPUTE;
+  const { job, hedgeVeto: veto } = book.state;
+  if (veto && veto.batch === job?.genericRepair?.batch &&
+      (veto.confirmedConflict || veto.hardConflict || veto.missingProgress)) return HEDGE_DISPUTE;
 }
 
 // 只认本进程连续落盘的、已核实身份的逐笔。普通写入（包括仅标记 executions 争议）
@@ -149,8 +152,8 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   // 旧账若已停在争议状态，等待重新读规格期间也须保存末笔。只推迟主均价的
   // 精度判定，原始金额、成交号和历史反证继续否决。该副本绝不能用于结算。
   const held = !order.fillTick && batch && job!.status === 'review' && !job!.autoResume &&
-    book.hedgeDisputed(order.text) && order.executedAmount && order.average &&
-    new Exact(order.executedAmount).gt(new Exact(order.filled).mul(order.average));
+    (book.hedgeDisputed(order.text) || (hedgeVeto?.batch === batch.batch && hedgeVeto.confirmedConflict)) &&
+    order.executedAmount && order.average && new Exact(order.executedAmount).gte(new Exact(order.filled).mul(order.average));
   const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto, !!held);
   if (typeof verdict === 'boolean') return verdict;
   const before = book.state, revision = book.revision;
@@ -160,10 +163,24 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     const veto = s.hedgeVeto ??= { batch: verdict.batchId };
     if (verdict.key !== undefined) ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = { ...verdict.next, ...trusted };
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
+    if (verdict.legacyAverages) {
+      (veto.legacyAverages ??= {})[order.text] = verdict.legacyAverages;
+      if (!vetoOnly && row.user_id === watch.uid && row.symbol === intentSymbol(order)) {
+        try {
+          const echo = pushedOrder(row, watch);
+          if (cleanReviewReport(echo) && echo.at === order.at && echo.average && echo.id === order.id &&
+              echo.filled === order.filled && echo.executedAmount === order.executedAmount) {
+            (veto.legacyWitness ??= {})[order.text] = echo.average;
+          }
+        } catch { /* 片段只能否决，不能证明旧冲突的来源。 */ }
+      }
+    }
+    if (verdict.missingProgress) veto.missingProgress = true;
     if (verdict.strictAmount) (veto.strictAmounts ??= {})[order.text] = true;
     if (verdict.preciseAverage) (veto.preciseAverages ??= {})[order.text] = verdict.preciseAverage;
     retainProgress(veto, order, verdict);
   });
+  if (verdict.missingProgress) return 'missing' as const;
   if (trusted && verdict.key && batch?.first &&
       batch.batch === verdict.batchId && order.terminal && order.status === 'FILLED' && order.filled === order.qty &&
       book.revision === revision + 1 && book.state !== before) {
@@ -240,15 +257,20 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   const firstConflict = (matches(first.text) || (row.order_id === first.id && !confirmedOtherContract(row, first))) &&
     contradictsHedge(book, first, row, trade, vetoOnly);
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
-  const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
-    (matches(o.text) || (row.order_id === o.id && !otherOrderContract(row, o))) && contradictsHedge(book, o, row, trade, vetoOnly));
+  let missing = !refused && firstConflict === 'missing';
+  const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o => {
+    if (!matches(o.text) && (row.order_id !== o.id || otherOrderContract(row, o))) return false;
+    const result = contradictsHedge(book, o, row, trade, vetoOnly);
+    missing = result === 'missing';
+    return !!result;
+  });
   if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text) &&
       (!batch || hedgeVeto?.batch !== batch.batch || hedgeVeto.hardConflict))) return;
   book.update(s => {
     const j = s.job!;
     if (batch) {
       const veto = s.hedgeVeto ??= { batch: batch.batch };
-      if (veto.batch === batch.batch) veto.confirmedConflict = veto.hardConflict = true;
+      if (veto.batch === batch.batch && !missing) veto.confirmedConflict = veto.hardConflict = true;
     }
     markDisputedHedge(s, prior);
     if (!j.autoResume?.generic && !(firstConflict && (j.status === 'running' || j.status === 'review'))) return;

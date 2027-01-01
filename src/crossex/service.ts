@@ -869,7 +869,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           const receipt = await verifyPepeStop(runtime, body, checkScope, (orders, verified) => accept({ message, jobId: job.id }, (draft, at) => {
             recordReviewStop(draft, at, orders, verified);
             disarmAdl(draft, '任务已停止，请人工核查 ADL');
-            if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
+            if (draft.rebalance) {
+              draft.rebalance.config.enabled = false;
+              delete draft.rebalance.authorization;
+            }
             draft.inBatch = false;
             delete draft.job!.genericRepair;
             draft.job!.stopRequested = true;

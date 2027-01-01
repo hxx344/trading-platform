@@ -3,6 +3,7 @@ import {
   assetEvidence, cleanMakerFields, cleanMakerReport, inspectAuxiliary, inspectPoolRow, makerBase, paramConflict, pooledRow, primaryAssetLimits,
   pushedOrder,
 } from './client.ts';
+import { sameCumulative } from './evidence-facts.ts';
 import { D } from './guards.ts';
 import { accountLevFor, accountMaxLevFor, makerSpreadNeedsFx, intentSymbol, quoteCoinOf } from './pair.ts';
 import { isMarketOrder, type Account, type Intent, type Job, type Order, type PairConfig } from './types.ts';
@@ -217,10 +218,8 @@ export function isHarmlessSettledOrderEcho(
   try {
     const watch = { uid, intent: prior, orderId: prior.id, record() {} };
     const pushed = pushedOrder(data, watch);
-    const sameAvg = (pushed.average == null && prior.average == null) ||
-      (pushed.average != null && prior.average != null && new D(pushed.average).eq(prior.average));
     return cleanMakerReport(pushed) && pushed.terminal && pushed.status === prior.status &&
-      new D(pushed.filled).eq(prior.filled) && sameAvg && pushed.at <= prior.at &&
+      new D(pushed.filled).eq(prior.filled) && sameCumulative(prior, pushed) && pushed.at <= prior.at &&
       pushed.at <= now + 1000 && now - pushed.at < 6000;
   } catch {
     return false;

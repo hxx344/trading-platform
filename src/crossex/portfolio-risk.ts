@@ -32,7 +32,7 @@ export function reconciliationNotice(s: Ledger, pair: PairConfig, account?: Acco
   const job = s.job, batch = job?.genericRepair;
   const dispute = disputedOrder || s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict ||
     s.iocEvidence?.pendingIdentityConflict || s.rebalance?.pending?.conflict ||
-    (s.inBatch && (s.hedgeVeto?.confirmedConflict || s.hedgeVeto?.hardConflict) && s.hedgeVeto.batch === batch?.batch);
+    (s.inBatch && (s.hedgeVeto?.confirmedConflict || s.hedgeVeto?.hardConflict || s.hedgeVeto?.missingProgress) && s.hedgeVeto.batch === batch?.batch);
   const residual = !isPairCleanlyMatched(s, pair);
   let issue: string | undefined;
   if (account !== undefined) {

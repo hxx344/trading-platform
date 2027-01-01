@@ -4,7 +4,7 @@ import { isAdlRebalanceOrderText, isGenericBatchOrder } from './order-identity.t
 import type { Intent, Observation } from './types.ts';
 import {
   averageEvidence, conflictingAverages, Exact, finerAverage, independentPrice, inconsistentTerminal, MAX_ALIASES,
-  sameFillAverage, sumObservedTrades, terminalAmountConflict, timedReport, truncation, type PartialReport,
+  sameFillAverage, sumObservedTrades, terminalAmountConflict, timedReport, tradeAmountConflict, truncation, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -137,8 +137,10 @@ export function mergeObservations(
       const prior = progressAmounts?.[filled];
       // 只有同号单行的量、价、额可证明两个不同精度都来自该累计量。旧表和跨组行只能否决。
       if (own && pendingId && intent.fillTick && row.progressAmount?.partial && !row.partialUnsafe && amount && row.orderAvg && row.filled === filled && !row.hedgeTerminal) {
-        const proof = proofs?.[filled];
         const status = 'PARTIALLY_FILLED';
+        const proof = proofs?.[filled] ?? (terminal?.status === 'CANCELLED' && terminal.filled === filled &&
+          terminal.pepeOrderId === pendingId && terminal.average && terminal.executedAmount === amount
+          ? { id: pendingId, average: terminal.average, amount } : undefined);
         if (proof && proof.id === pendingId && proof.amount === amount && sameFillAverage(intent,
           { status, filled, average: proof.average, executedAmount: amount },
           { status, filled, average: row.orderAvg, executedAmount: amount })) {
@@ -147,12 +149,21 @@ export function mergeObservations(
           proofs = { ...proofs, [filled]: { id: pendingId, average: row.orderAvg, amount } };
         }
       }
+      if (own && row.orderAvg && row.filled === filled && amount && intent.fillTick && tradeAmountConflict({
+        ...intent, status: 'PARTIALLY_FILLED', filled, average: row.orderAvg, executedAmount: amount,
+      }, {})) dispute();
       if (intent.fillTick && (amount === null || (prior !== undefined && prior !== amount))) dispute();
       if (prior === undefined && progressAmounts && Object.keys(progressAmounts).length >= MAX_ALIASES) dispute();
       else if (prior !== null && prior !== amount) {
         if (progressAmounts === old.pendingPepeAmounts) progressAmounts = { ...progressAmounts };
         progressAmounts![filled] = prior === undefined ? amount : null;
       }
+    }
+    const priorSegment = row.filled && proofs?.[row.filled];
+    if (own && priorSegment && priorSegment.id === pendingId && row.hedgeTerminal?.status === 'CANCELLED' &&
+        sameFillAverage(intent, row.hedgeTerminal, { status: 'PARTIALLY_FILLED', filled: row.filled,
+          average: priorSegment.average, executedAmount: priorSegment.amount })) {
+      row = { ...row, orderAvg: priorSegment.average, hedgeTerminal: { ...row.hedgeTerminal, average: priorSegment.average } };
     }
     if (own && terminal?.pepeOrderId === pendingId && terminal?.average &&
         sameFillAverage(intent, terminal, row.hedgeTerminal)) {

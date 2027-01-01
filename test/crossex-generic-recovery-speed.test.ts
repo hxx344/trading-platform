@@ -839,10 +839,10 @@ const MAGMA_PAIR: PairConfig = {
 };
 
 // 从第六批完成后的仓量开始。逐笔为匹配脱敏累计额的模拟数据，未读取实盘。
-async function magmaBatch(t: TestContext, legacy = true) {
+async function magmaBatch(t: TestContext, legacy = true, pair = MAGMA_PAIR, exact = false, markerOnly = false) {
   const h = makeRealPepeHarness(t, {
     ownedA: '142', ownedB: '-142', done: '30', watchSettled: true,
-    planOverrides: { pair: MAGMA_PAIR, action: 'close', short: 'BINANCE', qty: '172', slice: '5',
+    planOverrides: { pair, action: 'close', short: 'BINANCE', qty: '172', slice: '5',
       makerLeg: 'A', hedgeOrderType: 'market', spreadBps: '-30' },
   });
   h.book.update(s => { s.job!.startOwned = '172'; s.job!.batches = 6; });
@@ -853,15 +853,15 @@ async function magmaBatch(t: TestContext, legacy = true) {
     return q;
   };
   const read = async () => ({
-    gate: quote(MAGMA_PAIR.legA, '3.84839', '3.8484'),
-    short: quote(MAGMA_PAIR.legB, '3.85494', '3.85495'),
+    gate: quote(pair.legA, '3.84839', '3.8484'),
+    short: quote(pair.legB, '3.85494', '3.85495'),
   });
   h.runtime.market = { read, readPair: read };
   h.state.onPlaceOrder = order => {
     const hedge = order.type === 'MARKET';
     if (hedge) order.price = '';
     h.fillOrder(order, order.qty);
-    if (hedge) order.executed_avg_price = '3.85494';
+    if (hedge) order.executed_avg_price = exact ? '3.854948' : '3.85494';
     order.executed_amount = hedge ? '19.27474' : '19.242';
     const trade = (transaction_id: string, qty: string, price: string) => ({
       user_id: UID, symbol: order.symbol, side: order.side, order_id: order.order_id,
@@ -881,7 +881,7 @@ async function magmaBatch(t: TestContext, legacy = true) {
       // 旧版在最后一笔形成争议时未保留该笔，只留下前缀、执行表争议及无来源标记。
       h.book.update(s => {
         s.hedgeVeto!.confirmedConflict = true;
-        markDisputedHedge(s, s.job!.lastOrders[0]);
+        if (!markerOnly) markDisputedHedge(s, s.job!.lastOrders[0]);
         delete s.job!.autoResume;
         s.job!.status = 'review';
         s.job!.nextAt = null;
@@ -907,10 +907,12 @@ async function magmaBatch(t: TestContext, legacy = true) {
   assert.equal(job.done, '35', job.message);
   assert.equal(job.batches, 7);
   assert.deepEqual(job.lastOrders.map(o => [o.side, o.reduceOnly, o.filled, o.average, o.executedAmount]), [
-    ['BUY', true, '5', '3.85494', '19.27474'], ['SELL', true, '5', '3.8484', '19.242'],
+    ['BUY', true, '5', exact ? '3.854948' : '3.85494', '19.27474'], ['SELL', true, '5', '3.8484', '19.242'],
   ]);
-  assert.equal(h.book.state.ownedBySymbol![MAGMA_PAIR.legA.symbol], '137');
-  assert.equal(h.book.state.ownedBySymbol![MAGMA_PAIR.legB.symbol], '-137');
+  if (pair === MAGMA_PAIR) {
+    assert.equal(h.book.state.ownedBySymbol![pair.legA.symbol], '137');
+    assert.equal(h.book.state.ownedBySymbol![pair.legB.symbol], '-137');
+  }
   assert.equal(h.state.placeCalls, 2);
   return h;
 }
@@ -1027,6 +1029,7 @@ test('CX-MAGMA-STOP 旧只减争议保留归属停止，重启后不再发单且
     assert.equal(after.job!.genericRepair, undefined);
     assert.equal(after.inBatch, false);
     assert.equal(after.rebalance?.config.enabled, false);
+    assert.equal(after.rebalance?.authorizedPair, undefined);
     assert.equal(h.state.placeCalls, 2);
     assert.equal(h.state.cancelCalls, 0);
   } finally { service.close(); }
@@ -1051,6 +1054,44 @@ test('CX-MAGMA-STOP 旧只减争议保留归属停止，重启后不再发单且
       assert.ok(Number.isSafeInteger(audit.at));
     }
   } finally { db.close(); }
+});
+
+test('CX-MAGMA-FLAG 单独批次争议标记阻断重启后普通核对，独立重现误报后才能确认停止', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const { book, runtime, orders } = await magmaBatch(t, true, MAGMA_PAIR, false, true);
+  markRestart(book, Date.now());
+  assert.equal(book.hedgeDisputed(orders[1].text), false);
+  await assert.rejects(reconcileGenericAccount(runtime), /争议|冲突/);
+  assert.equal(book.state.inBatch, true);
+  assert.ok(book.state.hedgeVeto?.confirmedConflict);
+  assert.equal(reviewBatch(book), 'precision');
+  const body = { revision: book.revision, bindingVersion: book.state.bindingVersion, jobId: book.state.job!.id };
+  assert.equal(await verifyPepeStop(runtime, body, () => {}, () => true), true);
+});
+
+test('CX-MAGMA-REVERSE 旧精确均价先到，双读核验历史同额截短回声，未重现时不能解除', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const [echo, peer] of [['3.85494', false], ['3.85494', true], ['3.854947', false], ['3.854948', false]] as const) {
+    const { book, runtime, orders } = await magmaBatch(t, true, MAGMA_PAIR, true);
+    checkLateRouterEvidence(book, { ...orders[1], executed_avg_price: echo }, false, Date.now(), peer);
+    assert.equal(book.state.hedgeVeto?.hardConflict, undefined);
+    const body = { revision: book.revision, bindingVersion: book.state.bindingVersion, jobId: book.state.job!.id };
+    const result = verifyPepeStop(runtime, body, () => {}, () => true);
+    if (echo === '3.85494' && !peer) assert.equal(await result, true);
+    else await assert.rejects(result);
+    assert.equal(book.state.inBatch, true);
+  }
+});
+
+test('CX-FILL-KORU 通用合约配对保仓停止按旧格式解析 KORU 合约身份', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const pair = { ...MAGMA_PAIR, legA: { ...MAGMA_PAIR.legA, symbol: 'BYBIT_FUTURE_KORU_USDT' },
+    legB: { ...MAGMA_PAIR.legB, symbol: 'BINANCE_FUTURE_KORU_USDT' } };
+  const { book, runtime } = await magmaBatch(t, true, pair);
+  assert.equal(book.state.job!.lastOrders[0].symbol, undefined);
+  assert.equal(reviewBatch(book), 'precision');
+  const body = { revision: book.revision, bindingVersion: book.state.bindingVersion, jobId: book.state.job!.id };
+  assert.equal(await verifyPepeStop(runtime, body, () => {}, () => true), true);
 });
 
 test('CX-MAGMA-HARD 旧争议复核中再现原单反证，跨重启也不能重试放行', async t => {

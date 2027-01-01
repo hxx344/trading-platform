@@ -8,7 +8,7 @@ import type { Runtime } from './execution.ts';
 import { requireOwned } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type Ledger, type PendingEvidence } from './ledger.ts';
 import { iocBatch, isGenericFirstOfBatch, isMakerMode, MAKER_MODES } from './order-identity.ts';
-import { closeOrderSide, openOrderSide, pairKey, resolvePair } from './pair.ts';
+import { closeOrderSide, intentSymbol, openOrderSide, pairKey, resolvePair } from './pair.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT, pepeHedge } from './pepe.ts';
 import { positionIdentityFor } from './portfolio-account.ts';
 import { StopTrace } from './stop-trace.ts';
@@ -20,13 +20,13 @@ const positionError = '两腿持仓身份或更新时间未核清，保留待核
 
 function sameFill(a: Order, b?: Order | null) {
   return !!b && b.terminal && b.status === 'FILLED' && b.qty === b.filled && b.id === a.id && b.text === a.text &&
-    b.at === a.at && b.symbol === a.symbol && b.venue === a.venue && b.side === a.side && b.reduceOnly === a.reduceOnly &&
+    b.at === a.at && intentSymbol(b) === intentSymbol(a) && b.venue === a.venue && b.side === a.side && b.reduceOnly === a.reduceOnly &&
     b.orderType === a.orderType && b.tif === a.tif && b.price === a.price && b.qty === a.qty &&
     !!b.average && (b.average === a.average || sameFillAverage(a, a, b)) && !!b.executedAmount && b.executedAmount === a.executedAmount;
 }
 
 type Block = NonNullable<import('./types.ts').State['reviewBlock']>;
-type Candidate = { kind: 'precision' | 'pepe'; orders: Order[] };
+type Candidate = { kind: 'precision' | 'pepe'; orders: Order[]; disputed: string };
 
 // 旧记录可能只有争议位。先按执行表、批前归属和当前进度筛选，不能用展示尾表重建原单。
 // 本地候选仅允许发起核验，不能据此关闭批次或恢复自动授权。
@@ -44,7 +44,7 @@ function inspectReview(book: Book): Candidate | Block {
   if (!isPairCleanlyMatched(s, pair)) return 'residual';
   if (batch.reduced !== '0' || batch.reductions || batch.pendingReduction || batch.slices) return 'progress';
   const hedges = book.batchHedges(batch.batch), hedge = hedges[0];
-  if (hedges.length !== 1 || !maker.id || !hedge.id || !maker.symbol || !hedge.symbol ||
+  if (hedges.length !== 1 || !maker.id || !hedge.id ||
       !maker.terminal || maker.status !== 'FILLED' || maker.filled !== maker.qty ||
       !hedge.terminal || hedge.status !== 'FILLED' || hedge.filled !== hedge.qty ||
       maker.orderType || maker.reduceOnly !== hedge.reduceOnly ||
@@ -57,18 +57,22 @@ function inspectReview(book: Book): Candidate | Block {
       !sameFill(hedge, job.lastOrders[0]) || !sameFill(maker, job.lastOrders[1])) return 'orders';
   const exposure = repairExposure(s, job, batch, maker, pair);
   if (!exposure?.target?.eq(hedge.filled) || !exposure.hedged.eq(hedge.filled) || batch.target !== hedge.filled ||
-      exposure.other.symbol !== hedge.symbol || exposure.other.venue !== hedge.venue ||
+      exposure.other.symbol !== intentSymbol(hedge) || exposure.other.venue !== hedge.venue ||
       hedge.side !== (exposure.opening ? openOrderSide : closeOrderSide)(exposure.other.side)) return 'progress';
   const orders = [maker, hedge], disputed = orders.filter(o => book.hedgeDisputed(o.text));
+  // 少数旧库只有同批争议位。仅在恰好一腿可能重现旧误差时开放核验，禁止猜测归属。
+  if (!disputed.length && veto.confirmedConflict) {
+    disputed.push(...orders.filter(o => !o.fillTick && new Exact(o.executedAmount!).gt(new Exact(o.filled).mul(o.average!))));
+  }
   if (disputed.length !== 1) return 'orders';
   if (pepeHedge(pair) && maker.symbol === OK_PEPE_CONTRACT && hedge.symbol === BN_PEPE_CONTRACT &&
       exposure.opening && mode === 'maker' && truncation(hedge) === 6) {
     if (veto.confirmedConflict || disputed[0] !== hedge) return 'orders';
-    return { kind: 'pepe', orders };
+    return { kind: 'pepe', orders, disputed: hedge.text };
   }
   const prior = disputed[0];
-  if (!new Exact(prior.filled).gt(0) || !new Exact(prior.executedAmount!).gt(new Exact(prior.filled).mul(prior.average!))) return 'amount';
-  return { kind: 'precision', orders };
+  if (!new Exact(prior.filled).gt(0) || new Exact(prior.executedAmount!).lt(new Exact(prior.filled).mul(prior.average!))) return 'amount';
+  return { kind: 'precision', orders, disputed: prior.text };
 }
 
 function localReview(book: Book) {
@@ -227,7 +231,7 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
 }
 
 async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: Ledger, orders: Order[],
-  evidence: ReturnType<typeof stopEvidence>) {
+  evidence: ReturnType<typeof stopEvidence>, disputed: string) {
   const { trace } = evidence;
   trace.step('trade-read');
   requireEvidence(api.settledTrades);
@@ -264,7 +268,7 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
     for (const t of rows) {
       const key = 'trade-' + t.id;
       if (t.orderId !== order.id || (t.text && t.text !== order.text) ||
-          t.symbol !== order.symbol || t.side !== order.side || t.venue !== order.venue ||
+          intentSymbol(t) !== intentSymbol(order) || t.side !== order.side || t.venue !== order.venue ||
           t.at < start.job!.createdAt - 1000 || t.at > order.at + FULL_FILL_TIME_SKEW_MS ||
           invalidPrice(order, t.price)) reject();
       requireEvidence(!trades[key]);
@@ -290,11 +294,18 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
         (qty.eq(order.filled) && order.executedAmount && !amount.eq(order.executedAmount))) reject();
     trace.check = rows.length ? 'trade-quantity' : 'trade-missing';
     requireEvidence(qty.eq(order.filled) && order.executedAmount);
-    trace.check = 'progress';
-    if (book.hedgeDisputed(order.text) && !(order.symbol === BN_PEPE_CONTRACT && truncation(order) === 6)) {
-      // 必须独立重现旧精度判据的误报，不能凭数量一致忽略其他类型的争议。
-      requireEvidence(tradeAmountConflict({ ...order, fillTick: undefined }, trades));
+    trace.check = 'order-average';
+    const echoes = veto.legacyAverages?.[order.text] ?? [];
+    for (const average of echoes) {
+      if (average !== order.average && !sameFillAverage(order, order, { ...order, average })) reject();
     }
+    if (order.text === disputed && !(order.symbol === BN_PEPE_CONTRACT && truncation(order) === 6)) {
+      // 正序或反序都要用独立全量逐笔重现旧判据。只剩争议位和完全相符的均价不能证明误报。
+      const witness = veto.legacyWitness?.[order.text];
+      requireEvidence([order.average, current.average, witness && echoes.includes(witness) ? witness : undefined]
+        .some(average => average && tradeAmountConflict({ ...order, average, fillTick: undefined }, trades)));
+    }
+    trace.check = 'progress';
     verifyProgress(order, rows, evidence.veto, reject);
     verified.push({ trades, latest, earliest });
   }
@@ -316,7 +327,7 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
   const candidate = localReview(book);
   if (candidate === 'conflict') throw conflict('本批已有明确反证，请导出两腿原单与逐笔明细核对后人工交接');
   requireEvidence(candidate && typeof candidate === 'object' && job && start.hedgeVeto);
-  const { orders, kind } = candidate;
+  const { orders, kind, disputed } = candidate;
   trace.scope = book.stopScope();
   const api = runtime.client();
   const evidence = stopEvidence(book, start, trace);
@@ -326,11 +337,11 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
     requireEvidence(completeAccountLists(account) && account.positionVersion, positionError);
     trace.step('account-identity');
     verifyBatchPositions(runtime, account, 'review');
-    const raw = adlPositions(account, start.binding?.uid, orders!.map(o => o.symbol!));
+    const raw = adlPositions(account, start.binding?.uid, orders!.map(intentSymbol));
     for (const [i, o] of orders!.entries()) {
       trace.step('position-time', i === 0 ? 'maker' : 'hedge');
-      const updated = raw[o.symbol!]?.updated;
-      const created = Number(positionIdentityFor(account, o.symbol!)?.[1]);
+      const updated = raw[intentSymbol(o)]?.updated;
+      const created = Number(positionIdentityFor(account, intentSymbol(o))?.[1]);
       if (created > verified[i].earliest) contradict(book, start, o);
       requireEvidence(updated >= verified[i].latest && updated <= account.at + 1000 && created > 0, positionError);
     }
@@ -343,9 +354,10 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
       const { market } = runtime;
       const quotes = market.readRuleBySymbol ? undefined : await market.readPair?.(pair, true, false, 'reduceOnly');
       for (const [i, order] of orders.entries()) {
-        const q = quotes && (order.symbol === pair.legA.symbol ? quotes.gate : quotes.short);
-        const source = market.readRuleBySymbol ? await market.readRuleBySymbol(order.symbol!, true)
-          : q?.symbol === order.symbol && q?.venue === order.venue ? q : undefined;
+        const symbol = intentSymbol(order);
+        const q = quotes && (symbol === pair.legA.symbol ? quotes.gate : quotes.short);
+        const source = market.readRuleBySymbol ? await market.readRuleBySymbol(symbol, true)
+          : q?.symbol === symbol && q?.venue === order.venue ? q : undefined;
         const tick = source?.rule?.tick;
         requireEvidence(source && tick && tickPlaces(tick) !== undefined && Number.isSafeInteger(source.ruleAt) &&
           source.ruleAt <= now() + 1000 && source.ruleAt >= now() - 600_000 && (!order.fillTick || new Exact(tick).eq(order.fillTick)),
@@ -353,10 +365,8 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
         orders[i] = { ...order, fillTick: tick };
       }
       unchanged();
-      requireEvidence(orders.some(order => book.hedgeDisputed(order.text) && truncation(order) !== undefined),
-        '两腿原单累计金额或成交均价不符，请逐笔核对后人工交接');
     }
-    const verified = await verifyFills(api, runtime, start, orders!, evidence).catch(error => {
+    const verified = await verifyFills(api, runtime, start, orders!, evidence, disputed).catch(error => {
       if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
       if (kind === 'precision') {
         if (trace.check === 'progress') throw conflict('中间成交进度未核清，请核对分段数量、均价和累计金额');

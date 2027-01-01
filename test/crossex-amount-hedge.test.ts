@@ -242,7 +242,7 @@ test('CX-AMOUNT-TERMINAL 普通 Maker 与 FOK 满成省略累计量仍按全部�
 test('CX-AMOUNT-TERMINAL 缺时标或只报末笔量的满成均价交接后仍约束迟到逐笔和补差', async t => {
   for (const frame of [
     { average: '0.5', time: 'missing' }, { average: '0.5', time: 'invalid', last: '4' },
-    { average: '0.5', last: '4', amount: '49.99999949' },
+    { average: '0.5', last: '4', amount: '49.9999995' },
   ] satisfies FullFrame[]) await t.test(JSON.stringify(frame), async t => {
     const f = await replay(t, { average: '0.499999995', markA: '0.499999995', trades: [], legacy: { stage: 'resume' },
       fullFrames: [{ average: '0.499999995', qty: '100' }, frame] });
@@ -477,10 +477,19 @@ test('CX-AMOUNT-AVG 高精度均价跨重启只否决矛盾逐笔，补差数量
   }
 });
 
+test('CX-FILL-EARLY 原始累计额与同一行的满成均价已经矛盾时，不等末笔也不入账，重启仍阻断', async t => {
+  for (const trades of [[], [['81', '40', '0.5'] as Fill]]) {
+    await pending(t, { average: '0.5', trades, amountReport: { at: 'pending', value: '49.99' } });
+  }
+  await pending(t, { average: '0.499999995', markA: '0.499999995', trades: [],
+    fullFrames: [{ average: '0.499999995', qty: '100' }, { average: '0.5', last: '4', amount: '49.99999949' }] });
+});
+
 test('CX-AMOUNT-ORDER 核清前后先报的累计金额须与迟到末笔核对，真实冲突不得补发对冲', async t => {
   for (const at of ['pending', 'settled', 'last'] as const) await t.test(at, async t => {
     const first: Fill = ['81', '40', '0.5'], last: Fill = ['82', '60', '0.5'];
-    for (const value of ['49.99', '50']) {
+    // 两种金额都能给出 0.5 的常规回报，唯有完整逐笔能否决前者。
+    for (const value of ['49.99999999', '50']) {
       const { book, sent } = await replay(t, { average: '0.5', trades: [first], late: [last, first, last],
         amountReport: { at, value } });
       const disputed = value !== '50';
@@ -530,7 +539,7 @@ test('CX-AMOUNT-FLOOR 已见逐笔金额超出终态可解释上限，不得按�
 });
 
 test('CX-AMOUNT-ORDER 核清前后已报金额跨重启保留，末笔补齐后只允许无争议的补差', async t => {
-  for (const at of ['pending', 'settled'] as const) for (const value of ['49.99', '50']) {
+  for (const at of ['pending', 'settled'] as const) for (const value of ['49.99999999', '50']) {
     const f = await replay(t, { average: '0.5', trades: [], late: [], legacy: { stage: 'resume' },
       amountReport: { at, value } });
     const first = f.sent[0];

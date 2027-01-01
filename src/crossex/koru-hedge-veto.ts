@@ -2,7 +2,7 @@ import {
   beforeRebalanceWindow, boundKoruEcho, candidateAliases, classify, conflictObservation,
   isKoruRepairIntent, koruZeroExecution, paramConflict,
 } from './client.ts';
-import { MAX_ALIASES, peerVeto, sumObservedTrades, tradeAmountConflict } from './evidence-facts.ts';
+import { MAX_ALIASES, peerVeto, sameFillAverage, sumObservedTrades, tradeAmountConflict } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import type { Runtime } from './execution.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
@@ -136,8 +136,10 @@ function settledEcho(book: Book, row: Record<string, unknown>, trade: boolean, n
       prior.filled === fact.filled && prior.tradePrice === fact.tradePrice;
   }
   const amount = fact.hedgeTerminal?.executedAmount;
+  if (ref.amount !== undefined && order.executedAmount !== undefined && ref.amount !== order.executedAmount) return false;
   return row.state === order.status && fact.at === order.at && fact.filled === order.filled &&
-    fact.orderAvg === order.average && (amount === undefined || amount === (order.executedAmount ?? ref.amount));
+    (amount === undefined || amount === (order.executedAmount ?? ref.amount)) &&
+    (fact.orderAvg === order.average || sameFillAverage(order, order, fact.hedgeTerminal));
 }
 
 // 同户反证不能绑定受理号或确认成交。只有明确的其他 UID 才能排除，客户号命中但

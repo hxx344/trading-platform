@@ -4,6 +4,7 @@ import {
   CancelReplyError, cleanMakerReport, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, POST_ONLY_REJECTION, ReadFailure, readVeto, TerminalOpenOrdersError, verifiedAssets,
 } from './client.ts';
 import { capturePush, FULL_FILL_TIME_SKEW_MS, hasUnboundPendingCandidate, rememberEvidence, validateReport, watchEvidence } from './evidence.ts';
+import { comparisonReport, sameCumulative, tradeAmountConflict } from './evidence-facts.ts';
 import type { Runtime } from './execution.ts';
 import { recordFirstLegResult } from './entry-rejects.ts';
 import { D, matched, requireCurrent, requireOwned, requirePlan } from './guards.ts';
@@ -454,8 +455,7 @@ export function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: 
     if (openFilled.lt(0) || openFilled.gt(settledFilled)) return false;
     if (open.terminal) {
       if (open.status !== s.status || !openFilled.eq(settledFilled)) return false;
-      if (open.average === null || s.average === null) return open.average === s.average;
-      return new D(open.average).eq(s.average);
+      return sameCumulative(s, open);
     }
     if (!NON_TERMINAL_STATUSES.has(open.status)) return false;
     if (open.status === 'PARTIALLY_FILLED' && (openFilled.isZero() || !openFilled.lt(open.qty))) return false;
@@ -463,7 +463,10 @@ export function matchesSettledOpenOrder(open: Order, record: SettledOrder, now: 
     if (open.average === null) return false;
     const openAvg = new D(open.average);
     if (!openAvg.gt(0)) return false;
-    if (openFilled.eq(settledFilled) && s.average !== null && !openAvg.eq(s.average)) return false;
+    if (openFilled.eq(settledFilled)) {
+      if (!sameCumulative(s, open)) return false;
+    } else if (open.executedAmount && ((s.executedAmount && new D(open.executedAmount).gte(s.executedAmount)) ||
+        tradeAmountConflict({ ...open, fillTick: s.fillTick }, {}))) return false;
     if (!isMarketOrder(s)) {
       const limitPrice = new D(open.price);
       if (open.side === 'BUY' ? openAvg.gt(limitPrice) : openAvg.lt(limitPrice)) return false;
@@ -1581,7 +1584,8 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
       if (!auditAssets || recovering || more() || !gate?.terminal || gate.status !== 'FILLED' ||
           gate.id !== s.pendingId || !gate.average || !new D(gate.filled).eq(maker.qty) ||
           !s.inBatch || !s.pendingAt || s.pendingOrderRegressed || s.job?.hedgeCheck || now() >= batchDeadline ||
-          (s.iocEvidence && !s.job?.ioc) || (s.pendingOrderAvg && !new D(s.pendingOrderAvg).eq(gate.average)) ||
+          (s.iocEvidence && !s.job?.ioc) || (s.pendingOrderAvg && !new D(s.pendingOrderAvg).eq(gate.average) &&
+            comparisonReport(gate, s).average !== s.pendingOrderAvg) ||
           repeatedId || prematureCancel || cancelInFlight || link?.version !== linkVersion ||
           !fast?.canRecheckHedge(gate.id)) {
         throw conflict('对冲补读期间新增成交尚未由同号满成终态核清');
@@ -2186,10 +2190,9 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         const matchingTerminal = () => {
           if (!terminalPush) return undefined;
           const latest = fast?.report('pending');
-          const sameAvg = latest && (latest.average === terminalPush.average ||
-            (latest.average !== null && terminalPush.average !== null && new D(latest.average).eq(terminalPush.average)));
           if (!latest || !latest.terminal || latest.id !== terminalPush.id || latest.status !== terminalPush.status ||
-              !new D(latest.filled).eq(terminalPush.filled) || !sameAvg || latest.at < terminalPush.at) return undefined;
+              !new D(latest.filled).eq(terminalPush.filled) || !sameCumulative(latest, terminalPush) ||
+              latest.at < terminalPush.at) return undefined;
           return latest;
         };
         if (terminalPush && !withdrawing && !needsLookup() && matchingTerminal()) {

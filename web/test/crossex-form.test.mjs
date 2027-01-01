@@ -408,6 +408,12 @@ test('CrossEx 争议保仓停止仅显示服务端确认的入口及对应原请
     assert.equal(canVerifyBatchStop({ reviewBatch: 'precision', reviewBlock }), false);
     assert.match(reviewBatchHint({ reviewBatch: 'unsettled', reviewBlock }), reason);
   }
+  const position = '本批持仓身份已变化或缺失，已停止自动恢复，请人工核对原单与持仓';
+  const reason = refusalHint(409, 'precondition_failed', position);
+  const rejection = new Error('原请求 control-id 已被拒绝，未派发。');
+  assert.match(confirmedRefusal('control-id', reason, rejection), /同量换仓.*持仓编号.*创建时间/);
+  assert.equal(confirmedRefusal('other-id', reason, rejection), null);
+  assert.equal(refusalHint(409, 'precondition_failed', position + ' fixture-secret'), undefined);
   for (const leg of ['首腿', '对冲']) {
     const text = leg + '原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
     const hint = refusalHint(409, 'precondition_failed', text);

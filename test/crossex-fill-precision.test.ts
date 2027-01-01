@@ -103,6 +103,65 @@ test('CX-FILL-PROGRESS 同毫秒分段先证明整笔数量，显式金额和其
     { batch, trades: { [base.text]: trades } }), true);
 });
 
+test('CX-FILL-MISSING 同毫秒分段无法唯一归属时保留末笔与进度待核，金额实错仍作反证', () => {
+  const a = { ...first, filled: '3' }, b = { ...last }, c = { ...first, tradeId: '13', filled: '1' };
+  const partial = { orderId: base.id, at, filled: '1', orderAvg: '3.85495',
+    progressAmount: { filled: '1', amount: '3.85495', partial: true as const } };
+  const rows = { 'trade-11': a, 'trade-12': b };
+  const veto = { batch, trades: { [base.text]: rows }, progressAverages: { [base.text]: { '1': '3.85495' } } };
+  const late = lateEvidence(base, c, undefined, true, undefined, veto);
+  assert.ok(typeof late === 'object' && late.key === 'trade-13' && late.missingProgress);
+  const early = lateEvidence(base, partial, 'PARTIALLY_FILLED', false, undefined,
+    { batch, trades: { [base.text]: { ...rows, 'trade-13': c } } });
+  assert.ok(typeof early === 'object' && early.progress?.filled === '1' && early.missingProgress);
+  assert.equal(lateEvidence(base, { ...c, tradePrice: '3.85496' }, undefined, true, undefined, veto), true);
+  assert.equal(push(base, emptyEvidence(), partial, a, b, c, terminal(base)).pendingConflict, true);
+});
+
+test('CX-FILL-BOUND 单行累计额与均价、限价或逐笔网格矛盾，缺笔与精确均价先到也要拦截', () => {
+  const limit = { ...base, orderType: undefined, price: '3.86' };
+  for (const bad of [{ ...limit, executedAmount: '10000' }, { ...limit, price: '3.85494' }]) {
+    for (const rows of [[], [first]]) {
+      const state = push(bad, emptyEvidence(), ...rows, terminal(bad));
+      assert.equal(state.pendingConflict, true);
+      assert.ok(reportVerdict(bad, bad, state, false));
+    }
+  }
+  const fine = { ...limit, average: '3.854948' };
+  for (const [a, b] of [[fine, limit], [limit, fine]]) {
+    const state = push(limit, emptyEvidence(), terminal(a), terminal(b),
+      { ...first, tradePrice: '3.854949' }, { ...last, tradePrice: '3.854944' });
+    assert.equal(state.pendingConflict, true);
+  }
+});
+
+test('CX-FILL-PARTIAL 同号同额活单、撤余两种均价正反序与结清后回声不改变累计量', () => {
+  const order = { ...base, orderType: undefined, price: '3.86', qty: '7', status: 'CANCELLED' };
+  for (const [x, y] of [['3.85494', '3.854948'], ['3.854948', '3.85494']]) {
+    const live = { ...order, terminal: false, status: 'PARTIALLY_FILLED', average: x };
+    const cancel = { ...order, average: y, at: at + 1 };
+    const partial = (average: string): Observation => ({ orderId: order.id, at, filled: '5', orderAvg: average,
+      orderAmount: order.executedAmount, progressAmount: { filled: '5', amount: order.executedAmount!, partial: true } });
+    const final = { ...terminal(cancel), at: at + 1 };
+    const before = push(order, emptyEvidence(), partial(x));
+    assert.equal(reportVerdict({ ...live, average: y }, order, before, false), undefined);
+    assert.equal(reportVerdict(cancel, order, before, false), undefined);
+    for (const rows of [[partial(x), final], [final, partial(x)], [partial(x), partial(y), final]]) {
+      const state = rows.reduce((s, row) => push(order, s, row), push(order, emptyEvidence(), first, last));
+      assert.equal(state.pendingConflict, false);
+      assert.equal(reportVerdict(cancel, order, state, false), undefined);
+    }
+    const veto = { batch, trades: { [order.text]: trades } };
+    assert.notEqual(lateEvidence(cancel, partial(x), live.status, false, undefined, veto), true);
+    for (const bad of [peerVeto(partial(x)), { ...partial(x), at: at + 2 },
+      { ...partial(x), progressAmount: undefined }, { ...partial(x), orderAvg: '3.85493' }]) {
+      assert.equal(lateEvidence(cancel, bad, live.status, false, undefined, veto), true);
+    }
+    assert.equal(push(order, before, { ...final, orderAmount: undefined,
+      hedgeTerminal: { ...final.hedgeTerminal!, executedAmount: undefined } }).pendingConflict, true);
+  }
+});
+
 test('CX-FILL-CANCEL 只减 IOC 部分撤余跨一毫秒必须独立精确核额且逐笔完整', () => {
   const order = { ...base, orderType: undefined, price: '3.86', qty: '7', status: 'CANCELLED' };
   const state = push(order, emptyEvidence(), terminal(order), first, { ...last, at: at + 1 });

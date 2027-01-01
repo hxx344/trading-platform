@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { ContractError } from '../src/contracts.ts';
+import { POSITION_REVIEW } from '../src/crossex/batch-positions.ts';
 import { OrderRejected } from '../src/crossex/client.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import type { MarketFeed, Quote } from '../src/crossex/market.ts';
@@ -164,6 +165,12 @@ test('P1-12 契约：src/crossex 全部静态 command 409/OrderRejected/ReadFail
     if (!refusalHint(409, 'precondition_failed', msg)) missing.push(msg);
   }
   assert.deepEqual(missing, [], `后端可达 409 文案缺失前端 refusalHints 映射：\n${missing.join('\n')}`);
+});
+
+test('CrossEx 持仓身份核对拒绝只匹配后端具名 POSITION_REVIEW，提示同量换仓核对项', () => {
+  const hint = refusalHint(409, 'precondition_failed', POSITION_REVIEW);
+  assert.match(hint ?? '', /同量换仓.*两腿原单.*持仓编号.*创建时间.*保留待核/);
+  assert.equal(refusalHint(409, 'precondition_failed', POSITION_REVIEW + ' 附加文本'), undefined);
 });
 
 test('#85 P2-1 契约：src/crossex 全部反引号模板字面量 409/rebalance 阻断与封顶样本均被 refusalHint 精确覆盖且防反射', () => {

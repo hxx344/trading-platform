@@ -84,6 +84,12 @@ export interface Ledger extends PendingEvidence {
     confirmedConflict?: true;
     /** 新版确认的原号反证。旧 confirmedConflict 未保存触发行，禁止自动推断原因。 */
     hardConflict?: true;
+    /** 旧争议等待补读原规格时看到的同号同量同额终态。每个均价都要独立核对。 */
+    legacyAverages?: Record<string, string[]>;
+    /** 只有本组完整原号回报可复现精确价先到的旧冲突。 */
+    legacyWitness?: Record<string, string>;
+    /** 完整逐笔仍不能唯一分组成中间进度。缺证不能等同确切反证。 */
+    missingProgress?: true;
     /** 已见同号同额的截短回声，结清后仍须精确核对逐笔金额。 */
     strictAmounts?: Record<string, true>;
     /** 本批等价差期间核对 Gate 原号的快照，不作为补单授权。 */

@@ -108,7 +108,12 @@ test('Bitget UTA 专户和交易账户导入均能核仓、按原号开平并阻
   const h = createFakeBitgetKoruHarness();
   h.venues.bitget.uta = true;
   const bg = { uid: h.venues.bitget.uid, apiKey: 'native-bg-key', apiSecret: 'native-bg-secret', passphrase: 'native-bg-pass', uta: true };
-  const e = await setupConfiguredEngine(dir, h, { nativeBitget: { load: () => bg } });
+  // 模拟连续的交易所持仓回报，让平仓后空列表严格晚于临发时的实仓。
+  const fetch: typeof h.fetch = (url, init) => {
+    if (new URL(url).pathname === '/api/v3/position/current-position') h.advance(1);
+    return h.fetch(url, init);
+  };
+  const e = await setupConfiguredEngine(dir, h, { fetch, monotonic: h.now, nativeBitget: { load: () => bg } });
   try {
     assert.equal(JSON.parse(readFileSync(join(dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE), 'utf8')).bitget.uta, true);
     await e.saveConfig({ makerVenue: 'bitget' }, { requestId: 'uta-maker' });

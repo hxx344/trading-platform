@@ -813,3 +813,42 @@ test('确认未创建使用账户首个请求时间，分页读取结束时的�
   assert.equal(h.ex.jobView(jobId).strategyPending, true);
   assert.equal(h.ex.jobView(jobId).locked, true);
 }, { budgets: { callTimeoutMs: 35_000 } }));
+
+test('追价认领停止后的二次查单途中接管，冲突事件回滚不丢身份反证', () => withHarness(async h => {
+  h.bybit.inject({ operation: 'strategy-place', mode: 'lost-response', filled: '0.3' });
+  const { jobId } = await previewAndConfirm(h, chaseIntent());
+  await h.ex.tick();
+  const [real] = h.bybit.strategiesOf('BY2002');
+  const stop = h.bybit.stopStrategy.bind(h.bybit), query = h.bybit.queryStrategy.bind(h.bybit);
+  const refused = 'exec-v1-' + randomUUID();
+  let stopped = false, handedOff = false;
+  h.bybit.stopStrategy = async (...args) => {
+    assert.throws(() => h.ex.acknowledge(jobId, refused, SESSION), code('withdrawal_pending'));
+    assert.equal(h.ex.jobView(jobId).locked, true);
+    const result = await stop(...args);
+    stopped = true;
+    return result;
+  };
+  h.bybit.queryStrategy = async (...args) => {
+    const found = await query(...args);
+    if (!stopped || !found) return found;
+    assert.equal(h.ex.jobRequestStatus('acknowledge', refused, SESSION).state, 'rejected');
+    h.ex.acknowledge(jobId, randomUUID(), SESSION);
+    handedOff = true;
+    return { ...found, side: 'sell' };
+  };
+  h.store.db.exec("CREATE TEMP TRIGGER stop_conflict BEFORE INSERT ON events WHEN NEW.type='strategy-identity-mismatch' BEGIN SELECT RAISE(ABORT, '冲突事件失败'); END");
+  await h.ex.adoptStrategy({ jobId, requestId: randomUUID(), strategyId: real.strategyId }, SESSION);
+  assert.equal(handedOff, true);
+  assert.equal(h.ex.jobView(jobId).locked, false);
+  h.store.db.exec('DROP TRIGGER stop_conflict');
+  h.bybit.queryStrategy = query;
+  h.bybit.stopStrategy = stop;
+  takeover(h);
+  await h.ex.tickJobs();
+  assert.equal(h.ex.confirmedJobStops([]), null);
+  assert.match(h.ex.handoffs().items[0]!.message, /身份或累计量冲突/);
+  assert.equal(h.ex.handoffs().items[0]!.review, null);
+  assert.equal(h.bybit.calls['strategy-stop'], 1);
+  assert.equal(h.binance.calls.place, 0);
+}));

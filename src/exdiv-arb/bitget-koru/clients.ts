@@ -385,7 +385,14 @@ function pendingOrder(venue: 'bitget' | 'binance', row: Record<string, unknown>,
 
 // 人工复核只用这些字段保存下界和反证。单个字段缺失不能遮住同行的方向、累计量或后续行。
 // 不捕获回调异常，写账失败必须中断复核。完整性与结清条件仍由原有严格解析器判定。
-type PendingObserver = (row: Partial<RemotePendingOrderInfo>) => void;
+export type PendingOrderEvidence = Partial<RemotePendingOrderInfo> & {
+  /** 已明确是其他合约或产品，与接口漏回合约区分。 */
+  otherMarket?: boolean;
+  /** OKX 先交付身份，核实合约乘数后另交付股数。 */
+  identityOnly?: boolean;
+  positiveWithoutUnits?: boolean;
+};
+type PendingObserver = (row: PendingOrderEvidence) => void;
 function evidenceField<T>(read: () => T): T | undefined {
   try { return read(); } catch (err) {
     if (!(err instanceof ShapeError)) throw err;
@@ -398,8 +405,10 @@ function observePendingPage(source: 'bitget' | 'uta' | 'binance', rows: unknown,
   const binance = source === 'binance', uta = source === 'uta';
   for (const row of rows) {
     if (!isRecord(row)) continue;
-    const rawSymbol = binance ? row.symbol : evidenceField(() => bitgetSymbol(row.symbol));
-    const symbol = typeof rawSymbol === 'string' && TARGET_SYMBOLS.has(rawSymbol) ? rawSymbol as BitgetKoruSymbol : undefined;
+    const rawSymbol = typeof row.symbol === 'string' ? (binance ? row.symbol : row.symbol.toUpperCase()) : '';
+    const symbol = TARGET_SYMBOLS.has(rawSymbol) ? rawSymbol as BitgetKoruSymbol : undefined;
+    const otherMarket = (!!rawSymbol.trim() && !symbol)
+      || (uta && typeof row.category === 'string' && !!row.category && row.category !== BITGET_PRODUCT_TYPE);
     const clientId = binance ? row.clientOrderId : row.clientOid;
     const side = evidenceField(() => tradeSide(row.side));
     const flag = evidenceField(() => reduceFlag(row.reduceOnly));
@@ -419,15 +428,16 @@ function observePendingPage(source: 'bitget' | 'uta' | 'binance', rows: unknown,
     const orderType = typeof type === 'string' ? type.toLowerCase() : undefined;
     const tif = typeof force === 'string' ? force.toLowerCase() : undefined;
     const size = binance ? row.origQty : uta ? row.qty : row.size;
-    const total = binance ? row.executedQty : uta ? row.cumExecQty : row.baseVolume;
+    const total = evidenceField(() => amount(binance ? row.executedQty : uta ? row.cumExecQty : row.baseVolume, '已成交量', 'nonnegative'));
     observe({
-      venue: binance ? 'binance' : 'bitget', symbol, isAlgo: false,
+      venue: binance ? 'binance' : 'bitget', symbol, otherMarket, isAlgo: false,
       ordId: evidenceField(() => checkedOrderId(row.orderId)),
       clOrdId: typeof clientId === 'string' ? clientId : undefined,
       side, positionSide: pos, reduceOnly, orderType,
       tif: orderType === 'market' ? 'market' : !binance && tif === 'post only' ? 'post_only' : tif,
-      qty: evidenceField(() => amount(size, '挂单量')),
-      filledQty: evidenceField(() => amount(total, '已成交量', 'nonnegative')),
+      qty: symbol && !otherMarket ? evidenceField(() => amount(size, '挂单量')) : undefined,
+      filledQty: symbol && !otherMarket ? total : undefined,
+      positiveWithoutUnits: !symbol && !!total && !isZero(total),
       price: orderType === 'market' ? '0' : evidenceField(() => amount(row.price, '委托限价')),
     });
   }
@@ -1743,30 +1753,42 @@ export function createOkxClient(options: VenueClientOptions & {
   }
 
   async function observeOkxPage(rows: unknown[], observe: PendingObserver, signal: AbortSignal) {
-    // 各合约独立折股。另一合约规格读取失败时仍先留住本单反证，禁止用默认乘数。
-    const groups = new Map<BitgetKoruSymbol, Record<string, unknown>[]>();
+    // 第一遍无网络依赖。合约缺项或不在交易范围内时也要识别原号、方向和未能折股的正成交。
+    const groups = new Map<BitgetKoruSymbol, { identity: PendingOrderEvidence; size?: string; total?: string }[]>();
     for (const row of rows) {
-      if (!isRecord(row) || typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
-      const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
+      if (!isRecord(row)) continue;
+      const instId = typeof row.instId === 'string' ? row.instId : '';
+      const symbol = TARGET_OKX_INST_IDS.has(instId) ? SYMBOL_BY_OKX_INST_ID[instId] : undefined;
+      const type = typeof row.ordType === 'string' ? row.ordType : undefined;
+      const total = evidenceField(() => amount(row.accFillSz, 'accFillSz', 'nonnegative'));
+      const identity: PendingOrderEvidence = {
+        venue: 'okx', symbol, otherMarket: !!instId.trim() && !symbol, isAlgo: false, orderType: type, tif: type,
+        ordId: evidenceField(() => identifier(row.ordId, 'ordId')),
+        clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : undefined,
+        side: evidenceField(() => tradeSide(row.side)),
+        positionSide: evidenceField(() => positionSide(row.posSide)),
+        reduceOnly: evidenceField(() => reduceFlag(row.reduceOnly)),
+        price: type === 'market' ? '0' : evidenceField(() => amount(row.px, 'px')),
+      };
+      observe({ ...identity, identityOnly: !!symbol, positiveWithoutUnits: !symbol && !!total && !isZero(total) });
+      if (!symbol) continue;
       const group = groups.get(symbol) ?? [];
       if (!groups.has(symbol)) groups.set(symbol, group);
-      group.push(row);
+      group.push({ identity, total, size: evidenceField(() => amount(row.sz, 'sz')) });
     }
+    // 第二遍分合约折股，禁止默认乘数。规格失败或正张数折股后低于精度，均保留不可量化反证。
     const results = await Promise.allSettled([...groups].map(async ([symbol, group]) => {
-      const spec = await getOkxContractSpec(symbol, signal);
-      for (const row of group) {
-        const type = typeof row.ordType === 'string' ? row.ordType : undefined;
-        observe({
-          venue: 'okx', symbol, isAlgo: false, orderType: type, tif: type,
-          ordId: evidenceField(() => identifier(row.ordId, 'ordId')),
-          clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : undefined,
-          side: evidenceField(() => tradeSide(row.side)),
-          positionSide: evidenceField(() => positionSide(row.posSide)),
-          reduceOnly: evidenceField(() => reduceFlag(row.reduceOnly)),
-          qty: evidenceField(() => contractsToShares(amount(row.sz, 'sz'), spec.mult)),
-          filledQty: evidenceField(() => contractsToShares(amount(row.accFillSz, 'accFillSz', 'nonnegative'), spec.mult)),
-          price: type === 'market' ? '0' : evidenceField(() => amount(row.px, 'px')),
-        });
+      let mult: string;
+      try { mult = (await getOkxContractSpec(symbol, signal)).mult; } catch (err) {
+        for (const { identity, total } of group) {
+          if (total && !isZero(total)) observe({ ...identity, positiveWithoutUnits: true });
+        }
+        throw err;
+      }
+      for (const { identity, size, total } of group) {
+        const filledQty = total && contractsToShares(total, mult);
+        observe({ ...identity, qty: size && contractsToShares(size, mult), filledQty,
+          positiveWithoutUnits: !!total && !isZero(total) && (!filledQty || isZero(filledQty)) });
       }
     }));
     for (const result of results) if (result.status === 'rejected') throw result.reason;

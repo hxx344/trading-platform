@@ -461,6 +461,78 @@ test('原生跨所等账户返回再恢复，晚到的外壳状态不重置输�
   assert.equal(await quantity.inputValue(), '', '执行服务变化后旧参数不能写回');
 });
 
+test('原生跨所慢登录可填草稿，禁用停发和规则操作，只核对当前登录原号', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const shellState = { generation: 1, transport: 'simulated', modules: { nativeSpread: true }, monitor: null };
+  const site = await serve(t, () => ({ shell: () => shellState }));
+  const page = await openPage(t, browser, site, viewport);
+  const login = async () => {
+    const response = await page.context().request.get(site.origin + '/api/shell');
+    const scope = response.headers()['x-pa-trade-session'];
+    await response.dispose();
+    assert.match(scope, /^[a-f0-9]{64}$/);
+    return scope;
+  };
+  const previous = await login();
+  await site.login(page.context());
+  const current = await login();
+  assert.notEqual(current, previous);
+  const key = 'trading-platform:native-spread:confirm:v1:/:login:';
+  const old = { kind: 'manual', previewId: randomUUID(), requestId: 'exec-v1-' + randomUUID() };
+  const saved = { kind: 'auto', previewId: randomUUID(), requestId: 'exec-v1-' + randomUUID() };
+  const entries = { [key + previous]: JSON.stringify(old), [key + current]: JSON.stringify(saved) };
+  await page.addInitScript(entries => {
+    for (const [key, value] of Object.entries(entries)) sessionStorage.setItem(key, value);
+  }, entries);
+  const stored = () => page.evaluate(keys => keys.map(key => sessionStorage.getItem(key)), Object.keys(entries));
+  const shell = await nextRequest(page, '**/api/shell');
+  const ticket = { symbol, longVenue: venues[0], shortVenue: venues[1], action: 'open', quantity: '0.01', slippageBps: 10 };
+  const rule = { revision: 1, phase: 'waiting', note: '等待价差', held: '0', completed: 0, positionVerified: true, stopping: false };
+  const timed = { totalQuantity: '0.09', maxQuantity: '0.04', intervalSec: 12, spreadPercent: '0.6', maxLegUsdt: '6000' };
+  const ladder = { levels: [{ openPercent: '1', closePercent: '0.1', targetUsdt: '600' }],
+    minOrderUsdt: '60', maxOrderUsdt: '600', sizing: { price: '60000', step: '0.001' } };
+  const rules = [
+    { ...rule, id: saved.previewId, ticket: { ...ticket, automation: { timed } } },
+    { ...rule, id: randomUUID(), ticket: { ...ticket, symbol: 'ETHUSDT', automation: { ladder, rounds: 1, maxLegUsdt: '600' } } },
+  ];
+  const reads = [], writes = [];
+  page.on('request', request => {
+    if (request.method() !== 'GET' && /\/api\/(native-spread|trade-requests|jobs)\//.test(request.url())) writes.push(request.url());
+  });
+  await page.route('**/api/native-spread/state', route => json(route, {
+    venues, rules, portfolio: portfolio('0', rules), jobs: [], transport: 'simulated', error: null,
+  }));
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.route('**/api/trade-requests/v1/status?*', route => {
+    const request = route.request();
+    const query = Object.fromEntries(new URL(request.url()).searchParams);
+    reads.push({ ...query, login: request.headers()['x-pa-trade-session'] });
+    return json(route, { version: 1, ...query, state: 'accepted',
+      receipt: { acceptedAt: Date.now(), reference: { kind: 'native-rule', id: saved.previewId } },
+      result: { state: 'available', value: rules[0] } });
+  });
+  await page.goto(site.origin + '/#/native-spread');
+  const quantity = page.getByLabel('每腿数量（BTC）');
+  await quantity.fill('0.012');
+  assert.equal(await quantity.inputValue(), '0.012');
+  const controls = ['停止计划', '停止规则', '只平不开', /暂停全部开仓/].map(name =>
+    page.locator('#native-rules').getByRole('button', { name, exact: true }));
+  assert.equal(await page.getByRole('button', { name: '预览双腿委托' }).isDisabled(), true);
+  for (const control of controls) assert.equal(await control.isDisabled(), true);
+  assert.equal(await page.locator('.ns-pending-review').count(), 0);
+  assert.deepEqual(await stored(), Object.values(entries));
+  assert.deepEqual(reads, []);
+  assert.deepEqual(writes, []);
+  await json(await shell.taken, shellState);
+  await page.locator('.ns-ticket').getByText('已核实受理 ' + saved.previewId).waitFor();
+  for (const control of controls) assert.equal(await control.isEnabled(), true);
+  assert.deepEqual(reads, [{ domain: 'execution', operation: 'native-start', requestId: saved.requestId, login: current }]);
+  assert.deepEqual(await stored(), [JSON.stringify(old), null]);
+  assert.deepEqual(writes, []);
+});
+
 test('原生确认等待二次校验时切换通道，迟到的校验结果不能重发，返回只按原号核对', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());

@@ -11,7 +11,7 @@ import { anySignal } from '../../any-signal.mjs';
 import { add, cmp, fromUnits, isZero, mul, sub, units } from '../../decimal.ts';
 import { sanitizeErrorText } from '../types.ts';
 import { maskUid, type ResolvedAccountCredentials } from './accounts.ts';
-import { readPositionSnapshot, type RemoteOrderDetailInfo, type RemotePendingOrderInfo, type UtaOrderIdentity, type VenuePrivateClient } from './clients.ts';
+import { readPositionSnapshot, type PendingOrderEvidence, type RemoteOrderDetailInfo, type RemotePendingOrderInfo, type UtaOrderIdentity, type VenuePrivateClient } from './clients.ts';
 import { assertAllowedDirection, signedNumberToDecimal } from './pricing.ts';
 import {
   defaultAccountPositionRecord,
@@ -315,7 +315,7 @@ export function freezeOwner(deps: OrderRunnerDeps, account: ResolvedAccountCrede
 // V3 必须在解析保证金模式等其它字段之前核对原号。不同合约的无关委托不触碰本任务。
 export function observeUtaIdentity(
   deps: OrderRunnerDeps, account: ResolvedAccountCredentials, job: BitgetKoruJob, p: UtaOrderIdentity,
-  current?: BitgetKoruOrderRecord,
+  current?: BitgetKoruOrderRecord, reviewBySymbol = false,
 ): void {
   if (!account.credentials.bitgetUtaUid) return;
   for (const record of job.orders) {
@@ -324,6 +324,7 @@ export function observeUtaIdentity(
     const sameId = !!o.remoteOrdId && p.ordId === o.remoteOrdId;
     const sameClient = p.clOrdId === o.clOrdId;
     if (!sameId && !sameClient) continue;
+    if (reviewBySymbol && !sameClient && ((p.symbol && p.symbol !== o.symbol) || (p.category && p.category !== 'USDT-FUTURES'))) continue;
     if ((sameId && !!p.clOrdId && !sameClient) || (sameClient && o.remoteOrdId && !!p.ordId && !sameId)
       || (p.symbol && p.symbol !== o.symbol) || (p.category && p.category !== 'USDT-FUTURES')) {
       if (!o.ownerConflict) freezeOwner(deps, account, job, o);
@@ -753,6 +754,8 @@ function verifyOriginalFills(order: BitgetKoruOrderRecord, report: RemoteOrderDe
   order.fee = sum.totalFee;
 }
 
+const unscaledFill = '同号挂单已报正成交，缺少原合约或有效折股规格，无法核实股数';
+
 /** 仅供明确的人工核单。换密钥后不能沿用旧版的撤余授权、查无计数或增量对冲回调。 */
 export async function reviewRotatedOrder(
   deps: OrderRunnerDeps, job: BitgetKoruJob, order: BitgetKoruOrderRecord, account: ResolvedAccountCredentials,
@@ -768,7 +771,8 @@ export async function reviewRotatedOrder(
   }
   if (order.ownerConflict || order.receiptConflict) return { status: 'error', message: order.conflictHandoffId
     ? `原号冲突已登记人工接管（${order.conflictHandoffId}），保留隔离`
-    : '原号归属或受理回执冲突，请在交接区选择“登记原单冲突，保留隔离”并核对该专户' };
+    : (order.receiptConflict === unscaledFill ? unscaledFill : '原号归属或受理回执冲突')
+      + '，请在交接区选择“登记原单冲突，保留隔离”并核对该专户' };
   const { venue, symbol, clOrdId } = order;
   const client = deps.getClient(venue);
   const mode = account.accountMode === 'cross' ? undefined : account.accountMode;
@@ -814,37 +818,51 @@ export async function reviewRotatedOrder(
     verify();
     let stillOpen = false, incomplete = false;
     // 缺项只影响能否结清。逐行先留住累计下界和明确反证，不能因首行缺项或后页报错丢掉它们。
-    const observe = (row: Partial<RemotePendingOrderInfo>) => {
-      if (row.clOrdId !== clOrdId && row.ordId !== detail.ordId) return;
+    const observe = (row: PendingOrderEvidence) => {
+      // 交易所编号可能按合约重复。不同合约只有明确回显本机客户号才构成异主，绝不认领其数量。
+      const differentMarket = row.otherMarket || (row.symbol && row.symbol !== symbol);
+      if (row.clOrdId !== clOrdId && (row.ordId !== detail.ordId || differentMarket)) return;
       stillOpen = true;
       const sameOrder = (!row.ordId || row.ordId === detail.ordId) && (!row.clOrdId || row.clOrdId === clOrdId);
       const expectedSide = account.posMode === 'hedge' ? (order.side === 'buy') !== order.reduceOnly ? 'long' : 'short' : 'net';
       const expectedType = venue === 'okx' || order.orderType === 'market' ? order.orderType : 'limit';
       const tif = row.tif === 'gtx' ? 'post_only' : row.tif;
-      const previousQty = order.filledQty, previousConflict = order.ownerConflict;
-      if (sameOrder && !row.isAlgo && row.venue === venue && row.symbol === symbol
+      const previousQty = order.filledQty, previousConflict = order.ownerConflict, previousReceipt = order.receiptConflict;
+      if (sameOrder && !differentMarket && !row.isAlgo && row.venue === venue && row.positiveWithoutUnits) {
+        order.receiptConflict ??= unscaledFill;
+      }
+      if (sameOrder && !differentMarket && !row.isAlgo && row.venue === venue && row.symbol === symbol
         && row.filledQty && cmp(row.filledQty, previousQty) > 0) order.filledQty = row.filledQty;
-      if (!sameOrder || row.isAlgo || row.venue !== venue || (row.symbol && row.symbol !== symbol)
+      if (!sameOrder || row.isAlgo || row.venue !== venue || differentMarket
         || (row.side && row.side !== order.side) || (row.positionSide && row.positionSide !== expectedSide)
         || (row.reduceOnly != null && row.reduceOnly !== order.reduceOnly
           && !(venue === 'okx' && account.posMode === 'hedge' && order.reduceOnly))
         || (row.orderType && row.orderType !== expectedType) || (tif && tif !== order.orderType)
         || (row.qty && cmp(row.qty, order.qty) !== 0) || (row.filledQty && cmp(row.filledQty, order.qty) > 0)
         || (row.price && order.orderType !== 'market' && cmp(row.price, order.price) !== 0)) order.ownerConflict = true;
-      if (!row.clOrdId || !row.ordId || !row.positionSide || !row.symbol || !row.side || row.reduceOnly == null
-        || !row.orderType || !row.tif || !row.qty || !row.filledQty || !row.price) incomplete = true;
-      if (order.filledQty !== previousQty || order.ownerConflict !== previousConflict) {
+      if (!row.identityOnly && (!row.clOrdId || !row.ordId || !row.positionSide || !row.symbol || !row.side || row.reduceOnly == null
+        || !row.orderType || !row.tif || !row.qty || !row.filledQty || !row.price)) incomplete = true;
+      if (order.filledQty !== previousQty || order.ownerConflict !== previousConflict || order.receiptConflict !== previousReceipt) {
         deps.assertWriter?.();
-        order.lastError = order.ownerConflict ? '在簿委托与原号归属冲突' : '挂单列表已见更高累计成交，需重新核实原号和逐笔';
+        order.lastError = order.ownerConflict ? '在簿委托与原号归属冲突' : order.receiptConflict ?? '挂单列表已见更高累计成交，需重新核实原号和逐笔';
         order.updatedAt = deps.now();
         persistPostSend(deps, account, order, job, undefined, '换密钥挂单反证');
       }
     };
-    const pending = await read(s => client.readPendingOrders(account.credentials, s, mode, p => {
-      if (!s.aborted) observeUtaIdentity(deps, account, job, p, order);
-    }, row => { if (!s.aborted) observe(row); }));
+    const pending = await read(async s => {
+      // 取消信号可能在读乘数时到达。仍需记录已返回的原始证据，读取结束才关闭回调。
+      let observing = true;
+      try {
+        const result = await client.readPendingOrders(account.credentials, s, mode, p => {
+          if (observing) observeUtaIdentity(deps, account, job, p, order, true);
+        }, row => { if (observing) observe(row); });
+        s.throwIfAborted();
+        return result;
+      } finally { observing = false; }
+    });
     for (const row of [...pending.orders, ...pending.algos]) observe(row);
     if (order.ownerConflict) throw new OrderOwnerConflict('read-failed', '在簿委托与原号归属冲突');
+    if (order.receiptConflict) throw new Error(order.receiptConflict);
     verify();
     if (incomplete) throw new Error('同号挂单缺少客户号或持仓方向等字段，请待列表更新后再次核单');
     if (stillOpen) throw new Error('原号仍见挂单，请在原专户核实余单');
@@ -852,7 +870,8 @@ export async function reviewRotatedOrder(
   } catch (err) {
     deps.assertWriter?.();
     if (err instanceof OrderOwnerConflict) order.ownerConflict = true;
-    order.lastError = '换密钥只读复核待核：' + sanitizeErrorText(err);
+    order.lastError = '换密钥只读复核待核：' + (order.ownerConflict ? '在簿委托与原号归属冲突'
+      : order.receiptConflict ?? sanitizeErrorText(err));
     persistPostSend(deps, account, order, job, undefined, '换密钥人工复核反证');
     return { status: 'error', message: order.lastError };
   }

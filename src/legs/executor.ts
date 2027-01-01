@@ -1625,10 +1625,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
   // A synchronous takeover can occur while an attention order is being queried.
   const attentionReads = new Map<string, { job: Job; op: Operation }>();
+  const attentionWithdrawals = new Set<string>();
   function acknowledge(jobId: string, requestId: string, session: string, nativeReview?: string): ReturnType<typeof jobView> {
     if (!isExecutionRequestId(requestId)) reject('request_id', '请求编号无效');
     const kind = 'acknowledge', payload = digest({ kind, jobId, ...(nativeReview !== undefined ? { nativeReview } : {}) });
-    return write(() => {
+    const decision = write(() => {
       if (replayedCommand(db, requestId, kind, payload, session)) return jobView(jobId);
       const job = readJob(jobId);
       if (job.status !== 'attention') reject('not_attention', '只有待人工处理的任务需要确认', 409);
@@ -1639,6 +1640,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       const review = nativeReviewOf(job, ops);
       if (nativeReview !== review?.token || (job.market === 'native' && job.acknowledgedAt != null && !review)) {
         reject('native_review_changed', '人工核对内容已变化，请刷新并核实交易所原单后重新确认', 409);
+      }
+      if (attentionWithdrawals.has(jobId)) {
+        const refusal = new ContractError(409, 'withdrawal_pending', '原撤单或策略停止回执仍在核对，请稍后重新确认接管');
+        recordCommandRefusal(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() }, refusal);
+        return refusal;
       }
       recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() });
       for (const op of review?.eligible ?? []) {
@@ -1665,6 +1671,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       event(jobId, 'attention-acknowledged', { requestId });
       return jobView(jobId);
     });
+    if (decision instanceof ContractError) throw decision;
+    return decision;
   }
 
   // ---- strategies without an answer --------------------------------------------
@@ -2613,6 +2621,24 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
 
   /** Returns true only when this read verified the original order and found it still open. */
   async function reconcile(job: Job, op: Operation, verifyBinding?: () => void): Promise<boolean | void> {
+    if (job.market === 'native' || job.status !== 'attention' || job.acknowledgedAt != null)
+      return reconcileOriginal(job, op, verifyBinding);
+    // Includes the read after stopStrategy, whether initiated by adoption or the jobs loop.
+    if (readJob(job.id).acknowledgedAt != null) return;
+    attentionReads.set(op.id, { job, op });
+    try {
+      const open = await reconcileOriginal(job, op, verifyBinding);
+      if (op.handoffReading) write(() => {
+        const result = readOp(op.id);
+        if (result.handoffReading !== op.handoffReading) return;
+        delete result.handoffReading;
+        saveOp(result);
+      });
+      return open;
+    } finally { attentionReads.delete(op.id); }
+  }
+
+  async function reconcileOriginal(job: Job, op: Operation, verifyBinding?: () => void): Promise<boolean | void> {
     // A released create has nothing the venue can be asked about, and its release note must stay.
     if (op.releasedAt != null) return;
     const leg = legAt(job, op.leg), row = accountFor(leg.venue);
@@ -2843,6 +2869,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (FINAL_JOB.has(latest.status) && !guardedWithdrawal) reject('withdrawal_changed', '任务已转入结清或人工核对，本次撤单停止', 409);
       if (guardedWithdrawal) bindingStillValid(leg);
     };
+    const guardHandoff = job.status === 'attention' && job.market !== 'native';
+    if (guardHandoff) attentionWithdrawals.add(job.id);
     try {
       if (strategyId !== undefined) {
         const ack = parseStrategyAck(await callVenue('write', signal => chaseConnector(op.venue).stopStrategy(binding, strategyId, { signal, beforeSend })));
@@ -2899,6 +2927,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         }
         current.note = note; saveOp(current);
       });
+    } finally {
+      if (guardHandoff) attentionWithdrawals.delete(job.id);
     }
     if (strategyId === undefined) return;
     try { await reconcile(job, readOp(op.id)); } catch (error) { if (error instanceof WriterLostError) throw error; }
@@ -3672,19 +3702,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         }
         const verifyWithdrawal = !!job.fourLegQuantityIssue || disputedJobs.has(job.id) || !isStrategy(current);
         if (verifyWithdrawal && (current.identityMismatchAt != null || !originalOrder(job, current))) continue;
-        let verifiedOpen: boolean | void = false;
-        if (current.state === 'unknown' || current.state === 'open') {
-          if (job.market !== 'native') attentionReads.set(current.id, { job, op: current });
-          try {
-            verifiedOpen = await reconcile(job, current);
-            if (current.handoffReading) write(() => {
-              const result = readOp(current.id);
-              if (result.handoffReading !== current.handoffReading) return;
-              delete result.handoffReading;
-              saveOp(result);
-            });
-          } finally { attentionReads.delete(current.id); }
-        }
+        const verifiedOpen = (current.state === 'unknown' || current.state === 'open') && await reconcile(job, current);
         const latest = readOp(op.id);
         // Read again: a person may have acknowledged the job while the reconcile above was waiting on the venue.
         const shouldWithdraw = verifyWithdrawal ? verifiedOpen === true : (latest.adoptedAt != null || verifiedOpen === true);

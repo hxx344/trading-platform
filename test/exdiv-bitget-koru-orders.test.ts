@@ -336,6 +336,105 @@ test('四腿挂单留证写入异常原样上抛，未带留证回调的 Binance
   }
 });
 
+test('换版人工核单先核对合约与方向，不能折股的正成交重启后继续隔离', async t => {
+  for (const [source, scenario, expected] of [
+    ['okx', '缺合约反向', '异主'], ['okx', '缺合约正成交', '未折股'], ['okx', '缺合约零成交', '核清'],
+    ['okx', '规格失效', '未折股'], ['okx', '规格失效反向', '异主'],
+    ['okx', '同客户号异合约', '异主'], ['okx', '仅交易所号相同', '核清'],
+    ['binance', '同客户号异合约', '异主'], ['binance', '缺合约正成交', '未折股'],
+    ['binance', '仅交易所号相同', '核清'], ['bitget', '同客户号异合约', '异主'],
+    ['uta', '同客户号异合约', '异主'], ['uta', '仅交易所号相同', '核清'],
+  ] as const) {
+    await t.test(`${source} ${scenario}`, async t => {
+      const venue = source === 'uta' ? 'bitget' : source;
+      const f = fixture(t, venue);
+      const cfg = venue === 'okx' ? f.h.venues.okxByApiKey.get('okx-key-1')! : f.h.venues[venue];
+      cfg.uid = f.account.uid = `76${process.pid}03`;
+      const accountId = f.account.accountId = venue === 'okx' ? 'okx-test' : venue + '-dedicated';
+      if (source === 'uta') {
+        cfg.uta = true;
+        f.account.credentials.bitgetUtaUid = cfg.uid;
+      }
+      const create = () => createBitgetKoruEngine({ dataDir: f.dir, store: f.store, fetch: f.fetchImpl, now: f.h.now, handoffMinGapMs: 2 });
+      let engine = create();
+      const keep = setInterval(() => {}, 1000);
+      try {
+        const configure = venue === 'binance' ? engine.configureBinanceAccount : engine.configureBitgetAccount;
+        const input = { source: 'dedicated', accountId, ...f.account.credentials };
+        await (venue === 'okx' ? engine.addOkxAccount : configure)(input, { requestId: 'create' });
+        f.h.behavior.placeMode = () => ({ fillQty: '2' });
+        f.h.behavior.fillsEmptyWhenFilled = { [venue]: true };
+        assert.equal((await f.execute()).status, 'uncertain');
+        f.store.upsertJob({ ...f.job, status: 'attention' });
+        f.h.behavior.fillsEmptyWhenFilled = {};
+        const { accounts } = engine.stateView();
+        const pendingReviewId = (venue === 'okx' ? accounts.okx[0]! : accounts[venue]).pendingReviewId;
+        await (venue === 'okx' ? engine.rotateOkxAccountCredentials : configure)(
+          { ...input, apiSecret: 'rotated', pendingReviewId }, { requestId: 'rotate' });
+        const before = f.requests.length;
+        const order = f.h.orders[0]!;
+        const unrelated = scenario === '仅交易所号相同';
+        const foreign = unrelated || scenario === '同客户号异合约';
+        const clientId = unrelated ? 'unrelated' : order.clOrdId;
+        const side = scenario.endsWith('反向') || unrelated ? (order.side === 'buy' ? 'sell' : 'buy') : order.side;
+        const total = scenario === '缺合约零成交' || scenario === '缺合约反向' ? '0' : '3';
+        const symbol = foreign ? 'BTCUSDT' : undefined;
+        let served = false, failedSpec = false, directionSaved = false;
+        f.mock.fetch = async (url, init) => {
+          const path = new URL(url).pathname;
+          if (served && scenario.startsWith('规格失效') && path.endsWith('/public/instruments')) {
+            failedSpec = true;
+            directionSaved = !!f.read().ownerConflict;
+            return Response.json({ code: '50001', data: [] }, { status: 500 });
+          }
+          if (served) return f.h.fetch(url, init);
+          if (path.endsWith('/api/v5/trade/orders-pending')) {
+            served = true;
+            if (scenario.startsWith('规格失效')) f.h.advance(301_000);
+            const instId = scenario.startsWith('缺合约') ? undefined : foreign ? 'BTC-USDT-SWAP' : 'KORU-USDT-SWAP';
+            return Response.json({ code: '0', data: [{ instId, ordId: order.ordId, clOrdId: clientId, side, posSide: 'net',
+              reduceOnly: false, ordType: 'post_only', sz: '10', px: '100', accFillSz: total }] });
+          }
+          if (path.endsWith('/openOrders')) {
+            served = true;
+            return Response.json([{ symbol, orderId: order.ordId, clientOrderId: clientId, side, positionSide: 'BOTH',
+              reduceOnly: false, type: 'LIMIT', timeInForce: 'GTX', origQty: '10', price: '100', executedQty: total }]);
+          }
+          if (path.endsWith('/orders-pending') || path.endsWith('/unfilled-orders')) {
+            served = true;
+            const row = { symbol, orderId: order.ordId, clientOid: clientId, side, posSide: 'net', orderType: 'limit', price: '100' };
+            const data = source === 'uta' ? { list: [{ ...row, category: 'USDT-FUTURES', qty: '10', timeInForce: 'post_only',
+              reduceOnly: 'no', cumExecQty: total, holdMode: 'one_way_mode', marginMode: 'crossed', orderStatus: 'partially_filled' }] }
+              : { entrustedList: [{ ...row, size: '10', force: 'post_only', reduceOnly: 'NO', baseVolume: total }] };
+            return Response.json({ code: '00000', data });
+          }
+          return f.h.fetch(url, init);
+        };
+        const first = await engine.reconcile({}, { requestId: 'first' });
+        assert.ok(served, first.job.message!);
+        if (scenario.startsWith('规格失效')) assert.ok(failedSpec);
+        if (scenario === '规格失效反向') assert.ok(directionSaved);
+        assert.equal(!!f.read().ownerConflict, expected === '异主', first.job.message!);
+        if (expected === '未折股') assert.match(f.read().receiptConflict!, /缺少原合约或有效折股规格/);
+        if (expected !== '核清' || !unrelated) assert.equal(first.job.status, 'attention', first.job.message!);
+        assert.equal(f.read().filledQty, '2');
+        f.mock.fetch = f.h.fetch;
+        engine.close();
+        engine = create();
+        await engine.tickAuto();
+        const result = await engine.reconcile({}, { requestId: 'second' });
+        if (expected === '核清') assert.equal(result.job.status, 'completed', result.job.message!);
+        else assert.match(result.job.message!, /登记原单冲突/);
+        assert.equal(f.read().bookedFilledQty, expected === '核清' ? '2' : '0');
+        assert.equal(f.owned(), expected === '核清' ? '2' : '0');
+        assert.equal(f.store.listUnresolvedOrders().length, expected === '核清' ? 0 : 1);
+        assert.equal(f.h.placedRequests.length, 1);
+        assert.ok(f.requests.slice(before).every(p => p.startsWith('GET ')));
+      } finally { clearInterval(keep); engine.close(); }
+    });
+  }
+});
+
 for (const [venue, path, cumulative] of [
   ['bitget', '/api/v2/mix/order/detail', 'baseVolume'],
   ['binance', '/fapi/v1/order', 'executedQty'],

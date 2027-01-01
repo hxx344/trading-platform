@@ -106,7 +106,7 @@ function fixture(t: TestContext, route: Route, closing = false) {
       const body = JSON.parse(String(init.body));
       sends.push(body.text);
       const id = String(sends.length);
-      if (body.symbol === short) {
+      if (closing ? body.symbol === short : body.side === 'SELL') {
         hooks.latest = { ...body, user_id: uid, order_id: '22', state: 'FILLED', executed_qty: '10',
           executed_avg_price: '10.01', update_time: String(at) };
         await hooks.afterSend();

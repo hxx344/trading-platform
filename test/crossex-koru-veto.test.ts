@@ -12,6 +12,9 @@ import { MAX_KORU_REFUSALS } from '../src/crossex/koru-hedge-veto.ts';
 import { ledgerStore, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair } from '../src/crossex/pair.ts';
+import { executionConfirmation } from '../src/crossex/service-command.ts';
+import { resumeHedge } from '../src/crossex/service-control.ts';
+import { resumePolicy } from '../src/crossex/service-start.ts';
 import { exchange, type Row } from './crossex-ws-fixture.ts';
 
 type Route = 'koru-h-' | 'koru-bh-';
@@ -50,6 +53,7 @@ function fixture(t: TestContext, route: Route) {
     history: [] as Record<string, unknown>[],
     trades: [] as Record<string, unknown>[],
     positionLag: 0,
+    position(_order: Record<string, unknown>): Record<string, unknown> { return {}; },
     latest: {} as Record<string, unknown>,
     open: [] as Record<string, unknown>[],
     lost: false,
@@ -74,6 +78,7 @@ function fixture(t: TestContext, route: Route) {
       user_id: uid, symbol: o.symbol, position_side: 'NONE', margin_mode: 'CROSS', leverage: '10',
       position_qty: o.side === 'BUY' ? o.executed_qty : '-' + o.executed_qty, position_id: o.order_id,
       create_time: o.update_time, update_time: String(Number(o.update_time) - (o.side === 'SELL' ? hooks.positionLag : 0)),
+      ...hooks.position(o),
     })));
     if (path === 'open_orders') return Response.json(hooks.open);
     if (path === 'history_orders') {
@@ -191,7 +196,7 @@ function fixture(t: TestContext, route: Route) {
   return { start, first, retry, restart, now, sends, hooks, recent, trade, held, peer, dir, advance, orders, history, runtime,
     failWrites(n: number) { failedWrites = n; }, get failedWrites() { return failedWrites; },
     waitSpread(value: boolean) { wait = value; },
-    get book() { return book; }, get reads() { return reads; } };
+    get book() { return book; }, get reads() { return reads; }, get store() { return store; } };
 }
 
 test('CX-VETO-BEFOREID 回号前同户同合约错客户号成交须在受理号一致时拦截核零', async t => {
@@ -1180,9 +1185,81 @@ test('CX-VETO-RESTART 迟到成交与备用标记均写失败，重启遇空历�
   }
 });
 
+async function settleConflict(f: ReturnType<typeof fixture>, qty: string, runtime = f.runtime()) {
+  runtime.pause = async ms => f.advance(ms);
+  const { positionVersion } = await runtime.client().account();
+  const text = f.sends[1];
+  const receipt = await verifyResolveConflict(runtime, { slot: 'pending', pendingText: text, uid,
+    expectedGate: '10', expectedBinance: '-' + qty, expectedOkx: '0', positionVersion, revision: f.book.revision });
+  await runtime.reads.settle(text, () => f.book.update(receipt.change, undefined, receipt.order));
+}
+
+test('CX-VETO-IDENTITY 核零补记拒绝同量换仓、原仓否决及异常终态', async t => {
+  for (const reason of ['首空换仓', 'Gate 换仓', '原仓撤权', '空腿反证', 'ADL', 'DUAL']) await t.test(reason, async t => {
+    const f = fixture(t, 'koru-h-');
+    f.book.update(s => { s.activePair = legacyKoruPair('BINANCE'); });
+    f.hooks.zero = true;
+    await f.first();
+    const trade = { ...f.trade(), order_id: '2' };
+    f.recent(trade);
+    f.restart();
+    f.hooks.trades = [trade];
+    f.orders.set('2', { ...f.hooks.latest, order_id: '2',
+      ...(reason === 'ADL' ? { attribute: 'ADL' } : reason === 'DUAL' ? { position_mode: 'DUAL' } : {}) });
+    f.advance(1);
+    const changedAt = String(f.now());
+    f.hooks.position = o => reason === (o.side === 'SELL' ? '首空换仓' : 'Gate 换仓')
+      ? { position_id: '555', create_time: changedAt, update_time: changedAt } : {};
+    if (reason === '原仓撤权') f.book.update(s => { s.job!.koruPlanBasis!.gateRevoked = true; });
+    if (reason === '空腿反证') f.book.update(s => { s.job!.koruPlanBasis!.positionVeto = { BINANCE: null }; });
+    await assert.rejects(settleConflict(f, '10'));
+    assert.equal(f.book.state.pendingConflict, true);
+    assert.equal(f.book.state.owned.BINANCE, '0');
+    assert.equal(f.book.currentMakerExecution('text', f.sends[1])?.filled, '0');
+  });
+});
+
+test('CX-VETO-PAGE 人工更正逐笔整页保留同批与同户其他组合的拒后反证', async t => {
+  for (const cross of [false, true]) await t.test(cross ? '跨组' : '同批', async t => {
+    const f = fixture(t, 'koru-h-');
+    f.book.update(s => { s.activePair = legacyKoruPair('BINANCE'); });
+    f.hooks.zero = true;
+    await f.first();
+    const first = { ...f.trade(), order_id: '2' };
+    await f.retry(4000);
+    assert.equal(f.sends.length, 3);
+    const second = { ...f.trade(f.sends[2]), order_id: '3', transaction_id: '334' };
+    f.recent(first);
+    const runtime = f.runtime();
+    const peer = cross ? openLedger(f.dir, () => {}, undefined, f.now, undefined, f.store, 'peer') : undefined;
+    if (peer) {
+      t.after(() => peer.close());
+      peer.update(s => {
+        s.binding = f.book.state.binding;
+        s.job = { ...f.book.state.job!, pending: null };
+        s.inBatch = true;
+      });
+      peer.update(s => { s.koruRefusals = f.book.state.koruRefusals!.slice(1); });
+      assert.equal(peer.state.koruRefusals?.[0].intent.text, second.text);
+      f.book.update(s => { s.koruRefusals = s.koruRefusals!.slice(0, 1); });
+      privateReads(peer, f.now);
+      runtime.reads = privateReads(f.book, f.now, undefined, () => [peer]);
+    }
+    f.hooks.trades = [first, second];
+    f.orders.set('2', { ...f.orders.get('2'), reason: undefined, state: 'FILLED', executed_qty: '10', executed_avg_price: '10.01' });
+    await settleConflict(f, '10', runtime);
+    const held = peer ?? f.book;
+    assert.equal(held.state.job?.pending?.text, second.text);
+    assert.equal(held.state.pendingConflict, true);
+    assert.equal(held.state.job?.autoResume, undefined);
+    assert.equal(f.sends.length, 3);
+  });
+});
+
 test('CX-VETO-BOOK 原号正成交须逐笔齐全且仓位追上，核零更正与拒单补记均只结算一次', async t => {
   for (const zero of [false, true]) await t.test(zero ? '核零更正' : '拒单补记', async t => {
     const f = fixture(t, 'koru-h-');
+    f.book.update(s => { s.activePair = legacyKoruPair('BINANCE'); });
     f.hooks.zero = zero;
     await f.first();
     const id = zero ? '2' : '22', text = f.sends[1];
@@ -1191,14 +1268,7 @@ test('CX-VETO-BOOK 原号正成交须逐笔齐全且仓位追上，核零更正�
     assert.throws(() => f.recent(trade), /模拟写入失败/);
     f.restart();
     f.orders.set(id, { ...f.hooks.latest, order_id: id, executed_qty: '4', state: 'CANCELLED' });
-    const resolve = async () => {
-      const runtime = f.runtime();
-      runtime.pause = async ms => f.advance(ms);
-      const { positionVersion } = await runtime.client().account();
-      const receipt = await verifyResolveConflict(runtime, { slot: 'pending', pendingText: text, uid,
-        expectedGate: '10', expectedBinance: '-4', expectedOkx: '0', positionVersion, revision: f.book.revision });
-      await f.reads.settle(text, () => f.book.update(receipt.change, undefined, receipt.order));
-    };
+    const resolve = () => settleConflict(f, '4');
     await assert.rejects(resolve(), /逐笔/);
     f.hooks.trades = [{ ...trade, user_id: '99' }];
     await assert.rejects(resolve());
@@ -1222,6 +1292,20 @@ test('CX-VETO-BOOK 原号正成交须逐笔齐全且仓位追上，核零更正�
     assert.deepEqual(f.book.currentExecutions(10).filter(o => o.text === text).map(o => o.filled), ['4']);
     assert.deepEqual(f.book.state.job?.lastOrders.filter(o => o.text === text).map(o => o.filled), ['4']);
     assert.equal(f.sends.length, 2);
+    const { book, now } = f;
+    const body = { mode: 'fok', uid, residualQty: '6', revision: book.revision };
+    const authorize = resumeHedge({
+      book, now, body, s: book.state, job: book.state.job!, working: false, confirmation: executionConfirmation(body),
+      guardL205Open() {}, assertNotPreempted() {},
+      accept(receipt, change) { book.update(s => change(s, now())); return receipt; },
+    }, resumePolicy(false), () => {});
+    authorize(await f.runtime().client().account());
+    f.hooks.zero = f.hooks.reject = false;
+    await f.retry();
+    assert.equal(f.sends.length, 3, book.state.job?.message);
+    assert.equal(f.orders.get('3')?.qty, '6');
+    assert.equal(book.state.owned.BINANCE, '-10');
+    assert.equal(book.state.job?.done, '10');
   });
 });
 

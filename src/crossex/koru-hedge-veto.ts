@@ -4,6 +4,7 @@ import {
 } from './client.ts';
 import { MAX_ALIASES, peerVeto, sumObservedTrades, tradeAmountConflict } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
+import type { Runtime } from './execution.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { logCheck } from './open-retry.ts';
 import { confirmedOtherContract, sameOrderContract } from './order-contract.ts';
@@ -20,7 +21,7 @@ export function isKoruRepair(s: Ledger, intent = s.job?.pending) {
 }
 
 // 仅人工处理争议原号。定向终态给出受理号，独立的完整历史证明逐笔，推送与跨组候选只能否决。
-export async function verifyKoruDispute(book: Book, api: CrossExClient, watch: EvidenceWatch, order: Order,
+export async function verifyKoruDispute({ book, reads }: Runtime, api: CrossExClient, watch: EvidenceWatch, order: Order,
   prior: NonNullable<Ledger['koruRefusals']>[number]) {
   const { intent } = watch;
   if (!prior.disputed || prior.at !== book.state.pendingAt || book.state.job?.ioc || book.state.rebalance?.pending) {
@@ -38,7 +39,11 @@ export async function verifyKoruDispute(book: Book, api: CrossExClient, watch: E
       (zero.tif ?? 'FOK') !== 'FOK' || zero.orderType === 'MARKET' || zero.price !== order.price || zero.qty !== order.qty : !!zero) {
     throw conflict('原号核零记录与本次确认不符，不能重复结算');
   }
-  const trades = await api.koruConflictTrades?.(order, prior.at, watch);
+  const read = reads.begin();
+  if (!read) throw conflict('拒单原号仍需人工核对，不得重复结算');
+  let trades;
+  try { trades = await api.koruConflictTrades?.(order, prior.at, watch, read.watch); }
+  finally { read.finish(); }
   const facts = emptyEvidence().pendingTrades;
   for (const trade of trades ?? []) {
     const key = 'trade-' + trade.id;

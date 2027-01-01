@@ -21,10 +21,10 @@ import { MarketMoved } from './maker-market.ts';
 import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
-import { checkAssetFeed, closePositionId, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
+import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
 import { awaitingKoruShort, captureKoruFill, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, recordKoruShortCheck,
-  rememberKoruPositions, requireKoruHedge, stopKoruPlan, verifyKoruShort } from './koru-basis.ts';
+  rememberKoruPositions, requireKoruHedge, stopKoruPlan, verifyKoruCorrectionPositions, verifyKoruShort } from './koru-basis.ts';
 import { koruBalanceKind, koruFokBatch, makerBatch } from './order-identity.ts';
 import { iocBatch, isFokMode, isGenericLimitIoc, isJobFok, isMakerMode, isMakerTif, MAKER_MODES, usesKoruOpenRecovery, usesMarketHedge } from './types.ts';
 import type { Account, BalancePreview, CrossExClient, EvidenceWatch, Intent, Job, LegacyVenue, Order, Venue } from './types.ts';
@@ -574,7 +574,7 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   rememberEvidence(watch, [order]);
   if (!order.terminal) throw conflict('冲突委托尚未终态，请先到 CrossEx 确认成交或撤单');
   validateReport(book, order, slot, { allowConflict: true });
-  const correction = refusal ? await verifyKoruDispute(book, api, watch, order, refusal) : undefined;
+  const correction = refusal ? await verifyKoruDispute(runtime, api, watch, order, refusal) : undefined;
   if (book.state.bindingVersion !== bindingVersion || book.state.job?.id !== job.id ||
       book.state.job[slot]?.text !== intent.text) throw conflict('核实期间委托或账本已变化，请重新核对');
   const delta = makerSlot && slot === 'pending'
@@ -602,17 +602,20 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
     });
   };
   const settledRevision = book.revision;
+  let firstShort: string | undefined;
   const verifyAccount = async () => {
-    const account = await api.account(watch, undefined, correction ? { requireComplete: true } : undefined);
+    const read = correction ? runtime.reads.begin() : undefined;
+    let account;
+    try { account = await api.account(read?.watch ?? watch, undefined, correction ? { requireComplete: true } : undefined); }
+    finally { read?.finish(); }
     if (account.uid === binding.uid) rememberEvidence(watch, account.openOrders);
     requireCurrent(account, now());
     if (account.uid !== binding.uid) throw conflict('账户身份不符');
     if (book.revision !== settledRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (account.positionVersion !== input.positionVersion) throw conflict('持仓身份已变化，请刷新后重新核实');
-    if (correction && (!completeAccountLists(account) ||
-        venues.some(v => !new D(account.positions[v]).isZero() && (!closePositionId(account, v) ||
-          (v === order.venue && makerBase(account)!.positionUpdates[v]! < order.at))))) {
-      throw conflict('原号成交后的持仓身份或更新时间无法确认');
+    if (correction) {
+      if (!completeAccountLists(account)) throw conflict('原号成交后的持仓身份或更新时间无法确认');
+      firstShort = verifyKoruCorrectionPositions(book.state, account, order, refusal!.at);
     }
     if (!samePositions(account.positions, expected)) throw conflict('实仓与确认持仓不符，请刷新后重新核对');
     if (!positionsExplainable(account.positions)) {
@@ -638,6 +641,11 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
         throw conflict('核实期间委托或账本已变化，请重新核对');
       }
       validateReport(book, order, slot, { allowConflict: true });
+      if (firstShort) {
+        const basis = s.job.koruPlanBasis!;
+        basis.short = firstShort;
+        delete basis.shortCheck;
+      }
       if (correction?.zero) {
         correctKoruZero(s, correction.zero);
         s.job.lastOrders = s.job.lastOrders.filter(o => o.text !== intent.text);

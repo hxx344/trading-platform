@@ -290,6 +290,31 @@ export function captureMakerGate(book: Book, link: MakerLink) {
   });
 }
 
+// 更正已拒或已核零的原号时，页面版本相同只证明两次所见一致。仍须核实原批归属，
+// 仅原本全户为空的首次建空可补录身份，且不得覆盖已见换仓或其他组的份额。
+export function verifyKoruCorrectionPositions(s: Ledger, a: Account, order: Order, sentAt: number) {
+  const job = s.job!, basis = basisOf(job), short = job.plan.short;
+  const fail = (): never => { throw conflict('原号成交后的持仓身份或更新时间无法确认'); };
+  if (!basis || !s.activePair || !a.positionVersion || basis.gateRevoked || a.uid !== s.binding?.uid ||
+      basis.binding !== s.bindingVersion || basis.job !== job.id || basis.action !== job.plan.action ||
+      basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan))) return fail();
+  const meta = makerBase(a);
+  for (const v of legs(job)) {
+    if (total(a, v).isZero()) continue;
+    if (vetoed(basis, v, a) || (v === order.venue && (meta?.positionUpdates[v] ?? 0) < order.at)) return fail();
+    if (v === short && !basis.short) {
+      const id = closePositionId(a, short), created = Number(meta?.positions[short]?.[1]);
+      if (!basis.flatShort || basis.shortAt || !basis.gate || basis.action !== 'open' ||
+          order.venue !== short || order.side !== 'SELL' || order.reduceOnly ||
+          !new D(s.owned[short]).isZero() || !total(a, short).neg().eq(order.filled) ||
+          !id || !Number.isSafeInteger(created) || created < sentAt || created > order.at ||
+          (basis.firstShort && (basis.firstShort.text !== order.text || basis.firstShort.identity !== id))) return fail();
+      return id;
+    }
+    if (koruPositionStatus(s, a, v) !== 'same') return fail();
+  }
+}
+
 function koruPositionStatus(s: Ledger, account: Account, venue: LegacyVenue) {
   const source = basisOf(s.job);
   if (source && account.uid === s.binding?.uid && vetoed(source, venue, account)) return 'changed';

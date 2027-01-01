@@ -2080,7 +2080,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
-  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch, timeoutMs?: number) {
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number) {
     const reply = await request('GET', path, query, undefined, timeoutMs);
     observe(watch, reply.data, path === 'history_orders' ? 'history' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
@@ -2763,15 +2763,18 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       catch { throw new OrderEvidence(); }
     },
-    async koruConflictTrades(order, sentAt, watch) {
+    async koruConflictTrades(order, sentAt, watch, batch) {
       const { intent } = watch;
       const user = id(uid), sym = intentSymbol(intent);
       bound(watch, intent, order.id);
-      check(isKoruRepairIntent(intent) && order.text === intent.text && order.terminal && order.filled !== '0' &&
+      check(batch.uid === user && accountOrderChecks.get(order) === true && isKoruRepairIntent(intent) &&
+        order.text === intent.text && order.terminal && order.filled !== '0' &&
         Number.isSafeInteger(sentAt) && sentAt > 0 && sentAt <= order.at && order.at <= Date.now());
       const query = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + (sentAt - PROOF_GUARD_MS) +
         '&to=' + Date.now() + '&symbol=' + encodeURIComponent(sym);
-      const raw = await historyRows('history_trades', query, watch);
+      // 整页先交给同户各组合否决旧原号，分页损坏和后续定向校验失败也不能丢掉反证。
+      const raw = await historyRows('history_trades', query, batch);
+      observe(watch, raw, 'trades');
       check(Array.isArray(raw) && raw.length < HISTORY_LIMIT, 'CrossEx 原号逐笔分页不完整');
       const fills: Trade[] = [], seen = new Set<string>();
       for (const row of rows(raw, HISTORY_LIMIT)) {

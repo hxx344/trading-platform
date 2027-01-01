@@ -570,7 +570,7 @@ export interface CrossExClient {
   subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   /** 仅供人工复核本批 KORU 拒单后的正成交，不能从历史行认领受理号。 */
-  koruConflictTrades?(order: Order, sentAt: number, watch: EvidenceWatch): Promise<Trade[]>;
+  koruConflictTrades?(order: Order, sentAt: number, watch: EvidenceWatch, batch: ReadBatch): Promise<Trade[]>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch, purpose?: 'unknown-ioc-handoff'): Promise<void>;
   setLeverage(venue: Venue, leverage: string, symbol?: string): Promise<void>;
 }

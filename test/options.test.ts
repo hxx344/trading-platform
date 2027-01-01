@@ -71,6 +71,14 @@ async function open(s: Setup, extra: { minNetIncomeUsd?: number } = {}) {
 }
 const refused = (code: string) => (error: unknown) => error instanceof ContractError && error.code === code;
 
+let rfqSeq = 0;
+const rfqRequest = () => ({ requestId: `rfq-${String(++rfqSeq).padStart(8, '0')}`, confirmLive: true });
+async function activeRfq(s: Setup) {
+  const created = await s.engine.createRfq(rfqRequest());
+  assert.equal(created.status, 'Active');
+  return created.rfqId!;
+}
+
 describe('options', { concurrency: 4 }, () => {
 test('组合执行按最近 30 个任务带齐所有委托，跨 60 委托和 100 成交窗口仍用逐单核对的金额', async t => {
   const s = setup();
@@ -2350,14 +2358,6 @@ test('期权：接口未配置时 404；配置后可读状态、校验请求体�
 });
 
 // ---- 组合询价 RFQ (G2c) ------------------------------------------------------------------------------------------
-let rfqSeq = 0;
-const rfqRequest = () => ({ requestId: `rfq-${String(++rfqSeq).padStart(8, '0')}`, confirmLive: true });
-async function activeRfq(s: Setup) {
-  const created = await s.engine.createRfq(rfqRequest());
-  assert.equal(created.status, 'Active');
-  return created.rfqId!;
-}
-
 test('统一查询保留期权非 UUID 原号，并在询价换代和重启后保留原撤单证据', async () => {
   const s = setup();
   const original = 'options_owner', another = 'another_session';
@@ -2804,166 +2804,6 @@ test('询价：执行前复核报价覆盖、数量、有效期、风险上限�
     assert.equal(adopted.startedAt, s.engine.state().rfq!.executionStartedAt);
     assert.equal(s.fake.calls.filter(call => call.path === '/v5/order/create').length, 0, '询价不下普通订单');
   } finally { s.dispose(); }
-});
-
-test('询价：实时 PendingFill 一直滞后，重启后在原号下核对历史与报价成交，人工与轮询均不重发、不重记', async () => {
-  const s = setup();
-  try {
-    const id = await activeRfq(s);
-    s.fake.addQuote({ quoteId: 'a' });
-    s.fake.executeOutcome = 'pending';
-    await s.engine.executeQuote({ rfqId: id, quoteId: 'a', confirmLive: true });
-    const link = s.engine.state().rfq!.linkId;
-    const previous = structuredClone(s.fake.rfq!);
-    s.fake.settleRfq('a');
-    const real = s.fake.fetch;
-    const before = s.fake.calls.length;
-    s.fake.fetch = async (input, init) => {
-      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return real(input, init);
-      const filled = s.fake.rfq;
-      s.fake.rfq = previous;
-      try { return await real(input, init); } finally { s.fake.rfq = filled; }
-    };
-    await s.engine.close();
-    const engine = s.make(s.store);
-    s.fake.rfqHistory = false;
-    await engine.rfqTick();
-    assert.equal(engine.state().rfq!.status, 'PendingFill');
-    s.fake.rfqHistory = true;
-    const quote = s.fake.rfqTrades[0]!;
-    quote.quoteId = 'other';
-    await engine.rfqTick();
-    assert.equal(engine.rfqView().finished, false);
-    assert.match(engine.rfqView().readError!, /报价号/);
-    assert.deepEqual(engine.state().tracked.sizes, {});
-    await engine.close();
-    const reopened = s.make(s.store);
-    s.hooks.skewMs = 300_000;
-    await reopened.rfqTick();
-    assert.equal(reopened.rfqView().finished, false);
-    const input = { kind: 'rfq', id, link, requestId: 'review_rfq_test_01' };
-    const views = optionsViews(reopened);
-    const blocked = await views.review(input, 'session');
-    assert.equal(blocked.settled, false);
-    assert.match(blocked.message, /报价号/);
-    quote.quoteId = 'a';
-    const retry = { ...input, requestId: 'review_rfq_test_02' };
-    const settled = await views.review(retry, 'session');
-    assert.equal(settled.settled, true);
-    assert.deepEqual(await views.review(retry, 'session'), settled);
-    await Promise.all([reopened.rfqTick(), reopened.rfqTick()]);
-    assert.equal(reopened.state().tracked.groupId, reopened.state().rfq!.taskId);
-    assert.equal(Object.keys(reopened.state().tasks).length, 1);
-    assert.equal(Object.keys(reopened.state().journal).length, reopened.state().rfq!.legs.length);
-    assert.ok(s.fake.calls.slice(before).filter(c => c.path.endsWith('/rfq-list')).length >= 2);
-    assert.ok(!s.fake.calls.slice(before).some(c => c.method === 'POST'));
-    await reopened.close();
-    const last = s.make(s.store);
-    await last.rfqTick();
-    assert.equal(last.rfqView().finished, true);
-    assert.equal(Object.keys(last.state().tasks).length, 1);
-    await last.close();
-  } finally { s.dispose(); }
-});
-
-test('询价：历史方向冲突和成交视角混用均拒绝接管，重启后整组反向按原请求只记一次', async () => {
-  const s = setup();
-  let engine = s.engine;
-  try {
-    const id = await activeRfq(s);
-    s.fake.addQuote({ quoteId: 'a' });
-    s.fake.executeOutcome = 'pending';
-    await engine.executeQuote({ rfqId: id, quoteId: 'a', confirmLive: true });
-    const stale = structuredClone(s.fake.rfq!);
-    s.fake.settleRfq('a');
-    const fetch = s.fake.fetch, before = s.fake.calls.length;
-    s.fake.fetch = async (input, init) => {
-      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return fetch(input, init);
-      const current = s.fake.rfq;
-      s.fake.rfq = stale;
-      try { return await fetch(input, init); } finally { s.fake.rfq = current; }
-    };
-    const invert = (side: unknown) => side === 'Sell' ? 'Buy' : 'Sell';
-    const request = s.fake.rfq!.legs[0]!, trade = s.fake.rfqTrades[0]!.legs as Row[];
-    const blocked = async () => {
-      await engine.rfqTick();
-      assert.match(engine.rfqView().readError!, /方向/);
-      assert.equal(engine.rfqView().finished, false);
-      assert.deepEqual(engine.state().tracked.sizes, {});
-      assert.equal(Object.keys(engine.state().tasks).length, 0);
-      assert.equal(Object.keys(engine.state().journal).length, 0);
-    };
-    request.side = invert(request.side);
-    await blocked();
-    request.side = invert(request.side);
-    trade[0]!.side = invert(trade[0]!.side);
-    await blocked();
-    assert.equal(engine.state().rfq!.status, 'Filled');
-    await engine.close();
-    engine = s.make(s.store);
-    for (const leg of trade.slice(1)) leg.side = invert(leg.side);
-    request.side = invert(request.side);
-    await blocked();
-    request.side = invert(request.side);
-    await Promise.all([engine.rfqTick(), engine.rfqTick()]);
-    await engine.close();
-    engine = s.make(s.store);
-    await engine.rfqTick();
-    const state = engine.state(), rfq = state.rfq!;
-    assert.equal(engine.rfqView().finished, true);
-    assert.deepEqual(Object.keys(state.tasks), [rfq.taskId]);
-    assert.equal(Object.keys(state.journal).length, rfq.legs.length);
-    for (const leg of rfq.legs) {
-      assert.equal(state.tracked.sizes[`${leg.symbol}|${leg.side}`], leg.qty);
-      assert.equal(Object.values(state.journal).find(entry => entry.symbol === leg.symbol)?.side, leg.side);
-    }
-    assert.ok(!s.fake.calls.slice(before).some(call => call.method === 'POST'));
-  } finally { await engine.close(); s.dispose(); }
-});
-
-test('询价：执行应答丢失，实时从 PendingFill 变为 Filled 也不能跳过历史方向冲突', async () => {
-  const s = setup();
-  let engine = s.engine;
-  try {
-    const rfqId = await activeRfq(s);
-    s.fake.addQuote({ quoteId: 'a' });
-    s.fake.executeOutcome = 'pending';
-    s.fake.rfqWrite = 'lost';
-    assert.equal((await engine.executeQuote({ rfqId, quoteId: 'a', confirmLive: true })).status, 'ExecutionUnknown');
-    const live = structuredClone(s.fake.rfq!);
-    s.fake.settleRfq('a');
-    const leg = s.fake.rfq!.legs[0]!;
-    leg.side = leg.side === 'Buy' ? 'Sell' : 'Buy';
-    const fetch = s.fake.fetch, before = s.fake.calls.length;
-    s.fake.fetch = async (input, init) => {
-      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return fetch(input, init);
-      // The shared stand-in omits Filled from the live listing. Exercise a venue that publishes it there.
-      return ok({ list: [{ ...live, expiresAt: String(live.expiresAt) }], nextPageCursor: '' });
-    };
-    for (const status of ['PendingFill', 'Filled']) {
-      live.status = status;
-      await engine.rfqTick();
-      assert.equal(engine.state().rfq!.status, 'ExecutionUnknown');
-      assert.match(engine.rfqView().readError!, /方向/);
-      assert.equal(engine.rfqView().finished, false);
-      assert.deepEqual(engine.state().tracked.sizes, {});
-      assert.equal(Object.keys(engine.state().journal).length, 0);
-      assert.equal(Object.keys(engine.state().tasks).length, 0);
-      await engine.close();
-      engine = s.make(s.store);
-    }
-    assert.equal(s.fake.calls.slice(before).filter(c => c.path.endsWith('/rfq-list')).length, 2);
-    assert.ok(!s.fake.calls.slice(before).some(c => c.path.endsWith('/trade-list')));
-    leg.side = live.legs[0]!.side;
-    await Promise.all([engine.rfqTick(), engine.rfqTick()]);
-    await engine.close();
-    engine = s.make(s.store);
-    await engine.rfqTick();
-    assert.equal(engine.rfqView().finished, true);
-    assert.deepEqual(Object.keys(engine.state().tasks), [engine.state().rfq!.taskId]);
-    assert.equal(Object.keys(engine.state().journal).length, live.legs.length);
-    assert.ok(!s.fake.calls.slice(before).some(c => c.method === 'POST'));
-  } finally { await engine.close(); s.dispose(); }
 });
 
 test('询价：取消确认与拒绝沿用原状，成交明细不一致两分钟后只通知一次，保持锁定直至核齐', async () => {
@@ -3613,4 +3453,164 @@ test('全工作台审计回归（Options P0-1 / P1-1 / P1-2 / P1-3）：setAutoO
     }
   });
 });
+});
+
+test('询价：实时 PendingFill 一直滞后，重启后在原号下核对历史与报价成交，人工与轮询均不重发、不重记', async () => {
+  const s = setup();
+  try {
+    const id = await activeRfq(s);
+    s.fake.addQuote({ quoteId: 'a' });
+    s.fake.executeOutcome = 'pending';
+    await s.engine.executeQuote({ rfqId: id, quoteId: 'a', confirmLive: true });
+    const link = s.engine.state().rfq!.linkId;
+    const previous = structuredClone(s.fake.rfq!);
+    s.fake.settleRfq('a');
+    const real = s.fake.fetch;
+    const before = s.fake.calls.length;
+    s.fake.fetch = async (input, init) => {
+      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return real(input, init);
+      const filled = s.fake.rfq;
+      s.fake.rfq = previous;
+      try { return await real(input, init); } finally { s.fake.rfq = filled; }
+    };
+    await s.engine.close();
+    const engine = s.make(s.store);
+    s.fake.rfqHistory = false;
+    await engine.rfqTick();
+    assert.equal(engine.state().rfq!.status, 'PendingFill');
+    s.fake.rfqHistory = true;
+    const quote = s.fake.rfqTrades[0]!;
+    quote.quoteId = 'other';
+    await engine.rfqTick();
+    assert.equal(engine.rfqView().finished, false);
+    assert.match(engine.rfqView().readError!, /报价号/);
+    assert.deepEqual(engine.state().tracked.sizes, {});
+    await engine.close();
+    const reopened = s.make(s.store);
+    s.hooks.skewMs = 300_000;
+    await reopened.rfqTick();
+    assert.equal(reopened.rfqView().finished, false);
+    const input = { kind: 'rfq', id, link, requestId: 'review_rfq_test_01' };
+    const views = optionsViews(reopened);
+    const blocked = await views.review(input, 'session');
+    assert.equal(blocked.settled, false);
+    assert.match(blocked.message, /报价号/);
+    quote.quoteId = 'a';
+    const retry = { ...input, requestId: 'review_rfq_test_02' };
+    const settled = await views.review(retry, 'session');
+    assert.equal(settled.settled, true);
+    assert.deepEqual(await views.review(retry, 'session'), settled);
+    await Promise.all([reopened.rfqTick(), reopened.rfqTick()]);
+    assert.equal(reopened.state().tracked.groupId, reopened.state().rfq!.taskId);
+    assert.equal(Object.keys(reopened.state().tasks).length, 1);
+    assert.equal(Object.keys(reopened.state().journal).length, reopened.state().rfq!.legs.length);
+    assert.ok(s.fake.calls.slice(before).filter(c => c.path.endsWith('/rfq-list')).length >= 2);
+    assert.ok(!s.fake.calls.slice(before).some(c => c.method === 'POST'));
+    await reopened.close();
+    const last = s.make(s.store);
+    await last.rfqTick();
+    assert.equal(last.rfqView().finished, true);
+    assert.equal(Object.keys(last.state().tasks).length, 1);
+    await last.close();
+  } finally { s.dispose(); }
+});
+
+test('询价：历史方向冲突和成交视角混用均拒绝接管，重启后整组反向按原请求只记一次', async () => {
+  const s = setup();
+  let engine = s.engine;
+  try {
+    const id = await activeRfq(s);
+    s.fake.addQuote({ quoteId: 'a' });
+    s.fake.executeOutcome = 'pending';
+    await engine.executeQuote({ rfqId: id, quoteId: 'a', confirmLive: true });
+    const stale = structuredClone(s.fake.rfq!);
+    s.fake.settleRfq('a');
+    const fetch = s.fake.fetch, before = s.fake.calls.length;
+    s.fake.fetch = async (input, init) => {
+      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return fetch(input, init);
+      const current = s.fake.rfq;
+      s.fake.rfq = stale;
+      try { return await fetch(input, init); } finally { s.fake.rfq = current; }
+    };
+    const invert = (side: unknown) => side === 'Sell' ? 'Buy' : 'Sell';
+    const request = s.fake.rfq!.legs[0]!, trade = s.fake.rfqTrades[0]!.legs as Row[];
+    const blocked = async () => {
+      await engine.rfqTick();
+      assert.match(engine.rfqView().readError!, /方向/);
+      assert.equal(engine.rfqView().finished, false);
+      assert.deepEqual(engine.state().tracked.sizes, {});
+      assert.equal(Object.keys(engine.state().tasks).length, 0);
+      assert.equal(Object.keys(engine.state().journal).length, 0);
+    };
+    request.side = invert(request.side);
+    await blocked();
+    request.side = invert(request.side);
+    trade[0]!.side = invert(trade[0]!.side);
+    await blocked();
+    assert.equal(engine.state().rfq!.status, 'Filled');
+    await engine.close();
+    engine = s.make(s.store);
+    for (const leg of trade.slice(1)) leg.side = invert(leg.side);
+    request.side = invert(request.side);
+    await blocked();
+    request.side = invert(request.side);
+    await Promise.all([engine.rfqTick(), engine.rfqTick()]);
+    await engine.close();
+    engine = s.make(s.store);
+    await engine.rfqTick();
+    const state = engine.state(), rfq = state.rfq!;
+    assert.equal(engine.rfqView().finished, true);
+    assert.deepEqual(Object.keys(state.tasks), [rfq.taskId]);
+    assert.equal(Object.keys(state.journal).length, rfq.legs.length);
+    for (const leg of rfq.legs) {
+      assert.equal(state.tracked.sizes[`${leg.symbol}|${leg.side}`], leg.qty);
+      assert.equal(Object.values(state.journal).find(entry => entry.symbol === leg.symbol)?.side, leg.side);
+    }
+    assert.ok(!s.fake.calls.slice(before).some(call => call.method === 'POST'));
+  } finally { await engine.close(); s.dispose(); }
+});
+
+test('询价：执行应答丢失，实时从 PendingFill 变为 Filled 也不能跳过历史方向冲突', async () => {
+  const s = setup();
+  let engine = s.engine;
+  try {
+    const rfqId = await activeRfq(s);
+    s.fake.addQuote({ quoteId: 'a' });
+    s.fake.executeOutcome = 'pending';
+    s.fake.rfqWrite = 'lost';
+    assert.equal((await engine.executeQuote({ rfqId, quoteId: 'a', confirmLive: true })).status, 'ExecutionUnknown');
+    const live = structuredClone(s.fake.rfq!);
+    s.fake.settleRfq('a');
+    const leg = s.fake.rfq!.legs[0]!;
+    leg.side = leg.side === 'Buy' ? 'Sell' : 'Buy';
+    const fetch = s.fake.fetch, before = s.fake.calls.length;
+    s.fake.fetch = async (input, init) => {
+      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return fetch(input, init);
+      // The shared stand-in omits Filled from the live listing. Exercise a venue that publishes it there.
+      return ok({ list: [{ ...live, expiresAt: String(live.expiresAt) }], nextPageCursor: '' });
+    };
+    for (const status of ['PendingFill', 'Filled']) {
+      live.status = status;
+      await engine.rfqTick();
+      assert.equal(engine.state().rfq!.status, 'ExecutionUnknown');
+      assert.match(engine.rfqView().readError!, /方向/);
+      assert.equal(engine.rfqView().finished, false);
+      assert.deepEqual(engine.state().tracked.sizes, {});
+      assert.equal(Object.keys(engine.state().journal).length, 0);
+      assert.equal(Object.keys(engine.state().tasks).length, 0);
+      await engine.close();
+      engine = s.make(s.store);
+    }
+    assert.equal(s.fake.calls.slice(before).filter(c => c.path.endsWith('/rfq-list')).length, 2);
+    assert.ok(!s.fake.calls.slice(before).some(c => c.path.endsWith('/trade-list')));
+    leg.side = live.legs[0]!.side;
+    await Promise.all([engine.rfqTick(), engine.rfqTick()]);
+    await engine.close();
+    engine = s.make(s.store);
+    await engine.rfqTick();
+    assert.equal(engine.rfqView().finished, true);
+    assert.deepEqual(Object.keys(engine.state().tasks), [engine.state().rfq!.taskId]);
+    assert.equal(Object.keys(engine.state().journal).length, live.legs.length);
+    assert.ok(!s.fake.calls.slice(before).some(c => c.method === 'POST'));
+  } finally { await engine.close(); s.dispose(); }
 });

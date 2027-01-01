@@ -17,7 +17,10 @@ after(() => browser?.close());
 
 const WRITE = tradeRequestWritePath('/api/options/tasks');
 
-for (const kind of ['hedge', 'rfq']) test(`期权原号复核 ${kind}：组合页核对缺项和结清，1280/390 只查原号`, async t => {
+test('期权原号复核 hedge：组合页核对缺项和结清，1280/390 只查原号', async t => reviewOriginal(t, 'hedge'));
+test('期权原号复核 rfq：慢登录直达询价页等待确认，1280/390 只查原号', async t => reviewOriginal(t, 'rfq'));
+
+async function reviewOriginal(t, kind) {
   const now = () => FRIDAY;
   const fake = new FakeOptions(now);
   let engine, id;
@@ -54,8 +57,15 @@ for (const kind of ['hedge', 'rfq']) test(`期权原号复核 ${kind}：组合�
   });
   const before = fake.calls.length;
   const page = await openPage(t, browser, site);
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  await page.route('**/api/shell', async route => { await gate; return route.continue(); }, { times: 1 });
   await page.goto(site.origin + (kind === 'hedge' ? '/#/options/orders' : '/#/options/rfq'));
   const review = page.getByRole('button', { name: kind === 'hedge' ? '复核永续原单' : '复核询价成交' });
+  try {
+    await page.getByText('正在核实交易登录…').waitFor();
+    assert.equal(await review.count(), 0);
+  } finally { release(); }
   const requests = [];
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 });
@@ -92,7 +102,7 @@ for (const kind of ['hedge', 'rfq']) test(`期权原号复核 ${kind}：组合�
     await visibleText(page.locator('.execution-hedge'), /已成交/);
   } else await page.getByText(/上一笔询价已成交/).first().waitFor();
   assert.equal(await review.count(), 0);
-});
+}
 
 async function desk(t) {
   let at = Date.parse('2026-11-13T08:13:59Z');

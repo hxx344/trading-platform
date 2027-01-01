@@ -1,4 +1,5 @@
 // Bitget UTA V3 私有接口。只规范化有官方字段对应关系的值，保留上层的归属、状态及逐笔一致性核对。
+import type { OrderRequest } from '../connector.ts';
 import { cmp } from '../decimal.ts';
 import { BITGET_PRODUCT_TYPE as category } from './bitget-signing.ts';
 import { ShapeError, amount, createPageCursorGuard, identifier, list, record } from './values.ts';
@@ -82,8 +83,19 @@ export function utaOrderId(body: Params): Params {
   return body.orderId ? { orderId: body.orderId } : { clientOid: body.clientOid! };
 }
 
-export function utaOrder(raw: unknown, pending = false): Row {
+type NativeIntent = Pick<OrderRequest, 'side' | 'positionSide' | 'reduceOnly'>;
+
+/** V3 的详情和逐笔可能给出开平或单向买卖枚举。不能用与原单冲突的开平证据结清只减单。 */
+export function checkUtaCloseSide(value: unknown, request: NativeIntent): void {
+  if (!request.reduceOnly || value == null || value === '') return;
+  if (value !== 'close' && value !== 'close_' + request.positionSide && value !== request.side + '_single') {
+    throw new ShapeError('Bitget 统一账户交易方向与平仓请求不符');
+  }
+}
+
+export function utaOrder(raw: unknown, context?: 'pending' | NativeIntent): Row {
   const row = futuresRow(raw);
+  const pending = context === 'pending';
   const state = row.orderStatus === 'cancelled' ? 'canceled' : row.orderStatus === 'new' ? 'live' : row.orderStatus;
   if (state !== 'live' && state !== 'partially_filled' && (pending || (state !== 'filled' && state !== 'canceled'))) {
     throw new ShapeError('Bitget 统一账户委托状态无法识别');
@@ -97,7 +109,16 @@ export function utaOrder(raw: unknown, pending = false): Row {
   if (!pending) {
     if (row.marginMode !== 'crossed' || row.holdMode !== 'one_way_mode') throw new ShapeError('Bitget 统一账户委托不是单向全仓');
     const expectedSide = (row.side === 'buy') !== (reduceOnly === 'YES') ? 'long' : 'short';
-    if (row.posSide && row.posSide !== 'net' && row.posSide !== expectedSide) throw new ShapeError('Bitget 统一账户委托持仓方向不符');
+    // 单向平多卖出、平空买入。只有原生只减原单可兼容按买卖方向回显的 posSide。
+    const nativeClose = context?.reduceOnly === true;
+    if (nativeClose) {
+      if (reduceOnly !== 'YES' || row.side !== context.side || context.positionSide !== expectedSide
+        || (row.side !== 'buy' && row.side !== 'sell')) throw new ShapeError('Bitget 统一账户只减仓方向与原委托不符');
+      checkUtaCloseSide(row.tradeSide, context);
+    }
+    const orderSide = row.side === 'buy' ? 'long' : 'short';
+    if (row.posSide != null && row.posSide !== '' && row.posSide !== 'net' && row.posSide !== expectedSide
+      && !(nativeClose && row.posSide === orderSide)) throw new ShapeError('Bitget 统一账户委托持仓方向不符');
   }
   return { ...row, state, size, baseVolume: filled, priceAvg: row.avgPrice, reduceOnly, force: row.timeInForce,
     posMode: row.holdMode, posSide: 'net', uTime: row.updatedTime, cTime: row.createdTime };
@@ -116,7 +137,7 @@ export function utaPageParams(cursor?: string): Params {
 export function utaPage(data: unknown, kind: 'orders' | 'plans' | 'fills' | 'bills') {
   const page = record(data, '统一账户分页');
   const rows: Row[] = list(page.list, '统一账户分页', 100).map(item => {
-    if (kind === 'orders') return utaOrder(item, true);
+    if (kind === 'orders') return utaOrder(item, 'pending');
     if (kind === 'plans') return utaPlan(item);
     const row = futuresRow(item);
     if (kind === 'fills') {

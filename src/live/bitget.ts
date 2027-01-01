@@ -8,7 +8,7 @@ import { cmp, fromUnits, isMultiple, isZero, mul, sub, units } from '../decimal.
 import { exchange, isRecord, type FetchLike, type HttpReply } from './http.ts';
 import { BITGET_DENIED_CODES, BitgetAccountDenied, maskBitget, verifyBitgetAccount, type BitgetKey, type BitgetReply, type BitgetSignedGet } from './bitget-account.ts';
 import { bitgetDecimal, bitgetInstrument, bitgetSpecOf, bitgetSymbolOf, createBitgetMarket, type BitgetMarket, type BitgetSpec } from './bitget-market.ts';
-import { UTA, UTA_CLIENT_ID, UTA_REJECTED, checkUtaSettings, utaActiveOrders, utaOrder, utaOrderId, utaPage, utaPageParams, utaPlace } from './bitget-uta.ts';
+import { UTA, UTA_CLIENT_ID, UTA_REJECTED, checkUtaCloseSide, checkUtaSettings, utaActiveOrders, utaOrder, utaOrderId, utaPage, utaPageParams, utaPlace } from './bitget-uta.ts';
 import { createUtaPositionReader } from './bitget-positions.ts';
 import { BITGET_HOST, BITGET_PRODUCT_TYPE, bitgetHeaders, bitgetQuery, type BitgetCredentials } from './bitget-signing.ts';
 import { isDedicatedCommodityBase, isNativeSymbol, verifiedEquityBase, verifiedEquityUnderlyingOf } from './native-symbols.ts';
@@ -283,7 +283,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
   }
 
   /** 一笔委托的全部成交：按 endId 翻页，合计数量与按最小单位加权的均价；游标不前进或超过页数上限都按读取失败。 */
-  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, clientOid: string, side: 'buy' | 'sell', signal: AbortSignal, expected: string,
+  async function fillsOf(key: BitgetKey, venueSymbol: string, orderId: string, clientOid: string, request: OrderRequest, signal: AbortSignal, expected: string,
     getPage: (params: Record<string, string>) => Promise<unknown>, first?: PromiseSettledResult<unknown>): Promise<{ quantity: string; averagePrice: string | null }> {
     let size = 0n, value = 0n, cursor: string | undefined;
     const seen = new Set<string>();
@@ -305,7 +305,8 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
         const row = record(item, '成交明细');
         if (identifier(row.orderId, '成交的委托编号') !== orderId || row.symbol !== venueSymbol) throw new ShapeError('成交明细的委托或合约与请求不一致');
         if (uta && row.clientOid !== undefined && row.clientOid !== clientOid) throw new ShapeError('成交明细的客户订单号与请求不一致');
-        if (row.side !== undefined && row.side !== side) throw new ShapeError('成交明细的方向与委托不一致');
+        if (row.side !== undefined && row.side !== request.side) throw new ShapeError('成交明细的方向与委托不一致');
+        if (uta) checkUtaCloseSide(row.tradeSide, request);
         const tradeId = identifier(row.tradeId, '成交编号');
         if (seen.has(tradeId)) throw new ShapeError('成交编号重复');
         seen.add(tradeId);
@@ -383,7 +384,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const id = checkedOrderId(raw.orderId, byId ? remoteId : null);
       checkOrderOwner(id, raw.clientOid, byId ? remoteId : null, clientOid, kind, key.uta ? UTA_CLIENT_ID : CLIENT_ID);
       expectedId = id;
-      const row = key.uta ? utaOrder(raw) : raw;
+      const row = key.uta ? utaOrder(raw, request) : raw;
       if (row.symbol !== spec.venueSymbol) throw new ShapeError('委托的合约与请求不一致');
       if (row.clientOid !== clientOid || row.side !== request.side) throw new ShapeError('委托的客户订单号或方向与请求不一致');
       if (row.orderType !== request.type) throw new ShapeError('委托类型与请求不一致');
@@ -406,7 +407,7 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       const updatedAt = millis(firstTimestamp(row.uTime, row.cTime), '委托更新时间');
       observedAt = updatedAt;
       claimed = units(filled);
-      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request.side, signal, filled, getPage, first);
+      const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request, signal, filled, getPage, first);
       if (key.uta) beforeRead();
       if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
       const listed = row.priceAvg === undefined || row.priceAvg === null || row.priceAvg === '' ? null : bitgetDecimal(row.priceAvg, '成交均价', 'nonnegative');

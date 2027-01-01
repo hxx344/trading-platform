@@ -315,6 +315,8 @@ export interface Operation {
   ackReconcileChecks?: number;
   ackReconcileAt?: number | null;
   ackSettledAt?: number | null;
+  /** One extra read-only window for legacy Bitget closes. Persisted before the first lookup. */
+  bitgetCloseRecheck?: true;
   /** Strategy only: the id the create's answer named, written before it is checked so a takeover mid-check still shows it to a person. */
   ackStrategyId?: string | null;
   /** Strategy only: when that answer arrived. The venue makes a strategy before answering, so none made later can be this create's. */
@@ -642,6 +644,24 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     return !retired;
   }
 
+  // Locked attention jobs already reconcile every pass. Older writers also allowed
+  // handing off an unresolved close. Reopen only its exhausted read budget, once.
+  function recoverBitgetClose(op: Operation): void {
+    if (op.venue !== 'bitget' || op.bitgetCloseRecheck || op.releasedAt != null || op.nativeManualAt != null
+      || op.identityMismatchAt != null || isStrategy(op) || (op.state !== 'open' && op.state !== 'unknown')
+      || op.ackSettledAt == null || (op.ackReconcileChecks ?? 0) < ACK_RECONCILE_MAX_ATTEMPTS || op.request?.reduceOnly !== true) return;
+    const job = readJob(op.jobId);
+    if (job.market !== 'native' || job.status !== 'attention' || job.acknowledgedAt == null || job.action !== 'close'
+      || !originalOrder(job, op) || job.legs[op.leg]?.positionMode !== 'one-way'
+      || op.request.side !== orderSideOf('close', op.request.positionSide)) return;
+    op.bitgetCloseRecheck = true;
+    op.ackReconcileChecks = 0;
+    op.ackReconcileAt = null;
+    op.ackSettledAt = null;
+    saveOp(op);
+    event(job.id, 'bitget-close-recheck', { op: op.id });
+  }
+
   /**
    * A new writer cannot know what the previous one did after its last commit.
    * prepared never reached transport; sending may have; jobs keep reconciling
@@ -649,6 +669,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
    */
   function recoverAfterTakeover(): void {
     for (const op of unsettledOps()) {
+      recoverBitgetClose(op);
       const recovered = interruptedPlacement(op, 'takeover', hasClientOrderId);
       if (!recovered) continue;
       Object.assign(op, recovered);
@@ -2493,7 +2514,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (op.releasedAt != null) return;
     const leg = legAt(job, op.leg), row = accountFor(leg.venue);
     // Reconciling on another principal could find nothing and wrongly conclude not-created.
-    if (!row || row.account_key !== leg.accountKey) { write(() => { const current = readOp(op.id); current.note = '账户绑定已变化，暂停核对'; saveOp(current); }); return; }
+    const bitgetReview = job.market === 'native' && job.status === 'attention' && op.venue === 'bitget';
+    if (!row || row.account_key !== leg.accountKey || (bitgetReview && row.account_mode !== leg.accountMode)) {
+      write(() => { const current = readOp(op.id); current.note = '账户绑定已变化，暂停核对'; saveOp(current); });
+      return;
+    }
     if (isStrategy(op)) return reconcileStrategy(job, op, bindingOf(row));
     // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
     if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
@@ -2501,6 +2526,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     const queryStartedAt = now();
     const binding = bindingOf(row), evidence = await orderEvidence.order(op, leg, binding, legacyVarCreateWindow(op));
     verifyBinding?.();
+    if (bitgetReview) bindingStillValid({ ...leg, credentialVersion: binding.credentialVersion });
     if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
     if (evidence.type === 'failed') {
       const { error } = evidence;
@@ -3495,6 +3521,16 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
             const elapsed = now() - current.ackReconcileAt;
             if (elapsed >= 0 && elapsed < delay) continue;
           }
+          if (current.bitgetCloseRecheck) {
+            // Do not spend the upgrade window while waiting for the original account.
+            // Reserve before I/O so a restart or a rejected late receipt still consumes the read.
+            const leg = legAt(job, current.leg), row = accountFor(leg.venue);
+            if (!row || row.account_key !== leg.accountKey || row.account_mode !== leg.accountMode || !venueAvailable(leg.venue)
+              || connectorFor(leg.venue).matchesBinding?.(bindingOf(row)) === false) continue;
+            current.ackReconcileChecks = checks + 1;
+            current.ackReconcileAt = now();
+            write(() => saveOp(current));
+          }
           if (current.state === 'unknown' || current.state === 'open') {
             await reconcile(job, current);
           }
@@ -3503,7 +3539,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
             write(() => {
               const cur = readOp(op.id);
               if (SETTLED.has(cur.state) || cur.releasedAt != null || cur.ackSettledAt != null) return;
-              const nextChecks = (cur.ackReconcileChecks ?? 0) + 1;
+              const nextChecks = checks + 1;
               cur.ackReconcileChecks = nextChecks;
               cur.ackReconcileAt = now();
               if (nextChecks >= ACK_RECONCILE_MAX_ATTEMPTS) {

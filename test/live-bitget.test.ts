@@ -1264,6 +1264,66 @@ test('Bitget 经典与 UTA 只挂单不降级，核对限价、有效期及撤�
   await assert.rejects(connector.place(binding(), order({ type: 'market', timeInForce: 'gtx', limitPrice: null }), send()), kind('not-sent'));
 });
 
+test('Bitget UTA 单向平多平空按原号核对两种方向回显，零撤、部分撤和市价全成都只记实际成交', async () => {
+  for (const side of ['sell', 'buy'] as const) {
+    const positionSide = side === 'sell' ? 'long' : 'short', echo = side === 'sell' ? 'short' : 'long';
+    const { venue, connector } = utaSetup();
+    const maker = order({ side, positionSide, reduceOnly: true, timeInForce: 'gtx' });
+    const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills', post = '/api/v3/trade/place-order';
+    const ack = { orderId: '1001', clientOid: CLIENT_OID }, lookup = { ...send(), remoteId: ack.orderId };
+    const row = { ...utaDetail, side, posSide: echo, reduceOnly: 'YES', timeInForce: 'post_only' };
+    const fill = { ...utaFill, side, tradeSide: side + '_single' };
+    venue.queue(post, () => venue.ok(ack));
+    assert.equal((await connector.place(binding(), maker, { ...send(), ackOnly: true })).status, 'acknowledged');
+    const body = venue.last(post).body!;
+    assert.deepEqual([body.side, body.reduceOnly, body.timeInForce, 'posSide' in body], [side, 'yes', 'post_only', false]);
+    for (const posSide of [echo, positionSide, 'net', '', undefined]) {
+      venue.queue(detail, () => venue.ok({ ...row, posSide, orderStatus: 'cancelled', cumExecQty: '0', avgPrice: '0' }));
+      venue.queue(fills, () => venue.ok({ list: [] }));
+      const zero = await connector.query(binding(), maker, lookup);
+      assert.deepEqual([zero?.status, zero?.filledQuantity, zero?.averagePrice], ['canceled', '0', null]);
+    }
+    venue.queue(detail, () => venue.ok({ ...row, orderStatus: 'partially_filled', cumExecQty: '0.2', tradeSide: 'close' }));
+    venue.queue(fills, () => venue.ok({ list: [{ ...fill, execQty: '0.2' }] }));
+    assert.equal((await connector.query(binding(), maker, lookup))?.status, 'partially-filled');
+    venue.queue('/api/v3/trade/cancel-order', () => venue.ok(ack));
+    venue.queue(detail, () => venue.ok({ ...row, orderStatus: 'cancelled', cumExecQty: '0.3', tradeSide: 'close_' + positionSide }));
+    venue.queue(fills, () => venue.ok({ list: [{ ...fill, execQty: '0.3', tradeSide: 'close' }] }));
+    const canceled = await connector.cancel(binding(), maker, lookup);
+    assert.deepEqual([canceled.status, canceled.filledQuantity, canceled.remoteId], ['canceled', '0.3', '1001']);
+    venue.queue(detail, () => venue.ok({ ...row, orderType: 'market', reduceOnly: 'yes', tradeSide: side + '_single' }));
+    venue.queue(fills, () => venue.ok({ list: [fill] }));
+    const full = await connector.query(binding(), order({ side, positionSide, reduceOnly: true, type: 'market', limitPrice: null }), send());
+    assert.deepEqual([full?.status, full?.filledQuantity, venue.last(detail).query.get('clientOid')], ['filled', '0.5', CLIENT_OID]);
+    assert.equal(venue.count(post), 1);
+  }
+});
+
+test('Bitget UTA 兼容平仓方向回显仍拒绝异主、非只减、错误仓向、开仓反向及逐笔冲突', async () => {
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const lookup = { ...send(), remoteId: '1001' };
+  const closing = order({ positionSide: 'short', reduceOnly: true });
+  const row = { ...utaDetail, reduceOnly: 'yes', tradeSide: 'buy_single' };
+  const check = (data: Row, request = closing, fill: Row = utaFill) => {
+    venue.queue(detail, () => venue.ok(data));
+    venue.queue(fills, () => venue.ok({ list: [fill] }));
+    return connector.query(binding(), request, lookup);
+  };
+  for (const bad of [{ posSide: 'both' }, { posSide: false }, { side: 'sell' }, { reduceOnly: 'no' },
+    { tradeSide: 'open' }, { tradeSide: 'sell_single' }, { tradeSide: 'close_long' }, { holdMode: 'hedge_mode' },
+    { marginMode: 'isolated' }, { qty: '1' }, { price: '3000.4' }, { timeInForce: 'post_only' }]) {
+    await assert.rejects(check({ ...row, ...bad }), kind('read-failed'));
+  }
+  await assert.rejects(check({ ...row, clientOid: 'other' }), OrderOwnerConflict);
+  await assert.rejects(check(row, { ...closing, positionSide: 'long' }), kind('read-failed'));
+  await assert.rejects(check({ ...utaDetail, posSide: 'short' }, order()), kind('read-failed', /持仓方向/));
+  for (const bad of [{ side: 'sell' }, { tradeSide: 'open' }, { execQty: '0.2' }]) {
+    await assert.rejects(check(row, closing, { ...utaFill, ...bad }), OrderFillFloor);
+  }
+  assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
+});
+
 test('Bitget UTA 仅已知交易所编号并行首屏，查无与成交冲突、换户和异单不结清', async () => {
   let version = 1;
   const { venue, connector } = setup(() => key({ uta: true, credentialVersion: version }), 2000);

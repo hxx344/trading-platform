@@ -926,6 +926,122 @@ test('Binance 首腿已成、Bitget 市价仅回执，撤单五次后重启按�
   assert.deepEqual([h.binance.arrived.place, bg.arrived.place, bg.calls.cancel], [1, 1, 5]);
 }));
 
+async function pendingBitgetClose(h: Harness, bg: SimulatedVenue, side: 'long' | 'short', filled: string) {
+  h.advance(300_000);
+  const long = side === 'long';
+  bg.setPosition('BG1114', symbol, side, '0.02');
+  h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, long ? 'short' : 'long', '0.02');
+  if (long) h.binance.setBook(symbol, { bid: '98998', ask: '98999' });
+  const plan = await h.ex.nativePreview({ ...bgTicket, action: 'close', makerLeadSide: side,
+    longVenue: long ? 'bitget' : 'binance', shortVenue: long ? 'binance' : 'bitget' }, SESSION);
+  const confirm = command(plan.id), id = h.ex.confirm(confirm, SESSION).job.id;
+  const place = bg.place.bind(bg), query = bg.query.bind(bg);
+  bg.place = async (...args) => ({ ...await place(...args), status: 'acknowledged' });
+  bg.query = async () => { throw new VenueError('read-failed', 'Bitget 统一账户委托持仓方向不符'); };
+  await h.ex.tickJobs();
+  const first = [...bg.orders.values()][0]!;
+  assert.deepEqual([first.request.side, first.request.timeInForce, first.request.reduceOnly], [long ? 'sell' : 'buy', 'gtx', true]);
+  if (filled !== '0') bg.fillResting(first.request.clientOrderId, filled);
+  bg.inject({ operation: 'cancel', mode: 'lost-response', times: 5 });
+  h.advance(60_000);
+  for (let n = 0; n <= 5; n++) { await h.ex.tickJobs(); h.advance(10_000); }
+  const stuck = h.ex.jobView(id);
+  assert.match(stuck.reason!, /首腿撤单 5 次仍未确认.*活动挂单 0 笔/);
+  assert.match(stuck.legs[0]!.operation!.note!, /委托持仓方向不符/);
+  assert.deepEqual([stuck.status, stuck.nativeOrderPending, stuck.locked], ['attention', true, true]);
+  assert.throws(() => h.ex.acknowledge(id, randomUUID(), SESSION), { code: 'native_order_pending' });
+  const lookups: unknown[] = [];
+  bg.query = async (binding, request, options) => {
+    lookups.push([binding.accountId, request.clientOrderId, options.remoteId]);
+    return query(binding, request, options);
+  };
+  const reboot = () => {
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, now: () => h.clock.now, nativeRules: createNativeRules, connectors: [bg, h.binance] });
+    assert.ok(h.ex.acquire());
+  };
+  return { id, confirm, reboot, lookups, original: ['BG1114', first.request.clientOrderId, first.remoteId] };
+}
+
+test('Bitget 平多平空首腿五撤待核，升级自动查原号，零撤、部分撤和全成均不重发或自动对冲', async () => {
+  for (const side of ['long', 'short'] as const) for (const filled of ['0', '0.003', '0.01']) await bitgetPair(async (h, bg) => {
+    const { id, confirm, reboot, lookups, original } = await pendingBitgetClose(h, bg, side, filled);
+    reboot();
+    bg.inject({ operation: 'query', mode: 'not-found' });
+    await h.ex.tickJobs();
+    assert.equal(h.ex.jobView(id).nativeOrderPending, true);
+    assert.equal(h.ex.confirm(confirm, SESSION).duplicate, true);
+    await h.ex.tickJobs();
+    const result = h.ex.jobView(id);
+    assert.deepEqual([result.status, result.locked, result.nativeOrderPending], ['attention', true, undefined]);
+    assert.deepEqual(result.legs.map(leg => leg.filledQuantity), [filled, '0']);
+    assert.equal(result.legs[0]!.operation!.state, filled === '0.01' ? 'filled' : 'canceled');
+    assert.match(result.reason!, /原委托后续已核清，未自动补单/);
+    reboot();
+    await h.ex.tickJobs();
+    assert.deepEqual(lookups, [original, original]);
+    assert.deepEqual([bg.calls.place, bg.calls.cancel, h.binance.calls.place], [1, 5, 0]);
+    assert.equal(h.ex.jobView(id).legs[0]!.filledQuantity, filled);
+    assert.equal(h.ex.acknowledge(id, randomUUID(), SESSION).locked, false);
+  });
+});
+
+function legacyBitgetHandoff(h: Harness, id: string) {
+  // 旧版允许先接管再查三次，当前版已禁止带着可查的原单交接。
+  const at = h.clock.now, db = h.store.db;
+  db.prepare("UPDATE jobs SET json=json_set(json,'$.acknowledgedAt',?) WHERE id=?").run(at, id);
+  db.prepare('DELETE FROM locks WHERE job_id=?').run(id);
+  db.prepare("UPDATE operations SET json=json_set(json,'$.ackSettledAt',?,'$.ackReconcileChecks',3,'$.ackReconcileAt',?) WHERE job_id=?").run(at, at, id);
+  return at;
+}
+
+test('Bitget 已交接的旧平仓原单复核耗尽后只补一轮，重启不重置次数也不重下单', async () => {
+  for (const recover of [true, false]) await bitgetPair(async (h, bg) => {
+    const { id, reboot, lookups, original } = await pendingBitgetClose(h, bg, 'short', '0.003');
+    const at = legacyBitgetHandoff(h, id);
+    bg.inject({ operation: 'query', mode: 'read-fail', times: recover ? 1 : 10 });
+    reboot();
+    await h.ex.tickJobs();
+    assert.equal(h.ex.jobView(id).nativeOrderPending, true);
+    for (let n = 0; n < 4; n++) { reboot(); h.advance(15_000); await h.ex.tickJobs(); }
+    assert.deepEqual(lookups, Array(recover ? 2 : 3).fill(original));
+    const after = h.ex.jobView(id);
+    assert.deepEqual([after.status, after.acknowledgedAt, after.locked], ['attention', at, false]);
+    assert.equal(after.nativeOrderPending, recover ? undefined : true);
+    assert.deepEqual(after.legs.map(leg => leg.filledQuantity), [recover ? '0.003' : '0', '0']);
+    const op = JSON.parse(String(h.store.db.prepare('SELECT json FROM operations WHERE job_id=?').get(id)!.json));
+    assert.equal(op.nativePositionPending, recover ? true : undefined);
+    assert.deepEqual([bg.calls.place, bg.calls.cancel, h.binance.calls.place], [1, 5, 0]);
+  });
+});
+
+test('Bitget 旧平仓原单等原户恢复再复核，查询中换绑不能采纳迟到回报或重置预算', () => bitgetPair(async (h, bg) => {
+  const { id, reboot, lookups, original } = await pendingBitgetClose(h, bg, 'long', '0.01');
+  legacyBitgetHandoff(h, id);
+  const bind = (accountId: string) => h.ex.registerAccount({ venue: 'bitget', environment: 'simulated',
+    accountId, accountMode: 'one-way', credentialVersion: 1 });
+  bind('other');
+  reboot();
+  for (let n = 0; n < 4; n++) { h.advance(15_000); await h.ex.tickJobs(); }
+  assert.equal(lookups.length, 0);
+  const query = bg.query.bind(bg);
+  bg.query = async (...args) => {
+    const found = await query(...args);
+    bind('other');
+    return found;
+  };
+  for (let n = 0; n < 4; n++) {
+    bind('BG1114');
+    reboot();
+    h.advance(15_000);
+    await h.ex.tickJobs();
+  }
+  assert.deepEqual(lookups, [original, original, original]);
+  const result = h.ex.jobView(id);
+  assert.deepEqual([result.nativeOrderPending, result.legs[0]!.filledQuantity, result.nativeReview], [true, '0', undefined]);
+  assert.deepEqual([bg.calls.place, bg.calls.cancel, h.binance.calls.place], [1, 5, 0]);
+}));
+
 test('分时平仓选空腿挂买一，成交后多腿市价只减', () => fixture(async h => {
   h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0.004');
   h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.004');

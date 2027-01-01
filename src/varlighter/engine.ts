@@ -6,20 +6,23 @@
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { anySignal } from '../any-signal.mjs';
-import { TOKEN_QUOTE_CONCURRENCY, TOKEN_QUOTE_MAX_AGE_MS, TOKEN_QUOTE_PHASE_MS, type TokenQuote, type VarQuoter } from './varquote.ts';
+import type { VarQuoter } from './varquote.ts';
+import { createClosedViews } from './engine-closed-views.ts';
+import { createLiveMarket, createMarketSampler, createMarketState, createTokenQuotes, makeSample } from './engine-market.ts';
 import { Worker } from 'node:worker_threads';
-import { backtestRequest, type AdaptiveBacktestMeta } from './backtest.ts';
+import { createEngineHistory, type SymbolHistory } from './engine-history.ts';
+import { createEnginePages } from './engine-pages.ts';
+import { createEngineReplay } from './engine-replay.ts';
 import type { ReplayJob } from './replay-worker.ts';
-import { SCALP_PRESETS, defaultScalpPairParams, parseScalpLiveConfig, parseScalpPairKey, recommendedScalpPreset, scalpRequest, type ScalpLiveConfig } from './scalp.ts';
+import { SCALP_PRESETS, parseScalpLiveConfig, type ScalpLiveConfig } from './scalp.ts';
 import type { ScalpJob, ScalpRejected } from './scalp-worker.ts';
 import { createBinanceScalpFeed, SCALP_LEAD_RACE_CONNECTIONS, SCALP_LEAD_TOP_MAX_AGE_MS } from './binance-scalp-feed.ts';
 import { createMakerEngine } from './maker-engine.ts';
 import { parseMakerPairKey, type CanonicalMakerSlowVenue, type MakerConfig, type MakerHedgeVenue } from './maker-types.ts';
 import { adaptNativeWebSocket, createLowLatencyWs, resolveHostIps } from './low-latency-ws.ts';
 import { ACCOUNT_VENUE_NAMES, isSeparateHlMode } from './accounts.ts';
-import { IDENTITY_MAX_GAP_BPS } from './model.ts';
-import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, createHyperliquidStream, depthAt, fetchEntropyMarkets, fetchHlMainMarkets, fetchParaMarkets, fetchRhMarkets, fetchVarListings, fetchXyzMarkets,
-  type Connect, type DepthSnapshot, type FetchLike, type LiveStream, type MarketTrade, type TopPoint } from './feeds.ts';
+import { DEPTH_MAX_GAP_MS, HyperliquidHub, HyperliquidStream, LighterStream, MAX_DEPTH_MARKETS, createHyperliquidStream, fetchHlMainMarkets, fetchParaMarkets,
+  type Connect, type DepthSnapshot, type FetchLike, type MarketTrade } from './feeds.ts';
 import { EntropyExecStream, createHyperliquidAloTrader, type HyperliquidAloTrader } from './entropy-exec.ts';
 import { HyperliquidPrivateStream, fetchHyperliquidClearinghousePositions, fetchHyperliquidOpenOrders, fetchHyperliquidUserFillsWindow } from './hl-private.ts';
 import { readHyperliquidAbsentEvidence, readLighterAbsentEvidence } from './double-maker-evidence.ts';
@@ -39,12 +42,10 @@ import {
   type DoubleMakerStepContext,
   type RiskExposureItem,
 } from './double-maker.ts';
-import type { HistoryJob, HistoryWorkerResult } from './history-worker.ts';
-import type { ArbHistoryJob, ArbHistoryWorkerResult } from './arb-history-worker.ts';
-import { EpochTtlCache, HistoryWindowCache, createConcurrencyGate, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
+import { EpochTtlCache, isolatedWorkerOptions, runManagedWorker } from './query-worker.ts';
 import { closeCheckpointWorker } from './checkpoint-worker.ts';
 import { createWarmRunner, restoreBaselineTracker, type WarmRunner } from './warm-worker.ts';
-import { capArbHistory, minOrderFloorUsd, replayArbHistory, toArbReplayPair, toArbSparkPoint } from './arb-history.ts';
+import { toArbSparkPoint } from './arb-history.ts';
 import { createMarginGuardian } from './margin-guardian.ts';
 import { createLeadTester } from './lead-streams.ts';
 import { createLeadTesterWorkerProxy } from './lead-runtime-worker.ts';
@@ -52,94 +53,70 @@ import { LEAD_DB_FILE } from './lead-store.ts';
 import { VarLighterError } from './errors.ts';
 import { directTickSink, workerTickSink } from './recorder.ts';
 import { createDexRecording } from './recording.ts';
-import { TICK_DB_FILE, TICK_SEQ, openTickReader, type TickReader } from './tick-store.ts';
+import { TICK_DB_FILE, openTickReader, type TickReader } from './tick-store.ts';
 import { createOrderBencher } from './order-bench.ts';
 import { createAccountCurveReader } from './account-curve-cache.ts';
-import { sampleExtrema } from './account-curves.ts';
-import { ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_WINDOW_MS, ACCOUNT_VENUES, COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, fetchPositions, type AccountFunding, type AccountHistorySnapshot, type AccountSnapshot, type AccountTrade, type AccountVenue } from './accounts.ts';
+import { COLLATERAL_ASSET, fetchAccount, fetchAccountHistory, fetchPositions, type AccountHistorySnapshot, type AccountSnapshot, type AccountVenue } from './accounts.ts';
 import { writeDexChange, type DexCommandWrite } from '../dex/command-write.ts';
 import { createDexCommandStore } from '../dex/command-store.ts';
 import { KEY_VENUES, configuredVenues, lighterAccountIndicesOf, type DexAccounts, type DexAccountsSource, type ExtendedKeyVenue, type KeyVenue, type LighterAccountConfig } from '../dex/keys.ts';
-import { fetchLighterAccountTierStatus, type LighterAccountTierStatus } from './lighter-tier.ts';
+import { fetchLighterAccountTierStatus } from './lighter-tier.ts';
 import { DEX_COMMANDS, type DexOperation } from '../dex/trade-commands.ts';
-import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIMES, REGIME_NAMES, SAMPLE_FIELDS, SAMPLE_FORMAT, VENUE_IDS, VENUE_NAMES,
-  bothLive, bucketOf, checkOffHoursIsolatedLeverage, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, lighterMarket, midBasis, pairKey, pairTitle, pairUnitProblem, parsePairKey,
-  regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey, varHourly, varMarket, varQuoteQty,
-  type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type Spread, type VarListing, type VenueId } from './model.ts';
+import { ASSET_KINDS, COMBOS, DEFAULT_COMBOS, KIND_NAMES, LEG_SYMBOL, LIVE_VENUES, RATIO_MAX, RATIO_MIN, REGIMES, REGIME_NAMES, VENUE_IDS, VENUE_NAMES,
+  bothLive, bucketOf, checkOffHoursIsolatedLeverage, comboName, comboPairs, comboVenues, customPairInfo, formatRatio, hyperliquidCoinOf, hyperliquidDexOf, isHyperliquidVenue, isLive, legKey, midBasis, pairKey, pairTitle, pairUnitProblem, parsePairKey,
+  regimeOf, regimesOf, sameSymbol, sortPairs, spreadOf, targetSpread, upgradeKey,
+  type AssetKind, type Combo, type CustomPair, type HyperliquidVenue, type Leg, type LegInfo, type LiveVenue, type MarketSpec, type PairInfo, type Regime, type Sample, type SizeBucket, type Spread, type VenueId } from './model.ts';
 const ALL_REGIMES: Regime[] = [...REGIMES];
 import { orderPlan, type OrderPlan } from './plan.ts';
 import { LIVE_EXEC_RANGES, LiveError, REVERT_MIN_SLIPPAGE_BPS, createLiveTrader, type ArbClipPolicy, type BlockerMemo, type L2NetExecMeta, type LiveBlock, type LiveExecSettings, type LivePosition, type LiveSettings, type LiveSignal, type LiveTrader } from './live.ts';
 import { createScalpTrader, type ScalpClosedTrade, type ScalpFeeRate, type ScalpLiveCandidate, type ScalpLiveOrder, type ScalpTrader } from './scalp-live.ts';
-import { scalpOrderTiming, scalpStats, type ScalpStatsView, type ScalpTimedOrder } from './scalp-stats.ts';
-import { chainTiming, createScalpChainSchedule, fetchOrderStatus, syncScalpChain } from './scalp-chain.ts';
+import { createScalpChainSchedule, fetchOrderStatus, syncScalpChain } from './scalp-chain.ts';
 import {
   PendingLinkHist,
-  SCALP_LINK_METRICS,
-  SCALP_TELEMETRY_DEFAULT_HOURS,
-  SCALP_TELEMETRY_DEFAULT_LIMIT,
-  SCALP_TELEMETRY_HOUR_MS,
-  SCALP_TELEMETRY_MAX_HOURS,
-  SCALP_TELEMETRY_MAX_LIMIT,
-  SCALP_TELEMETRY_MAX_SCAN,
   SCALP_TELEMETRY_ORDER_RETRY_MAX,
   SCALP_TELEMETRY_RETENTION_DAYS,
-  addStoredHistRow,
   collectBackfillScalpOrders,
-  createHistAccumulator,
-  histToDist,
-  planLinkHistSegments,
-  summarizeScalpOrders,
   toStoredScalpOrder,
-  type HistAccumulator,
-  type ScalpLinkMetric,
-  type StoredScalpLinkHistRow,
   type StoredScalpOrder,
 } from './scalp-telemetry.ts';
 import {
-  SCALP_PROFIT_DEFAULT_HOURS,
-  SCALP_PROFIT_DEFAULT_POINTS,
-  SCALP_PROFIT_MAX_HOURS,
-  SCALP_PROFIT_MAX_POINTS,
-  SCALP_PROFIT_MAX_SCAN,
   SCALP_PROFIT_RETENTION_DAYS,
   SCALP_PROFIT_TRADE_RETRY_MAX,
-  buildScalpProfitSeries,
   collectBackfillScalpTrades,
-  mergePendingScalpTrades,
   toStoredScalpTrade,
   type StoredScalpTrade,
 } from './scalp-profit.ts';
 import { LighterPrivateStream, type LighterPrivateStatus } from './lighter-private.ts';
 import { accountHashOf, effectiveEntropyKey, keyVenueOf, lighterKeyAccountIndices, parseLiveKeys, LiveKeysError, type EntropyKey, type LighterKey, type LiveKeys, type LiveKeysStore } from './livekeys.ts';
 import { createLighterSigner, lighterSignerProblem, type LighterSigner } from './lighter-signer.ts';
-import { cloidOf, createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type LighterShardedTrader, type VenueTrader } from './orders.ts';
-import { BaselineTracker, L2_BASELINE_WINDOW_HOURS, L2_BASELINE_WINDOW_MS, LIVE_BASELINE_GAP_MS, downsample, suggestedEntryBps, symbolStats, targetRegimeStats, type Baseline, type RegimeStats } from './stats.ts';
-import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_REFERRER_REBATE_RATE, ENTROPY_T3_REBATE_RATE, ENTROPY_T3_SELF_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyExchangeFeeBps, entropyTier3Fee, entropyTier3MakerFee } from './entropy-cost.ts';
+import { createEntropyTrader, createLighterTrader, EntropyAgentDenied, scrub, verifyEntropyAgent, type LighterShardedTrader, type VenueTrader } from './orders.ts';
+import { BaselineTracker, L2_BASELINE_WINDOW_HOURS, L2_BASELINE_WINDOW_MS, LIVE_BASELINE_GAP_MS, downsample, symbolStats, targetRegimeStats, type Baseline, type RegimeStats } from './stats.ts';
+import { ENTROPY_COST_AFTER_FILL_MS, ENTROPY_COST_POLL_MS, ENTROPY_T3_REBATE_RATE, accountHashOf as entropyAccountHashOf, createEntropyCostCollector, entropyExchangeFeeBps, entropyTier3Fee, entropyTier3MakerFee } from './entropy-cost.ts';
 import { createAgentProofCache } from './agent-proof.ts';
 import { createRebateLedger, type RebateLedgerQuery } from './rebate-ledger.ts';
-import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, ARB_POST_SETTLEMENT_FREEZE_SEC, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, evaluateArbPostSettlementTakerClose, persistableArbConfig, readArbConfig, summarizeArbTelemetry, type AdaptiveSnapshot, type ArbConfig, type ArbTelemetry, type ArbTelemetryPosition } from './arb-adaptive.ts';
+import { ARB_CONFIG_KEY, ARB_MAX_PAIRS, ARB_POST_SETTLEMENT_FREEZE_SEC, DEFAULT_ARB_CONFIG, computeAdaptiveParams, computeSyncedLivePairs, evaluateArbPostSettlementTakerClose, persistableArbConfig, readArbConfig, type AdaptiveSnapshot, type ArbConfig } from './arb-adaptive.ts';
 import { computeInvAddBps, isAddingInventoryDirection, planL2BandArb, quantizeBoundedPairQty, quantizePairQty, type L2BandPlan, type L2BookLevels } from './l2-arb.ts';
 import { ATTENTION_BLOCKS, DEFAULT_GLOBAL, DEFAULT_SYMBOL, DIRECTIONS, ParamsError, closePosition, closeSpread, confirmOpen, decide, effectiveExitBps, openEconomics, slippageBudgetBps, legFeeBps,
   deviationToClose, markToMarket, openBlocker, openPosition, positionSpread, readGlobalParams, readSymbolParams, recommendParams, upgradeDirection, upgradeGlobal,
   CLOSE_REASON_NAMES, DIRECTION_NAMES, type DecideOverrides, type Direction, type GlobalParams, type LegFees, type Position, type SymbolParams } from './strategy.ts';
-import { COOLDOWN_KEY, SAMPLE_RETENTION_DAYS, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
-import type { AccountsRefreshResult, AccountsView, ArbCandidateView, ArbConfigBounds, ArbHistoryView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, DoubleMakerView, ScalpCandidateView, ScalpFeeModelView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveStats, LiveTradeView, MakerTelemetryView, MakerView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PollStats, PositionMark, ReadinessItem, ReadinessView, SamplesView, Settings, SignalsView, TicksView, SourceState, StateRow, StateView,
-  ScalpAccountSummaryView, ScalpLeadLegRef, ScalpProfitView, ScalpTelemetryView, SymbolPoint, SymbolView, VenueAccountView, VenuePositionView, VenueStatus, LiveView } from './views.ts';
+import { COOLDOWN_KEY, SETTINGS_KEY, type LegacyUpgrade, type VarLighterStore } from './store.ts';
+import type { AccountsRefreshResult, ArbCandidateView, ArbSparkPoint, ArbSummaryView, ArbView, AutoView, BacktestView, CatalogEntry, DoubleMakerView, ScalpLiveView, ScalpView, DepthStatus, GateView, LegRef, LivePositionMark, LiveTradeView, MakerTelemetryView, MakerView, OrphanRow, PairModeResult, PairStrategyMode, PushStats, PositionMark, ReadinessItem, ReadinessView, Settings, StateRow, StateView,
+  ScalpAccountSummaryView, ScalpProfitView, ScalpTelemetryView, SymbolView, VenueStatus, LiveView } from './views.ts';
+import { ACCOUNT_HISTORY_POLL_MS, ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS, ACCOUNT_POLL_MS, ACCOUNT_SNAPSHOT_GAP_MS, ACCOUNT_STALE_MS,
+  AUTO_REFRESH_MS, AUTO_WINDOW_MAX_HOURS, KEY_HINT, LIVE_TICK_MS, VAR_POLL_MS, dayStart, isObject, message, reject, type VenueRuntime } from './engine-shared.ts';
+import { buildScalpCandidates, createScalpReports, createScalpTimings } from './engine-scalp-views.ts';
+import { createAccountsView, type AccountRead, type AccountTierRead } from './engine-account-views.ts';
+import { arbReportSummary, buildOverviewSummary, doubleMakerSummary, liveReportSummary, orderBenchSummary, scalpReportSummary } from './engine-summary.ts';
 
-export const VAR_POLL_MS = 60_000;
+export { ACCOUNT_HISTORY_POLL_MS, ACCOUNT_HISTORY_STALE_MS, ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS, ACCOUNT_POLL_MS, ACCOUNT_SNAPSHOT_GAP_MS, ACCOUNT_STALE_MS,
+  AUTO_REFRESH_MS, AUTO_WINDOW_MAX_HOURS, LIVE_ACTIVE_MS, LIVE_IDLE_MS, LIVE_SLACK_MS, LIVE_TICK_MS, VAR_POLL_MS } from './engine-shared.ts';
 export const CATALOG_MS = 10 * 60_000;
 /** 目录读取失败后的重试间隔。 */
 export const CATALOG_RETRY_MS = 60_000;
-/** 两腿都是行情流的配对：检查间隔、启用或有持仓的采样间隔、其余的采样间隔。 */
-export const LIVE_TICK_MS = 1_000, LIVE_ACTIVE_MS = 5_000, LIVE_IDLE_MS = 20_000;
-/** 到期判断的余量：每秒一检查时不会因为毫秒抖动拖成 6 秒、21 秒一条。 */
-export const LIVE_SLACK_MS = 500;
 /** 按行情流推送判断时：盘口冲击沿用这么久以内算过的快照；同一个配对的出错日志这么久记一次。 */
 export const PUSH_DEPTH_REUSE_MS = 1_000, PUSH_ERROR_LOG_MS = 60_000;
 /** 静默期满复判：延迟上限（等于 hedgeQuietMs 的取值上限）与同时待复判的配对数上限（超出的不排，等下一次推送或采样）。 */
 const QUIET_RECHECK_MAX_MS = 5_000, QUIET_RECHECK_MAX_PAIRS = 64;
-/** 自动配置：推荐参数所用的统计每这么久重算一次，样本窗口取基线窗口、最长这么多小时。 */
-export const AUTO_REFRESH_MS = 10 * 60_000, AUTO_WINDOW_MAX_HOURS = 72;
 /** 各配对的重算时刻按配对键错开，最多晚这么久：免得同时到期、在同一次判断里一起读库。 */
 export const AUTO_JITTER_MS = 60_000;
 /** 判断出错后丢掉基线重建：同一个配对这么久最多一次，持续出错时不反复读库。 */
@@ -149,7 +126,6 @@ const LAST_BLOCKED_MAX = 500;
 /** 盘口（行情流）超过这么久没同步算过期。 */
 export const DEPTH_STALE_MS = DEPTH_MAX_GAP_MS;
 const WAL_CHECKPOINT_MS = 30_000;
-const HISTORY_WORKER_TIMEOUT_MS = 7_500;
 const PRUNE_MS = 3_600_000;
 const PRUNE_BATCH = 500;
 const RECOUNT_MS = 10 * 60_000;
@@ -167,34 +143,16 @@ export const MAX_CUSTOM_PAIRS = 100;
 /** 上线前核对清单的门槛。 */
 export const READY_BASELINE_DAYS = 3;
 export { MIN_COOLDOWN_MS } from './live.ts';
-/** 场所账户每分钟读一次；超过三分钟没读到新的就不算数。 */
-export const ACCOUNT_POLL_MS = 60_000;
-export const ACCOUNT_STALE_MS = 3 * 60_000;
 /** Lighter 档位 / litLease 只读识别间隔（第 95 节）。 */
 export const LIGHTER_TIER_POLL_MS = 10 * 60_000;
-/** 账户成交、资金费与盈亏历史每 3 分钟拉一次；10 分钟未更新标过期。 */
-export const ACCOUNT_HISTORY_POLL_MS = 3 * 60_000;
-export const ACCOUNT_HISTORY_STALE_MS = 10 * 60_000;
-/** 账户权益快照落盘最小间隔（5 分钟）。 */
-export const ACCOUNT_SNAPSHOT_GAP_MS = 5 * 60_000;
-/** 页面手动触发账户刷新的最短冷却。 */
-export const ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS = 10_000;
-const ACCOUNT_CURVE_POINTS_MAX = 300;
 const LIGHTER_AUTH_TTL_SEC = 3600;
 const LIGHTER_AUTH_RENEW_MS = 50 * 60_000;
 /** 「账户资金」就绪的下限：每个要用的场所可用余额不少于实盘起步的单笔名义金额（docs/dexspread.md 12.6）。 */
 export const READY_FUNDING_USD = 100;
 export { VarLighterError };
-const reject = (code: string, message: string, status = 400): never => { throw new VarLighterError(status, code, message); };
-/** 样本导出每页的上限。 */
-export const SAMPLES_PAGE_MAX = 1000;
-/** 逐笔一档每页最多行数（第 30 节）；另受 SAMPLE_ROWS_MAX_BYTES 限制。 */
-export const TICKS_PAGE_MAX = 20_000;
-/** 行数据留在 480 KiB 内，给只读令牌的 512 KiB 应答上限留出列名和分页元数据空间。 */
-const SAMPLE_ROWS_MAX_BYTES = 480 * 1024;
+export { SAMPLES_PAGE_MAX, TICKS_PAGE_MAX } from './engine-pages.ts';
 /** 详情页从最近这么多笔已结束的实盘持仓里挑这个配对的成交。 */
 const LIVE_TRADES_SCAN = 2000;
-const KEY_HINT = '配对键无效（应为「场所:代码|场所:代码」，如 var:AAPL|rh:AAPL）';
 
 export type { Settings } from './views.ts';
 const DEFAULT_SETTINGS: Settings = { revision: 0, global: DEFAULT_GLOBAL, symbols: {}, confirmed: [], combos: [...DEFAULT_COMBOS], pairs: [], auto: [] };
@@ -218,8 +176,6 @@ export interface EngineOptions { store: VarLighterStore; /** 领先测速独立�
 /** Lighter 两条链的 chainId（签名用）。 */
 export const LIGHTER_CHAIN_ID = { lighter: 304, rh: 466324 } as const;
 
-const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
-const dayStart = (time: number) => Math.floor(time / 86_400_000) * 86_400_000;
 /** 配对键定下的一个固定偏移（0 到 AUTO_JITTER_MS 之间）。 */
 const autoJitter = (key: string): number => { let hash = 0; for (let index = 0; index < key.length; index++) hash = (hash * 31 + key.charCodeAt(index)) >>> 0; return hash % AUTO_JITTER_MS; };
 const legRef = (leg: Leg): LegRef => ({ venue: leg.venue, symbol: leg.symbol, name: VENUE_NAMES[leg.venue] });
@@ -287,15 +243,6 @@ function autoComboOf(key: string): Combo | null {
   const combo = `${parsed.a.venue}|${parsed.b.venue}` as Combo;
   return COMBOS.includes(combo) ? combo : null;
 }
-
-/** 一个行情流场所的运行状态：行情流（没有配对用到时为 null）、目录与订阅完整盘口的腿（最近一次取到的快照与原因）。 */
-interface VenueRuntime {
-  venue: LiveVenue; stream: LiveStream | null; markets: MarketSpec[]; bySymbol: Map<string, MarketSpec>; catalog: SourceState; nextCatalog: number;
-  depth: Map<string, DepthEntry>;
-  /** 行情流此刻订着完整盘口的市场：depth 里的腿，加上逐笔录制用空余名额订的（第 50 节）。 */
-  tickIds: Set<number>;
-}
-interface DepthEntry { leg: LegInfo; at: number | null; error: string | null }
 
 /** `first` 原样排最前；`sources` 各自按写入顺序给出（最旧在前），输出时各取最新、逐条轮转。 */
 export function mergeLiveAlerts<T>(first: readonly T[], sources: readonly (readonly T[])[]): T[] {
@@ -376,10 +323,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const readSeq = new Map<AccountVenue, number>();
   const histSeq = new Map<AccountVenue, number>();
   /** 各场所账户最近一次读取：成功时 at 与 snapshot 一起更新；失败只记 error，旧快照留着但过了时限不算数。 */
-  const accountReads = new Map<AccountVenue, { hash: string; at: number | null; snapshot: AccountSnapshot | null; error: string | null }>();
+  const accountReads = new Map<AccountVenue, AccountRead<AccountSnapshot>>();
   /** Lighter / RH 档位与 litLease 只读识别（第 95 节）：与 accountReads 分开存，不进入对账、保证金守卫或实盘判定；按账户指纹失效，10 分钟一读。 */
   const useLighterTier = lighterTier ?? (!connect && fetchImpl === fetch);
-  const lighterTierReads = new Map<'lighter' | 'rh', { hash: string; at: number; tier: LighterAccountTierStatus; shardCount: number }>();
+  const lighterTierReads = new Map<'lighter' | 'rh', AccountTierRead>();
   const lighterTierInFlight = new Set<'lighter' | 'rh'>();
   async function refreshLighterTier(venue: 'lighter' | 'rh', hash: string, account: LighterAccountConfig, startedAt: number): Promise<void> {
     if (lighterTierInFlight.has(venue)) return;
@@ -396,7 +343,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       lighterTierInFlight.delete(venue);
     }
   }
-  const accountHistories = new Map<AccountVenue, { hash: string; at: number | null; snapshot: AccountHistorySnapshot | null; error: string | null }>();
+  const accountHistories = new Map<AccountVenue, AccountRead<AccountHistorySnapshot>>();
   const lastSnapshotAt = new Map<AccountVenue, { hash: string; at: number }>();
   function hasXyzKey(key: string): boolean {
     const parsed = parsePairKey(key);
@@ -620,11 +567,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   /** 自动配置用的统计（各时段与全天），按配对缓存；名义金额档或类别变了就重算。 */
   const autoStats = new Map<string, { at: number; bucket: SizeBucket; kind: AssetKind; stats: RegimeStats[] }>();
   const live = new Map<LiveVenue, VenueRuntime>(LIVE_VENUES.map(venue => [venue, { venue, stream: null, markets: [], bySymbol: new Map(), catalog: { at: null, ok: null, error: null, count: 0 }, nextCatalog: -Infinity, depth: new Map(), tickIds: new Set() }]));
-  let listings = new Map<string, VarListing>(), varMarkets = new Map<string, MarketSpec>();
   let pairs: PairInfo[] = [], pairsByKey = new Map<string, PairInfo>();
   let running = false;
-  const varSource: SourceState = { at: null, ok: null, error: null, count: 0 };
-  let lastPoll: PollStats | null = null, lastLive: LiveStats | null = null;
   const recheckStats = { scheduled: 0, traded: 0, gone: 0, blocked: 0 };
   const stopConfirmStats = { pending: 0, confirmed: 0, recovered: 0 };
   const pushStats: PushStats = { checks: 0, trades: 0, lastTradeAt: null, lastBlocked: null, recheck: recheckStats, stopConfirm: stopConfirmStats };
@@ -633,7 +577,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const pushErrorAt = new Map<string, number>();
   /** l2_band 旧盘口防重打记录：配对键 → 上次已发单成交/提交时所见最新 L2 盘口时间戳。 */
   const lastTradedBookAt = new Map<string, number>();
-  const lastQuoteAt = new Map<string, number>(), lastLiveAt = new Map<string, number>(), latest = new Map<string, Sample>();
+  const latest = new Map<string, Sample>();
   const trackers = new Map<string, BaselineTracker>();
   /** 后台循环在跑：页面要用而还没预热的基线排在这里，由循环分批预热（判断开平仓要用的仍当场预热）。 */
   let looping = false;
@@ -677,10 +621,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const recent = new Map<string, { at: number; count: number }>();
   const firsts = new Map<string, number | null>();
   let firstSample: number | null | undefined;
-  const ages: number[] = [];
   const startedAt = now();
-  /** Var 拉取最近一次从未就绪或故障（超过 3 分钟没成功）恢复的时刻。 */
-  let varHealthySince = startedAt;
+  const market = createMarketState(startedAt);
+  const { ages, lastLiveAt, varSource } = market;
   let sequence = 0;
 
   // ---- 实盘（docs/dexspread.md 第 13 节） ----
@@ -876,7 +819,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     sink: resolvedTickFile === null ? null : handlers => makeTickSink(resolvedTickFile, handlers, now, (tickBinance || tickArcus) ? { connect: openPublic, fetchImpl, binance: tickBinance, arcus: tickArcus } : undefined),
     activeKeys: () => activeKeys(), pairOf: key => pairsByKey.get(key),
     pairs: () => pairs,
-    marketOf: (venue, symbol) => venue === 'var' ? varMarkets.get(symbol) : live.get(venue)!.bySymbol.get(symbol),
+    marketOf: (venue, symbol) => venue === 'var' ? market.varMarkets.get(symbol) : live.get(venue)!.bySymbol.get(symbol),
     depthOn: (venue, marketId) => live.get(venue)!.tickIds.has(marketId),
     // 名单或开关变了：先重排 Hyperliquid 的市场订阅与 Lighter 的盘口名额，updateDepth 末尾再同步要录的腿。
     resync: () => { syncHyperliquidMarkets(); updateDepth(); },
@@ -3263,35 +3206,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return liveCall(trader => trader.resume(cmd, expectedHaltSeq));
   };
 
-  // 剥头皮订单的撮合时刻：按自编号对交易所成交明细取最早一笔，只读本地库，10 秒内复用（docs/dexspread.md 第 53 节）。
-  // 查询与汇总都在交易所在的线程上同步执行，所以：查询只取两列并限行数，失败也按空结果缓存一个周期，汇总同样 10 秒内复用。
-  const SCALP_MATCH_CACHE_MS = 10_000;
-  const SCALP_MATCH_MAX_ORDERS = 10_000; // 成交历史 200 笔 × 每笔最多 40 条订单，再加在途持仓的余量
-  // 起点是本机发单时刻，库里是交易所成交时刻：本机时钟偏快时最早几笔的成交会落在起点之前，所以往前留一分钟。
-  const SCALP_MATCH_FROM_SLACK_MS = 60_000;
-  let scalpMatchCache: { at: number; hash: string; from: number; byCloid: Map<string, number> } | null = null;
-  let scalpStatsCache: { at: number; hash: string | null; value: ScalpStatsView } | null = null;
-  const scalpCacheFresh = (at: number, time: number) => time >= at && time - at <= SCALP_MATCH_CACHE_MS;
-  function scalpMatchedAt(hash: string | null, earliestSentAt: number | null): (clientId: number) => number | null {
-    if (!hash || earliestSentAt === null) return () => null;
-    const from = earliestSentAt - SCALP_MATCH_FROM_SLACK_MS;
-    const time = now();
-    let cache = scalpMatchCache;
-    if (!cache || cache.hash !== hash || cache.from > from || !scalpCacheFresh(cache.at, time)) {
-      const byCloid = new Map<string, number>();
-      try {
-        for (const row of store.entropyFirstFillTimes(hash, from, SCALP_MATCH_MAX_ORDERS)) {
-          if (typeof row.cloid === 'string' && Number.isFinite(row.time)) byCloid.set(row.cloid.toLowerCase(), row.time);
-        }
-      } catch (error) {
-        byCloid.clear();
-        log(`varlighter: 读取剥头皮成交时刻失败：${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`);
-      }
-      cache = scalpMatchCache = { at: time, hash, from, byCloid };
-    }
-    const byCloid = cache.byCloid;
-    return clientId => byCloid.get(cloidOf(clientId)) ?? null;
-  }
+  const scalpTimings = createScalpTimings(store, now, log);
+  const { scalpTelemetryView, scalpProfitView } = createScalpReports({
+    store, now, ensureScalp: scalpOf, pendingLinkHist, pendingTradeWrites, scalpTelemetryCache, scalpProfitCache,
+    telemetrySince: () => scalpTelemetrySince, tradesSince: () => scalpTradesSince,
+  });
 
   let scalpConfigSaveSeq = 0;
   function scalpView(options?: { touch?: boolean }): ScalpLiveView {
@@ -3336,109 +3255,11 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     const entRuntime = live.get('entropy')!;
     const scalpFeeSnap = latestScalpFeeSnapshot();
-    const time = base.now;
-    const candidates: ScalpCandidateView[] = [];
-    for (const target of binanceScalpFeed.targets()) {
-      const market = entRuntime.bySymbol.get(target.entropySymbol);
-      if (!market) continue;
-      const cand: ScalpLiveCandidate = {
-        pairKey: target.pairKey,
-        symbol: target.entropySymbol,
-        binanceSymbol: target.binanceSymbol,
-        quoteAsset: target.quoteAsset,
-        entropy: { venue: 'entropy', symbol: market.symbol, market },
-        entropyCoin: target.entropyCoin,
-      };
-      const leadTop = binanceScalpFeed.top(target.binanceSymbol, time);
-      const entTop = entRuntime.stream?.topAt(market.id, time) ?? null;
-      const leadMid = leadTop && leadTop.bid > 0 && leadTop.ask >= leadTop.bid ? (leadTop.bid + leadTop.ask) / 2 : null;
-      const entMid = entTop && entTop.bid > 0 && entTop.ask >= entTop.bid ? (entTop.bid + entTop.ask) / 2 : null;
-      const priceGapBps = leadMid !== null && entMid !== null ? (Math.abs(leadMid - entMid) / Math.min(leadMid, entMid)) * 10_000 : null;
-      const identity = priceGapBps !== null && priceGapBps > IDENTITY_MAX_GAP_BPS ? 'mismatch' : 'verified';
-      const fee = scalpFeeOf(market, scalpFeeSnap);
-      const feeBps = fee.source !== null ? fee.rate.netFeeBps : legFeeBps(settings.global, 'entropy', market.takerFeeBps);
-      const grossFeeBps = fee.source !== null ? fee.rate.grossFeeBps : null;
-      const rebateBps = fee.source !== null ? fee.rate.rebateBps : null;
-      const feeSource = fee.source;
-      const rec = recommendedScalpPreset(target.pairKey);
-      const cfg = base.config.pairs[target.pairKey] ?? defaultScalpPairParams(target.pairKey);
-      const blocker = cfg.enabled || (priceGapBps !== null && priceGapBps > IDENTITY_MAX_GAP_BPS) ? trader.pairBlocker(cand) : null;
-      const leadSubscribed = binanceScalpFeed.isSubscribed(target.binanceSymbol);
-      const leadRef: ScalpLeadLegRef = {
-        venue: 'binance',
-        name: 'Binance 美股永续',
-        symbol: target.binanceSymbol,
-        code: target.binanceSymbol,
-        price: leadMid,
-        stale: leadSubscribed && !leadTop,
-        subscribed: leadSubscribed,
-      };
-      candidates.push({
-        pairKey: target.pairKey,
-        symbol: target.entropySymbol,
-        lead: leadRef,
-        entropy: legRef({ venue: 'entropy', symbol: market.symbol }),
-        entropyCoin: target.entropyCoin,
-        eligible: identity !== 'mismatch',
-        identity,
-        growthMode: market.growthMode ?? null,
-        feeBps,
-        grossFeeBps,
-        rebateBps,
-        feeSource,
-        priceGapBps,
-        quoteAsset: target.quoteAsset,
-        config: cfg,
-        recommendedPresetId: rec.id,
-        blocker,
-        conflict: null,
-      });
-    }
-    const growthCatalogFees = candidates
-      .filter(item => item.growthMode === 'enabled')
-      .map(item => entRuntime.bySymbol.get(item.symbol)?.takerFeeBps)
-      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
-    const refCatalogBps = growthCatalogFees.length
-      ? [...growthCatalogFees].sort((a, b) => a - b)[Math.floor(growthCatalogFees.length / 2)]!
-      : 0.9;
-    const modelBreakdown = entropyTier3Fee(refCatalogBps, scalpFeeSnap)!;
-    const selfRebateBps = modelBreakdown.grossFeeBps * ENTROPY_T3_SELF_REBATE_RATE;
-    const referrerRebateBps = modelBreakdown.grossFeeBps * ENTROPY_REFERRER_REBATE_RATE;
-    const feeModel: ScalpFeeModelView = {
-      tier: 'T3',
-      label: 'Entropy T3 自返 80%（160%×50%）+ 推荐人 T4 全返 50%（100%×50%）= 130%',
-      rebateRate: modelBreakdown.rebateRate,
-      selfRebateRate: ENTROPY_T3_SELF_REBATE_RATE,
-      referrerRebateRate: ENTROPY_REFERRER_REBATE_RATE,
-      source: modelBreakdown.source,
-      snapshotAt: scalpFeeSnap?.at ?? null,
-      userCrossRate: scalpFeeSnap?.userCrossRate ?? null,
-      referralDiscount: scalpFeeSnap?.referralDiscount ?? null,
-      stakingDiscount: scalpFeeSnap?.stakingDiscount ?? null,
-      grossFeeBps: modelBreakdown.grossFeeBps,
-      rebateBps: modelBreakdown.rebateBps,
-      selfRebateBps,
-      referrerRebateBps,
-      netFeeBps: modelBreakdown.netFeeBps,
-      roundTripNetFeeBps: modelBreakdown.netFeeBps * 2,
-    };
+    const { candidates, feeModel } = buildScalpCandidates({
+      entRuntime, scalpFeeSnap, base, trader, binanceScalpFeed, scalpFeeOf, global: () => settings.global, legRef,
+    });
     const { trades: shownTrades, positions: livePositions, ...baseRest } = base;
-    const fullHistory = trader.history();
-    let earliest: number | null = null;
-    for (const item of [...fullHistory, ...livePositions]) {
-      if (!Array.isArray(item.orders)) continue;
-      for (const order of item.orders) if (order && Number.isFinite(order.sentAt) && (earliest === null || order.sentAt < earliest)) earliest = order.sentAt;
-    }
-    let scalpFillHash: string | null = null;
-    try { scalpFillHash = scalpAddress ? entropyAccountHashOf(scalpAddress) : null; } catch { scalpFillHash = null; }
-    const matchedAtOf = scalpMatchedAt(scalpFillHash, earliest);
-    const statsAt = now();
-    if (!scalpStatsCache || scalpStatsCache.hash !== scalpFillHash || !scalpCacheFresh(scalpStatsCache.at, statsAt)) {
-      scalpStatsCache = { at: statsAt, hash: scalpFillHash, value: scalpStats(fullHistory, livePositions, matchedAtOf, trader.openMisses()) };
-    }
-    const timed = (orders: ScalpLiveOrder[]): ScalpTimedOrder[] =>
-      (Array.isArray(orders) ? orders : []).filter(order => order !== null && typeof order === 'object')
-        .map(order => ({ ...order, ...scalpOrderTiming(order, Number.isFinite(order.clientId) ? matchedAtOf(order.clientId) : null) }));
+    const timed = scalpTimings.timeOrders(trader, livePositions, scalpAddress);
     return {
       ...baseRest,
       positions: livePositions.map(position => ({ ...position, orders: timed(position.orders) })),
@@ -3452,154 +3273,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       events: store.eventsByKind ? store.eventsByKind('scalp', 40) : store.events(500).filter(item => item.kind === 'scalp').slice(0, 40),
       alerts: trader.alerts(),
       venueNames: { ...VENUE_NAMES, binance: 'Binance 美股永续' },
-      stats: { ...scalpStatsCache.value, at: scalpStatsCache.at },
+      stats: scalpTimings.stats()!,
       // 成交明细体积最大，放在最后：只读工具按字节截断时先丢的是它。
       trades: shownTrades.map(trade => ({ ...trade, orders: timed(trade.orders) })),
     };
-  }
-  function parseTelemetryInt(raw: string | null | undefined, min: number, max: number, fallback: number, name: string): number {
-    if (raw === null || raw === undefined || raw === '') return fallback;
-    if (!/^\d{1,4}$/.test(raw)) return reject('invalid_params', `${name} 须为 ${min} 到 ${max} 的整数`, 400);
-    const val = Number(raw);
-    if (!Number.isSafeInteger(val) || val < min || val > max) return reject('invalid_params', `${name} 须为 ${min} 到 ${max} 的整数`, 400);
-    return val;
-  }
-  function parseOptionalScalpSymbol(symbolRaw?: string | null): string | null {
-    if (symbolRaw === null || symbolRaw === undefined || symbolRaw === '') return null;
-    if (parseScalpPairKey(symbolRaw) === null) return reject('invalid_params', 'symbol 须为剥头皮配对键（如 binance:NVDAUSDT|entropy:NVDA）', 400);
-    return symbolRaw;
-  }
-  // 既有页面继续使用滚动小时。仅分析进程指定截止点时与资产日净值同取北京时间日界。
-  function scalpWindow(time: number, hours: number, max: number, align: boolean) {
-    const midnight = time - (time + 28_800_000) % 86_400_000;
-    return Math.max(0, time - max * 3_600_000, (align ? midnight : time) - hours * 3_600_000);
-  }
-  function scalpTelemetryView(hoursRaw?: string | null, limitRaw?: string | null, symbolRaw?: string | null, reportAt?: number): ScalpTelemetryView {
-    scalpOf();
-    const hours = parseTelemetryInt(hoursRaw, 1, SCALP_TELEMETRY_MAX_HOURS, SCALP_TELEMETRY_DEFAULT_HOURS, 'hours');
-    const limit = parseTelemetryInt(limitRaw, 0, SCALP_TELEMETRY_MAX_LIMIT, SCALP_TELEMETRY_DEFAULT_LIMIT, 'limit');
-    const symbol = parseOptionalScalpSymbol(symbolRaw);
-    const time = reportAt ?? now();
-    const cacheKey = `${hours}:${limit}:${symbol ?? ''}:${reportAt ?? ''}`;
-    const hit = scalpTelemetryCache.get(cacheKey, time);
-    if (hit) return hit;
-    const from = scalpWindow(time, hours, SCALP_TELEMETRY_MAX_HOURS, reportAt !== undefined);
-    const rawSummaryRows = store.scalpOrderSummaryRows(from, time, symbol, SCALP_TELEMETRY_MAX_SCAN + 1);
-    const truncated = rawSummaryRows.length > SCALP_TELEMETRY_MAX_SCAN;
-    const summaryRows = truncated ? rawSummaryRows.slice(0, SCALP_TELEMETRY_MAX_SCAN) : rawSummaryRows;
-    const ordersTotal = truncated ? store.scalpOrdersCount(from, time, symbol) : summaryRows.length;
-    const summary = summarizeScalpOrders(summaryRows, truncated);
-    const orders = (limit > 0 ? store.scalpOrdersRecent(from, time, symbol, limit) : []).map(order => ({ ...order, ...chainTiming(order) }));
-    const earliestOrderAt = store.earliestScalpOrderAt(symbol);
-
-    const segs = planLinkHistSegments(from, time);
-    const accs = Object.fromEntries(SCALP_LINK_METRICS.map(m => [m, createHistAccumulator()])) as Record<ScalpLinkMetric, HistAccumulator>;
-    const ingestHistRows = (rows: readonly StoredScalpLinkHistRow[]) => {
-      for (const row of rows) {
-        const acc = accs[row.metric];
-        if (acc) addStoredHistRow(acc, row);
-      }
-    };
-    for (const [start, endIncl] of segs.minuteRanges) ingestHistRows(store.scalpLinkHistRange(60, start, endIncl));
-    if (segs.hourRange) ingestHistRows(store.scalpLinkHistRange(3600, segs.hourRange[0], segs.hourRange[1] - SCALP_TELEMETRY_HOUR_MS));
-    const pendingMeta = pendingLinkHist.mergeInto(segs.fromMin, segs.toMin, accs);
-    const minNullable = (a: number | null, b: number | null) => a === null ? b : b === null ? a : Math.min(a, b);
-    // 窗口内最早样本时刻统一走 res=60 分钟索引，避免命中 res=3600 整点行时被向下截断到整点导致早于 earliestFeedAt/telemetrySince。
-    const dbInWindow = store.earliestScalpLinkInRange(segs.fromMin, segs.toMin);
-    const firstFeedInWindowAt = minNullable(dbInWindow.feed, pendingMeta.firstFeedAt);
-    const firstExecInWindowAt = minNullable(dbInWindow.exec, pendingMeta.firstExecAt);
-    const dbEarliest = store.earliestScalpLinkAt();
-    const earliestFeedAt = minNullable(dbEarliest.feed, pendingMeta.earliestFeedAt);
-    const earliestExecAt = minNullable(dbEarliest.exec, pendingMeta.earliestExecAt);
-
-    const view: ScalpTelemetryView = {
-      now: time,
-      hours,
-      from,
-      to: time,
-      retentionDays: SCALP_TELEMETRY_RETENTION_DAYS,
-      symbol,
-      telemetrySince: scalpTelemetrySince,
-      earliestOrderAt,
-      ordersShown: orders.length,
-      ordersTotal,
-      summary,
-      link: {
-        feedAdjustedMs: histToDist(accs.feed_adj),
-        feedRawMs: histToDist(accs.feed_raw),
-        exchangeQueueMs: histToDist(accs.feed_queue),
-        wireAdjustedMs: histToDist(accs.feed_wire_adj),
-        wireRawMs: histToDist(accs.feed_wire_raw),
-        execPingRttMs: histToDist(accs.hl_ping),
-        earliestFeedAt,
-        earliestExecAt,
-        firstFeedInWindowAt,
-        firstExecInWindowAt,
-      },
-      orders,
-    };
-    return scalpTelemetryCache.set(cacheKey, time, view);
-  }
-  function scalpProfitView(hoursRaw?: string | null, pointsRaw?: string | null, symbolRaw?: string | null, reportAt?: number): ScalpProfitView {
-    scalpOf();
-    const hours = parseTelemetryInt(hoursRaw, 0, SCALP_PROFIT_MAX_HOURS, SCALP_PROFIT_DEFAULT_HOURS, 'hours');
-    const points = parseTelemetryInt(pointsRaw, 0, SCALP_PROFIT_MAX_POINTS, SCALP_PROFIT_DEFAULT_POINTS, 'points');
-    const symbol = parseOptionalScalpSymbol(symbolRaw);
-    const time = reportAt ?? now();
-    const cacheKey = `${hours}:${points}:${symbol ?? ''}:${reportAt ?? ''}`;
-    const hit = scalpProfitCache.get(cacheKey, time);
-    if (hit) return hit;
-    const queryFrom = hours === 0 ? 0 : scalpWindow(time, hours, SCALP_PROFIT_MAX_HOURS, reportAt !== undefined);
-    const dbTotal = store.scalpTradesCount(queryFrom, time, symbol);
-    const dbTruncated = dbTotal > SCALP_PROFIT_MAX_SCAN;
-    const dbRows = dbTotal === 0
-      ? []
-      : dbTruncated
-        ? store.scalpTradesRecentDesc(queryFrom, time, symbol, SCALP_PROFIT_MAX_SCAN).reverse()
-        : store.scalpTradesRangeAsc(queryFrom, time, symbol, SCALP_PROFIT_MAX_SCAN);
-    const merged = mergePendingScalpTrades(dbRows, dbTotal, pendingTradeWrites, queryFrom, time, symbol, dbTruncated, SCALP_PROFIT_MAX_SCAN);
-    const { summary, points: curvePoints, downsampled } = buildScalpProfitSeries(merged.rows, points, merged.truncated);
-
-    let earliestTradeAt = store.earliestScalpTradeAt(symbol);
-    for (const item of pendingTradeWrites) {
-      if (symbol && item.pairKey !== symbol) continue;
-      earliestTradeAt = earliestTradeAt === null ? item.closedAt : Math.min(earliestTradeAt, item.closedAt);
-    }
-    const availablePairs = store.scalpTradePairs().filter(key => parseScalpPairKey(key) !== null);
-    if (pendingTradeWrites.length) {
-      const seen = new Set(availablePairs);
-      const extras: string[] = [];
-      for (const item of pendingTradeWrites) {
-        if (parseScalpPairKey(item.pairKey) !== null && !seen.has(item.pairKey)) {
-          seen.add(item.pairKey);
-          extras.push(item.pairKey);
-        }
-      }
-      extras.sort();
-      availablePairs.push(...extras);
-    }
-
-    const from = hours === 0
-      ? (earliestTradeAt !== null ? Math.min(earliestTradeAt, time) : Math.max(0, time - SCALP_PROFIT_RETENTION_DAYS * 86_400_000))
-      : queryFrom;
-
-    const view: ScalpProfitView = {
-      now: time,
-      hours,
-      from,
-      to: time,
-      retentionDays: SCALP_PROFIT_RETENTION_DAYS,
-      symbol,
-      tradesSince: scalpTradesSince,
-      earliestTradeAt,
-      tradesTotal: merged.total,
-      pointsShown: curvePoints.length,
-      downsampled,
-      availablePairs,
-      summary,
-      points: curvePoints,
-    };
-    return scalpProfitCache.set(cacheKey, time, view);
   }
   function scalpConfig(body: unknown, command?: DexCommandWrite): ScalpLiveConfig | Promise<ScalpLiveConfig> {
     const trader = scalpOf();
@@ -3802,134 +3479,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       ...(l2 && l2ShortVolCapBps !== undefined && { l2ShortVolCapBps }),
     };
   };
-  let closedViewCache: {
-    version: string;
-    closed: LivePosition[];
-    arbClosed: LivePosition[];
-    arbByPair: Map<string, LivePosition[]>;
-  } | null = null;
-  let todayNetViewCache: { version: string; day: number; net: number } | null = null;
-  let arbTotalsViewCache: {
-    version: string;
-    day: number;
-    todayNetUsd: number;
-    totalNetUsd: number;
-    trades: number;
-    wins: number;
-  } | null = null;
-  const arbTelemetryCache = new Map<string, {
-    version: string;
-    day: number;
-    validAfterExclusive: number;
-    validUntilInclusive: number;
-    telemetry: ArbTelemetry;
-  }>();
-
-  function closedCacheSnapshot(): {
-    version: string | null;
-    closed: LivePosition[];
-    arbClosed: LivePosition[];
-    arbByPair: Map<string, LivePosition[]>;
-  } {
-    const version = store.liveClosedVersion?.() ?? null;
-    if (version !== null && closedViewCache && closedViewCache.version === version) {
-      return closedViewCache;
-    }
-    const closed = store.liveClosed(400);
-    const arbClosed: LivePosition[] = [];
-    const arbByPair = new Map<string, LivePosition[]>();
-    for (const item of closed) {
-      if (item.strategy?.arb !== true) continue;
-      arbClosed.push(item);
-      let list = arbByPair.get(item.symbol);
-      if (!list) { list = []; arbByPair.set(item.symbol, list); }
-      list.push(item);
-    }
-    if (version !== null) {
-      closedViewCache = { version, closed, arbClosed, arbByPair };
-    }
-    return { version, closed, arbClosed, arbByPair };
-  }
-
-  function viewTodayNetUsd(time: number): number {
-    const day = dayStart(time);
-    const version = store.liveClosedVersion?.() ?? null;
-    if (version !== null && todayNetViewCache && todayNetViewCache.version === version && todayNetViewCache.day === day) {
-      return todayNetViewCache.net;
-    }
-    const net = store.liveNetSince(day);
-    if (version !== null) todayNetViewCache = { version, day, net };
-    return net;
-  }
-
-  function viewArbTelemetry(pairKey: string, time: number, explicitClosed?: readonly LivePosition[]): ArbTelemetry {
-    if (explicitClosed !== undefined) {
-      return summarizeArbTelemetry(explicitClosed, pairKey, time - 86_400_000, time);
-    }
-    const version = store.liveClosedVersion?.() ?? null;
-    const day = dayStart(time);
-    if (version !== null) {
-      const hit = arbTelemetryCache.get(pairKey);
-      if (hit && hit.version === version && hit.day === day && time > hit.validAfterExclusive && time <= hit.validUntilInclusive) {
-        return hit.telemetry;
-      }
-    }
-    const sinceMs = time - 86_400_000;
-    const pairPositions = store.liveArbClosedForSymbolSince
-      ? store.liveArbClosedForSymbolSince(pairKey, sinceMs)
-      : (closedCacheSnapshot().arbByPair.get(pairKey) ?? []);
-    const telemetry = summarizeArbTelemetry(pairPositions, pairKey, sinceMs, time);
-    if (version !== null) {
-      let minIncluded = Infinity;
-      for (const pos of pairPositions) {
-        if (pos.closedAt === null) continue;
-        const closedAt = pos.closedAt ?? pos.updatedAt;
-        if (closedAt >= sinceMs && closedAt < minIncluded) minIncluded = closedAt;
-      }
-      arbTelemetryCache.set(pairKey, {
-        version,
-        day,
-        validAfterExclusive: time - 1,
-        validUntilInclusive: Number.isFinite(minIncluded) ? minIncluded + 86_400_000 : Infinity,
-        telemetry,
-      });
-    }
-    return telemetry;
-  }
-
-  function viewArbTotals(time: number): { todayNetUsd: number; totalNetUsd: number; trades: number; wins: number } {
-    const version = store.liveClosedVersion?.() ?? null;
-    const day = dayStart(time);
-    if (version !== null && arbTotalsViewCache && arbTotalsViewCache.version === version && arbTotalsViewCache.day === day) {
-      return {
-        todayNetUsd: arbTotalsViewCache.todayNetUsd,
-        totalNetUsd: arbTotalsViewCache.totalNetUsd,
-        trades: arbTotalsViewCache.trades,
-        wins: arbTotalsViewCache.wins,
-      };
-    }
-    let todayNetUsd = 0, totalNetUsd = 0, trades = 0, wins = 0;
-    if (store.liveArbTotals) {
-      ({ todayNetUsd, totalNetUsd, trades, wins } = store.liveArbTotals(day));
-    } else {
-      const snap = closedCacheSnapshot();
-      for (const pos of snap.arbClosed) {
-        if (pos.closedAt === null) continue;
-        const hasOpenFill = pos.a.qty > 0 || pos.b.qty > 0;
-        if (!hasOpenFill || pos.netUsd === null || !Number.isFinite(pos.netUsd)) continue;
-        totalNetUsd += pos.netUsd;
-        if ((pos.closedAt ?? pos.updatedAt) >= day) todayNetUsd += pos.netUsd;
-        if (pos.a.qty > 0 && pos.b.qty > 0 && pos.a.exitQty > 0 && pos.b.exitQty > 0) {
-          trades++;
-          if (pos.netUsd > 0) wins++;
-        }
-      }
-    }
-    if (version !== null) {
-      arbTotalsViewCache = { version, day, todayNetUsd, totalNetUsd, trades, wins };
-    }
-    return { todayNetUsd, totalNetUsd, trades, wins };
-  }
+  const { closedCacheSnapshot, viewTodayNetUsd, viewArbTelemetry, viewArbTotals } = createClosedViews(store);
 
   const arbSnapshotCacheKey = (pairKey: string, l2Mode: boolean): string => l2Mode ? `${pairKey}#l2` : pairKey;
 
@@ -4114,8 +3664,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   const legsOfKey = (key: string): string[] => { const parsed = parsePairKey(key); return parsed ? [legKey(parsed.a), legKey(parsed.b)] : []; };
   /** 这个配对的某条腿已在另一个配对持仓（场所按代码合并持仓，两笔反向会互相抵消）。 */
   const legBusy = (pair: PairInfo, open: Iterable<string>) => { const legs = new Set([legKey(pair.a), legKey(pair.b)]); return [...open].some(key => key !== pair.key && legsOfKey(key).some(leg => legs.has(leg))); };
-  const marketsOf = (venue: VenueId): MarketSpec[] => venue === 'var' ? [...varMarkets.values()] : live.get(venue)!.markets;
-  const marketOf = (leg: Leg): MarketSpec | undefined => leg.venue === 'var' ? varMarkets.get(leg.symbol) : live.get(leg.venue)!.bySymbol.get(leg.symbol);
+  const marketsOf = (venue: VenueId): MarketSpec[] => venue === 'var' ? [...market.varMarkets.values()] : live.get(venue)!.markets;
+  const marketOf = (leg: Leg): MarketSpec | undefined => leg.venue === 'var' ? market.varMarkets.get(leg.symbol) : live.get(leg.venue)!.bySymbol.get(leg.symbol);
   /** 用到的场所：开着的组合与手动配对的两腿，外加剥头皮有持仓或启用配对所用到的场所。 */
   function usedVenues(): Set<VenueId> {
     const used = new Set<VenueId>();
@@ -4802,108 +4352,16 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     if (!options?.keepPrivate) syncPrivateStreams();
   }
 
-  /** 刷新一个行情流场所的目录（合约规格、手续费，以及自动配对规格核对用的标记价）。没有配对用到的场所也取目录，手动配对要从里面选。 */
-  async function refreshCatalog(signal: AbortSignal, venue: LiveVenue = 'rh'): Promise<void> {
-    const runtime = live.get(venue)!;
-    runtime.catalog.at = now();
-    try {
-      runtime.markets = venue === 'entropy' ? await fetchEntropyMarkets(fetchImpl, signal)
-        : venue === 'xyz' ? await fetchXyzMarkets(fetchImpl, signal)
-        : (await fetchRhMarkets(fetchImpl, signal, venue)).map(market => lighterMarket(venue, market));
-      runtime.bySymbol = new Map(runtime.markets.map(market => [market.symbol, market]));
-      runtime.catalog.ok = now(); runtime.catalog.error = null; runtime.catalog.count = runtime.markets.length;
-      if (venue === 'entropy') binanceScalpFeed.setEntropyMarkets(runtime.markets);
-      rebuildPairs();
+  const { refreshCatalog, refreshDepth, liveLeg } = createLiveMarket({
+    live, now, fetchImpl, rebuildPairs,
+    setEntropyMarkets: markets => binanceScalpFeed.setEntropyMarkets(markets),
+    updateLeadMarkets: () => {
       if ('updateMarkets' in leadTester) leadTester.updateMarkets(leadMarketsSnapshot());
-    } catch (error) { runtime.catalog.error = message(error); }
-  }
-
-  /** 只从当前订阅取深度；失效时保留上次可用的来源时刻供状态页显示。 */
-  function refreshEntry(runtime: VenueRuntime, entry: DepthEntry, reuseMs = 0): DepthSnapshot | null {
-    const snapshot = runtime.stream?.depth(entry.leg.market.id, reuseMs) ?? null;
-    if (snapshot) { entry.at = snapshot.at; entry.error = null; } else entry.error = runtime.stream?.depthError(entry.leg.market.id) ?? '行情流未连接';
-    return snapshot;
-  }
-  /** 刷新各场所订阅中的盘口快照（读行情流里的当前盘口，不发请求）。 */
-  function refreshDepth(): void {
-    for (const runtime of live.values()) for (const entry of runtime.depth.values()) refreshEntry(runtime, entry);
-  }
-
-  /**
-   * 给已启用或有持仓、带 Var 腿的配对各询一次 Var token 价，有持仓按该腿实际数量，空仓按配对名义金额与公开标记价折算。
-   * 没有可用 token 时一个请求也不发；单个失败只少这一个配对的询价，原因在询价状态里。
-   * 整个阶段有总时限，到点后没发出的不再发、在途的中止，这一轮用已经拿到的；写法没确认的类别与失败后暂停中的标的不询。
-   */
-  async function tokenQuotes(signal: AbortSignal, stats: PollStats): Promise<Map<string, TokenQuote>> {
-    const result = new Map<string, TokenQuote>();
-    if (!quoter?.usable()) return result;
-    const jobs: (() => Promise<void>)[] = [], phase = anySignal([signal], TOKEN_QUOTE_PHASE_MS), open = held();
-    const scheduled = new Map<VenueId, number>();
-    for (const key of [...activeKeys()].sort()) {
-      const pair = pairOf(key), varLeg = pair && [pair.a, pair.b].find(leg => leg.venue === 'var'), listing = varLeg && listings.get(varLeg.symbol);
-      if (!pair || !varLeg || !listing) continue;
-      if (!quoter.wants(pair.kind, varLeg.symbol)) { stats.tokenSkipped++; continue; }
-      const venue = pair.a.venue === 'var' ? pair.b.venue : pair.a.venue;
-      const count = scheduled.get(venue) ?? 0;
-      if (count >= MAX_DEPTH_MARKETS) { stats.tokenSkipped++; continue; }
-      scheduled.set(venue, count + 1);
-      jobs.push(async () => {
-        // 到了阶段时限，或这一轮里前面的请求让 token 不可用了（被拒、被拦截）：剩下的不再发。
-        if (phase.aborted || !quoter.usable() || !quoter.wants(pair.kind, varLeg.symbol)) { stats.tokenSkipped++; return; }
-        const position = open.get(key);
-        const qty = varQuoteQty(position ? strategyOf(position) : paramsOf(key), pair.a.venue === 'var' ? 'a' : 'b', pair.ratio, listing.mark);
-        if (!qty) { stats.tokenSkipped++; return; }
-        await quoter.quote(pair.kind, varLeg.symbol, qty, phase, signal).then(quote => { result.set(key, quote); stats.tokenOk++; }, () => { stats.tokenFailed++; });
-      });
-    }
-    const workers = Array.from({ length: Math.min(TOKEN_QUOTE_CONCURRENCY, jobs.length) }, async () => { for (let job = jobs.shift(); job; job = jobs.shift()) await job(); });
-    await Promise.all(workers);
-    return result;
-  }
-
-  type LegFields = { At: number; Mark: number | null; Index: number | null; Funding: number | null; Bid0: number; Ask0: number; Bid1k: number | null; Ask1k: number | null; Bid100k: number | null; Ask100k: number | null;
-    BidRx: number | null; AskRx: number | null; RxAt: number | null; TkQty: number | null; TkReceivedAt: number | null; BidTk: number | null; AskTk: number | null; TkAt: number | null };
-  /** 行情流腿在 t 时刻的一档（带盘口冲击），以及判断时刻 decideAt 的一档；t 时刻没有可用一档为 null。 */
-  function liveLeg(leg: LegInfo, t: number, decideAt: number, top?: TopPoint | null, depthReuseMs = 0): LegFields | null {
-    const runtime = live.get(leg.venue as LiveVenue)!, stream = runtime.stream;
-    const at = top === undefined ? stream?.topAt(leg.market.id, t) ?? null : top;
-    if (!at) return null;
-    const entry = runtime.depth.get(legKey(leg));
-    const depth = depthAt(entry && refreshEntry(runtime, entry, depthReuseMs), at, t);
-    const rx = decideAt === t ? at : stream?.topAt(leg.market.id, decideAt) ?? null;
-    return {
-      At: at.at, Mark: at.mark ?? leg.market.mark, Index: at.index ?? leg.market.index, Funding: at.funding ?? leg.market.fundingHourly,
-      Bid0: at.bid, Ask0: at.ask, Bid1k: depth?.bid1k ?? null, Ask1k: depth?.ask1k ?? null, Bid100k: depth?.bid100k ?? null, Ask100k: depth?.ask100k ?? null,
-      BidRx: rx?.bid ?? null, AskRx: rx?.ask ?? null, RxAt: rx?.at ?? null, BidTk: null, AskTk: null, TkAt: null, TkQty: null, TkReceivedAt: null,
-    };
-  }
-  function varLeg(listing: VarListing, token: TokenQuote | null): LegFields {
-    const quote = listing.quote!;
-    return {
-      At: quote.at, Mark: listing.mark, Index: null, Funding: varHourly(listing.fundingRate),
-      Bid0: quote.bid0, Ask0: quote.ask0, Bid1k: quote.bid1k, Ask1k: quote.ask1k, Bid100k: quote.bid100k, Ask100k: quote.ask100k,
-      BidRx: null, AskRx: null, RxAt: null, BidTk: token?.bid ?? null, AskTk: token?.ask ?? null, TkAt: token?.at ?? null, TkQty: token?.qty ?? null, TkReceivedAt: token?.receivedAt ?? null,
-    };
-  }
-  function makeSample(pair: PairInfo, t: number, receivedAt: number, a: LegFields, b: LegFields): Sample {
-    return {
-      symbol: pair.key,
-      t,
-      receivedAt,
-      decisionAt: null,
-      captureKind: 'decision',
-      regime: regimeOf(pair.kind, t),
-      ratio: pair.ratio,
-      aAt: a.At, aMark: a.Mark, aIndex: a.Index, aFunding: a.Funding,
-      aBid0: a.Bid0, aAsk0: a.Ask0, aBid1k: a.Bid1k, aAsk1k: a.Ask1k, aBid100k: a.Bid100k, aAsk100k: a.Ask100k,
-      aBidRx: a.BidRx, aAskRx: a.AskRx, aRxAt: a.RxAt,
-      aTkQty: a.TkQty, aTkReceivedAt: a.TkReceivedAt, aBidTk: a.BidTk, aAskTk: a.AskTk, aTkAt: a.TkAt,
-      bAt: b.At, bMark: b.Mark, bIndex: b.Index, bFunding: b.Funding,
-      bBid0: b.Bid0, bAsk0: b.Ask0, bBid1k: b.Bid1k, bAsk1k: b.Ask1k, bBid100k: b.Bid100k, bAsk100k: b.Ask100k,
-      bBidRx: b.BidRx, bAskRx: b.AskRx, bRxAt: b.RxAt,
-      bTkQty: b.TkQty, bTkReceivedAt: b.TkReceivedAt, bBidTk: b.BidTk, bAskTk: b.AskTk, bTkAt: b.TkAt,
-    } satisfies Sample;
-  }
+    },
+  });
+  const tokenQuotes = createTokenQuotes({
+    quoter, held, activeKeys, pairOf, strategyOf, paramsOf, listingOf: symbol => market.listings.get(symbol),
+  });
 
   const pendingSignals = new Map<string, { direction: Direction; firstSeenMono: number }>();
   const confirmTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -5714,66 +5172,10 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return inserted.length;
   }
 
-  /**
-   * 每分钟一轮：拉 Var 报价，（有 token 时）询价；有 Var 腿的配对按报价时刻对齐另一腿当时的一档（盘口冲击取行情流的当前盘口），写库、计入基线（带 Var 腿的配对不开仓）。
-   */
-  async function pollVar(signal: AbortSignal): Promise<void> {
-    varSource.at = now();
-    let fetched: VarListing[] | null = null;
-    try { fetched = await fetchVarListings(fetchImpl, signal, now); } catch (error) { varSource.error = message(error); }
-    const receivedAt = now();
-    const stats: PollStats = { at: receivedAt, listings: fetched?.length ?? 0, fresh: 0, unchanged: 0, noQuote: 0, noTop: 0, written: 0, noLive: 0, blocked: {}, tokenOk: 0, tokenFailed: 0, tokenSkipped: 0 };
-    if (!fetched) { recording.varFailure(receivedAt); return; }
-    if (varSource.ok === null || receivedAt - varSource.ok > 3 * VAR_POLL_MS) varHealthySince = receivedAt;
-    varSource.ok = receivedAt; varSource.error = null; varSource.count = fetched.length;
-    listings = new Map(fetched.map(listing => [listing.ticker, listing]));
-    varMarkets = new Map(fetched.map(listing => [listing.ticker, varMarket(listing)]));
-    if (usedVenues().has('var')) rebuildPairs();
-    const asked = await tokenQuotes(signal, stats);
-    if (signal.aborted) return;
-    const recorded = recording.varQuotes(asked, listings);
-    const fresh: { pair: PairInfo; sample: Sample }[] = [];
-    for (const pair of pairs) {
-      if (pair.identity === 'mismatch' || (pair.a.venue !== 'var' && pair.b.venue !== 'var')) continue;
-      const varSide = pair.a.venue === 'var' ? pair.a : pair.b, other = pair.a.venue === 'var' ? pair.b : pair.a;
-      const listing = listings.get(varSide.symbol), quote = listing?.quote;
-      if (!listing || !quote) { stats.noQuote++; continue; }
-      if (quote.at <= (lastQuoteAt.get(pair.key) ?? 0)) { stats.unchanged++; continue; }
-      // 判断就发生在现在：记下这一刻对手腿的一档，回测按它复核信号。
-      const decideAt = now(), otherLeg = liveLeg(other, quote.at, decideAt);
-      if (!otherLeg) { stats.noTop++; continue; }
-      if (otherLeg.BidRx === null) stats.noLive++;
-      const token = asked.get(pair.key), tokenFresh = token && decideAt - token.at <= TOKEN_QUOTE_MAX_AGE_MS ? token : null;
-      const varFields = varLeg(listing, tokenFresh ?? null);
-      fresh.push({ pair, sample: pair.a.venue === 'var' ? makeSample(pair, quote.at, receivedAt, varFields, otherLeg) : makeSample(pair, quote.at, receivedAt, otherLeg, varFields) });
-      ages.push(receivedAt - quote.at);
-    }
-    if (ages.length > 2000) ages.splice(0, ages.length - 2000);
-    stats.fresh = fresh.length;
-    stats.written = ingest(fresh, stats.blocked, lastQuoteAt);
-    lastPoll = stats;
-    await recorded;
-  }
-
-  /** 两腿都是行情流的配对：到期的（启用或有持仓的 5 秒，其余 20 秒）按本机当前时刻采一条，两腿都要有可用一档。 */
-  function sampleLive(): LiveStats {
-    const time = now(), active = activeKeys();
-    const stats: LiveStats = { at: time, due: 0, written: 0, noTop: 0, blocked: {} };
-    const fresh: { pair: PairInfo; sample: Sample }[] = [];
-    for (const pair of pairs) {
-      if (pair.identity === 'mismatch' || !isLive(pair.a.venue) || !isLive(pair.b.venue)) continue;
-      const interval = active.has(pair.key) ? LIVE_ACTIVE_MS : LIVE_IDLE_MS;
-      if (time - (lastLiveAt.get(pair.key) ?? -Infinity) < interval - LIVE_SLACK_MS) continue;
-      stats.due++;
-      const a = liveLeg(pair.a, time, time), b = liveLeg(pair.b, time, time);
-      if (!a || !b) { stats.noTop++; continue; }
-      fresh.push({ pair, sample: makeSample(pair, time, time, a, b) });
-    }
-    stats.written = ingest(fresh, stats.blocked, lastLiveAt);
-    // 每秒一检查，多数轮次没有到期的配对：状态里留最近一次有配对到期的那轮。
-    if (stats.due > 0 || !lastLive) lastLive = stats;
-    return stats;
-  }
+  const { pollVar, sampleLive } = createMarketSampler({
+    market, now, fetchImpl, pairs: () => pairs, activeKeys, recording, tokenQuotes, liveLeg, ingest,
+    rebuildVarPairs: () => { if (usedVenues().has('var')) rebuildPairs(); },
+  });
 
   /**
    * 返回这次判断的结果（静默期满复判计数用）：traded 提交了开仓，blocked 有开仓信号但被检查挡下，none 此刻没有开仓信号，
@@ -5996,9 +5398,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
   function noteSamples(samples: readonly Sample[]): void {
     if (samples.length) {
       const changed = new Set(samples.map(sample => sample.symbol));
-      for (const sym of changed) historyEpochByPair.set(sym, (historyEpochByPair.get(sym) ?? 0) + 1);
-      historyCache.deleteByKeys(changed);
-      arbHistoryCache.deleteByKeys(changed);
+      history.invalidateSamples(changed);
     }
     for (const sample of samples) {
       const counted = recent.get(sample.symbol);
@@ -6028,9 +5428,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       return total;
     };
     await pruneBatches(() => store.pruneSamples(time, PRUNE_BATCH));
-    historyCache.clear();
-    arbHistoryCache.clear();
-    historyEpochAll++;
+    history.clearSamples();
     store.pruneEvents(time);
     store.pruneAccountSnapshots(time);
     store.pruneEntropyOrderLinks(time);
@@ -6334,8 +5732,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       varSource.ok ?? '',
       varSource.error ?? '',
       varSource.count,
-      lastPoll?.at ?? '',
-      lastLive?.at ?? '',
+      market.lastPoll?.at ?? '',
+      market.lastLive?.at ?? '',
       ages.length,
       pushStats.checks,
       pushStats.trades,
@@ -6451,9 +5849,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const builtView: StateView = {
       now: time, startedAt,
       sources: {
-        var: { ...varSource, enabled: used.has('var'), poll: lastPoll, quoteAgeMedianMs: sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)] : null, token: quoter?.view() ?? null },
+        var: { ...varSource, enabled: used.has('var'), poll: market.lastPoll, quoteAgeMedianMs: sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)] : null, token: quoter?.view() ?? null },
         venues,
-        live: lastLive, push: { ...pushStats },
+        live: market.lastLive, push: { ...pushStats },
         record: recording.view(),
         combos: COMBOS.map(combo => ({ combo, name: comboName(combo), enabled: settings.combos.includes(combo), pairs: pairs.filter(pair => !pair.custom && `${pair.a.venue}|${pair.b.venue}` === combo).length })),
       },
@@ -6494,8 +5892,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     let healthyFrom = startedAt;
     for (const venue of [parsed.a.venue, parsed.b.venue]) {
       if (venue === 'var') {
-        if (!listings.size || varSource.ok === null || time - varSource.ok > 3 * VAR_POLL_MS) return null;
-        healthyFrom = Math.max(healthyFrom, varHealthySince);
+        if (!market.listings.size || varSource.ok === null || time - varSource.ok > 3 * VAR_POLL_MS) return null;
+        healthyFrom = Math.max(healthyFrom, market.varHealthySince);
       } else {
         const runtime = live.get(venue)!;
         if (!runtime.markets.length) return null;
@@ -6528,371 +5926,43 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     });
   }
 
-  // Cache only the replay. Order plans, freshness, live positions and trades are read on every request.
-  type History = Pick<SymbolView, 'stats' | 'samples' | 'points'>;
-  const historyCache = new HistoryWindowCache<History>(16, VAR_POLL_MS);
-  function historyOf(pair: PairInfo, hours: number, time: number, bucket: SizeBucket, entryBps: number): History {
-    const l2Baseline = usesL2Baseline(pair.key);
-    const baseWindowMs = settings.global.windowHours * 3_600_000;
-    const span = hours * 3_600_000, from = time - span, windowMs = l2Baseline ? Math.max(baseWindowMs, L2_BASELINE_WINDOW_MS) : baseWindowMs;
-    const id = JSON.stringify([pair.key, hours, pair.kind, settings.revision, bucket, entryBps, l2Baseline]);
-    const hit = historyCache.get(id, from, time);
-    if (hit) return hit;
-    const all = store.samples(pair.key, from - windowMs, time);
-    const livePair = bothLive(pair.key);
-    const local = new BaselineTracker(pair.kind, baseWindowMs, settings.global.minSamples, livePair ? LIVE_BASELINE_GAP_MS : 0);
-    const gapMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
-    const points: SymbolPoint[] = [], inRange: Sample[] = [];
-    for (const sample of all) {
-      if (sample.t >= from) {
-        const baseline = l2Baseline ? local.valueForL2(sample.t) : local.value(sample.regime, sample.t), spread = spreadOf(sample, bucket);
-        const previous = points.at(-1);
-        points.push({ t: sample.t, mid: midBasis(sample), sellA: spread?.sellA ?? null, buyA: spread?.buyA ?? null,
-          median: baseline?.median ?? null, sigma: baseline?.sigma ?? null, regime: sample.regime, estimated: spread?.estimated ?? false,
-          ...(previous && sample.t - previous.t > gapMs ? { gapBefore: true } : {}) });
-        inRange.push(sample);
-      }
-      local.push(sample);
-    }
-    const stats = symbolStats(pair.kind, inRange, entryBps, bucket);
-    const value = { points: downsample(points, 1500), samples: inRange.length, stats: stats.map(item => ({ ...item, suggestedEntryBps: suggestedEntryBps(item) })) };
-    // Sliding either SQL bound past its first sample changes the replay (including baseline warm-up).
-    // A small positive exchange-clock skew can also leave a committed sample just beyond the right bound.
-    const next = store.samplesAfter(pair.key, time, 1)[0];
-    return historyCache.set(id, pair.key, from, span, windowMs, time, {
-      firstSampleAt: all[0]?.t ?? null,
-      firstInRangeAt: inRange[0]?.t ?? null,
-      nextAt: next?.t ?? null,
-    }, value);
-  }
-
+  // Worker 入口和停服追踪留在引擎，两种历史共用并发门，配置和运行状态在使用时读取。
   const historyWorkers = new Set<Worker>();
-  const historyGate = createConcurrencyGate(2);
-  const historyEpochByPair = new Map<string, number>();
-  let historyEpochAll = 0;
-  function historyAsync(pair: PairInfo, hours: number, time: number, bucket: SizeBucket, entryBps: number): Promise<History> {
-    const l2Baseline = usesL2Baseline(pair.key);
-    const baseWindowMs = settings.global.windowHours * 3_600_000;
-    const span = hours * 3_600_000, from = time - span, windowMs = l2Baseline ? Math.max(baseWindowMs, L2_BASELINE_WINDOW_MS) : baseWindowMs;
-    const id = JSON.stringify([pair.key, hours, pair.kind, settings.revision, bucket, entryBps, l2Baseline]);
-    const hit = historyCache.get(id, from, time);
-    if (hit) return Promise.resolve(hit);
-    if (!looping || store.file === ':memory:') return Promise.resolve(historyOf(pair, hours, time, bucket, entryBps));
-    return historyCache.runInflight(id, pair.key, from, time, () => {
-      const startAllEpoch = historyEpochAll;
-      const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
-      const startRevision = settings.revision;
-      const livePair = bothLive(pair.key), gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0, gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
-      const job: HistoryJob = {
-        file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, windowMs,
-        minSamples: settings.global.minSamples, gapMs, livePair, bucket, entryBps, gapBeforeMs,
-        ...(l2Baseline && { l2Baseline: true }),
-      };
-      return historyGate(async () => {
-        if (!running || !looping) throw new Error('历史走势加载未完成');
-        // 等待工作线程名额期间，其他窗口可能已算出覆盖本次请求的有效边界。
-        const cached = historyCache.get(id, from, time);
-        if (cached) return cached;
-        const result = await runManagedWorker<HistoryWorkerResult>(
-          new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
-          {
-            timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
-            unref: true,
-            track: historyWorkers,
-            onTimeout: () => new VarLighterError(504, 'history_timeout', '历史走势加载超时，请缩短窗口重试'),
-            onIncomplete: () => new Error('历史走势加载未完成'),
-          },
-        );
-        const value: History = { points: result.points, samples: result.samples, stats: result.stats };
-        const fresh = startAllEpoch === historyEpochAll
-          && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
-          && startRevision === settings.revision;
-        return fresh ? historyCache.set(id, pair.key, from, span, windowMs, time, result, value) : value;
-      });
-    });
-  }
+  const history = createEngineHistory({
+    store, usesL2Baseline, historyWorkers,
+    get settings() { return settings; },
+    get arbConfig() { return arbConfig; },
+    get arbConfigRev() { return arbConfigRev; },
+    get liveSettingsRevision() { return liveSettingsRevision; },
+    get running() { return running; },
+    get looping() { return looping; },
+    historyWorker: job => new Worker(new URL('./history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+    arbHistoryWorker: job => new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
+  });
+  const { symbolView, symbolViewAsync, arbHistoryViewAsync } = history.views({
+    now, pairOf, paramsOf, buildSymbolView, feesFor, storedOf, viewArbTelemetry, arbSnapshotFor,
+    liveLimits: () => liveTrader?.settings().limits,
+    closedArbOf: key => closedCacheSnapshot().arbByPair.get(key) ?? [],
+  });
 
-  function parseSymbolArgs(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown) {
-    const key = upgradeKey(String(keyRaw ?? ''));
-    const pair = key ? pairOf(key) : undefined;
-    if (!pair) return reject('unknown_symbol', '不是当前采集中的配对（或该场所组合未开启）');
-    const hours = Number(hoursRaw ?? 24);
-    if (!Number.isInteger(hours) || hours < 1 || hours > 24 * 14) reject('invalid_hours', '时长须为 1 到 336 小时');
-    const pointsLimit = pointsRaw === undefined || pointsRaw === null || pointsRaw === '' ? 1500 : Number(pointsRaw);
-    if (!Number.isInteger(pointsLimit) || pointsLimit < 0 || pointsLimit > 1500) reject('invalid_points', '点数须为 0 到 1500 之间的整数');
-    return { pair, hours, pointsLimit };
-  }
-
-  type ArbHistoryCached = Pick<ArbHistoryView, 'points' | 'summary' | 'sampleCount' | 'evalStepMs'>;
-  const arbHistoryCache = new HistoryWindowCache<ArbHistoryCached>(16, VAR_POLL_MS);
   function invalidateArbPair(key: string): void {
     arbSnapshots.delete(key);
     arbSnapshots.delete(arbSnapshotCacheKey(key, true));
     arbSparkRing.delete(key);
     arbWarmQueue.delete(key);
-    historyEpochByPair.set(key, (historyEpochByPair.get(key) ?? 0) + 1);
-    arbHistoryCache.deleteByKey(key);
+    history.invalidateArbPair(key);
     stateViewRev++;
   }
   function clearArbCaches(): void {
     arbSnapshots.clear();
     arbSparkRing.clear();
     arbWarmQueue.clear();
-    arbHistoryCache.clear();
-    historyEpochAll++;
+    history.clearArb();
     stateViewRev++;
     if (looping) queueActiveArbSnapshots(now());
   }
-  function serializeArbClosed(pairKey: string, closedPositions: readonly LivePosition[]): { closed: ArbTelemetryPosition[]; sig: string } {
-    const closed: ArbTelemetryPosition[] = [];
-    let maxClosedAt = 0;
-    let orderCount = 0;
-    for (const pos of closedPositions) {
-      if (pos.symbol !== pairKey || pos.strategy?.arb !== true) continue;
-      maxClosedAt = Math.max(maxClosedAt, pos.closedAt ?? pos.updatedAt);
-      orderCount += pos.orders?.length ?? 0;
-      closed.push({
-        symbol: pos.symbol,
-        openedAt: pos.openedAt,
-        updatedAt: pos.updatedAt,
-        closedAt: pos.closedAt,
-        closeReason: pos.closeReason,
-        singleLeg: pos.singleLeg,
-        netUsd: pos.netUsd,
-        a: { qty: pos.a.qty, entryQuote: pos.a.entryQuote, exitQty: pos.a.exitQty },
-        b: { qty: pos.b.qty, exitQty: pos.b.exitQty },
-        plan: { qty: pos.plan.qty, limit: pos.plan.limit },
-        ...(pos.orders ? {
-          orders: pos.orders.map(o => ({ role: o.role, filledQty: o.filledQty, slippageBps: o.slippageBps, confirmAt: o.confirmAt })),
-        } : {}),
-        ...(pos.strategy ? { strategy: { notionalUsd: pos.strategy.notionalUsd } } : {}),
-      });
-    }
-    return { closed, sig: `${closed.length}:${maxClosedAt}:${orderCount}` };
-  }
-  function arbHistoryCacheId(
-    pair: PairInfo, hours: number, pointsLimit: number, fees: LegFees | null,
-    liveLimitsSlippageBps: number, livePerTradeUsd: number, refEntryBps: number, closedSig: string,
-  ): string {
-    return JSON.stringify([
-      pair.key, hours, pointsLimit, pair.kind, pair.ratio,
-      pair.a.market.growthMode ?? null, pair.b.market.growthMode ?? null,
-      pair.a.market.minQuote, pair.b.market.minQuote,
-      fees?.aFeeBps ?? null, fees?.bFeeBps ?? null,
-      arbConfigRev, settings.revision, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, closedSig,
-    ]);
-  }
-  function parseArbHistoryArgs(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown) {
-    const key = upgradeKey(String(keyRaw ?? ''));
-    const pair = key ? pairOf(key) : undefined;
-    if (!pair) return reject('unknown_symbol', '不是当前采集中的配对（或该场所组合未开启）');
-    if (!isLive(pair.a.venue) || !isLive(pair.b.venue)) {
-      return reject('invalid_params', '自适应套利参数演化仅支持双实时行情流配对');
-    }
-    let hours = 24;
-    if (hoursRaw !== undefined && hoursRaw !== null && hoursRaw !== '') {
-      const raw = String(hoursRaw);
-      if (!/^\d{1,4}$/.test(raw)) return reject('invalid_hours', '时长须为 1 到 168 小时的整数');
-      hours = Number(raw);
-      if (!Number.isInteger(hours) || hours < 1 || hours > 168) return reject('invalid_hours', '时长须为 1 到 168 小时的整数');
-    }
-    let pointsLimit = 240;
-    if (pointsRaw !== undefined && pointsRaw !== null && pointsRaw !== '') {
-      const raw = String(pointsRaw);
-      if (!/^\d{1,4}$/.test(raw)) return reject('invalid_points', '点数须为 0 到 360 之间的整数');
-      pointsLimit = Number(raw);
-      if (!Number.isInteger(pointsLimit) || pointsLimit < 0 || pointsLimit > 360) return reject('invalid_points', '点数须为 0 到 360 之间的整数');
-    }
-    return { pair, hours, pointsLimit };
-  }
-  function arbHistorySync(
-    pair: PairInfo, hours: number, pointsLimit: number, time: number,
-    closedPositions: readonly LivePosition[], fees: LegFees | null,
-    liveLimitsSlippageBps: number, livePerTradeUsd: number, refEntryBps: number,
-  ): ArbHistoryCached {
-    const span = hours * 3_600_000, from = time - span;
-    const l2Mode = arbConfig.profile === 'l2_band';
-    const baseWindowMs = settings.global.windowHours * 3_600_000;
-    const baselineWindowMs = l2Mode ? Math.max(baseWindowMs, L2_BASELINE_WINDOW_MS) : baseWindowMs;
-    const autoWindowMs = (l2Mode ? L2_BASELINE_WINDOW_HOURS : Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS)) * 3_600_000;
-    const loadWindowMs = Math.max(baselineWindowMs, autoWindowMs);
-    const { closed, sig } = serializeArbClosed(pair.key, closedPositions);
-    const id = arbHistoryCacheId(pair, hours, pointsLimit, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, sig);
-    const hit = arbHistoryCache.get(id, from, time);
-    if (hit) return hit;
-    const samples = store.samples(pair.key, from - loadWindowMs, time);
-    const livePair = bothLive(pair.key);
-    const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
-    const gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
-    const replayed = replayArbHistory({
-      pair: toArbReplayPair(pair),
-      samples,
-      from,
-      to: time,
-      baselineWindowMs,
-      autoWindowMs,
-      minSamples: settings.global.minSamples,
-      gapMs,
-      gapBeforeMs,
-      maxPoints: pointsLimit,
-      config: arbConfig,
-      globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
-      liveLimitsSlippageBps,
-      livePerTradeUsd,
-      fees,
-      refEntryBps,
-      closedPositions: closed,
-    });
-    const next = store.samplesAfter(pair.key, time, 1)[0];
-    const value: ArbHistoryCached = {
-      points: replayed.points,
-      summary: replayed.summary,
-      sampleCount: replayed.sampleCount,
-      evalStepMs: replayed.evalStepMs,
-    };
-    return arbHistoryCache.set(id, pair.key, from, span, loadWindowMs, time, {
-      firstSampleAt: replayed.firstSampleAt,
-      firstInRangeAt: replayed.firstInRangeAt,
-      nextAt: next?.t ?? null,
-    }, value);
-  }
-  async function arbHistoryAsync(
-    pair: PairInfo, hours: number, pointsLimit: number, time: number,
-    closedPositions: readonly LivePosition[], fees: LegFees | null,
-    liveLimitsSlippageBps: number, livePerTradeUsd: number, refEntryBps: number,
-  ): Promise<ArbHistoryCached> {
-    const span = hours * 3_600_000, from = time - span;
-    const l2Mode = arbConfig.profile === 'l2_band';
-    const baseWindowMs = settings.global.windowHours * 3_600_000;
-    const baselineWindowMs = l2Mode ? Math.max(baseWindowMs, L2_BASELINE_WINDOW_MS) : baseWindowMs;
-    const autoWindowMs = (l2Mode ? L2_BASELINE_WINDOW_HOURS : Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS)) * 3_600_000;
-    const loadWindowMs = Math.max(baselineWindowMs, autoWindowMs);
-    const { closed, sig } = serializeArbClosed(pair.key, closedPositions);
-    const id = arbHistoryCacheId(pair, hours, pointsLimit, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps, sig);
-    const hit = arbHistoryCache.get(id, from, time);
-    if (hit) return hit;
-    if (!looping || store.file === ':memory:') {
-      return arbHistorySync(pair, hours, pointsLimit, time, closedPositions, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
-    }
-    return arbHistoryCache.runInflight(id, pair.key, from, time, () => {
-      const startAllEpoch = historyEpochAll;
-      const startPairEpoch = historyEpochByPair.get(pair.key) ?? 0;
-      const startConfigRev = arbConfigRev;
-      const startSettingsRev = settings.revision;
-      const startLiveRev = liveSettingsRevision;
-      const livePair = bothLive(pair.key);
-      const gapMs = livePair ? LIVE_BASELINE_GAP_MS : 0;
-      const gapBeforeMs = 3 * (livePair ? LIVE_IDLE_MS : VAR_POLL_MS);
-      const job: ArbHistoryJob = {
-        file: store.file,
-        pair: toArbReplayPair(pair),
-        from,
-        to: time,
-        baselineWindowMs,
-        autoWindowMs,
-        minSamples: settings.global.minSamples,
-        gapMs,
-        gapBeforeMs,
-        maxPoints: pointsLimit,
-        config: arbConfig,
-        globalCosts: { slippageBps: settings.global.slippageBps, minNetBps: settings.global.minNetBps },
-        liveLimitsSlippageBps,
-        livePerTradeUsd,
-        fees,
-        refEntryBps,
-        closedPositions: closed,
-      };
-      return historyGate(async () => {
-        if (!running || !looping) throw new Error('自适应参数演化加载未完成');
-        const cached = arbHistoryCache.get(id, from, time);
-        if (cached) return cached;
-        const result = await runManagedWorker<ArbHistoryWorkerResult>(
-          new Worker(new URL('./arb-history-worker.ts', import.meta.url), isolatedWorkerOptions(job)),
-          {
-            timeoutMs: HISTORY_WORKER_TIMEOUT_MS,
-            unref: true,
-            track: historyWorkers,
-            onTimeout: () => new VarLighterError(504, 'history_timeout', '自适应参数演化加载超时，请缩短窗口重试'),
-            onIncomplete: () => new Error('自适应参数演化加载未完成'),
-          },
-        );
-        const value: ArbHistoryCached = {
-          points: result.points,
-          summary: result.summary,
-          sampleCount: result.sampleCount,
-          evalStepMs: result.evalStepMs,
-        };
-        const fresh = startAllEpoch === historyEpochAll
-          && startPairEpoch === (historyEpochByPair.get(pair.key) ?? 0)
-          && startConfigRev === arbConfigRev
-          && startSettingsRev === settings.revision
-          && startLiveRev === liveSettingsRevision;
-        return fresh ? arbHistoryCache.set(id, pair.key, from, span, loadWindowMs, time, result, value) : value;
-      });
-    });
-  }
-  async function arbHistoryViewAsync(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): Promise<ArbHistoryView> {
-    const { pair, hours, pointsLimit } = parseArbHistoryArgs(keyRaw, hoursRaw, pointsRaw);
-    const time = now();
-    const from = time - hours * 3_600_000;
-    const fees = feesFor(pair, settings.global, arbConfig.profile === 'l2_band');
-    const limits = liveTrader?.settings().limits;
-    const liveLimitsSlippageBps = limits?.slippageBps ?? settings.global.slippageBps;
-    const livePerTradeUsd = limits?.perTradeUsd ?? arbConfig.clipUsd;
-    const refEntryBps = storedOf(pair.key).entryBps;
-    // 24 小时成交窗口与样本边界各自推进。即使复用历史点，也用本次读取时刻的平仓快照统计。
-    const arbClosed = (store.liveArbClosedForSymbolSince
-      ? store.liveArbClosedForSymbolSince(pair.key, Math.max(0, from - 86_400_000))
-      : (closedCacheSnapshot().arbByPair.get(pair.key) ?? []))
-      .filter(pos => (pos.closedAt ?? pos.updatedAt) <= time);
-    const telemetryTrades24h = viewArbTelemetry(pair.key, time, arbClosed).trades;
-    // await worker 前先同步固定此刻完整快照与配置边界，避免 await 返回后用过期 pair/arbClosed 覆写 live arbSnapshots（P1 修复）。
-    const current = arbSnapshotFor(pair, time);
-    const configBounds: ArbConfigBounds = {
-      minEntryBps: arbConfig.minEntryBps,
-      maxEntryBps: arbConfig.maxEntryBps,
-      minExitBps: arbConfig.minExitBps,
-      maxExitBps: arbConfig.maxExitBps,
-      minIocSlippageBps: arbConfig.minIocSlippageBps,
-      maxIocSlippageBps: arbConfig.maxIocSlippageBps,
-      clipUsd: arbConfig.clipUsd,
-      livePerTradeUsd,
-      liveSlippageBps: liveLimitsSlippageBps,
-      maxPairNotionalUsd: arbConfig.maxPairNotionalUsd,
-      maxClipsPerPair: arbConfig.maxClipsPerPair,
-      clipStepBps: arbConfig.clipStepBps,
-      maxFundingTiltBps: arbConfig.maxFundingTiltBps,
-      minFloorUsd: minOrderFloorUsd(pair, arbConfig),
-      openMode: arbConfig.openMode,
-      profile: arbConfig.profile ?? 'standard',
-      inventoryMode: arbConfig.profile === 'l2_band' ? 'rolling' : (arbConfig.inventoryMode ?? 'discrete'),
-    };
-    const refreshSec = arbConfig.refreshSec;
-    const openMode = arbConfig.openMode;
-    const windowHours = Math.min(settings.global.windowHours, AUTO_WINDOW_MAX_HOURS);
-    const data = await arbHistoryAsync(pair, hours, pointsLimit, time, arbClosed, fees, liveLimitsSlippageBps, livePerTradeUsd, refEntryBps);
-    return {
-      symbol: pair.key,
-      name: pair.name,
-      now: time,
-      hours,
-      from,
-      to: time,
-      refreshSec,
-      evalStepMs: data.evalStepMs,
-      openMode,
-      windowHours,
-      sampleCount: data.sampleCount,
-      telemetryTrades24h,
-      note: '按当时已到达样本与已平仓自适应成交因果重放；1k 盘口冲击取自历史样本，合约费率与 growthMode 状态按当前目录口径评估。',
-      current,
-      configBounds,
-      summary: data.summary,
-      points: data.points,
-    };
-  }
 
-  function buildSymbolView(pair: PairInfo, hours: number, pointsLimit: number, time: number, history: History): SymbolView {
+  function buildSymbolView(pair: PairInfo, hours: number, pointsLimit: number, time: number, history: SymbolHistory): SymbolView {
     const from = time - hours * 3_600_000;
     const params = paramsOf(pair.key), bucket = bucketOf(params.notionalUsd);
     const points = pointsLimit === 0 ? [] : pointsLimit < history.points.length ? downsample(history.points, pointsLimit) : history.points;
@@ -6930,20 +6000,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
   }
 
-  function symbolView(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): SymbolView {
-    const { pair, hours, pointsLimit } = parseSymbolArgs(keyRaw, hoursRaw, pointsRaw);
-    const time = now(), params = paramsOf(pair.key), bucket = bucketOf(params.notionalUsd);
-    const history = historyOf(pair, hours, time, bucket, params.entryBps);
-    return buildSymbolView(pair, hours, pointsLimit, time, history);
-  }
-
-  async function symbolViewAsync(keyRaw: unknown, hoursRaw: unknown, pointsRaw?: unknown): Promise<SymbolView> {
-    const { pair, hours, pointsLimit } = parseSymbolArgs(keyRaw, hoursRaw, pointsRaw);
-    const time = now(), params = paramsOf(pair.key), bucket = bucketOf(params.notionalUsd);
-    const history = await historyAsync(pair, hours, time, bucket, params.entryBps);
-    return buildSymbolView(pair, hours, pointsLimit, time, history);
-  }
-
   /** 一笔已结束的实盘持仓换成详情页的成交行（两腿都开过、都平掉过的才算；没开成、单腿的只在实盘页）。 */
   function liveTradeOf(position: LivePosition): LiveTradeView | null {
     const { a, b, ratio } = position;
@@ -6966,7 +6022,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   let replayWorker: Worker | null = null;
   /** 在工作线程里跑一次回测；同时只跑一个（配对回测、自适应回测与剥头皮回测共用），110 秒后终止。 */
-  async function runReplay<T>(file: URL, job: unknown): Promise<T> {
+  async function runReplay<T>(file: URL, job: ScalpJob | ReplayJob): Promise<T> {
     if (replayWorker) return reject('backtest_busy', '已有回测进行中，请稍后重试', 429);
     return runManagedWorker<T>(new Worker(file, isolatedWorkerOptions(job)), {
       timeoutMs: 110_000,
@@ -6975,107 +6031,14 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       onIncomplete: () => new Error('回测未完成'),
     });
   }
-  /** 剥头皮回测的配对：只允许 Binance 美股永续领先 + Entropy 交易（docs/dexspread.md 第 35、49 节）。 */
-  function scalpPair(key: string) {
-    const parsed = parseScalpPairKey(key);
-    if (!parsed) {
-      return reject('invalid_symbol', '剥头皮回测仅支持 Binance 美股永续领先 + Entropy 交易（如 binance:NVDAUSDT|entropy:NVDA）');
-    }
-    return { entropy: parsed.entropy, lead: parsed.lead };
-  }
-  /** Entropy 单边剥头皮回测（docs/dexspread.md 第 35、49 节）：读逐笔录制库，Entropy 腿交易、Binance 美股永续领先。 */
-  async function scalpBacktest(body: unknown): Promise<ScalpView> {
-    // 先校验配对再取默认费率：非剥头皮配对报配对不对，而不是「手续费未知」。
-    const request = scalpRequest(body, key => {
-      const { entropy } = scalpPair(key);
-      const market = live.get('entropy')?.bySymbol.get(entropy.symbol);
-      if (market) {
-        const fee = scalpFeeOf(market);
-        if (fee.source !== null) return fee.rate.netFeeBps;
-      }
-      return legFeeBps(settings.global, 'entropy', market?.takerFeeBps ?? null);
-    });
-    const { entropy, lead } = scalpPair(request.symbol);
-    if (resolvedTickFile === null || resolvedTickFile === ':memory:' || !existsSync(resolvedTickFile)) return reject('ticks_unavailable', '还没有逐笔录制库，没有可回测的数据', 404);
-    const time = now();
-    const job: ScalpJob = { file: resolvedTickFile, symbol: request.symbol, leadLeg: `binance:${lead.symbol}`, entropyLeg: legKey(entropy), from: time - request.hours * 3_600_000, to: time, params: request.params };
-    const view = await runReplay<ScalpView | ScalpRejected>(new URL('./scalp-worker.ts', import.meta.url), job);
-    return 'rejected' in view ? reject(view.rejected.code, view.rejected.message, view.rejected.status) : view;
-  }
-  async function backtest(body: unknown): Promise<BacktestView> {
-    const request = backtestRequest(body, settings.symbols, settings.global);
-    const pair = pairOf(request.symbol) ?? reject('unknown_symbol', '不是当前采集中的配对');
-    const time = now(), from = time - request.hours * 3_600_000;
-    const fees = [legFeeBps(request.global, pair.a.venue, pair.a.market.takerFeeBps), legFeeBps(request.global, pair.b.venue, pair.b.market.takerFeeBps)];
-    const job: ReplayJob = { file: store.file, symbol: pair.key, kind: pair.kind, from, to: time, params: request.params, global: request.global,
-      fees: fees[0] === null || fees[1] === null ? null : { aFeeBps: fees[0], bFeeBps: fees[1] } };
-    return runReplay<BacktestView>(new URL('./replay-worker.ts', import.meta.url), job);
-  }
-  async function arbBacktest(body: unknown): Promise<BacktestView> {
-    if (!isObject(body)) return reject('invalid_body', '自适应回测请求格式无效');
-    const unknown = Object.keys(body).find(key => !['symbol', 'hours', 'config', 'global'].includes(key));
-    if (unknown) reject('invalid_body', `自适应回测包含未知字段 ${unknown.slice(0, 40)}`);
-    const symbol = typeof body.symbol === 'string' ? upgradeKey(body.symbol) : null;
-    const pair = symbol ? pairOf(symbol) : undefined;
-    if (!pair) return reject('unknown_symbol', '不是当前采集中的配对');
-    if (!isLive(pair.a.venue) || !isLive(pair.b.venue)) return reject('invalid_params', '自适应套利回测仅支持双实时行情流配对');
-    const hours = body.hours;
-    if (typeof hours !== 'number' || !Number.isInteger(hours) || hours < 1 || hours > 24 * 14) {
-      return reject('invalid_params', '回测时长须为 1 到 336 小时的整数');
-    }
-    let cfg: ArbConfig;
-    let global: GlobalParams;
-    try {
-      cfg = body.config === undefined ? arbConfig : readArbConfig(body.config, arbConfig);
-      global = body.global === undefined ? settings.global : readGlobalParams(body.global, settings.global);
-    } catch (error) {
-      if (error instanceof ParamsError) return reject('invalid_params', error.message);
-      throw error;
-    }
-    const time = now(), from = time - hours * 3_600_000;
-    const btL2Band = cfg.profile === 'l2_band';
-    const fees = [legFeeFor(pair.a.venue, pair.a.market.takerFeeBps, global, btL2Band), legFeeFor(pair.b.venue, pair.b.market.takerFeeBps, global, btL2Band)];
-    const stored = storedOf(pair.key);
-    const meta: AdaptiveBacktestMeta = {
-      aGrowthMode: pair.a.market.growthMode ?? null,
-      bGrowthMode: pair.b.market.growthMode ?? null,
-      aMinQuote: pair.a.market.minQuote,
-      bMinQuote: pair.b.market.minQuote,
-    };
-    const job: ReplayJob = {
-      file: store.file, symbol: pair.key, kind: pair.kind, from, to: time,
-      params: { ...stored, enabled: true, notionalUsd: cfg.clipUsd }, global,
-      fees: fees[0] === null || fees[1] === null ? null : { aFeeBps: fees[0], bFeeBps: fees[1] },
-      adaptive: cfg, pairMeta: meta,
-    };
-    return runReplay<BacktestView>(new URL('./replay-worker.ts', import.meta.url), job);
-  }
-
-  /**
-   * 原始样本的一页（docs/mcp.md 第 8.3 节），供客户端拉到本机回测：只读本地库，不看配对是否仍在采集，失联配对的历史也能读。
-   * after 不含本身；limit 1–1000。旧键（rh:AAPL）按新键读。
-   */
-  function samplesPage(symbolRaw: unknown, afterRaw: unknown, limitRaw: unknown): SamplesView {
-    const symbol = upgradeKey(String(symbolRaw ?? '')) ?? reject('invalid_symbol', KEY_HINT);
-    const after = afterRaw === null || afterRaw === undefined ? 0 : Number(afterRaw);
-    if (!/^\d{1,15}$/.test(String(afterRaw ?? '0')) || !Number.isSafeInteger(after)) reject('invalid_after', 'after 须为毫秒时刻（非负整数）');
-    const limit = limitRaw === null || limitRaw === undefined ? SAMPLES_PAGE_MAX : Number(limitRaw);
-    if (!/^\d{1,4}$/.test(String(limitRaw ?? SAMPLES_PAGE_MAX)) || limit < 1 || limit > SAMPLES_PAGE_MAX) reject('invalid_limit', `limit 须为 1–${SAMPLES_PAGE_MAX} 的整数`);
-    const samples = store.samplesAfter(symbol, after, limit);
-    const rows: SamplesView['rows'] = [];
-    let bytes = 0;
-    for (const sample of samples) {
-      const row = SAMPLE_FIELDS.map(field => sample[field]);
-      bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (bytes > SAMPLE_ROWS_MAX_BYTES && rows.length) break;
-      rows.push(row);
-    }
-    return {
-      symbol, format: SAMPLE_FORMAT, columns: SAMPLE_FIELDS, rows,
-      next: samples.length === limit || rows.length < samples.length ? samples[rows.length - 1].t : null,
-      firstAt: store.firstAt(symbol), retentionDays: SAMPLE_RETENTION_DAYS,
-    };
-  }
+  const { backtest, arbBacktest, scalpBacktest } = createEngineReplay({
+    store, resolvedTickFile, now, pairOf, storedOf, legFeeFor, scalpFeeOf,
+    get settings() { return settings; },
+    get arbConfig() { return arbConfig; },
+    entropyMarket: symbol => live.get('entropy')?.bySymbol.get(symbol),
+    runBacktest: job => runReplay<BacktestView>(new URL('./replay-worker.ts', import.meta.url), job),
+    runScalp: job => runReplay<ScalpView | ScalpRejected>(new URL('./scalp-worker.ts', import.meta.url), job),
+  });
 
   /** 逐笔录制库的只读连接：库文件还没建出来（还没录过）时为 null；文件在而打不开时报 503，不当成「没有数据」。 */
   function ticksDb(): TickReader | null {
@@ -7089,74 +6052,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     }
     return tickReader;
   }
-  const cursorOf = (raw: unknown, name: string): number => {
-    const value = raw === null || raw === undefined ? 0 : Number(raw);
-    if (!/^\d{1,16}$/.test(String(raw ?? '0')) || !Number.isSafeInteger(value)) reject(`invalid_${name}`, `${name} 须为非负整数`);
-    return value;
-  };
-  const limitOf = (raw: unknown, max: number): number => {
-    const value = raw === null || raw === undefined ? Math.min(max, SAMPLES_PAGE_MAX) : Number(raw);
-    if (!/^\d{1,5}$/.test(String(raw ?? '1')) || value < 1 || value > max) reject('invalid_limit', `limit 须为 1–${max} 的整数`);
-    return value;
-  };
-  /** 一条腿的逐笔一档的一页（第 30 节）：只按腿键读录制库，不看配对是否仍在采集。after 是上一页的 next，不含本身。 */
-  function ticksPage(symbolRaw: unknown, legRaw: unknown, afterRaw: unknown, limitRaw: unknown): TicksView {
-    const rawSymbol = String(symbolRaw ?? '');
-    const scalpParsed = parseScalpPairKey(rawSymbol);
-    const side = legRaw === null || legRaw === undefined ? 'a' : String(legRaw);
-    if (side !== 'a' && side !== 'b' && side !== 'binance' && side !== 'arcus') reject('invalid_leg', 'leg 须为 a、b、binance 或 arcus');
-    const after = cursorOf(afterRaw, 'after'), limit = limitOf(limitRaw, TICKS_PAGE_MAX), db = ticksDb();
-    let leg: string;
-    if (scalpParsed) {
-      if (side === 'arcus') return reject('arcus_unmapped', '剥头皮配对没有录到对应的 Arcus 合约', 404);
-      leg = side === 'b' ? legKey(scalpParsed.entropy) : `binance:${scalpParsed.lead.symbol}`;
-    } else {
-      const key = upgradeKey(rawSymbol) ?? reject('invalid_symbol', KEY_HINT), parsed = parsePairKey(key);
-      if (!parsed) return reject('invalid_symbol', KEY_HINT);
-      // 参考腿（第 36 / 48 节）的腿键来自录制库里记下的对应关系，不按代码猜。
-      leg = side === 'binance'
-        ? db?.refOf(key, 'binance') ?? reject('binance_unmapped', '这个配对没有录到对应的 Binance 合约', 404)
-        : side === 'arcus'
-          ? db?.refOf(key, 'arcus') ?? reject('arcus_unmapped', '这个配对没有录到对应的 Arcus 合约', 404)
-          : legKey(side === 'a' ? parsed.a : parsed.b);
-    }
-    const found = db ? db.ticksAfter(leg, after, limit) : [];
-    // 本页有带交易所时间的行就给 6 列（挂单量两列占位，位置固定）；一行都没有时列与原来相同（第 63 节）。
-    const includeSrc = found.some(row => row.src !== undefined);
-    const includeQty = includeSrc || leg.startsWith('binance:') || found.some(row => row.bidQty !== null || row.askQty !== null);
-    const rows: TicksView['rows'] = [];
-    let bytes = 0;
-    for (const row of found) {
-      const item: TicksView['rows'][number] = includeSrc
-        ? [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.bidQty, row.askQty, row.src ?? null]
-        : includeQty
-        ? [Math.floor(row.k / TICK_SEQ), row.bid, row.ask, row.bidQty, row.askQty]
-        : [Math.floor(row.k / TICK_SEQ), row.bid, row.ask];
-      bytes += Buffer.byteLength(JSON.stringify(item)) + 1;
-      if (bytes > SAMPLE_ROWS_MAX_BYTES && rows.length) break;
-      rows.push(item);
-    }
-    return {
-      leg,
-      columns: includeSrc ? ['t', 'bid', 'ask', 'bidQty', 'askQty', 'src'] : includeQty ? ['t', 'bid', 'ask', 'bidQty', 'askQty'] : ['t', 'bid', 'ask'],
-      rows,
-      next: found.length && (found.length === limit || rows.length < found.length) ? found[rows.length - 1].k : null,
-      ...(db ? db.range(leg) : { firstAt: null, lastAt: null }), retentionDays: recording.retentionDays(),
-    };
-  }
-  /** 到线信号的一页（第 30 节）：symbol 可省；after 是上一页的 next（信号 id），不含本身。 */
-  function signalsPage(symbolRaw: unknown, afterRaw: unknown, limitRaw: unknown): SignalsView {
-    const symbol = symbolRaw === null || symbolRaw === undefined || symbolRaw === '' ? null : upgradeKey(String(symbolRaw)) ?? reject('invalid_symbol', KEY_HINT);
-    const after = cursorOf(afterRaw, 'after'), limit = limitOf(limitRaw, SAMPLES_PAGE_MAX);
-    const found = ticksDb()?.signalsAfter(symbol, after, limit) ?? [], rows: SignalsView['rows'] = [];
-    let bytes = 0;
-    for (const row of found) {
-      bytes += Buffer.byteLength(JSON.stringify(row)) + 1;
-      if (bytes > SAMPLE_ROWS_MAX_BYTES && rows.length) break;
-      rows.push(row);
-    }
-    return { symbol, rows, next: rows.length && (found.length === limit || rows.length < found.length) ? rows[rows.length - 1].id : null, retentionDays: recording.retentionDays() };
-  }
+  const { samplesPage, ticksPage, signalsPage } = createEnginePages({
+    store, ticksDb, retentionDays: () => recording.retentionDays(),
+  });
 
   function updateSettings(body: unknown, command?: DexCommandWrite): Settings {
     if (!isObject(body)) return reject('invalid_body', '请求格式无效');
@@ -7267,7 +6165,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 
   function catalogs(): Record<VenueId, CatalogEntry[]> {
     const entries = (markets: MarketSpec[]) => markets.map(market => ({ symbol: market.symbol, mark: market.mark })).sort((x, y) => x.symbol < y.symbol ? -1 : x.symbol > y.symbol ? 1 : 0);
-    return { var: entries([...varMarkets.values()]), rh: entries(live.get('rh')!.markets), lighter: entries(live.get('lighter')!.markets), entropy: entries(live.get('entropy')!.markets), xyz: entries(live.get('xyz')!.markets) };
+    return { var: entries([...market.varMarkets.values()]), rh: entries(live.get('rh')!.markets), lighter: entries(live.get('lighter')!.markets), entropy: entries(live.get('entropy')!.markets), xyz: entries(live.get('xyz')!.markets) };
   }
 
   function readiness(): ReadinessView {
@@ -7309,7 +6207,7 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
       const age = sortedAges.length ? sortedAges[Math.floor(sortedAges.length / 2)]! : null;
       // 有 token 询价且最近三轮内成功过，就按询价的延迟算；否则仍看公开报价的中位延迟。
       // 询价算数的条件：最近三轮内的上一次拉取里，已启用或有持仓的配对全部询到。有失败或没询的仍按公开报价的时效判断，并写出各有几个。
-      const token = quoter?.view() ?? null, last = lastPoll, asked = last && time - last.at <= 3 * VAR_POLL_MS ? last : null;
+      const token = quoter?.view() ?? null, last = market.lastPoll, asked = last && time - last.at <= 3 * VAR_POLL_MS ? last : null;
       const tokenLive = token?.status === 'ready' && token.lagMs !== null && !!asked && asked.tokenOk > 0 && asked.tokenFailed === 0 && asked.tokenSkipped === 0;
       const tokenNote = !token ? '' : token.status !== 'ready' ? `Var token 询价${token.statusName}${token.error ? `（${token.error}）` : ''}，`
         : asked && asked.tokenOk + asked.tokenFailed + asked.tokenSkipped > 0 ? `Var token 询价上一轮成功 ${asked.tokenOk}、失败 ${asked.tokenFailed}、未询 ${asked.tokenSkipped}${token.error ? `（${token.error}）` : ''}，` : 'Var token 已配置但上一轮没有要询价的配对，';
@@ -7374,45 +6272,8 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     return DIRECTION_NAMES[direction].replace('A', VENUE_NAMES[pair.a.venue]).replace('B', VENUE_NAMES[pair.b.venue]);
   }
 
-  function markPriceFor(venue: AccountVenue, symbol: string, size: number, valueUsd: number, time: number): { markPrice: number | null; markEstimated: boolean } {
-    const marketVenue = marketVenueOf(venue);
-    const runtime = live.get(marketVenue);
-    const market = runtime?.markets.find(item => (isHyperliquidVenue(marketVenue) ? (item.coin ?? hyperliquidCoinOf(marketVenue, item.symbol)) === symbol || item.symbol === symbol : item.symbol === symbol));
-    if (market) {
-      const liveMark = runtime?.stream?.topAt(market.id, time)?.mark ?? market.mark;
-      if (typeof liveMark === 'number' && Number.isFinite(liveMark) && liveMark > 0) return { markPrice: liveMark, markEstimated: false };
-    }
-    const abs = Math.abs(size);
-    if (abs > 0 && Number.isFinite(valueUsd) && valueUsd > 0) return { markPrice: valueUsd / abs, markEstimated: true };
-    return { markPrice: null, markEstimated: false };
-  }
-
-
-  const boundedInt = (raw: unknown, name: string, min: number, max: number, fallback: number): number => {
-    if (raw === undefined || raw === null || raw === '') return fallback;
-    let value: number;
-    if (typeof raw === 'number') value = raw;
-    else if (typeof raw === 'string' && /^\d{1,3}$/.test(raw)) value = Number(raw);
-    else return reject('invalid_params', `${name} 须为 ${min}–${max} 的整数`);
-    if (!Number.isSafeInteger(value) || value < min || value > max) return reject('invalid_params', `${name} 须为 ${min}–${max} 的整数`);
-    return value;
-  };
-  const optionalFlag = (raw: unknown, name: string, fallback = true): boolean => {
-    if (raw === undefined || raw === null || raw === '') return fallback;
-    if (raw === true || raw === '1') return true;
-    if (raw === false || raw === '0') return false;
-    return reject('invalid_params', `${name} 须为 0 或 1`);
-  };
-
-  const readEquityCurves = createAccountCurveReader(store, ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS);
-  function accountsView(options?: { venue?: unknown; trades?: unknown; funding?: unknown; points?: unknown; live?: unknown }): AccountsView {
-    const historyVenue = options?.venue ?? 'all';
-    if (historyVenue !== 'all' && !ACCOUNT_VENUES.some(venue => venue === historyVenue)) return reject('invalid_params', '账户场所无效');
-    const tradesLimit = boundedInt(options?.trades, 'trades', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
-    const fundingLimit = boundedInt(options?.funding, 'funding', 0, ACCOUNT_HISTORY_LIMIT, ACCOUNT_HISTORY_LIMIT);
-    const pointsLimit = boundedInt(options?.points, 'points', 0, ACCOUNT_CURVE_POINTS_MAX, ACCOUNT_CURVE_POINTS_MAX);
-    const includeLive = optionalFlag(options?.live, 'live', true);
-    const time = now(), cutoff = time - ACCOUNT_HISTORY_WINDOW_MS;
+  // 每次查询沿用同一次凭据读取，报表只取得匹配结果。
+  function readAccountScope() {
     const { accounts, problem } = accountSource();
     const keysRead = liveKeys?.read();
     const configured = problem ? [] : activeAccountVenues(accounts);
@@ -7421,46 +6282,9 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     const scalpShown = configuredSet.has('entropy_scalp') || Boolean(keysRead?.keys.entropy_scalp)
       || accountReads.has('entropy_scalp') || accountHistories.has('entropy_scalp')
       || Boolean(scalpTrader?.ordersExpected());
-    const venuesToShow = ACCOUNT_VENUES.filter(venue => (venue !== 'xyz' || xyzShown) && (venue !== 'entropy_scalp' || scalpShown));
-    const xyzHash = configuredSet.has('xyz') ? accountHashOf('xyz', accounts) : null;
-    const entHash = configuredSet.has('entropy') ? accountHashOf('entropy', accounts) : null;
-    const xyzRead = xyzHash ? accountReads.get('xyz') : undefined;
-    const entRead = entHash ? accountReads.get('entropy') : undefined;
-    const xyzSeparate = Boolean(accounts.xyz && (!accounts.entropy || accounts.xyz.address.toLowerCase() !== accounts.entropy.address.toLowerCase()));
-    const xyzUnifiedShared = !xyzSeparate && configuredSet.has('entropy') && configuredSet.has('xyz')
-      && ((xyzRead?.hash === xyzHash && xyzRead.snapshot?.accountMode === 'unifiedAccount')
-        || (entRead?.hash === entHash && entRead.snapshot?.accountMode === 'unifiedAccount'));
-    const scalpSameAsMain = configuredSet.has('entropy') && configuredSet.has('entropy_scalp')
-      && Boolean(accounts.entropy?.address && accounts.entropy_scalp?.address && accounts.entropy.address.toLowerCase() === accounts.entropy_scalp.address.toLowerCase());
-    const scalpSameAsXyz = !scalpSameAsMain && configuredSet.has('xyz') && configuredSet.has('entropy_scalp')
-      && Boolean((accounts.xyz?.address ?? accounts.entropy?.address) && accounts.entropy_scalp?.address
-        && (accounts.xyz?.address ?? accounts.entropy?.address)!.toLowerCase() === accounts.entropy_scalp.address.toLowerCase());
-    const scalpDuplicateTarget: 'entropy' | 'xyz' | null = scalpSameAsMain ? 'entropy' : scalpSameAsXyz ? 'xyz' : null;
-    const venues: VenueAccountView[] = [];
-    const positionsList: VenuePositionView[] = [];
-    const tradesList: AccountTrade[] = [];
-    const fundingList: AccountFunding[] = [];
-    const curveScopes = configured
-      .filter(venue => !(venue === 'xyz' && xyzUnifiedShared) && !(venue === 'entropy_scalp' && scalpDuplicateTarget !== null))
-      .map(venue => ({ venue, hash: accountHashOf(venue, accounts)! }));
-    const curves = readEquityCurves(curveScopes, cutoff, pointsLimit);
-
-    for (const venue of venuesToShow) {
-      const isConf = configuredSet.has(venue);
-      const hash = isConf ? accountHashOf(venue, accounts) : null;
-      const rawRead = isConf && hash ? accountReads.get(venue) : undefined;
-      const read = rawRead && rawRead.hash === hash ? rawRead : undefined;
-      const rawHist = isConf && hash ? accountHistories.get(venue) : undefined;
-      const hist = rawHist && rawHist.hash === hash ? rawHist : undefined;
-      const snap = read?.snapshot ?? null;
-      const at = read?.at ?? null;
-      const stale = isConf ? !(at !== null && at <= time && time - at <= ACCOUNT_STALE_MS) : false;
-      const equity = snap ? (snap.equity ?? snap.collateral) : null;
-      const unrealizedPnl = snap ? (snap.unrealizedPnl ?? null) : null;
-      const posRealizedKnown = snap && (snap.positions.length === 0 || snap.positions.every(item => item.realizedPnl !== null && item.realizedPnl !== undefined));
-      const positionRealizedPnl = snap && posRealizedKnown ? snap.positions.reduce((sum, item) => sum + (item.realizedPnl ?? 0), 0) : null;
+    function hasTradingKey(venue: AccountVenue): boolean {
       const credVenue = venue === 'xyz' && accounts.xyz ? 'xyz' : keyVenueOf(venue, keysRead?.keys);
-      const hasTradingKey = !keysRead?.problem && Boolean(keysRead?.keys[credVenue]) && (!accounts[credVenue] || (
+      return !keysRead?.problem && Boolean(keysRead?.keys[credVenue]) && (!accounts[credVenue] || (
         credVenue === 'entropy'
           ? keysRead?.keys.entropy?.address === accounts.entropy?.address
           : credVenue === 'xyz'
@@ -7469,154 +6293,20 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
               ? keysRead?.keys.entropy_scalp?.address === accounts.entropy_scalp?.address
               : keysRead?.keys[credVenue]?.accountIndex === accounts[credVenue]?.accountIndex
       ));
-      const singleCurve = curves.venues.get(venue);
-      const histSnap = hist?.snapshot ?? null;
-      const historyAt = hist?.at ?? null;
-      const historyStale = isConf ? !(historyAt !== null && historyAt <= time && time - historyAt <= ACCOUNT_HISTORY_STALE_MS) : false;
-      const summary = histSnap?.summary ?? { tradeCount: 0, volumeUsd: 0, feeUsd: null, realizedPnlUsd: null, fundingUsd: null };
-
-      venues.push({
-        venue,
-        name: ACCOUNT_VENUE_NAMES[venue],
-        collateralAsset: COLLATERAL_ASSET[venue],
-        configured: isConf,
-        hasTradingKey,
-        accountMode: snap?.accountMode ?? null,
-        ...((venue === 'xyz' && xyzUnifiedShared)
-          ? { sharedMarginWith: 'entropy' as const }
-          : (venue === 'entropy_scalp' && scalpDuplicateTarget !== null)
-            ? { sharedMarginWith: scalpDuplicateTarget }
-            : {}),
-        at,
-        stale,
-        error: read?.error ?? null,
-        equity,
-        collateral: snap ? snap.collateral : null,
-        available: snap ? snap.available : null,
-        marginUsed: snap ? (snap.marginUsed ?? null) : null,
-        unrealizedPnl,
-        positionRealizedPnl,
-        positionsCount: snap ? snap.positions.length : 0,
-        assets: snap?.assets ?? [],
-        historyAt,
-        historyStale,
-        authRequired: histSnap?.authRequired ?? false,
-        tradesError: histSnap?.tradesError ?? hist?.error ?? null,
-        fundingError: histSnap?.fundingError ?? hist?.error ?? null,
-        pnlError: histSnap?.pnlError ?? hist?.error ?? null,
-        tradesTruncated: histSnap?.tradesTruncated ?? false,
-        fundingTruncated: histSnap?.fundingTruncated ?? false,
-        summary,
-        equityCurve: singleCurve?.points ?? [],
-        ...(pointsLimit > 0 && { equityCoverage: singleCurve?.coverage ?? { from: null, to: null, samples: 0, gaps: 0, lastGap: null } }),
-        pnlCurve: sampleExtrema(histSnap?.pnlSeries ?? [], pointsLimit, point => point.at, point => point.pnlUsd),
-        ...((venue === 'lighter' || venue === 'rh') && isConf && hash ? (() => {
-          const tierRead = lighterTierReads.get(venue);
-          const validTier = tierRead && tierRead.hash === hash ? tierRead : null;
-          const acc = accounts[venue];
-          const shardCount = snap?.lighterShardCount ?? validTier?.shardCount ?? (acc ? lighterAccountIndicesOf(acc).length : 1);
-          const tier = snap?.lighterTier ?? validTier?.tier ?? null;
-          return {
-            ...(tier ? { lighterTier: tier } : {}),
-            ...(shardCount > 1 || tier ? { lighterShardCount: shardCount } : {}),
-          };
-        })() : {}),
-      });
-
-      const duplicateScalpMain = venue === 'entropy_scalp' && scalpDuplicateTarget !== null;
-      if (snap && !duplicateScalpMain) {
-        for (const item of snap.positions) {
-          const { markPrice, markEstimated } = markPriceFor(venue, item.symbol, item.size, item.valueUsd, time);
-          const itemUnrealized = item.unrealizedPnl ?? null;
-          const basis = item.entryPrice && Math.abs(item.size) > 0 ? item.entryPrice * Math.abs(item.size) : item.valueUsd;
-          positionsList.push({
-            venue,
-            venueName: ACCOUNT_VENUE_NAMES[venue],
-            collateralAsset: COLLATERAL_ASSET[venue],
-            symbol: item.symbol,
-            size: item.size,
-            side: item.size >= 0 ? 'long' : 'short',
-            valueUsd: item.valueUsd,
-            entryPrice: item.entryPrice ?? null,
-            markPrice,
-            markEstimated,
-            unrealizedPnl: itemUnrealized,
-            unrealizedPnlPct: itemUnrealized !== null && basis > 0 ? itemUnrealized / basis : null,
-            realizedPnl: item.realizedPnl ?? null,
-            liquidationPrice: item.liquidationPrice ?? null,
-            leverage: item.leverage ?? null,
-            marginMode: item.marginMode ?? null,
-          });
-        }
-      }
-      if (histSnap && (historyVenue === 'all' ? !duplicateScalpMain : venue === historyVenue)) {
-        tradesList.push(...histSnap.trades);
-        fundingList.push(...histSnap.funding);
-      }
     }
-
-    tradesList.sort((a, b) => b.at - a.at);
-    fundingList.sort((a, b) => b.at - a.at);
-    const configuredViews = venues.filter(item => item.configured);
-    const activeSummaryViews = configuredViews.filter(item => !(item.venue === 'entropy_scalp' && scalpDuplicateTarget !== null));
-    const withSnap = activeSummaryViews.filter(item => item.equity !== null);
-    const balanceViews = withSnap.filter(item => !item.sharedMarginWith);
-    const withHistory = activeSummaryViews.filter(item => item.historyAt !== null);
-    const feeList = withHistory.filter(item => !item.tradesError && item.summary.feeUsd !== null);
-    const realizedList = withHistory.filter(item => !item.tradesError && item.summary.realizedPnlUsd !== null);
-    const fundingSummaryList = withHistory.filter(item => !item.fundingError && item.summary.fundingUsd !== null);
-    const liveData = liveTrader?.view() ?? null;
-    const elapsedSinceRefresh = monoNow() - lastManualRefreshMono;
-    const cooldownMs = elapsedSinceRefresh >= 0 && elapsedSinceRefresh < ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS
-      ? ACCOUNT_MANUAL_REFRESH_COOLDOWN_MS - elapsedSinceRefresh
-      : 0;
-
-    return {
-      now: time,
-      windowDays: Math.round(ACCOUNT_HISTORY_WINDOW_MS / 86_400_000),
-      refreshing: activeRefresh !== null,
-      cooldownMs,
-      keysProblem: problem,
-      signerProblem: liveTrader ? signerProblem() : null,
-      totals: {
-        configured: configured.length,
-        fresh: configuredViews.filter(item => !item.stale).length,
-        staleVenues: configuredViews.filter(item => item.stale).map(item => item.venue),
-        errorVenues: configuredViews.filter(item => item.error !== null).map(item => item.venue),
-        complete: configured.length > 0 && configuredViews.every(item => item.equity !== null && !item.stale),
-        equityUsd: balanceViews.length ? balanceViews.reduce((sum, item) => sum + item.equity!, 0) : null,
-        collateralUsd: balanceViews.length ? balanceViews.reduce((sum, item) => sum + item.collateral!, 0) : null,
-        availableUsd: balanceViews.length ? balanceViews.reduce((sum, item) => sum + item.available!, 0) : null,
-        marginUsedUsd: withSnap.length && withSnap.every(item => item.marginUsed !== null) ? withSnap.reduce((sum, item) => sum + item.marginUsed!, 0) : null,
-        unrealizedPnlUsd: withSnap.length && withSnap.every(item => item.unrealizedPnl !== null) ? withSnap.reduce((sum, item) => sum + item.unrealizedPnl!, 0) : null,
-        positionsCount: positionsList.length,
-        positionsNotionalUsd: positionsList.reduce((sum, item) => sum + item.valueUsd, 0),
-        tradeCount30d: withHistory.reduce((sum, item) => sum + item.summary.tradeCount, 0),
-        volumeUsd30d: withHistory.reduce((sum, item) => sum + item.summary.volumeUsd, 0),
-        feeUsd30d: activeSummaryViews.length > 0 && withHistory.length === activeSummaryViews.length && feeList.length === activeSummaryViews.length
-          ? feeList.reduce((sum, item) => sum + item.summary.feeUsd!, 0)
-          : null,
-        realizedPnlUsd30d: realizedList.length ? realizedList.reduce((sum, item) => sum + item.summary.realizedPnlUsd!, 0) : null,
-        realizedVenues: realizedList.map(item => item.venue),
-        fundingUsd30d: fundingSummaryList.length ? fundingSummaryList.reduce((sum, item) => sum + item.summary.fundingUsd!, 0) : null,
-        fundingVenues: fundingSummaryList.map(item => item.venue),
-        liveTrades: liveData?.totals.trades ?? 0,
-        liveNetUsd: liveData?.totals.netUsd ?? 0,
-        liveTodayNetUsd: liveData?.todayNetUsd ?? 0,
-        liveWins: liveData?.totals.wins ?? 0,
-        liveOpenCount: liveData?.positions.length ?? 0,
-      },
-      venues,
-      positions: positionsList,
-      trades: tradesList.slice(0, tradesLimit),
-      funding: fundingList.slice(0, fundingLimit),
-      equityCurve: curves.combined?.points ?? [],
-      ...(curves.combined && { equityCoverage: curves.combined.coverage }),
-      equityComplete: curves.complete,
-      liveTrades: includeLive ? (liveData?.trades ?? []) : [],
-      venueNames: VENUE_NAMES,
-    };
+    return { accounts, problem, configured, configuredSet, xyzShown, scalpShown, hasTradingKey };
   }
+
+  const accountsView = createAccountsView({
+    now, readScope: readAccountScope, accountReads, accountHistories, lighterTierReads, liveTrader, signerProblem,
+    marketFor: venue => {
+      const marketVenue = marketVenueOf(venue);
+      return { marketVenue, runtime: live.get(marketVenue) };
+    },
+    readEquityCurves: createAccountCurveReader(store, ACCOUNT_STALE_MS, ACCOUNT_SNAPSHOT_GAP_MS),
+    elapsedSinceRefresh: () => monoNow() - lastManualRefreshMono,
+    refreshing: () => activeRefresh !== null,
+  });
 
   function refreshAccountsNow(): AccountsRefreshResult {
     const mono = monoNow();
@@ -7826,173 +6516,32 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
     };
     const liveSummary = liveTrader && liveKeys ? (() => {
       const read = liveKeys.read(), base = liveTrader.view();
-      const positions = base.positions.slice(0, 10);
-      return {
-        settings: { on: base.settings.on },
-        halt: base.halt,
-        paused: base.paused,
-        keysProblem: read.problem,
-        signerProblem: signerProblem(),
-        positions,
-        marks: Object.fromEntries(positions.map(position => [position.id, liveMarkOf(position, base.now)])),
-        todayNetUsd: base.todayNetUsd,
-        totals: base.totals,
-        outcomes: base.outcomes,
-        ...(base.breakdown ? { breakdown: { byDay: base.breakdown.byDay.slice(0, 7) } } : {}),
-      };
+      return liveReportSummary(base, read.problem, signerProblem, liveMarkOf);
     })() : null;
-    const scalpSummary = scalpTrader ? (() => {
-      const base = scalpTrader.view();
-      return {
-        config: { on: base.config.on },
-        halt: base.halt,
-        paused: base.paused,
-        positions: base.positions.slice(0, 10),
-        todayNetUsd: base.todayNetUsd,
-        totals: base.totals,
-        stats: scalpStatsCache ? { ...scalpStatsCache.value, at: scalpStatsCache.at } : null,
-        leadFeed: binanceScalpFeed.status(),
-      };
-    })() : null;
-    const candidatePairs = pairs.filter(pair => pair.a.venue !== 'var' && pair.b.venue !== 'var' && pair.identity !== 'mismatch');
-    const activeArbSet = new Set(arbConfig.enabled ? arbConfig.pairs : []);
-    const arbOpen = allOpen.filter(item => item.strategy?.arb === true);
-    const arbOpenNotionalUsd = arbOpen.reduce((sum, item) => sum + strategyOf(item).notionalUsd, 0);
-    const { todayNetUsd: arbTodayNetUsd, totalNetUsd: arbTotalNetUsd, trades: arbTrades, wins: arbWins } = viewArbTotals(time);
-    const arbSummary = {
-      config: { enabled: arbConfig.enabled },
-      liveOn: liveTrader?.settings().on ?? false,
-      liveHalt: liveTrader?.halt() ?? null,
-      summary: {
-        selectedPairs: activeArbSet.size,
-        openPositions: arbOpen.length,
-        openNotionalUsd: arbOpenNotionalUsd,
-        todayNetUsd: arbTodayNetUsd,
-        totalNetUsd: arbTotalNetUsd,
-        trades: arbTrades,
-        wins: arbWins,
-      },
-      candidateCount: candidatePairs.length,
-      activeCount: activeArbSet.size,
-    };
+    const scalpSummary = scalpTrader ? scalpReportSummary(scalpTrader.view(), scalpTimings.stats, () => binanceScalpFeed.status()) : null;
+    const arbSummary = arbReportSummary(time, {
+      pairs, get arbConfig() { return arbConfig; }, allOpen, strategyOf, viewArbTotals, liveTrader,
+    });
     return {
       now: time,
       state: stateSummary,
       live: liveSummary,
       scalp: scalpSummary,
       arb: arbSummary,
+      ...overviewExtras(),
+    };
+  }
+
+  function overviewExtras() {
+    return {
       maker: makerEngine.overviewSummary(),
-      doubleMaker: doubleMakerOverviewSummary(),
-      orderBench: orderBenchOverviewSummary(),
+      doubleMaker: doubleMakerSummary(doubleMakerPersisted, doubleMakerCfg, pairsByKey, parseDoubleMakerVenues),
+      orderBench: orderBenchSummary(orderBencher?.view() ?? null),
     };
   }
 
-  function doubleMakerOverviewSummary() {
-    const pairEntries = Object.entries(doubleMakerPersisted?.pairs ?? {});
-    let activeOrderCount = 0;
-    let pendingCount = 0;
-    let attentionCount = 0;
-    const positions: Array<{
-      pairKey: string;
-      symbol: string;
-      hlVenue: 'entropy' | 'xyz';
-      lighterVenue: 'lighter' | 'rh';
-      hlQty: number;
-      lighterQty: number;
-      hlNotionalUsd: number;
-      lighterNotionalUsd: number;
-      phase: string;
-      unhedged: boolean;
-    }> = [];
-    for (const [pk, st] of pairEntries) {
-      const venues = parseDoubleMakerVenues(pk);
-      const hlVenue = st.hlVenue ?? venues?.hlVenue ?? 'entropy';
-      const lighterVenue = st.lighterVenue ?? venues?.lighterVenue ?? 'lighter';
-      if (st.phase === 'attention') attentionCount++;
-      if (st.phase === 'pending_reconcile') pendingCount++;
-      for (const ord of st.orders) {
-        if (ord.status === 'sending' || ord.status === 'resting' || ord.status === 'canceling') activeOrderCount++;
-        if (ord.status === 'unknown') {
-          activeOrderCount++;
-          pendingCount++;
-        }
-      }
-      const hlAnchor = st.closeAnchored ? (st.closeAnchorHlBase ?? 0) : 0;
-      const ltAnchor = st.closeAnchored ? (st.closeAnchorLtBase ?? 0) : 0;
-      const hlInFlight = st.orders.filter(o => o.leg === 'hl').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
-      const ltInFlight = st.orders.filter(o => o.leg === 'lighter').reduce((s, o) => s + (o.side === 'buy' ? 1 : -1) * o.filledQty, 0);
-      const hlQty = hlAnchor + (st.settledHlBase ?? 0) + hlInFlight;
-      const ltQty = ltAnchor + (st.settledLtBase ?? 0) + ltInFlight;
-      if (Math.abs(hlQty) > 1e-9 || Math.abs(ltQty) > 1e-9) {
-        const pairInfo = pairsByKey.get(pk);
-        const ratio = pairInfo?.ratio ?? 1;
-        const hlLeg = pairInfo ? (pairInfo.a.venue === hlVenue ? pairInfo.a : pairInfo.b) : null;
-        const ltLeg = pairInfo ? (pairInfo.a.venue === lighterVenue ? pairInfo.a : pairInfo.b) : null;
-        const hlPx = (st.lastHlMidPx && st.lastHlMidPx > 0 ? st.lastHlMidPx : null) ?? hlLeg?.market.mark ?? 0;
-        const ltPx = (st.lastLtMidPx && st.lastLtMidPx > 0 ? st.lastLtMidPx : null) ?? ltLeg?.market.mark ?? 0;
-        const unhedged = Math.abs(hlQty + ltQty * ratio) > 1e-6
-          || st.phase === 'attention'
-          || st.phase === 'passive_rebalance'
-          || st.phase === 'ioc_hedging';
-        positions.push({
-          pairKey: pk,
-          symbol: st.symbol,
-          hlVenue,
-          lighterVenue,
-          hlQty,
-          lighterQty: ltQty,
-          hlNotionalUsd: Math.abs(hlQty) * hlPx,
-          lighterNotionalUsd: Math.abs(ltQty) * ltPx,
-          phase: st.phase,
-          unhedged,
-        });
-      }
-    }
-    return {
-      config: { enabled: doubleMakerCfg.enabled },
-      activeOrderCount,
-      pendingCount,
-      attentionCount,
-      positionCount: positions.length,
-      positions,
-    };
-  }
-
-  function orderBenchOverviewSummary() {
-    const bv = orderBencher?.view() ?? null;
-    return {
-      activeRunId: bv?.active?.id ?? null,
-      pendingCount: bv?.pending.length ?? 0,
-      storageError: bv?.ledgerUnavailable ? '下单测速账本不可用' : null,
-    };
-  }
-
-  /** 驾驶舱总览专用 O(1) 内存摘要：跳过 liveKeys 磁盘读取、盘口 gateOf、orphans、marks、totals 与历史分组，且不截断活跃持仓列表。 */
   function overviewSummary() {
-    const time = now();
-    const liveOn = liveTrader?.settings().on ?? false;
-    const liveHalt = liveTrader?.halt() ?? null;
-    return {
-      now: time,
-      live: liveTrader ? {
-        settings: { on: liveOn },
-        halt: liveHalt,
-        positions: liveTrader.active(),
-      } : null,
-      scalp: scalpTrader ? {
-        config: { on: scalpTrader.config().on },
-        halt: scalpTrader.halt(),
-        positions: scalpTrader.active(),
-      } : null,
-      arb: {
-        config: { enabled: arbConfig.enabled },
-        liveOn,
-        liveHalt,
-      },
-      maker: makerEngine.overviewSummary(),
-      doubleMaker: doubleMakerOverviewSummary(),
-      orderBench: orderBenchOverviewSummary(),
-    };
+    return buildOverviewSummary(now(), liveTrader, scalpTrader, () => arbConfig.enabled, overviewExtras);
   }
 
   function assertArbDepthLimit(next: ArbConfig): void {
@@ -8686,7 +7235,6 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
 }
 export type VarLighterEngine = ReturnType<typeof createVarLighterEngine>;
 
-const message = (error: unknown) => error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200);
 const fmt = (value: number, digits: number) => Number.isFinite(value) ? value.toFixed(digits) : '-';
 
 export { downsample };

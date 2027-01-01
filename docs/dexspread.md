@@ -1,5 +1,26 @@
 # DEX 价差：把 Var / Lighter 做成通用双腿价差模块
 
+## 引擎拆分第一批（2027-01-01，R3）
+
+从 `v0.437.1`（`b1f017c6`）拆出行情、历史和报表。用户看到的接口、返回字段、排序、时间窗、单位、空值与错误提示保持一致。行情也供交易判断使用，保留取数时点、时效、费用、深度和采样顺序。策略判断、调度、写入、发单与恢复仍由原入口负责。
+
+| 分工 | 在 `src/varlighter/` 内的文件与接口 | 离线验收 |
+| --- | --- | --- |
+| 行情与平仓统计 | `engine-market.ts` 提供目录、深度和采样，`engine-closed-views.ts` 提供平仓统计及缓存 | `test/dex-engine-market.test.ts` 核对行情缺失、采样及缓存失效 |
+| 历史与回放 | `engine-history.ts`、`engine-replay.ts`、`engine-pages.ts` 提供历史、并发控制、回测与采样、逐笔、信号分页 | `test/dex-engine-history.test.ts` 核对历史复用、失败后释放和分页边界 |
+| 视图与集成 | `engine-scalp-views.ts`、`engine-account-views.ts` 和 `engine-summary.ts` 提供剥头皮统计与盈亏、账户视图、报表与总览 | `test/dex-engine-views.test.ts` 核对统计窗口、账户隔离和汇总结果 |
+
+三组基于同一提交并行提取，各自只验证对应片段。集成人串行合入 `engine.ts`、必要的共享类型与常量，维护模块索引和审查记录，按合并差异重选测试并复核交易失败路径。各模块只接收所需的读取方法和数据，动态状态按原时点获取，缓存保持实例隔离。
+
+行情过期、账户不明、历史不全或回测失败时，沿用原错误、降级或拦截路径。不得把缺失数据补为可交易价格、零仓或已结清委托。若行为不符，停止新增并核对在途原号、实仓和待核事项，保留原库与配置，回退到 `v0.437.1`。本批不改账户授权、风险阈值、交易状态机、数据库结构、页面或部署方式，不连接真实交易所。
+
+### 维护入口
+
+- [引擎](../src/varlighter/engine.ts) 继续装配每个实例，保留对外导出、行情推送判断、采样入库、Worker 创建及停服回收。[共享定义](../src/varlighter/engine-shared.ts) 集中放置采样和账户时限、错误处理与场所运行类型。
+- [行情](../src/varlighter/engine-market.ts) 在异步询价后重新读取当前配对，与推送路径共用采样进度。入库成功后才推进游标。[平仓统计](../src/varlighter/engine-closed-views.ts) 保留 UTC 日界和滚动 24 小时两个口径。
+- [普通和自适应历史](../src/varlighter/engine-history.ts) 各自复用同窗请求，共享两个并发名额。配置和样本变动仍使旧读失效。[三类回测](../src/varlighter/engine-replay.ts) 共用一个回测名额。[导出](../src/varlighter/engine-pages.ts) 分别按样本毫秒、逐笔序号和信号编号续页。
+- [账户](../src/varlighter/engine-account-views.ts) 依当前账户指纹选取快照，凭据匹配留在引擎。[剥头皮](../src/varlighter/engine-scalp-views.ts) 区分页面滚动小时与报表的北京时间日界。[日报和总览](../src/varlighter/engine-summary.ts) 共用双边挂单等摘要，日报仅使用已有的剥头皮统计缓存。
+
 ## 2026-12-28 取窗期间的首仓源时（R3 增量）
 
 同一暂存事件只有原单完整核验一处可以定归属。无论在途快腿是否已建仓，取样截断后重复回放、再次实时推送均不能提前处理。测试覆盖旧事件、本仓事件、重复推送及截断后补齐。影响文件、失败保护与回滚同本节。

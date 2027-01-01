@@ -72,6 +72,7 @@
 | CrossEx KORU 普通 Maker 满成已配平后的挂单回报冲突自动核对与续批 | [docs/crossex.md](crossex.md#koru-已满成挂单冲突自动复核2026-12-24r3) |
 | CrossEx KORU 分批平仓只减拒单后回补 Gate、按实际已平股数续批 | [docs/crossex.md](crossex.md#koru-分批平仓只减被拒后回补-gate2026-12-27r3) |
 | CrossEx KORU 只减平仓单腿遭合约规则拒绝后的复查间隔与限制提示 | [docs/crossex.md](crossex.md#koru-平仓单腿规则拒绝后快速复查2026-12-24r3) |
+| DEX 价差引擎的行情采样、历史与回测、账户、剥头皮报表和总览 | [引擎拆分第一批](dexspread.md#引擎拆分第一批2027-01-01r3) |
 | DEX M2 原号核单、紧急平仓、逐仓复核和 ADL 尾差 | [docs/dexspread.md](dexspread.md) 第 99 节 |
 | DEX 双边被动挂单临发重验盘口、查无委托按签名期限与账户证据归档 | [docs/dexspread.md](dexspread.md#97-双边被动挂单临发重验盘口与查无委托归档2026-12-27r3回滚版本-v03921) |
 | CrossEx 一键平衡发送前重验盘口、规则、标记价与开仓容量 | [docs/crossex.md](crossex.md#一键平衡发送前重验2026-12-27r3回滚版本-v03910) |

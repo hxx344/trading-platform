@@ -8,7 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| CrossEx 残腿整步只减、共享腿 ADL 等待、自动调仓临发过期、PEPE 与 KORU 人工核单分页 | [CrossEx](crossex.md#残腿整步只减共享腿等待与人工逐笔复核2027-01-02r3) · [原号与补差](crossex-repair.md) |
+| CrossEx 残腿整步只减、共享腿 ADL 等待、自动调仓临发过期、PEPE 与 KORU 人工核单分页 | [CrossEx](crossex.md#残腿整步只减共享腿等待与人工逐笔复核2027-01-02r3) · [原号与补差](crossex-repair.md) · [审查与回归](reviews/2027-01-02-crossex-repair.md) |
 | 原生跨所 Bitget 平多平空、旧任务原号复核 | [单向平仓与升级复核](native-spread.md#bitget-单向平仓与升级复核2027-01-02r3) · [执行器](executor.md) |
 | Bitget 统一账户空仓交接、CrossEx KORU 拒后中断与补记、CI 耗时追踪 | [四腿](exdiv-arb.md) · [原生跨所](native-spread.md) · [CrossEx](crossex.md) · [CI](ci.md) · [审查与回归](reviews/2027-01-01-koru-recovery-ci.md) |
 | 资产账本 Bitget 总资产估值同步与原生跨所账户只读复用（`asset:bitget` / `native-spread:bitget`，UTA 净权益+资金账户与经典全子账户估值、链上充值核验复用、资产页 Bitget 卡片一键复用与设置页统一管理，R3，回滚 `v0.435.0`） | [资产账本 Bitget 复用](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04350) · [跨模块复用](global-risk.md#7-gate-双池保证金展示与跨模块-api-互通复用r3--v03260) · [前端入口](frontend.md#2026-12-31-资产账本-bitget-总资产估值同步与跨所一键复用r3回滚-v04350) · [审查与验收](reviews/2026-12-31-asset-bitget-reuse.md) |
@@ -147,7 +147,7 @@
 | 改动涉及 | 条目 |
 | --- | --- |
 | 下单、平仓、对冲、执行状态机 | L039 L054 L084 L091 L092 L093 L095 L100 L110 L212 |
-| CrossEx 多组合调杠杆、共享保证金、未决原号保留与新批补差冷却 | L039 L205 L212 |
+| CrossEx 多组合调杠杆、共享保证金、未决原号保留、只减步长与新批补差冷却 | L039 L084 L205 L212 |
 | 原生跨所配对加仓、ADL 双向只减、核单与快照交错 | L039 L054 L084 L205 L212 L238 |
 | Bitget 四腿分批、外仓识别、急停查撤与旧 OKX 账本隔离 | L039 L054 L084 L089 L093 L205 L207 L212 L233 L234 |
 | 调度、轮询、恢复、页面读写竞争与空闲 WAL 检查点 | L049 L089 L091 L202 |

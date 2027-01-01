@@ -2327,7 +2327,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => { const current = readOp(op.id); if (current.state !== 'sending') return; Object.assign(current, { ackStrategyId: acked, ackAt }); saveOp(current); });
     }
     const ack = strategyId === null ? null : await checkAck(op, binding, strategyId, ackAt);
-    const settled = writeOrderReceipt(op, report, () => {
+    const settled = writeOrderReceipt(op, failure instanceof OrderFillFloor ? failure : report, () => {
       const current = readOp(op.id);
       if (current.state !== 'sending') return null;
       // An id some other operation already holds cannot name this create; the answer is as good as none.
@@ -2775,7 +2775,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     } catch (error) {
       const note = `撤单未确认：${error instanceof Error ? error.message.slice(0, 160) : '未知'}`;
       stopFailed = note;
-      write(() => {
+      writeOrderReceipt(op, error instanceof OrderFillFloor ? error : null, () => {
         const current = readOp(op.id);
         if (error instanceof OrderOwnerConflict) return holdOrderOwnerConflict(job, current);
         if (error instanceof OrderFillFloor) keepFillFloor(current, error);

@@ -1126,6 +1126,44 @@ test('Bitget 交接旧平仓缺交易所号时只查原客户号，连续查无�
   });
 });
 
+test('Bitget 平仓受理查单或撤单带回成交下限，首写中断后仍拒绝新时标零撤', async () => {
+  for (const path of ['place', 'cancel']) await bitgetPair(async (h, bg) => {
+    h.advance(300_000);
+    bg.setPosition('BG1114', symbol, 'long', '0.02');
+    h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.02');
+    h.binance.setBook(symbol, { bid: '98998', ask: '98999' });
+    const plan = await h.ex.nativePreview({ ...bgTicket, action: 'close', makerLeadSide: 'long' }, SESSION);
+    const id = h.ex.confirm(command(plan.id), SESSION).job.id;
+    let interrupted = 0;
+    h.store.db.function('fail_first_floor', () => Number(interrupted++ === 0));
+    h.store.db.exec(`CREATE TEMP TRIGGER abort_first_floor BEFORE UPDATE ON operations
+      WHEN json_extract(NEW.json,'$.cancelEvidence.filledQuantity')='0.003' AND fail_first_floor()
+      BEGIN SELECT RAISE(ABORT, '模拟成交下限写入中断'); END`);
+    const place = bg.place.bind(bg), cancel = bg.cancel.bind(bg), query = bg.query.bind(bg);
+    const disputed = (remoteId: string) => new OrderFillFloor('uncertain', '逐笔待核', remoteId,
+      { updatedAt: h.clock.now, filledQuantity: '0.003' });
+    if (path === 'place') bg.place = async (...args) => { throw disputed((await place(...args)).remoteId); };
+    else bg.cancel = async (...args) => { throw disputed((await cancel(...args)).remoteId); };
+    await h.ex.tickJobs();
+    if (path === 'cancel') {
+      h.ex.requestStop(id, randomUUID(), SESSION);
+      await h.ex.tickJobs();
+    }
+    assert.ok(interrupted > 0);
+    const saved = JSON.parse(String(h.store.db.prepare('SELECT json FROM operations WHERE job_id=?').get(id)!.json));
+    assert.deepEqual([saved.state, saved.remoteId, saved.filledQuantity, saved.cancelEvidence?.filledQuantity],
+      ['open', [...bg.orders.values()][0]!.remoteId, '0', '0.003']);
+    h.ex.close();
+    h.ex = createExecutor({ store: h.store, now: () => h.clock.now, nativeRules: createNativeRules, connectors: [bg, h.binance] });
+    assert.ok(h.ex.acquire());
+    bg.query = async (...args) => ({ ...(await query(...args))!, status: 'canceled', terminal: true, updatedAt: h.clock.now + 1 });
+    bg.cancel = async (...args) => ({ ...await cancel(...args), updatedAt: h.clock.now + 1 });
+    await h.ex.tickJobs();
+    const after = h.ex.jobView(id);
+    assert.deepEqual([after.locked, after.legs[0]!.operation!.state, bg.calls.place, h.binance.calls.place], [true, 'open', 1, 0]);
+  });
+});
+
 test('分时平仓选空腿挂买一，成交后多腿市价只减', () => fixture(async h => {
   h.bybit.setPosition(SIM_ACCOUNTS.bybit, symbol, 'long', '0.004');
   h.binance.setPosition(SIM_ACCOUNTS.binance, symbol, 'short', '0.004');

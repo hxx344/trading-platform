@@ -15,7 +15,7 @@
 | 字段 | 含义 |
 | --- | --- |
 | `localCandidate` / `confirmedConflict` | 前者表示本地记录满足进入人工复核的条件，不保证能停止。后者表示已记下明确反证。 |
-| `progressCount` / `progress` | 每条腿的本地中间回报条数与最多 8 条样本。`filled` 为该时点的累计量，不能把多条进度相加。`average` 是该累计量的原均价，`executedAmount` 是独立回报的分段累计额，缺失为 null。`amountConflict` 表示已记下无效或互相矛盾的金额。只读查看不会启动复核。 |
+| `progressCount` / `progress` | 每条腿的本地中间回报条数与最多 8 条样本。`filled` 为该时点的累计量，不能把多条进度相加。`average` 是该累计量的原均价，`executedAmount` 是独立回报的分段累计额，缺失为 null。`amountConflict` 为 true 表示这一段已记下坏值或异额，整批已确认冲突但未定位到这一段时为 null，其余为 false。保留的原金额不能证明已核实。只读查看不会启动复核。 |
 | `maker` / `hedge` | 分别为 OKX PEPE 与 Binance 1000PEPE。数量用各腿自身单位，价格与累计额按 USDT 计，时间用 Unix 毫秒。`truncatedPlaces` 是能从满成金额复现的截短位数。 |
 | `retained` | 留存的成交片段总数为 `count`，最多展示 8 条。`knownQty` 只加有数量的片段，`knownAmount` 只加同时有数量和价格的片段。凑齐满成量且每笔都有价格时才给出金额比较 `fullAmountMatches`，缺证为 `null`。 |
 | `lastFailure` | 同批最近**成功记录**的失败，旧版无记录为 `null`。核对 `at` 与实际操作时间，若附表写入失败，可能仍是更早的操作。先看 `round`、`leg`、`check` 和 `detail`，`both` 表示整批检查。 |

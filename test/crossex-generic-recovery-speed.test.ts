@@ -17,7 +17,7 @@ import { markRestart, unknownIocHandoffAfter, verifyHandoffConflict, type Runtim
 import { executePairBatch, reconcileGenericAccount } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
 import { flat, markDisputedHedge, openLedger } from '../src/crossex/ledger.ts';
-import { reviewBatch, verifyPepeStop } from '../src/crossex/pepe-review.ts';
+import { reviewBatch, stopReviewSnapshot, verifyPepeStop } from '../src/crossex/pepe-review.ts';
 import { fingerprint } from '../src/crossex/service-access.ts';
 import { executionPrices } from '../src/crossex/maker-market.ts';
 import { connectMaker } from '../src/crossex/maker-state.ts';
@@ -854,6 +854,9 @@ test('CX-PEPE-STOP 旧争议重启后仅明确确认并双读原单逐笔和实�
     assert.deepEqual(review().hedge.progress, [{ filled: '37674', average: '0.0038959', executedAmount: '146.7741366', amountConflict: false }]);
     local.stopReview!.hedge.progress.push({ filled: 'secret', average: 'not-a-number', executedAmount: 'secret', amountConflict: false });
     assert.deepEqual(review().hedge.progress[1], { filled: null, average: null, executedAmount: null, amountConflict: false });
+    local.stopReview!.confirmedConflict = true;
+    local.stopReview!.hedge.progress[1].amountConflict = true;
+    assert.deepEqual(review().hedge.progress.map((p: { amountConflict: boolean | null }) => p.amountConflict), [null, true]);
     const body = { confirm: true, requestId: 'pepe-reviewed-stop', action: 'stop', jobId: view.job!.id,
       portfolioKey: pairKey(PEPE_PAIR), revision: view.revision, bindingVersion: view.bindingVersion };
     const send = (extra = {}) => service.command('control', { ...body, ...extra }, 'tester');
@@ -1265,7 +1268,12 @@ test('CX-PEPE-STOP-AMOUNT 独立分段金额只能否决，均价尾零按固定
     else if (mode === '缺均价异额') report('147', null);
     else report(mode === '错额' || mode === '整组错额' ? '147' : mode === '无效额' ? 'bad' : amount);
     if (mode === '先缺后补') report(amount);
-    if (mode === '同量改额') report('147');
+    if (mode === '同量改额') {
+      report('147');
+      const snapshot = stopReviewSnapshot(book, pairKey(PEPE_PAIR))!;
+      assert.equal(snapshot.confirmedConflict, true);
+      assert.equal(snapshot.hedge.progress[0].executedAmount, amount);
+    }
     if (mode === '两轮间改额') {
       const pause = runtime.pause;
       runtime.pause = async ms => { await pause(ms); report('147'); };

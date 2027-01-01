@@ -183,7 +183,7 @@ const FragmentDecimal = Decimal.clone({ precision: 144 });
 function stopNumber(s: unknown) {
   return typeof s === 'string' && /^(?:0|[1-9]\d{0,29})(?:\.\d{1,36})?$/.test(s) && /[1-9]/.test(s) ? s : null;
 }
-function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE') {
+function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE', disputedBatch: boolean) {
   const filled = stopNumber(leg.filled), executedAmount = stopNumber(leg.executedAmount);
   let qty = new FragmentDecimal(0), amount = new FragmentDecimal(0), quantified = 0, priced = 0;
   const fragments = leg.fragments.map(t => {
@@ -205,7 +205,7 @@ function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE') {
     disputed: leg.disputed === true, strictAmount: leg.strictAmount === true, preciseAverage: stopNumber(leg.preciseAverage),
     progressCount: stopCount(leg.progressCount), averageCheckCount: stopCount(leg.averageCheckCount),
     progress: leg.progress.slice(0, 8).map(p => ({ filled: stopNumber(p.filled), average: stopNumber(p.average),
-      executedAmount: stopNumber(p.executedAmount), amountConflict: p.amountConflict === true })),
+      executedAmount: stopNumber(p.executedAmount), amountConflict: p.amountConflict === true ? true : disputedBatch ? null : false })),
     retained: {
       count: fragments.length, quantified, priced, knownQty: quantified ? qty.toFixed() : null,
       knownAmount: priced ? amount.toFixed() : null,
@@ -218,7 +218,7 @@ function stopReviewView(data: StopReview) {
   return {
     localCandidate: data.localCandidate === true, confirmedConflict: data.confirmedConflict === true,
     hasPositionIdentity: data.hasPositionIdentity === true, lastFailure: stopFailureView(data.lastFailure),
-    maker: stopLegView(data.maker, 'OKX'), hedge: stopLegView(data.hedge, 'BINANCE'),
+    maker: stopLegView(data.maker, 'OKX', data.confirmedConflict), hedge: stopLegView(data.hedge, 'BINANCE', data.confirmedConflict),
   };
 }
 

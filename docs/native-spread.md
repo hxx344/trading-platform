@@ -1,5 +1,11 @@
 # 合约价差原生跨所套利
 
+## 账户接管未决隔离、读途凭据吊销与工作台校时门禁（2027-01-02，R3）
+
+- **账户锁与接管未决隔离**：各场所执行账户保存/移除、共享 `variationalSession.remove` 与 `executor.unregisterAccount` 在触盘前统一核查 `locks`、`nativeAdlClaims`（坏 JSON 按 fail-closed 阻断）及人工接管后仍待核实的原单（无锁期放行同 UID 同模式轮换密钥以便恢复对账，删号、换 UID 或换模式均以 `409 account_busy` 拒绝）。`attention` 任务 `acknowledge` 释放锁后，若仍有未结清原单或待核持仓，`adl-guard` 继续按在途活动阻断基线建立与外部 ADL 减仓误判，执行运行时对同合约新双腿/规则委托返回 `409 native_order_pending`，并在本地及跨模块 L205 仲裁中维持 `lock` 级占用（`rh-lighter` 的 `USDG` 后缀统一归一为 `BASEUSDT`）。
+- **连接器读途吊销复核与路由自守卫**：Bitget（经典及 UTA `utaActiveOrders`）、Gate、Lighter/Lighter RH、Hyperliquid/HL-XYZ、Aster 在多步与分页读取请求前及返回前复核磁盘凭据未吊销、未换绑且未切模式；Lighter 成交分页拒绝非字符串非空 `next_cursor` 并在记录缺有效时间戳时禁用倒序时间窗早停。`src/native-spread/module-http.ts` 对除 `state`、`symbols` 外的 `GET` 路由补齐模块层 `session(request)` 校验，全部 `POST` 路由统一先鉴权再读取 JSON 请求体。
+- **页面校时、写门禁与回退**：双腿与单腿预览有效期（含结合预览回包双腿 `quote.receivedAt` 单调前移校准）、Step-Up `canReplay`、价差历史分位及当前资费统一按服务端时钟单调推进校准，卸载或隐藏页面自动中止在途预览；只读或退役租约及未就绪登录会话禁用写入口，同哈希切通道阻断原生 Step-Up 重放，首次控制前 `revision === 0` 的规则按实时阶段与进度拦截漂移重放，`stop` 按钮单飞防重，已确认拒绝的 `409 native_order_pending` / `account_busy` 映射本地固定中文指引且不回显生硬码值（见 [前端说明](frontend.md#2027-01-02-跨所套利双通道校时在途写入保护与拒绝提示收口r3回滚-v04393)）。无库表与配置迁移；回退到 `v0.439.3` 前须停发新任务与规则，核清在途 ADL、已交接未决原单与两所实仓并备份执行库（详见 [审查与验收](reviews/2027-01-02-crossex-native-audit.md)）。
+
 ## ADL 待核仓原因（2027-01-02，R3）
 
 - 在「跨所配对持仓」中悬停、聚焦或点按「ADL 待核仓」可查看该组当前的核仓障碍。区分整轮刷新、账户读取、配对归属、持仓变化、成交回写和任务占用。提示随持仓更新，切换到其他状态时消失。

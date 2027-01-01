@@ -2,6 +2,11 @@
 
 2026-11-12 定稿。当时的页面是 `src/page.ts` 里手写的单个 HTML 字符串，功能少、难扩展（它现在只在发布包缺少页面构建产物时兜底显示）。改为 React + Vite：在 CI 里预构建成静态文件，随发布包分发，服务器运行时仍然不需要任何依赖。
 
+## 2027-01-02 跨所套利双通道校时、在途写入保护与拒绝提示收口（R3，回滚 v0.439.3）
+
+- **在途写入保护与预览取消隔离**：跨所套利统一工作台（`web/src/arbitrage/{ArbitrageDesk,Overview}.tsx`、`web/src/native-spread/{NativeSpreadPage,NativeSingleOrder}.tsx`）在任一通道存在在途编号写入或状态核查时暂时禁用顶部通道切换、对比与总览「查看组合」跳转以防重挂载丢失追踪；纯只读预览保持可取消，切换通道或卸载时经 `AbortController` 立即中止在途预览并忽略旧回包。
+- **服务端时钟校准、带入门禁与 409 白名单**：原生跨所预览倒计时（结合 `state.portfolio.now` 与预览回包双腿 `quote.receivedAt` 单调校准）、二次验证重放、历史分位与当前资费（拦截 `paused`/`resuming`/`offline`/`error` 未复核态并保留已结算资费读取）统一按服务端时间单调推进；合约价差排行与 Variational 对比带入入口统一拒绝生效中的 `reduceOnly` 与 `identityVerified === false` 合约，CrossEx 目录查询接入 `useCrossCatalogGuard` 与前台唤醒重查；CrossEx 与原生跨所补齐跨层 409 拒绝白名单提示，经原请求状态核实后仅展示本地固定中文说明，无生硬错误码或未核响应反射。回滚至 `v0.439.3` 无需迁移数据（详见 [原生跨所](native-spread.md#账户接管未决隔离读途凭据吊销与工作台校时门禁2027-01-02r3)、[CrossEx](crossex.md#跨所执行多配对保证金与调仓风控收口2027-01-02r3) 与 [审查与验收](reviews/2027-01-02-crossex-native-audit.md)）。
+
 ## 2026-12-31 资产账本 Bitget 总资产估值同步与跨所一键复用（R3，回滚 v0.435.0）
 
 - 资产页交易所连接（`#/asset/connections`，`web/src/asset/AssetConnections.tsx`、`AssetPage.tsx`、`asset-format.ts`、`asset.css`）的 Bitget 卡片现统一展示账户模式与总资产同步状态；当未配置独立连接、复用配置正常且原生跨所 Bitget 可用时，卡片直接展示来源模式/脱敏 UID 与「一键复用原生跨所账户」按钮（点击弹出 Bitget 专属只读二次确认弹窗，经 `/api/credential-reuse` 触发 Step-Up/2FA 防护并同步失效资产与总览视图缓存）。

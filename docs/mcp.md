@@ -1,5 +1,12 @@
 # 只读 MCP 接入
 
+## CrossEx 多配对组合持仓与冲突对账（2027-01-02，R3）
+
+`portfolio` 范围的只读状态投影（`src/crossex/portfolio.ts` `readonlyState()`）与本机 MCP 组合诊断（`tools/mcp/portfolio.ts` 的 `risk_summary`、`platform_changes`）按多配对逐组归属对账：
+
+- 存在 `portfolio.pairs` 时，逐组核验各自的 `ownedA`/`ownedB` 配比（主组为 `notional` 配比时同步检查组内 `residual` 标记并保留次组 `single_leg`/`direction`/`quantity` 失衡），再汇总各组归属量与顶层 `ownedBySymbol` 精确比对，仅在存在真实未归属残余仓位时上报 `nonTargetPosition`，不再把已配平的兄弟组合或共享合约合计量误报为非目标仓位或数量失衡。
+- `readonlyState()` 聚合非主组的 `leverageBlocked` 与 `rebalance.pending`，且在多组同时存在待核调仓时优先暴露 `conflict: true` 的冲突记录；MCP 同步将 `rebalance.pending.conflict` 及次组 `review`/`pending` 纳入风险告警。保持纯本地只读与既有打码边界，不触发外网请求、不建表；回滚至 `v0.439.3` 无需迁移配置或账本（见 [CrossEx](crossex.md#跨所执行多配对保证金与调仓风控收口2027-01-02r3) 与 [审查记录](reviews/2027-01-02-crossex-native-audit.md)）。
+
 ## CrossEx 带仓停止诊断（2027-01-02，R3）
 
 在原有 portfolio 范围的 `module_state({"module":"crossex","view":"state","pair":"BINANCE_FUTURE_1000PEPE_USDT:LONG|OKX_FUTURE_PEPE_USDT:SHORT|qty:1000"})` 查看当前组的 `job.genericRepair.stopReview`。只有明确指定组合、仍在原绑定及批次且有对应两腿执行记录的通用待核任务才提供此诊断。MAGMA 示例的组合键为 `BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1`。未指定组合的全户汇总不拼接诊断。沿用现有接口与授权，MCP 读取不向交易所发请求，不建表、不写库、不触发复核。

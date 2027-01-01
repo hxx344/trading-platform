@@ -1,5 +1,12 @@
 # CrossEx · 通用跨所全仓执行与自动调仓
 
+## 跨所执行、多配对保证金与调仓风控收口（2027-01-02，R3）
+
+- **执行与拒单收敛**：通用双腿首腿在无 `receipts` 场景（双 FOK 开平、RPI 平仓、非连续追价普通 Maker 平仓、单批 Maker/RPI 开仓）下遇到非流动性未成交的异步终态 `REJECT`/`FAIL` 时立即转入暂停并保留具体拒单原因，0 成交未归类 `FAIL` 与 `REJECT` 统一计入连续 3 次撤权熔断。旧版 KORU Maker/RPI 在共享专户批内挂单逾 6 秒续挂子单前同步刷新 `priceRisk`，避免回退按 `2×` 无杠杆名义额误停或挤占并发组合额度。
+- **汇率、保证金与规则校验**：`completeAccount` 仅采信当前 `user`、合法场所且无错误标记的资产行写入 `assetCoins`，并校验 `USDT` 等计价币同所唯一与跨所同价（冲突或超 128 行时 fail-closed）。`pairWaitRisk` 计入通用市价对冲滑点缓冲，`checkHedgeRisk` 校验对冲腿逐仓非 USDT 持币，`checkRepairRisk` 在无法核实保证金档位时立即拒绝，Lighter 补齐 `rule.min` 最小量门禁，`executionPrices` 全量 REST 回退遇盘口瞬时失败不覆盖既有有效 `protection`。
+- **多配对调仓、平衡与账本真值**：多配对调仓增仓按真实单腿初始保证金预留 `singleMargin`；普通通用名义配比调仓 `add` 统一采用最坏成交价封顶并执行 `addRisk`（韩股专属 `minAvailableUsd`/`maxCarryBps` 按 `koreaPair` 严格隔离，风控受阻且配置 `trim_anchor` 时自动回落减锚腿）；`reconcile-rebalance` 在原单落盘入账后回读抛错时保留 `accepted` 命令账真值并经 `executionReason` 脱敏回执；`settle-leverage` 核清带仓降杠杆补记 6 秒 `settledMargin`；非 ADL 调仓冲突满 120 秒交接同步撤销 `adl.arm`、调仓授权与自动恢复；兄弟组处于 `dispatchBlocked` 或未决调杠杆时跨组阻断恢复、改参与增仓预览（`rebalancePreview` 在当日亏损熔断期仍允许只读预览指标并在确认执行 `add` 时拦截）；通用一键平衡强制核验 `positionVersion` 并在并发排队后复核预览时效、双腿 `positionEpoch` 与最新账户投影；资金费与开仓补查分页核对跨页 `total` 一致性。
+- **页面与回退**：前端对通用组合单腿残缺、数量配比失衡及第三合约持仓 fail-closed 引导一键平衡，当前行情内带仓调杠杆缺实时标记价/汇率/档位时禁止回退首档（非当前行情持仓合约降杠杆要求先切换行情，提杠杆不伪造首档上限并交服务端按标的实时读价核档），补齐通用 409 `refusalHint` 锚定白名单（见 [前端说明](frontend.md#2027-01-02-跨所套利双通道校时在途写入保护与拒绝提示收口r3回滚-v04393) 与 [MCP 对账](mcp.md#crossex-多配对组合持仓与冲突对账2027-01-02r3)）。涉及 `src/crossex/`、`tools/mcp/portfolio.ts`、`web/src/crossex/` 及回归测试，无数据库迁移。回退至已签名 `v0.439.3` 前须停止任务并撤权，核清在途原号、实仓、残腿与调杠杆记录，备份最新账本（详见 [审查与验收](reviews/2027-01-02-crossex-native-audit.md)）。
+
 ## 合约成交精度与争议批次保仓停止（2027-01-02，R3）
 
 - 所有 CrossEx 合约按本合约的成交基础量、成交价与计价币累计额核对。精度兼容须能由独立金额和原始成交证据复算，保留部分进度、同毫秒整笔归属和原号反证。页面分别呈现当前配比、账实核对和原单争议，明确拒绝原因与补证方法。

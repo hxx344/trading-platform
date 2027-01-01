@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| CrossEx 执行拒单与多配对保证金/调仓/平衡风控、原生跨所接管未决与 ADL 账户锁及连接器读途吊销、双通道工作台校时与 409 契约、MCP 多配对对账 | [CrossEx](crossex.md#跨所执行多配对保证金与调仓风控收口2027-01-02r3) · [原生跨所](native-spread.md#账户接管未决隔离读途凭据吊销与工作台校时门禁2027-01-02r3) · [前端工作台](frontend.md#2027-01-02-跨所套利双通道校时在途写入保护与拒绝提示收口r3回滚-v04393) · [MCP 对账](mcp.md#crossex-多配对组合持仓与冲突对账2027-01-02r3) · [审查与验收](reviews/2027-01-02-crossex-native-audit.md) |
 | 原生跨所配对的 ADL 待核仓原因 | [原生跨所](native-spread.md#adl-待核仓原因2027-01-02r3) |
 | CrossEx 残腿整步只减、共享腿 ADL 等待、自动调仓临发过期、PEPE 与 KORU 人工核单分页 | [CrossEx](crossex.md#残腿整步只减共享腿等待与人工逐笔复核2027-01-02r3) · [原号与补差](crossex-repair.md) · [审查与回归](reviews/2027-01-02-crossex-repair.md) |
 | CrossEx 全合约成交精度、旧争议保仓停止、原单阻塞提示和当前残腿 | [CrossEx](crossex.md#合约成交精度与争议批次保仓停止2027-01-02r3) · [原号与补差](crossex-repair.md) · [本地诊断](mcp.md#crossex-带仓停止诊断2027-01-02r3) |

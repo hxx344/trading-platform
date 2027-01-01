@@ -238,8 +238,9 @@ function truncatedAverage(report: ExecutionReport, amount: Decimal, incomplete: 
 // 已证实的金额只用于否决，无须让省略金额的查单也具备证明截短的资格。
 function requiresExactAmount(report: ExecutionReport) {
   if (report.strictAmount) return true;
+  // 原始终额无论先后都精确否决。独立性只控制均价截短的证明资格。
+  if (!legacyScale(report) && (report.independentAmount === false || tickPlaces(report.fillTick) !== undefined)) return true;
   const exact = independentPrice(report);
-  if (exact && !legacyScale(report)) return true;
   return !!(exact && report.average && ((exact.dp() > 7 && exact.eq(report.average)) || truncation(report)));
 }
 

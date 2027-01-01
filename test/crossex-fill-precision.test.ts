@@ -103,6 +103,35 @@ test('CX-FILL-PROGRESS 同毫秒分段先证明整笔数量，显式金额和其
     { batch, trades: { [base.text]: trades } }), true);
 });
 
+test('CX-FILL-STRICT 补回终额在两笔之前、之间或之后都精确否决微小错额，重启不借额证明均价', () => {
+  const order = { ...base, average: '3.854948', executedAmount: undefined };
+  const echo = terminal({ ...order, executedAmount: base.executedAmount });
+  for (const changed of [false, true]) {
+    const a = { ...first, filled: changed ? '4.0001' : '4' };
+    const b = { ...last, filled: changed ? '0.9999' : '1' };
+    for (const [x, y] of [[a, b], [b, a]]) for (const rows of [[echo, x, y], [x, echo, y], [x, y, echo]]) {
+      let veto: NonNullable<import('../src/crossex/ledger.ts').Ledger['hedgeVeto']> = { batch };
+      let conflict = false;
+      for (const row of rows) {
+        const result = lateEvidence(order, row, row === echo ? 'FILLED' : undefined, row !== echo, undefined, veto);
+        if (result === true) { conflict = true; break; }
+        if (!result) continue;
+        if (result.key) ((veto.trades ??= {})[order.text] ??= {})[result.key] = result.next;
+        if (result.executedAmount) (veto.amounts ??= {})[order.text] = result.executedAmount;
+        veto = JSON.parse(JSON.stringify(veto));
+      }
+      assert.equal(conflict, changed);
+    }
+    const old = { batch, amounts: { [order.text]: base.executedAmount! } };
+    const before = push(order, emptyEvidence(), echo);
+    delete before.pendingHedgeTerminal!.pepeOrderId;
+    before.pendingTrades = { 'trade-11': a, 'trade-12': b };
+    assert.equal(!!reportVerdict(order, order, before, false), changed);
+    assert.equal(tradeAmountConflict(settledReport(order, old), { a, b }), changed);
+    assert.equal(tradeAmountConflict(settledReport({ ...order, average: '3.85494' }, old), { a, b }), true);
+  }
+});
+
 test('CX-FILL-SEQUENCE 多段金额不能倒退或持平，早晚两序与首次补终额均核全序列', () => {
   const order = { ...base, average: '3.854948', executedAmount: undefined };
   const raw = (filled: string, average: string, executedAmount: string, full = false) => classify({

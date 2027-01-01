@@ -1,6 +1,6 @@
 import { Activity, ArrowLeftRight, ChevronDown, CircleAlert, KeyRound, RefreshCw } from 'lucide-react';
 import { focusSpreadSection, SpreadMark, SpreadVenue } from '../SpreadDesk.tsx';
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { VENUES, VENUE_NAMES, type Venue } from '../../../src/contracts.ts';
 import { add, sub } from '../../../src/decimal.ts';
 import { NATIVE_PORTFOLIO_READ_MS, meetsThreshold, spreadPercent, type NativePair, type NativeTicket } from '../../../src/native-contracts.ts';
@@ -24,7 +24,7 @@ import { startCoarseClock, useCoarseNow, useLiveResource } from '../use-live-res
 import { PREVIEW_EXPIRED_TITLE, previewCountdown } from '../dual-leg/dual-leg-form-shared.ts';
 import {
   advanceNativePortfolio, balanceCurrencyLabel, checkNativePreview, emptyLadder, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, nativeLegLive, nativeCloseIssue, nativeClosePortions, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
+  nativeAdlWaitReason, nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, nativeLegLive, nativeCloseIssue, nativeClosePortions, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from '../funding-arb/funding-arb-portfolio-draft.ts';
 import { nativePairSupported } from '../../../src/live/pepe-units.ts';
@@ -128,6 +128,21 @@ interface SymbolCatalog { symbols: string[]; core: string[]; source: string }
 
 function ReadBadge({ state }: { state: NativeSlotState }) {
   return <span className={`trading-status ${state}`}><i aria-hidden="true" />{READ_STATUS_TEXT[state]}</span>;
+}
+
+function AdlWaitTag({ reason }: { reason: string }) {
+  const id = useId();
+  const tip = useRef<HTMLSpanElement>(null);
+  const show = () => tip.current?.showPopover?.();
+  const hide = () => tip.current?.hidePopover?.();
+  return <span className="native-adl-help"
+    onPointerEnter={event => { if (event.pointerType !== 'touch') show(); }}
+    onPointerLeave={event => { if (event.pointerType !== 'touch' && !event.currentTarget.querySelector(':focus-visible')) hide(); }}>
+    <button type="button" className="native-tag" aria-describedby={id}
+      onFocus={event => { if (event.currentTarget.matches(':focus-visible')) show(); }}
+      onClick={show} onBlur={hide}>ADL 待核仓</button>
+    <span ref={tip} id={id} className="native-adl-tip" role="tooltip" popover="auto">{reason}</span>
+  </span>;
 }
 
 function baseOfSymbol(symbol: string): string {
@@ -543,9 +558,10 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                     {pair.crossSettlement ? <span className="native-tag warn">跨币结算</span> : null}
                     {pair.ruleId ? <span className="native-tag accent">自动规则 · {phases[pair.rulePhase as keyof typeof phases] ?? pair.rulePhase}</span> : null}
                     {unbalanced ? <span className="native-tag warn">两腿不等量</span> : null}
-                    <span className={`native-tag${adl === 'monitoring' ? ' accent' : pending ? ' warn' : ''}`}>
-                      {adl === 'monitoring' ? 'ADL 双向监控中' : pending ? 'ADL 处理中' : adl === 'unavailable' ? 'ADL 不可用' : 'ADL 待核仓'}
-                    </span>
+                    {adl === 'waiting' || !adl ? <AdlWaitTag reason={nativeAdlWaitReason(portfolio, pair, stale)} /> :
+                      <span className={`native-tag${adl === 'monitoring' ? ' accent' : pending ? ' warn' : ''}`}>
+                        {adl === 'monitoring' ? 'ADL 双向监控中' : pending ? 'ADL 处理中' : 'ADL 不可用'}
+                      </span>}
                   </div>
                 </th>
                 <td data-label="多腿" className="native-text-col">{legCell('long')}</td>

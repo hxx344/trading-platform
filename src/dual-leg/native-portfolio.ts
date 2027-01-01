@@ -90,6 +90,8 @@ export interface NativeSpreadPositionPair {
   canCloseManually: boolean;
   manualConflict?: boolean;
   adlStatus?: 'monitoring' | 'pending' | 'waiting' | 'unavailable';
+  /** 仅供待核仓提示，不参与交易授权。 */
+  adlWaitReason?: string;
   increaseBaselineId?: string;
 }
 
@@ -749,10 +751,10 @@ export function createNativePortfolio({
   }
 
   /** Positions keyed by the unmasked account key, for server-side bookkeeping only (never sent to pages). */
-  function boundPositions(): { binding: AccountBinding; startedAt: number; positions: NativeReadSlot<NativePositionRow[]> }[] {
+  function boundPositions() {
     // 各账户独立更新。整轮读完前、或读取跨越本机结算时，禁止混合不同轮次的数据授权交易。
     const valid = !inFlight && generation === readGeneration;
-    return syncSlots().map(slot => ({ binding: slot.binding, startedAt: readStartedAt,
+    return syncSlots().map(slot => ({ binding: slot.binding, startedAt: readStartedAt, waitingForRefresh: !valid,
       positions: valid ? slot.positions : { ...slot.positions, data: null, error: '等待完整持仓刷新' } }));
   }
 

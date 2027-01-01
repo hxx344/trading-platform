@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import {
   advanceNativePortfolio, balanceCurrencyLabel, blankLevel, checkNativePreview, emptyLadder, formatFundingRate, formatNativeLegPosition, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch,
   matchNativeSymbols, nativeFundingKey, nativeFundingPath, nativeClosePortions, nativeCloseIssue, nativeFundingSummary,
-  isPortfolioStale, makeNativeTicket, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
+  isPortfolioStale, makeNativeTicket, nativeAdlWaitReason, nativeAssetClassLabel, nativeMarginModeLabel, nativeOpportunity, nativePair, nativeReadState,
   prefillNativeClose, prefillNativeIncrease, exitNativeIncrease, prepareNativeSpreadImport, prepareVarNativeSpreadImport, resetNativeRepeat, setNativeTimed, varScreenerNativeHref,
 } from '../src/native-spread/native-spread-form.ts';
 import { summarizeNativePortfolio } from '../../src/dual-leg/native-portfolio.ts';
@@ -430,6 +430,27 @@ test('手动平仓与自动开平仓请求各自校验适用的参数', () => {
   for (const badSymbol of ['CLUSDT', 'BZUSDT', 'SKHYUSDT', 'SKHYNIXUSDT', 'XAUUSDT', 'ANTUSDT', 'BTCUSDC', 'USDT', 'ARB-USDT-SWAP', 'LUNAUSDT', '1000PEPEUSDT', '1000000MOGUSDT', '1MBABYDOGEUSDT']) {
     assert.throws(() => makeNativeTicket({ ...form, symbol: badSymbol }), badSymbol);
   }
+});
+
+test('ADL 待核仓优先提示页面或单腿失效，旧接口不猜原因', () => {
+  const now = 1_800_000_000_000;
+  const leg = venue => ({ venue, accountId: '***1234', accountMode: 'standard',
+    positions: { data: [], receivedAt: now, failedAt: null, error: null } });
+  const accounts = [leg('binance'), leg('bybit')];
+  const pair = { long: { ...accounts[0] }, short: { ...accounts[1] }, adlStatus: 'waiting' };
+  const reason = (stale = false) => nativeAdlWaitReason({ accounts, now, readEveryMs: 15_000, timeoutMs: 10_000 }, pair, stale);
+  assert.match(reason(), /尚未收到/);
+  pair.adlWaitReason = '同合约持仓归属不唯一';
+  assert.equal(reason(), pair.adlWaitReason);
+  assert.match(reason(true), /页面执行状态已过期/);
+  accounts[1].positions.error = 'private';
+  assert.match(reason(), /Bybit 空腿持仓读取失败/);
+  assert.doesNotMatch(reason(), /private/);
+  accounts[1].positions.error = null;
+  accounts[1].accountMode = 'cross';
+  assert.match(reason(), /Bybit 空腿无法确认账户/);
+  accounts.pop();
+  assert.match(reason(), /Bybit 空腿未找到/);
 });
 
 test('原生组合状态判定、数值格式化、带入平仓、币种标签与 OKX 模式检查', () => {

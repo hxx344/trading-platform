@@ -539,6 +539,7 @@ export interface NativeAdlGuardDeps {
 
 export interface NativeBoundPositionsSlot {
   readonly startedAt?: number;
+  readonly waitingForRefresh?: boolean;
   readonly binding: AccountBinding;
   readonly positions: NativeReadSlot<readonly NativePositionRow[]>;
 }
@@ -1679,9 +1680,21 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
 
   type ObservedLeg = { binding: AccountBinding; row: NativePositionRow };
   const portfolioTtl = 2 * NATIVE_PORTFOLIO_READ_MS + callTimeoutMs;
+  const unreadable = ({ positions }: NativeBoundPositionsSlot) =>
+    positions.data === null || positions.error !== null || !fresh(positions.receivedAt, portfolioTtl);
   function portfolioReady(bound: readonly NativeBoundPositionsSlot[] = deps.currentPositions?.() ?? []) {
-    return bound.length > 0 && bound.every(({ positions }) => positions.data !== null && positions.error === null
-      && fresh(positions.receivedAt, portfolioTtl));
+    return bound.length > 0 && !bound.some(unreadable);
+  }
+
+  function portfolioWaitReason(bound: readonly NativeBoundPositionsSlot[]) {
+    if (!bound.length) return '尚未取得已绑定账户的持仓。';
+    const slot = bound.find(unreadable);
+    if (!slot) return;
+    if (slot.waitingForRefresh) return '正在等待所有账户完成一轮持仓刷新，暂不能用表中数量核仓。';
+    const venue = VENUE_NAMES[slot.binding.venue];
+    if (slot.positions.error !== null) return `${venue} 持仓读取失败，需等所有账户读取成功后再核仓。`;
+    if (slot.positions.data === null || slot.positions.receivedAt === null) return `尚未读到 ${venue} 的持仓，需等所有账户同步。`;
+    return `${venue} 持仓已过期或读取时间异常，需等该账户更新。`;
   }
 
   function uniquePair(pair: NativePair, bound = deps.currentPositions?.() ?? [], allowMissing = false) {
@@ -1711,7 +1724,16 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       && (row.venueSymbol ?? row.symbol) === prev[`${side}VenueSymbol`] && cmp(row.contractSize, prev[`${side}ContractSize`]) === 0;
   }
 
+  // 仅解释本轮没有建立基线的原因。只读展示须匹配原来的两份快照，不让旧提示跟到下一轮。
+  const skipped = new Map<string, {
+    long: NativeBoundPositionsSlot['positions']; short: NativeBoundPositionsSlot['positions']; reason: string;
+  }>();
+  const ambiguous = '同一合约有多笔持仓，无法唯一确认哪一多一空属于这组配对。';
+  const occupied = (hasJob: boolean) => hasJob ? '该合约有未结束的交易任务，需等任务结清后重新核仓。'
+    : '该合约仍被执行器锁定，需等锁释放后重新核仓。';
+
   async function inspectBaselines(bound: readonly NativeBoundPositionsSlot[]): Promise<void> {
+    skipped.clear();
     if (!portfolioReady(bound)) return;
     let owners: ReturnType<typeof readActiveRulePairOwners>;
     try { owners = readActiveRulePairOwners(); }
@@ -1753,16 +1775,36 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
       const relevant = rows.filter(leg => leg.binding.venue === longVenue || leg.binding.venue === shortVenue);
       const l = relevant.find(leg => leg.binding.venue === longVenue && leg.row.side === 'long');
       const r = relevant.find(leg => leg.binding.venue === shortVenue && leg.row.side === 'short');
-      const conflict = group.length > 1 || [...owners.values()].some(list => list.some(rule => rule !== owner && sameNativePair(rule, pair)))
-        || (owner ? owner.longAccountKey !== longKey || owner.shortAccountKey !== shortKey : rows.length !== relevant.length);
-      if (conflict || relevant.some(leg => (leg !== l && leg !== r) || !eligible(leg))
-        || !sameBinding(long) || !sameBinding(short) || open.some(item => sameNativePair(item, pair))
-        || (l && r && (l.row.assetClass ?? 'crypto') !== (r.row.assetClass ?? 'crypto'))) {
+      const skip = (reason: string) => {
+        skipped.set(key, { long: longSlot.positions, short: shortSlot.positions, reason });
         baselines.delete(key);
+      };
+      if (group.length > 1 || [...owners.values()].some(list => list.some(rule => rule !== owner && sameNativePair(rule, pair)))
+        || (owner && (owner.longAccountKey !== longKey || owner.shortAccountKey !== shortKey))) {
+        skip('自动规则的配对或账户归属有冲突，无法确认双腿持仓。');
+        continue;
+      }
+      if (!owner && rows.length !== relevant.length) { skip(ambiguous); continue; }
+      const invalid = relevant.find(leg => (leg !== l && leg !== r) || !eligible(leg));
+      if (invalid) {
+        const { binding, row } = invalid;
+        skip(invalid !== l && invalid !== r ? ambiguous
+          : binding.venue === 'okx' && row.marginMode && row.marginMode !== binding.accountMode
+            ? 'OKX 持仓保证金模式与账户配置不一致。'
+            : `${VENUE_NAMES[binding.venue]} 的合约或账户绑定未通过核对。`);
+        continue;
+      }
+      if (!sameBinding(long) || !sameBinding(short)) {
+        skip('双腿账户绑定或连接状态未通过核对。');
+        continue;
+      }
+      if (open.some(item => sameNativePair(item, pair))) { skip('上一笔 ADL 事件尚未核清。'); continue; }
+      if (l && r && (l.row.assetClass ?? 'crypto') !== (r.row.assetClass ?? 'crypto')) {
+        skip('多空两腿的资产类别不一致。');
         continue;
       }
       const local = hasLocalExecutorActivity(symbol, shortKey, longKey);
-      if (local.hasJob || local.hasLock) { baselines.delete(key); continue; }
+      if (local.hasJob || local.hasLock) { skip(occupied(local.hasJob)); continue; }
       const observedAt = Math.min(longSlot.positions.receivedAt!, shortSlot.positions.receivedAt!, now());
       const continuous = prev && fresh(prev.observedAt, portfolioTtl) && prev.owner === (owner?.id ?? null)
         && prev.shortAccountKey === shortKey && prev.longAccountKey === longKey
@@ -1803,7 +1845,10 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         }
       }
       const pairedQuantity = min(availableLong, availableShort);
-      if (!l || !r || isZero(pairedQuantity)) { baselines.delete(key); continue; }
+      if (!l || !r || isZero(pairedQuantity)) {
+        skip(!l || !r ? '未同时读到这组配对的多仓和空仓。' : '扣除手动保留的仓位后，没有可供监控的配对数量。');
+        continue;
+      }
       const unchanged = continuous && prev.rawLongQuantity === rawLong && prev.rawShortQuantity === rawShort;
       baselines.set(key, {
         id: unchanged ? prev.id : randomUUID(), owner: owner?.id ?? null,
@@ -1819,27 +1864,61 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     }
   }
 
+  function missingBaselineReason(pair: NativeSpreadPositionPair, bound: readonly NativeBoundPositionsSlot[], key: string) {
+    const last = skipped.get(key);
+    if (last && bound.some(s => s.binding.venue === pair.longVenue && s.positions === last.long)
+      && bound.some(s => s.binding.venue === pair.shortVenue && s.positions === last.short)) return last.reason;
+    // 同币多腿首次出现就不会成为自然配对候选，表格仍可按数量拆成多行。
+    if (!pair.ruleId && bound.reduce((count, slot) => count + (slot.positions.data?.filter(
+      row => row.symbol === pair.symbol && cmp(row.quantity, '0') > 0).length ?? 0), 0) > 2) return ambiguous;
+    return '尚未建立这组配对的持仓基准，需等下一轮核对多空两腿。';
+  }
+
+  function baselineIssue(pair: NativeSpreadPositionPair, prev: BaselineSlot, bound: readonly NativeBoundPositionsSlot[]) {
+    if (prev.awaitingReflection) {
+      const side = prev.awaitingReflection.side;
+      return `只减仓已成交，需等双腿持仓更新并确认 ${VENUE_NAMES[pair[side].venue]} ${side === 'long' ? '多' : '空'}仓已减少。`;
+    }
+    if (!fresh(prev.observedAt, portfolioTtl)) return '上次核实的双腿持仓已过期，需重新核仓。';
+    if (pair.assetClass !== prev.assetClass) return '配对的资产类别已变化，需重新核仓。';
+    if (pair.ruleId !== prev.owner) return '配对所属的自动规则已变化，需重新确认持仓归属。';
+    if (pair.long.venueSymbol !== prev.longVenueSymbol || pair.short.venueSymbol !== prev.shortVenueSymbol) {
+      return '交易所合约与上次核仓时不一致，需重新确认配对。';
+    }
+    if (cmp(pair.long.totalQuantity, prev.rawLongQuantity) !== 0) return `${VENUE_NAMES[pair.longVenue]} 多仓数量已变化，需重新核仓。`;
+    if (cmp(pair.short.totalQuantity, prev.rawShortQuantity) !== 0) return `${VENUE_NAMES[pair.shortVenue]} 空仓数量已变化，需重新核仓。`;
+    for (const side of ['long', 'short'] as const) {
+      const slot = bound.find(item => item.binding.venue === pair[side].venue);
+      const name = VENUE_NAMES[pair[side].venue];
+      if (!slot) return `未找到 ${name} 的绑定账户。`;
+      if (slot.positions.receivedAt === null || slot.positions.receivedAt < prev.observedAt) return `${name} 持仓早于上次核仓，需等新数据。`;
+      if (accountKey(slot.binding) !== prev[`${side}AccountKey`] || slot.binding.accountMode !== prev[`${side}AccountMode`]
+        || slot.binding.credentialVersion !== prev[`${side}CredentialVersion`] || !sameBinding(slot.binding)) {
+        return `${name} 账户绑定、模式或连接状态未通过核对。`;
+      }
+    }
+    if (!prev.owner && !uniquePair(pair, bound)) return '当前持仓未通过唯一配对核对，需确认同合约的多空仓位及账户。';
+    const local = hasLocalExecutorActivity(pair.symbol, prev.shortAccountKey, prev.longAccountKey);
+    if (local.hasJob || local.hasLock) return occupied(local.hasJob);
+  }
+
   /** 单次读取共用一份未决列表。表可读并不代表每组都有双向监控基线。 */
   function describePairs(bound: readonly NativeBoundPositionsSlot[], pairs: NativeSpreadPositionPair[]) {
     const pending = listOpenIncidents();
-    const ready = portfolioReady(bound);
+    const portfolioIssue = portfolioWaitReason(bound);
     for (const pair of pairs) {
+      delete pair.adlWaitReason;
       if (pending.some(item => sameNativePair(item, pair))) { pair.adlStatus = 'pending'; continue; }
       if (!tableReady || !pair.tradableNative) { pair.adlStatus = 'unavailable'; continue; }
       pair.adlStatus = 'waiting';
-      const prev = baselines.get(pairKeyOf(pair.symbol, pair.longVenue, pair.shortVenue));
-      if (!ready || !prev || prev.awaitingReflection || !fresh(prev.observedAt, portfolioTtl) || pair.assetClass !== prev.assetClass
-        || pair.ruleId !== prev.owner || pair.long.venueSymbol !== prev.longVenueSymbol || pair.short.venueSymbol !== prev.shortVenueSymbol
-        || cmp(pair.long.totalQuantity, prev.rawLongQuantity) !== 0 || cmp(pair.short.totalQuantity, prev.rawShortQuantity) !== 0) continue;
-      const matches = (side: PositionSide) => {
-        const slot = bound.find(item => item.binding.venue === pair[side].venue);
-        return slot && slot.positions.receivedAt !== null && slot.positions.receivedAt >= prev.observedAt
-          && accountKey(slot.binding) === prev[`${side}AccountKey`] && slot.binding.accountMode === prev[`${side}AccountMode`]
-          && slot.binding.credentialVersion === prev[`${side}CredentialVersion`] && sameBinding(slot.binding);
-      };
-      if (!matches('long') || !matches('short') || (!prev.owner && !uniquePair(pair, bound))) continue;
-      const local = hasLocalExecutorActivity(pair.symbol, prev.shortAccountKey, prev.longAccountKey);
-      if (local.hasJob || local.hasLock) continue;
+      const key = pairKeyOf(pair.symbol, pair.longVenue, pair.shortVenue);
+      const prev = baselines.get(key);
+      if (portfolioIssue !== undefined || !prev) {
+        pair.adlWaitReason = portfolioIssue ?? missingBaselineReason(pair, bound, key);
+        continue;
+      }
+      const issue = baselineIssue(pair, prev, bound);
+      if (issue !== undefined) { pair.adlWaitReason = issue; continue; }
       pair.adlStatus = 'monitoring';
       if (!prev.owner && pair.canCloseManually && cmp(prev.rawLongQuantity, prev.rawShortQuantity) === 0
         && cmp(prev.pairedQuantity, pair.matchedQuantity) === 0 && cmp(prev.rawLongQuantity, pair.matchedQuantity) === 0) {

@@ -1,4 +1,4 @@
-import { CEX_VENUES, VENUES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../../src/contracts.ts';
+import { CEX_VENUES, VENUES, VENUE_NAMES, VENUE_SETTLE_ASSET, type CexVenue, type SettleAsset, type Venue } from '../../../src/contracts.ts';
 import { cmp, fromUnits, units } from '../../../src/decimal.ts';
 import {
   DEX_FUNDING_RULE_VENUES, FIRST_LEG_MAKER_VENUES, FUNDING_RULE_VENUES, NATIVE_FUNDING_MAX_PAIRS,
@@ -566,11 +566,32 @@ export function advanceNativePortfolio(portfolio: NativePortfolioView, receivedA
   return { ...portfolio, now: portfolio.now + elapsed };
 }
 
-export function nativeLegLive(portfolio: NativePortfolioView, leg: { venue: Venue; accountId: string; accountMode: string }, stale: boolean) {
+type LegAccount = { venue: Venue; accountId: string; accountMode: string };
+function legReadState(portfolio: NativePortfolioView, leg: LegAccount, stale: boolean) {
   const accounts = portfolio.accounts.filter(account => account.venue === leg.venue);
   const account = accounts[0];
-  return accounts.length === 1 && account?.accountId === leg.accountId && account.accountMode === leg.accountMode
-    && nativeReadState(account.positions, stale, portfolio.now, 2 * portfolio.readEveryMs + portfolio.timeoutMs) === 'live';
+  if (!account) return 'missing';
+  if (accounts.length !== 1 || account.accountId !== leg.accountId || account.accountMode !== leg.accountMode) return 'binding';
+  return nativeReadState(account.positions, stale, portfolio.now, 2 * portfolio.readEveryMs + portfolio.timeoutMs);
+}
+
+export function nativeLegLive(portfolio: NativePortfolioView, leg: LegAccount, stale: boolean) {
+  return legReadState(portfolio, leg, stale) === 'live';
+}
+
+const legWaitText = {
+  missing: '未找到对应账户', binding: '无法确认账户或保证金模式与配对一致',
+  error: '持仓读取失败', loading: '尚未同步持仓', stale: '持仓数据已过期或读取时间异常',
+};
+
+export function nativeAdlWaitReason(portfolio: NativePortfolioView, pair: NativeSpreadPositionPair, stale: boolean) {
+  if (stale) return '页面执行状态已过期，需等连接恢复并更新持仓。';
+  for (const side of ['long', 'short'] as const) {
+    const leg = pair[side];
+    const state = legReadState(portfolio, leg, stale);
+    if (state !== 'live') return `${VENUE_NAMES[leg.venue]} ${side === 'long' ? '多腿' : '空腿'}${legWaitText[state]}，请刷新持仓与资产。`;
+  }
+  return pair.adlWaitReason || '尚未收到这组配对的核仓结果，请刷新持仓与资产。';
 }
 
 export function nativeCloseIssue(portfolio: NativePortfolioView, pair: NativeSpreadPositionPair, stale: boolean) {

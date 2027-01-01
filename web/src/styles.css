@@ -322,3 +322,30 @@ table.data.module-switch-table td.module-switch-name>small{display:block;margin-
 @media(max-width:540px) {
   .impact-services {grid-template-columns:minmax(0,1fr)}
 }
+
+/* 原生跨所配对表。提示位于浏览器顶层，表格横向滚动时不裁切。 */
+.native-adl-help {display:inline-flex;anchor-scope:--adl-wait}
+.native-adl-help button.native-tag {
+  anchor-name:--adl-wait;border:0;cursor:help;text-decoration:underline dotted;
+  text-underline-offset:.22em;text-decoration-color:var(--text-tertiary);
+}
+.native-adl-help button.native-tag:is(:hover,:focus-visible) {color:var(--text-primary);background:var(--surface-4)}
+.native-adl-tip {
+  width:max-content;max-width:min(22rem,calc(100vw - var(--space-xl) * 2));box-sizing:border-box;
+  padding:var(--space-sm) var(--space-md);border:1px solid var(--surface-6);border-radius:var(--radius-md);
+  background:var(--surface-2);box-shadow:var(--shadow-md);color:var(--text-primary);
+  white-space:normal;overflow-wrap:anywhere;text-align:left;font-size:.8125rem;font-weight:400;line-height:1.55;
+}
+@supports (anchor-scope:--adl-wait) and (position-area:top) {
+  .native-adl-tip {
+    position-anchor:--adl-wait;position-area:bottom span-right;position-try-fallbacks:flip-block,flip-inline,flip-block flip-inline;
+    position-visibility:anchors-visible;inset:auto;margin:0 var(--space-md) 0 0;justify-self:start;
+  }
+  @media(max-width:760px) {
+    .native-adl-tip {position-area:top span-all;justify-self:center;margin-inline:var(--space-md)}
+  }
+}
+@supports not selector(:popover-open) {
+  .native-adl-tip {display:none;position:fixed;inset:0;margin:auto;height:max-content;z-index:100}
+  .native-adl-help:is(:hover,:focus-within) .native-adl-tip {display:block}
+}

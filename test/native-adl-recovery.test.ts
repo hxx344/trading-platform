@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { VarTerminalConflict, VenueError, type OrderLookupOptions, type OrderReport, type OrderRequest, type VenueConnector } from '../src/connector.ts';
 import { ACCOUNT_MODES, accountKey, VENUE_SETTLE_ASSET, type AccountBinding, type Venue } from '../src/contracts.ts';
 import { isZero, sub } from '../src/decimal.ts';
+import { summarizeNativePortfolio } from '../src/dual-leg/native-portfolio.ts';
 import { nativeAdlClaims } from '../src/legs/native-adl-claims.ts';
 import { WriterLostError } from '../src/legs/executor.ts';
 import { adlClientOrderId, createNativeAdlGuard, planNativeAdlReduction, type NativeAdlAttemptRecord, type NativeAdlIncident } from '../src/native-spread/adl-guard.ts';
@@ -407,16 +408,75 @@ function portfolioCase(source: 'long' | 'short', initialTarget = '10') {
   const h = harness(), guard = h.start(), target = source === 'long' ? 'short' : 'long';
   h[source].state[source] = '10';
   h[target].state[target] = initialTarget;
-  const inspect = (observed = h[source].state[source], patch: Record<string, string | null> = {}, observedTarget = h[target].state[target], startedAt = h.clock.now) =>
-    guard.inspectPortfolio(([source, target] as const).map(side => {
+  const snapshot = (observed = h[source].state[source], patch: Record<string, string | null> = {}, observedTarget = h[target].state[target], startedAt = h.clock.now): Parameters<typeof guard.inspectPortfolio>[0] =>
+    ([source, target] as const).map(side => {
       const quantity = side === source ? observed : observedTarget;
       return { binding: h[side].state.binding, startedAt, positions: { data: isZero(quantity) ? [] : [{
         symbol: 'ETHUSDT', tradableNative: true, side, quantity, contractSize: '1', unrealizedPnl: '100',
+        contracts: quantity, quoteCurrency: 'USDT', marginMode: 'cross', notional: null,
         entryPrice: '3000', markPrice: side === 'long' ? '3100' : '2900', ...(side === source ? patch : {}),
-      }], receivedAt: h.clock.now, error: null } };
-    }) as unknown as Parameters<typeof guard.inspectPortfolio>[0]);
-  return { ...h, inspect, guard, position: (q: string) => { h[source].state[source] = q; }, target: h[target].state };
+      }], receivedAt: h.clock.now, failedAt: null, error: null } };
+    });
+  const inspect = (...args: Parameters<typeof snapshot>) => guard.inspectPortfolio(snapshot(...args));
+  const describe = (bound = snapshot()) => {
+    const { pairs } = summarizeNativePortfolio(bound.map(({ binding, positions }) => ({
+      ...binding, positions: { ...positions, data: positions.data ? [...positions.data] : null },
+      balance: { data: null, receivedAt: null, failedAt: null, error: null },
+    })), [], [LONG, SHORT], h.clock.now);
+    guard.describePairs(bound, pairs);
+    return pairs[0]!;
+  };
+  return { ...h, inspect, guard, snapshot, describe, position: (q: string) => { h[source].state[source] = q; }, target: h[target].state };
 }
+
+test('ADL 待核仓逐项解释未同步、第三所失败、多腿、数量及归属变化，恢复后不残留原因', async t => {
+  const h = portfolioCase('long');
+  t.after(() => h.db.close());
+  const slots = h.snapshot();
+  const waiting = (reason: RegExp, bound = slots) => {
+    const pair = h.describe(bound);
+    assert.equal(pair.adlStatus, 'waiting');
+    assert.match(pair.adlWaitReason!, reason);
+    assert.doesNotMatch(pair.adlWaitReason!, /private-error/);
+    assert.equal(pair.increaseBaselineId, undefined);
+  };
+  waiting(/尚未建立/);
+  const third = { binding: venueFake('bybit', () => h.clock.now).state.binding,
+    positions: { data: null, receivedAt: null, failedAt: null, error: null } };
+  waiting(/尚未读到 Bybit/, [...slots, third]);
+  waiting(/Bybit 持仓读取失败/, [...slots, { ...third, positions: { ...third.positions, error: 'private-error' } }]);
+  const split = [...slots, { ...third, positions: slots[0]!.positions }];
+  await h.guard.inspectPortfolio(split);
+  waiting(/无法唯一确认/, split);
+  await h.guard.inspectPortfolio(slots);
+  const live = h.describe();
+  assert.equal(live.adlStatus, 'monitoring');
+  assert.equal(live.adlWaitReason, undefined);
+  assert.ok(live.increaseBaselineId);
+  waiting(/多仓数量已变化/, h.snapshot('11'));
+  waiting(/空仓数量已变化/, h.snapshot('10', {}, '11'));
+  const changed = slots.map(slot => ({ ...slot, binding: { ...slot.binding, credentialVersion: 2 } }));
+  waiting(/账户绑定/, changed);
+  assert.equal(h.describe().increaseBaselineId, live.increaseBaselineId);
+  h.clock.now += 60_000;
+  waiting(/持仓已过期/);
+  waiting(/上次核实/, h.snapshot());
+  assert.equal(h.long.state.placed.length + h.short.state.placed.length, 0);
+});
+
+test('ADL 合约锁阻止建基线时说明本轮原因，新快照不得沿用，重新巡检后恢复监控', async t => {
+  const h = portfolioCase('short');
+  t.after(() => h.db.close());
+  const slots = h.snapshot();
+  h.db.prepare('INSERT INTO locks VALUES (?)').run(accountKey(h.long.state.binding) + ':ETHUSDT');
+  await h.guard.inspectPortfolio(slots);
+  assert.match(h.describe(slots).adlWaitReason!, /锁定/);
+  h.db.exec('DELETE FROM locks');
+  assert.match(h.describe().adlWaitReason!, /尚未建立/);
+  await h.inspect();
+  assert.equal(h.describe().adlStatus, 'monitoring');
+  assert.equal(h.describe().adlWaitReason, undefined);
+});
 
 for (const side of ['long', 'short'] as const) {
   test('ADL ' + side + ' 断档后整腿消失不沿用旧盈利，当前亏损不拼接旧字段', async () => {
@@ -456,11 +516,14 @@ for (const side of ['long', 'short'] as const) {
     h.target.onPlace = req => ({ ...report(req, 'canceled', '0', START), terminal: false, status: 'acknowledged' });
     await h.inspect('8');
     assert.equal(h.guard.view().incidents[0]?.status, 'awaiting_reconcile');
+    assert.equal(h.describe().adlStatus, 'pending');
+    assert.equal(h.describe().adlWaitReason, undefined);
     h.target.onPlace = null;
     h.target.onQuery = req => report(req, 'filled', '2', h.clock.now);
     h.clock.now += 100;
     await h.inspect('8'); // 先读到旧持仓，再按原号确认第一笔 2 已成交
     assert.equal(h.guard.view().incidents[0]?.status, 'completed');
+    assert.match(h.describe().adlWaitReason!, side === 'long' ? /空仓已减少/ : /多仓已减少/);
     await h.inspect('8'); // 重复使用同一轮
     h.clock.now += 100;
     await h.inspect('6', {}, '8', START); // 查询前已发起、原号确认后才返回

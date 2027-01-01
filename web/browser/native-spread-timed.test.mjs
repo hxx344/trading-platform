@@ -933,6 +933,75 @@ test('P1-3 / P1-6 / P2-3：勾选资金费条件不误锁带入平仓且点击�
   await layout(page, '1280-p1-3-p1-6', review);
 });
 
+test('ADL 待核仓悬停、键盘与手机点按显示具体原因，过期优先及状态切换无残留', async t => {
+  const browser = await launchBrowser();
+  t.after(() => browser.close());
+  const site = await serve(t, () => ({ shell: () => ({ modules: { nativeSpread: true }, monitor: {} }) }));
+  const page = await openPage(t, browser, site, viewport);
+  await freeze(page, new Date().toISOString());
+  const writes = [];
+  page.on('request', req => {
+    if (req.method() !== 'GET' && /\/api\/(native-spread|trade-requests)\//.test(req.url())) writes.push(req.url());
+  });
+  let status = 'waiting', age = 0;
+  const reason = 'OKX 持仓读取失败，需等所有账户读取成功后再核仓。';
+  await page.route('**/api/native-spread/state', route => {
+    const current = portfolio('0.05', []);
+    Object.assign(current.pairs[0], { adlStatus: status, adlWaitReason: reason });
+    current.accounts[0].positions.receivedAt -= age;
+    return json(route, { venues, rules: [], portfolio: current, jobs: [], transport: 'simulated', error: null });
+  });
+  await page.route('**/api/native-spread/symbols', route => json(route, { symbols: [symbol] }));
+  await page.route('**/api/native-spread/funding*', route => json(route, { pairs: [] }));
+  await page.route('**/api/native-spread/details*', route => json(route, details()));
+  await page.goto(site.origin + '/#/native-spread');
+  const table = page.getByRole('table', { name: '跨所套利配对仓位' });
+  const tag = table.getByRole('button', { name: 'ADL 待核仓' });
+  const tip = page.getByRole('tooltip');
+  const checkTip = async label => {
+    await tip.waitFor();
+    assert.equal(await tip.innerText(), reason);
+    assert.equal(await tag.getAttribute('aria-describedby'), await tip.getAttribute('id'));
+    assert.ok(await tip.evaluate(node => {
+      const r = node.getBoundingClientRect();
+      return r.left >= 8 && r.top >= 0 && r.right <= innerWidth - 8 && r.bottom <= innerHeight && node.scrollWidth <= node.clientWidth;
+    }));
+    await layout(page, label, tag);
+  };
+  await tag.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  await tag.hover();
+  await checkTip('1280-adl-reason');
+  await page.mouse.move(1, 1);
+  await tip.waitFor({ state: 'hidden' });
+  await tag.focus();
+  await tip.waitFor();
+  await page.keyboard.press('Escape');
+  await tip.waitFor({ state: 'hidden' });
+  await page.keyboard.press('Tab');
+  await page.setViewportSize(mobile);
+  await tag.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
+  const touch = await page.context().newCDPSession(page);
+  await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  const { x, y, width, height } = await tag.boundingBox();
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: x + width / 2, y: y + height / 2 }] });
+  await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  await checkTip('390-adl-reason');
+  age = 60_000;
+  status = 'monitoring';
+  await page.clock.fastForward(3_100);
+  await tip.filter({ hasText: 'Binance 多腿持仓数据已过期' }).waitFor();
+  status = 'pending';
+  await page.clock.fastForward(3_100);
+  await table.getByText('ADL 处理中').waitFor();
+  assert.equal(await tip.count(), 0);
+  age = 0;
+  status = 'monitoring';
+  await page.clock.fastForward(3_100);
+  await table.getByText('ADL 双向监控中').waitFor();
+  assert.equal(await table.locator('.native-adl-tip').count(), 0);
+  assert.deepEqual(writes, []);
+});
+
 test('配对加仓与双向 ADL 自动平衡，双视口经原生 HTTP 执行和查验两腿', async t => {
   const browser = await launchBrowser();
   t.after(() => browser.close());

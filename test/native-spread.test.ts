@@ -4456,6 +4456,7 @@ test('配对加仓只增本次数量，按面值核对原仓、受理幂等，�
   const command = confirm(preview.id), id = h.ex.confirm(command, SESSION).job.id;
   assert.equal(h.ex.confirm(command, SESSION).job.id, id);
   assert.equal(h.ex.nativeState().portfolio.pairs[0]?.increaseBaselineId, undefined);
+  assert.match(h.ex.nativeState().portfolio.pairs[0]?.adlWaitReason!, /未结束的交易任务/);
   assert.equal((await settle(h, id)).status, 'completed');
   assert.equal(h.binance.position(SIM_ACCOUNTS.binance, manual.symbol, 'long'), '0.04');
   assert.equal(h.bybit.position(SIM_ACCOUNTS.bybit, manual.symbol, 'short'), '4');

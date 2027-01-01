@@ -224,12 +224,14 @@ for (const method of ['add', 'reduce'] as const) test('单腿' + method + '结�
   assert.ok(notice.endsWith(job.id.slice(0, 8)));
   const old = h.ex.nativeState().portfolio.pairs[0]!;
   assert.equal(old.adlStatus, 'waiting');
+  assert.match(old.adlWaitReason!, /一轮持仓刷新/);
   assert.equal(old.increaseBaselineId, undefined);
   h.advance(500);
   const after = (await h.ex.refreshNativePortfolio()).portfolio;
   assert.equal(after.unmatched.length, 0);
   assert.equal(after.pairs[0]!.matchedQuantity, method === 'add' ? '0.03' : '0.01');
   assert.equal(after.pairs[0]!.adlStatus, 'monitoring');
+  assert.equal(after.pairs[0]!.adlWaitReason, undefined);
   assert.ok(after.pairs[0]!.increaseBaselineId);
   assert.equal(h.bybit.arrived.place + h.binance.arrived.place, 1);
 }));

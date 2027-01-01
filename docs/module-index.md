@@ -8,6 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
+| 原生跨所配对的 ADL 待核仓原因 | [原生跨所](native-spread.md#adl-待核仓原因2027-01-02r3) |
 | CrossEx 残腿整步只减、共享腿 ADL 等待、自动调仓临发过期、PEPE 与 KORU 人工核单分页 | [CrossEx](crossex.md#残腿整步只减共享腿等待与人工逐笔复核2027-01-02r3) · [原号与补差](crossex-repair.md) · [审查与回归](reviews/2027-01-02-crossex-repair.md) |
 | 原生跨所 Bitget 平多平空、旧任务原号复核 | [单向平仓与升级复核](native-spread.md#bitget-单向平仓与升级复核2027-01-02r3) · [执行器](executor.md) |
 | Bitget 统一账户空仓交接、CrossEx KORU 拒后中断与补记、CI 耗时追踪 | [四腿](exdiv-arb.md) · [原生跨所](native-spread.md) · [CrossEx](crossex.md) · [CI](ci.md) · [审查与回归](reviews/2027-01-01-koru-recovery-ci.md) |

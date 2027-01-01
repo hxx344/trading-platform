@@ -2,14 +2,14 @@ import {
   beforeRebalanceWindow, boundKoruEcho, candidateAliases, classify, conflictObservation,
   isKoruRepairIntent, koruZeroExecution, paramConflict,
 } from './client.ts';
-import { MAX_ALIASES, peerVeto } from './evidence-facts.ts';
+import { MAX_ALIASES, peerVeto, sumObservedTrades, tradeAmountConflict } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { conflict, emptyEvidence, type Book, type Ledger } from './ledger.ts';
 import { logCheck } from './open-retry.ts';
 import { confirmedOtherContract, sameOrderContract } from './order-contract.ts';
 import { koruBalanceKind, koruFokBatch, makerBatch, mentionsOrderText } from './order-identity.ts';
 import { resolveMakerLeg } from './pair.ts';
-import type { EvidenceWatch, Observation, Order } from './types.ts';
+import type { CrossExClient, EvidenceWatch, Observation, Order } from './types.ts';
 
 // 一轮等价差最多连续拒绝 10 次，单腿恢复同一进度最多 40 轮。还有手工续等和分段成交，
 // 故不按时间或显示尾部淘汰旧原号。用完本批容量先转人工，不能丢掉最早一笔。
@@ -17,6 +17,43 @@ export const MAX_KORU_REFUSALS = 64;
 
 export function isKoruRepair(s: Ledger, intent = s.job?.pending) {
   return isKoruRepairIntent(intent);
+}
+
+// 仅人工处理争议原号。定向终态给出受理号，独立的完整历史证明逐笔，推送与跨组候选只能否决。
+export async function verifyKoruDispute(book: Book, api: CrossExClient, watch: EvidenceWatch, order: Order,
+  prior: NonNullable<Ledger['koruRefusals']>[number]) {
+  const { intent } = watch;
+  if (!prior.disputed || prior.at !== book.state.pendingAt || book.state.job?.ioc || book.state.rebalance?.pending) {
+    throw conflict('拒单原号仍需人工核对，不得重复结算');
+  }
+  if (order.filled === '0') {
+    if (prior.id || prior.interrupted) throw conflict('原号核零或反证记录中断，不能按零成交重复结算');
+    return;
+  }
+  const zero = book.currentMakerExecution('text', intent.text);
+  if (prior.id ? !zero?.terminal || zero.id !== prior.id || order.id !== prior.id ||
+      zero.text !== intent.text || zero.status !== prior.status || !['CANCELLED', 'REJECT', 'FAIL'].includes(zero.status) ||
+      zero.filled !== '0' || zero.average !== null || zero.executedAmount !== undefined || zero.at > order.at ||
+      !sameOrderContract(zero, intent) || zero.side !== intent.side || zero.reduceOnly !== intent.reduceOnly ||
+      (zero.tif ?? 'FOK') !== 'FOK' || zero.orderType === 'MARKET' || zero.price !== order.price || zero.qty !== order.qty : !!zero) {
+    throw conflict('原号核零记录与本次确认不符，不能重复结算');
+  }
+  const trades = await api.koruConflictTrades?.(order, prior.at, watch);
+  const facts = emptyEvidence().pendingTrades;
+  for (const trade of trades ?? []) {
+    const key = 'trade-' + trade.id;
+    if (facts[key] || trade.orderId !== order.id || trade.text !== intent.text || trade.venue !== order.venue ||
+        trade.side !== intent.side || trade.at < prior.at || trade.at > order.at) throw conflict('原号逐笔身份或时间不符');
+    facts[key] = { filled: trade.qty, tradePrice: trade.price, at: trade.at, orderId: trade.orderId };
+  }
+  const evidence = book.evidence;
+  if (evidence.pendingIdentityConflict || evidence.pendingOrderRegressed ||
+      (evidence.pendingVetoId && evidence.pendingVetoId !== order.id) ||
+      !sumObservedTrades(facts).eq(order.filled) || tradeAmountConflict(order, facts) ||
+      Object.entries(evidence.pendingTrades).some(([key, t]) => !facts[key] || t.at !== facts[key].at ||
+        t.filled !== facts[key].filled || t.tradePrice !== facts[key].tradePrice ||
+        (t.orderId ?? t.vetoId) !== order.id)) throw conflict('原号逐笔不完整或与终态矛盾，请人工核对');
+  return { zero };
 }
 
 // 旧库的手动平衡没有自动重试次数。仅查本批首腿之后的记录，不能拿上批已核清的零成交阻断新批。

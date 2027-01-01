@@ -27,9 +27,11 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
     rule: { min: '0.1', minNotional: '5', step: '0.1', maxLimit: '50000', maxMarket: '1000', tick: '0.001',
       defaultLeverage: '5', tiers: [{ min: '0', max: '999999', leverage: '25', maintenance: '0.01', deduction: '0' }] },
   });
-  const hooks = { beforeReject: async () => {}, openOnRead: 0, page: async () => [] as unknown[] };
+  const hooks = { beforeReject: async () => {}, openOnRead: 0, page: async () => [] as unknown[], failedWrites: 0 };
   const options: ServiceOptions = {
-    dir, assertWriter() {}, now: () => at, holdLocks: async () => ({ release() {} }),
+    dir, assertWriter() {
+      if (hooks.failedWrites > 0) { hooks.failedWrites--; throw new Error('模拟写入失败'); }
+    }, now: () => at, holdLocks: async () => ({ release() {} }),
     async pause(ms) { at += ms; },
     market: { async read(short) { return { gate: quote('GATE'), short: quote(short) }; } },
     clientFactory: (_creds, _fetch, guard) => ({
@@ -111,8 +113,8 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
   async function report(early: boolean) {
     const { venue, side, text, price, qty } = sends[0];
     trades.push({ venue, side, text: early ? undefined : text, price, qty, at: ++at, orderId: '22', id: '333' });
-    await service.state('BINANCE', subject, { history: true });
-    trades.length = 0;
+    try { await service.state('BINANCE', subject, { history: true }); }
+    finally { trades.length = 0; }
   }
   async function verify() {
     await assert.rejects(attempt(), /未决|待核|拒绝/);
@@ -131,6 +133,20 @@ async function manual(t: TestContext, action: 'open' | 'close', strategy: Balanc
     state: () => service.readonlyState(),
     history: () => service.history({ view: 'trades', refresh: true }, subject) };
 }
+
+test('CX-VETO-MANUAL 双写失败后重启，空读和旧仓不得放行手动续等或一键平衡', async t => {
+  for (const strategy of ['hedge', 'reduce'] as const) await t.test(strategy, async t => {
+    const f = await manual(t, 'open', strategy, '同批成交');
+    await assert.rejects(f.attempt(), /交易所拒绝/);
+    assert.equal(f.state().job?.pending, null);
+    f.hooks.failedWrites = 2;
+    await f.report(false).catch(error => assert.match(error.message, /模拟写入失败|落盘/));
+    assert.equal(f.hooks.failedWrites, 0);
+    f.restart();
+    await assert.rejects(f.resume(), /当前状态不能继续等价差补对冲|待核|未决/);
+    await f.verify();
+  });
+});
 
 test('KORU 手动继续等价差确认时一次原号挂单须停发，无反证仍可续等', async t => {
   for (const hit of [true, false]) await t.test(hit ? '原号挂单' : '空页', async t => {

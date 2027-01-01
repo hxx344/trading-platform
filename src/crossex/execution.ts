@@ -3,16 +3,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContractError } from '../contracts.ts';
 import { disarmAdl } from './adl-outcome.ts';
 import { retainFillEvidence } from './batch-budget.ts';
-import { completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
+import { completeAccountLists, completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { accountWithKoruVeto, disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, koruVetoWatch, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
-import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefusal, rememberKoruSettlement } from './koru-hedge-veto.ts';
+import { MAX_KORU_REFUSALS, hasUnindexedKoruZero, isKoruRepair, rememberKoruRefusal, rememberKoruSettlement, verifyKoruDispute } from './koru-hedge-veto.ts';
 import { executePairBatch, reconcileGenericPending } from './generic-exec.ts';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { hedgeCloseFence } from './batch-settlement.ts';
 import { autoCloseSource, discardManualBalance, observeManualBalance, verifyManualBalance } from './service-balance-position.ts';
 import { recordFirstLegResult, rejectPause } from './entry-rejects.ts';
-import { conflict, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
+import { conflict, correctKoruZero, emptyEvidence, flat, rememberCloseZero, venues, type Book, type Ledger } from './ledger.ts';
 import { otherLegResult } from './pair-leverage.ts';
 import type { MarketFeed } from './market.ts';
 import { canAutoResume, accountLevFor, closeOrderSide, isLegacyExecution, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, openOrderSide, pairKey, resolveMakerLeg, resolvePair, resolveRoleSpecs, splitOpenPlan } from './pair.ts';
@@ -21,7 +21,7 @@ import { MarketMoved } from './maker-market.ts';
 import { advanceOrWaitOpen, executionReason, finishOpenCheck, logCheck, openReadCheck, readBatchInputs, waitForOpen } from './open-retry.ts';
 import { rebalanceAbsentAfter, rebalanceConflictHandoffAfter, resolvePendingRebalance } from './rebalance.ts';
 import { applyMakerTerminalDraft, executeMaker, makerGap, readAccountAfterSettled, recoverMaker, requireIntent, type SettledOrder } from './rpi.ts';
-import { checkAssetFeed, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
+import { checkAssetFeed, closePositionId, recordVerifiedIdleLink, recheckMakerGroup, settledMakerGroup, verifyReconnectedPositions, type MakerLink } from './maker-state.ts';
 import { advanceKoruFok, applyKoruFill, clearMatchedKoruRepair, inferPendingHedge } from './koru-settlement.ts';
 import { awaitingKoruShort, captureKoruFill, checkKoruResidualIdentity, koruDispatchGuard, recordKoruBasis, recordKoruShortCheck,
   rememberKoruPositions, requireKoruHedge, stopKoruPlan, verifyKoruShort } from './koru-basis.ts';
@@ -541,8 +541,10 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   if (!current.pendingConflict) {
     throw conflict('该委托无冲突标记，请使用普通「核对订单与持仓」');
   }
-  if (book.state.koruRefusals?.some(r => r.id && r.intent.text === intent.text)) {
-    throw conflict('该原号已按零成交入账，不能重复结算，请人工核对并在外部全平后交接');
+  const bindingVersion = book.state.bindingVersion;
+  const refusal = book.state.koruRefusals?.find(r => r.intent.text === intent.text);
+  if (refusal && (slot !== 'pending' || !isKoruRepair(book.state, intent) || (refusal.restore && refusal.id))) {
+    throw conflict('拒单原号仍需人工核对，不得重复结算');
   }
   if (input.uid !== binding.uid || input.revision !== book.revision) {
     throw conflict('账户或任务状态已变化，请刷新后重新确认');
@@ -572,6 +574,9 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   rememberEvidence(watch, [order]);
   if (!order.terminal) throw conflict('冲突委托尚未终态，请先到 CrossEx 确认成交或撤单');
   validateReport(book, order, slot, { allowConflict: true });
+  const correction = refusal ? await verifyKoruDispute(book, api, watch, order, refusal) : undefined;
+  if (book.state.bindingVersion !== bindingVersion || book.state.job?.id !== job.id ||
+      book.state.job[slot]?.text !== intent.text) throw conflict('核实期间委托或账本已变化，请重新核对');
   const delta = makerSlot && slot === 'pending'
     ? new D(order.filled).minus(job.makerFilled ?? '0')
     : new D(order.filled);
@@ -581,6 +586,12 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   if (!isLegacyVenue(order.venue)) throw conflict('非 legacy 合约冲突请使用通用对账核清');
   const projected: Record<LegacyVenue, string> = { ...book.state.owned };
   projected[order.venue] = new D(projected[order.venue]).plus(order.side === 'BUY' ? delta : delta.neg()).toFixed();
+  if (correction) {
+    const gap = residualInfo(book.state.owned, job.plan.short);
+    if (gap.kind !== 'residual' || gap.shortVenue !== job.plan.short || delta.gt(gap.residualQty) ||
+        order.venue !== (order.reduceOnly ? gap.excessVenue : gap.missingVenue) ||
+        (order.side === 'SELL') !== (gap.residualSide === 'long')) throw conflict('原号成交超出当前可归属残腿，请人工核对');
+  }
   const otherIoc = slot === 'pending' ? book.state.job?.ioc ?? null : null;
   const positionsExplainable = (actual: Record<LegacyVenue, string>) => {
     if (!otherIoc) return samePositions(actual, projected);
@@ -592,12 +603,17 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
   };
   const settledRevision = book.revision;
   const verifyAccount = async () => {
-    const account = await api.account(watch);
+    const account = await api.account(watch, undefined, correction ? { requireComplete: true } : undefined);
     if (account.uid === binding.uid) rememberEvidence(watch, account.openOrders);
     requireCurrent(account, now());
     if (account.uid !== binding.uid) throw conflict('账户身份不符');
     if (book.revision !== settledRevision) throw conflict('核实期间委托或账本已变化，请重新核对');
     if (account.positionVersion !== input.positionVersion) throw conflict('持仓身份已变化，请刷新后重新核实');
+    if (correction && (!completeAccountLists(account) ||
+        venues.some(v => !new D(account.positions[v]).isZero() && (!closePositionId(account, v) ||
+          (v === order.venue && makerBase(account)!.positionUpdates[v]! < order.at))))) {
+      throw conflict('原号成交后的持仓身份或更新时间无法确认');
+    }
     if (!samePositions(account.positions, expected)) throw conflict('实仓与确认持仓不符，请刷新后重新核对');
     if (!positionsExplainable(account.positions)) {
       throw conflict('实仓与该终态委托结清后的预期持仓不符，不能按终态结清，请核对或在外部全平后交接');
@@ -622,6 +638,10 @@ export async function verifyResolveConflict(runtime: Runtime, input: Record<stri
         throw conflict('核实期间委托或账本已变化，请重新核对');
       }
       validateReport(book, order, slot, { allowConflict: true });
+      if (correction?.zero) {
+        correctKoruZero(s, correction.zero);
+        s.job.lastOrders = s.job.lastOrders.filter(o => o.text !== intent.text);
+      }
       if (makerSlot) applyMakerTerminalDraft(s, slot, order, at, message);
       else applyFokTerminalDraft(s, order, at);
       if (!s.job!.pending && !s.job!.ioc) {

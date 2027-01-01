@@ -2763,6 +2763,31 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
       catch { throw new OrderEvidence(); }
     },
+    async koruConflictTrades(order, sentAt, watch) {
+      const { intent } = watch;
+      const user = id(uid), sym = intentSymbol(intent);
+      bound(watch, intent, order.id);
+      check(isKoruRepairIntent(intent) && order.text === intent.text && order.terminal && order.filled !== '0' &&
+        Number.isSafeInteger(sentAt) && sentAt > 0 && sentAt <= order.at && order.at <= Date.now());
+      const query = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + (sentAt - PROOF_GUARD_MS) +
+        '&to=' + Date.now() + '&symbol=' + encodeURIComponent(sym);
+      const raw = await historyRows('history_trades', query, watch);
+      check(Array.isArray(raw) && raw.length < HISTORY_LIMIT, 'CrossEx 原号逐笔分页不完整');
+      const fills: Trade[] = [], seen = new Set<string>();
+      for (const row of rows(raw, HISTORY_LIMIT)) {
+        check(row.user_id === user && row.symbol === sym && contractInfo(row, user)?.venue === intent.venue);
+        const fill = parseTrade(row, intent.venue, sym);
+        check(fill.orderId && fill.text && !seen.has(fill.id));
+        seen.add(fill.id);
+        if (fill.text !== intent.text && fill.orderId !== order.id) continue;
+        check(fill.text === intent.text && fill.orderId === order.id && fill.side === intent.side &&
+          fill.at >= sentAt && fill.at <= order.at && !paramConflict(row, intent, true) && cleanMakerFields(row) &&
+          (absent(row.attribute) || row.attribute === 'COMMON') && (absent(row.position_mode) || row.position_mode === 'SINGLE') &&
+          (intent.side === 'BUY' ? cmp(fill.price, intent.price) <= 0 : cmp(fill.price, intent.price) >= 0));
+        fills.push(fill);
+      }
+      return fills;
+    },
     async proveMissing(intent, sentAt, watch, purpose) {
       validIntent(intent);
       const handoff = purpose === 'unknown-ioc-handoff';

@@ -91,6 +91,9 @@ export interface Ledger extends PendingEvidence {
   koruRefusals?: {
     intent: NonNullable<Job['pending']>; at: number; reservation?: Ledger['reservation'];
     id?: string; status?: string; restore?: boolean; disputed?: PendingEvidence;
+    /** 仅在正常关闭时写入，重新打开账本时先消费。缺失时不能排除上次进程丢失反证。 */
+    cleanShutdown?: true;
+    interrupted?: true;
   }[];
   koruHistoryMissing?: true;
   /** 本批有无受理号拒单时保留已结补单的执行表引用和清槽前逐笔。只供核对回声。 */
@@ -168,6 +171,7 @@ function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
   s.koruRefusals = pending;
   if (!held) return;
   s.inBatch = true;
+  if (job.autoResume?.koruBasis) job.koruPlanBasis = job.autoResume.koruBasis;
   delete job.autoResume;
   job.status = 'review';
   job.nextAt = null;
@@ -184,12 +188,13 @@ function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
   if (job.pending?.text === held.intent.text) s.pendingConflict = s.orderEvidence = true;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
-type StoredExecution = Order & { _performanceBinding?: string; _scope?: string; _hedgeConflict?: 1 };
+type StoredExecution = Order & { _performanceBinding?: string; _scope?: string; _hedgeConflict?: 1; _koruZero?: Order };
 function readExecution(payload: string) {
   const parsed = JSON.parse(payload) as StoredExecution;
   const binding = parsed._performanceBinding;
   const scope = parsed._scope ?? 'primary';
   const hedgeConflict = parsed._hedgeConflict === 1;
+  delete parsed._koruZero;
   delete parsed._hedgeConflict;
   delete parsed._scope;
   delete parsed._performanceBinding;
@@ -198,6 +203,11 @@ function readExecution(payload: string) {
 export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order; binding?: string; hedgeConflict?: true }
 // 只在撤权的同一笔事务中追加统计标记，不改原委托字段、成交或账本进度。
 const disputedHedges = new WeakMap<Ledger, Pick<Order, 'text' | 'id'>>();
+// 仅人工逐笔复核通过的草稿可以更正同一条核零记录。普通结算仍只能 INSERT。
+const koruCorrections = new WeakMap<Ledger, Order>();
+export function correctKoruZero(draft: Ledger, zero: Order) {
+  koruCorrections.set(draft, zero);
+}
 export function markDisputedHedge(draft: Ledger, prior: Pick<Order, 'text' | 'id'>) {
   disputedHedges.set(draft, { text: prior.text, id: prior.id });
 }
@@ -325,6 +335,20 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (closed) throw new Error('执行账本已关闭');
   }
   function close() {
+    if (closed) return;
+    // 拒单索引落盘即默认异常中断。反证和 .hold 都写不进时，不能再依赖一次故障后的写入停发。
+    // 使用同一个写者与组合版本检查。旧实例、未结读取、关闭写失败都不签发下次重启的凭据。
+    if (state.koruRefusals?.some(r => !r.disputed) && !blocked() && !state.pendingReads &&
+        !store.accountReads.size && !store.historyPages.pending.size && store.blocked.get(id) === blocked) {
+      try {
+        update(s => {
+          for (const r of s.koruRefusals!) if (!r.disputed && s.job?.pending?.text !== r.intent.text) r.cleanShutdown = true;
+        });
+      } catch { /* 保留默认的重启待核。 */ }
+    }
+    releaseHandle();
+  }
+  function releaseHandle() {
     if (closed) return;
     closed = true;
     const managed = managedDb;
@@ -613,7 +637,23 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           : s.updateCmdReject.run(decisionChange.rejection, decisionChange.requestId);
         if (updated.changes !== 1) throw conflict('未找到待更新的命令记录');
       }
-      if (order) s.insertExec.run(order.text, draft.job!.id, JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion, ...(!primary && { _scope: id }) }));
+      if (order) {
+        const zero = koruCorrections.get(draft);
+        const payload = JSON.stringify({ ...order, _performanceBinding: draft.bindingVersion,
+          ...(!primary && { _scope: id }), ...(zero && { _koruZero: zero }) });
+        if (!zero) s.insertExec.run(order.text, draft.job!.id, payload);
+        else {
+          const old = handle.prepare('SELECT payload FROM executions WHERE text=? AND jobId=?').get(order.text, draft.job!.id);
+          const original = old && readExecution(String(old.payload));
+          if (!original || original.binding !== draft.bindingVersion || original.scope !== id || original.hedgeConflict ||
+              JSON.stringify(original.order) !== JSON.stringify(zero) || zero.text !== order.text || zero.id !== order.id ||
+              zero.filled !== '0' || !zero.terminal || !order.terminal || order.filled === '0' ||
+              handle.prepare('UPDATE executions SET payload=? WHERE text=? AND jobId=? AND payload=?')
+                .run(payload, order.text, draft.job!.id, old.payload).changes !== 1) {
+            throw conflict('原号核零记录已变化，不能重复结算');
+          }
+        }
+      }
       const dispute = disputedHedges.get(draft);
       if (dispute && draft.job) {
         handle.prepare(`UPDATE executions SET payload = json_set(payload, '$._hedgeConflict', 1)
@@ -792,7 +832,8 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       for (const r of draft.koruRefusals ?? []) {
         if (unsavedKoru.has(r.intent.text)) {
           r.disputed ??= emptyEvidence();
-          r.disputed.pendingIdentityConflict = true;
+          r.interrupted = true;
+          r.disputed.pendingConflict = r.disputed.orderEvidence = true;
           draft.job!.updatedAt = now();
         }
       }
@@ -888,12 +929,14 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
         }
       }
       if (primary || store.rows.has(id)) store.rows.set(id, { state, revision });
-      for (const { intent, disputed } of state.koruRefusals ?? []) {
+      for (const { intent, disputed, cleanShutdown } of state.koruRefusals ?? []) {
         // 平衡单先存拒单索引，原调用方再清意图。其间若重启，仍须保留原号交人工。
-        if ((!disputed && state.job?.pending?.text === intent.text) ||
+        if ((!disputed && (cleanShutdown !== true || state.job?.pending?.text === intent.text)) ||
             lstatSync(marker(intent.text), { throwIfNoEntry: false })) unsavedKoru.add(intent.text);
       }
-      if (unsavedKoru.size) recover(() => {});
+      const consume = (s: Ledger) => { for (const r of s.koruRefusals!) delete r.cleanShutdown; };
+      if (unsavedKoru.size) recover(consume);
+      else if (state.koruRefusals?.some(r => r.cleanShutdown)) update(consume);
       if (state.job?.plan?.action === 'close' && isMakerMode(state.job.plan.mode)) {
         const path = closeMarker();
         const file = lstatSync(path, { throwIfNoEntry: false });
@@ -962,7 +1005,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
       }
       if (!state.bindingVersion) update(draft => { draft.bindingVersion = randomUUID(); });
     } catch (error) {
-      close();
+      releaseHandle();
       throw error;
     }
   }

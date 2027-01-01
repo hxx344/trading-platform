@@ -7,7 +7,7 @@ import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { candidateAliases, classify, createClient } from '../src/crossex/client.ts';
 import { capturePush, checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
-import { executeBatch, executeHedgeTick, markRestart, type Runtime } from '../src/crossex/execution.ts';
+import { executeBatch, executeHedgeTick, markRestart, verifyResolveConflict, type Runtime } from '../src/crossex/execution.ts';
 import { MAX_KORU_REFUSALS } from '../src/crossex/koru-hedge-veto.ts';
 import { ledgerStore, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -24,7 +24,11 @@ function fixture(t: TestContext, route: Route) {
   t.mock.timers.enable({ apis: ['Date'], now: at });
   t.after(() => t.mock.timers.reset());
   const now = () => at;
-  let store = ledgerStore(), book = openLedger(dir, () => {}, undefined, now, undefined, store);
+  let failedWrites = 0;
+  const assertWriter = () => {
+    if (failedWrites > 0) { failedWrites--; throw new Error('模拟写入失败'); }
+  };
+  let store = ledgerStore(), book = openLedger(dir, assertWriter, undefined, now, undefined, store);
   book.update(s => {
     s.binding = { uid, fingerprint: 'fixture' };
     s.job = {
@@ -44,6 +48,8 @@ function fixture(t: TestContext, route: Route) {
     zero: false,
     executedZero: '0',
     history: [] as Record<string, unknown>[],
+    trades: [] as Record<string, unknown>[],
+    positionLag: 0,
     latest: {} as Record<string, unknown>,
     open: [] as Record<string, unknown>[],
     lost: false,
@@ -64,10 +70,10 @@ function fixture(t: TestContext, route: Route) {
       [gate]: '10', [short]: '10', OKX_FUTURE_KORU_USDT: '10',
     });
     if (path === 'positions') hooks.readingPositions();
-    if (path === 'positions') return Response.json([...orders.values()].filter(o => o.state === 'FILLED').map(o => ({
+    if (path === 'positions') return Response.json([...orders.values()].filter(o => o.executed_qty !== '0' && (o.state === 'FILLED' || o.state === 'CANCELLED')).map(o => ({
       user_id: uid, symbol: o.symbol, position_side: 'NONE', margin_mode: 'CROSS', leverage: '10',
-      position_qty: o.side === 'BUY' ? '10' : '-10', position_id: o.order_id,
-      create_time: o.update_time, update_time: o.update_time,
+      position_qty: o.side === 'BUY' ? o.executed_qty : '-' + o.executed_qty, position_id: o.order_id,
+      create_time: o.update_time, update_time: String(Number(o.update_time) - (o.side === 'SELL' ? hooks.positionLag : 0)),
     })));
     if (path === 'open_orders') return Response.json(hooks.open);
     if (path === 'history_orders') {
@@ -76,7 +82,7 @@ function fixture(t: TestContext, route: Route) {
       if (original) return hooks.directed('历史', original) ?? Response.json(hooks.history);
       return Response.json(hooks.history);
     }
-    if (path === 'history_trades') return Response.json([]);
+    if (path === 'history_trades') return Response.json(hooks.trades);
     if (path === 'orders' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
       sends.push(body.text);
@@ -125,7 +131,7 @@ function fixture(t: TestContext, route: Route) {
   function restart() {
     book.close();
     store = ledgerStore();
-    book = openLedger(dir, () => {}, undefined, now, undefined, store);
+    book = openLedger(dir, assertWriter, undefined, now, undefined, store);
     reads = privateReads(book, now);
     markRestart(book, at);
   }
@@ -182,7 +188,8 @@ function fixture(t: TestContext, route: Route) {
     const read = reads.begin()!;
     try { return await runtime().client().history(read.watch); } finally { read.finish(); }
   }
-  return { start, first, retry, restart, now, sends, hooks, recent, trade, held, peer, dir, advance, orders, history,
+  return { start, first, retry, restart, now, sends, hooks, recent, trade, held, peer, dir, advance, orders, history, runtime,
+    failWrites(n: number) { failedWrites = n; }, get failedWrites() { return failedWrites; },
     waitSpread(value: boolean) { wait = value; },
     get book() { return book; }, get reads() { return reads; } };
 }
@@ -1141,6 +1148,92 @@ test('KORU 已拒原号的反证不覆盖另一笔在途，后者核清后恢复
     assert.equal(owned.BINANCE, lost ? '0' : '-10');
     assert.equal(f.sends.length, 3);
   });
+});
+
+test('CX-VETO-RESTART 迟到成交与备用标记均写失败，重启遇空历史及旧仓不得换号补齐', async t => {
+  for (const zero of [false, true]) for (const route of ['koru-h-', 'koru-bh-'] as const) {
+    await t.test(route + (zero ? '核零' : '拒绝'), async t => {
+      const f = fixture(t, route);
+      f.hooks.zero = zero;
+      await f.first();
+      if (route === 'koru-bh-') f.restart(); // 正常停机的记录仅能消费一次
+      const before = f.book.state;
+      assert.equal(before.job?.pending, null);
+      const text = f.sends[1];
+      f.hooks.zero = f.hooks.reject = false;
+      f.failWrites(2);
+      assert.throws(() => f.recent({ ...f.trade(), order_id: zero ? '2' : '22' }), /模拟写入失败/);
+      assert.equal(f.failedWrites, 0);
+      assert.ok(f.book.blocked);
+      f.restart();
+      await f.history();
+      await f.retry(4000);
+      assert.equal(f.sends.length, 2, f.book.state.job?.message);
+      assert.equal(f.book.state.job?.pending?.text, text);
+      assert.equal(f.book.state.job?.status, 'review');
+      assert.equal(f.book.state.job?.autoResume, undefined);
+      assert.equal(f.book.state.pendingConflict, true);
+      assert.equal(f.book.state.owned.BINANCE, '0');
+      assert.equal(f.book.state.job?.done, '0');
+      assert.equal(f.book.currentExecutions(10).length, zero ? 2 : 1);
+    });
+  }
+});
+
+test('CX-VETO-BOOK 原号正成交须逐笔齐全且仓位追上，核零更正与拒单补记均只结算一次', async t => {
+  for (const zero of [false, true]) await t.test(zero ? '核零更正' : '拒单补记', async t => {
+    const f = fixture(t, 'koru-h-');
+    f.hooks.zero = zero;
+    await f.first();
+    const id = zero ? '2' : '22', text = f.sends[1];
+    const trade = { ...f.trade(), order_id: id, qty: '4' };
+    f.failWrites(2);
+    assert.throws(() => f.recent(trade), /模拟写入失败/);
+    f.restart();
+    f.orders.set(id, { ...f.hooks.latest, order_id: id, executed_qty: '4', state: 'CANCELLED' });
+    const resolve = async () => {
+      const runtime = f.runtime();
+      runtime.pause = async ms => f.advance(ms);
+      const { positionVersion } = await runtime.client().account();
+      const receipt = await verifyResolveConflict(runtime, { slot: 'pending', pendingText: text, uid,
+        expectedGate: '10', expectedBinance: '-4', expectedOkx: '0', positionVersion, revision: f.book.revision });
+      await f.reads.settle(text, () => f.book.update(receipt.change, undefined, receipt.order));
+    };
+    await assert.rejects(resolve(), /逐笔/);
+    f.hooks.trades = [{ ...trade, user_id: '99' }];
+    await assert.rejects(resolve());
+    f.hooks.trades = [trade, trade];
+    await assert.rejects(resolve());
+    f.hooks.trades = [trade];
+    f.hooks.positionLag = 1;
+    await assert.rejects(resolve(), /持仓|实仓/);
+    assert.equal(f.book.state.job?.done, '0');
+    assert.equal(f.book.state.owned.BINANCE, '0');
+    f.hooks.positionLag = 0;
+    await resolve();
+    f.restart();
+    await assert.rejects(resolve(), /冲突委托|原号/);
+    assert.equal(f.book.state.job?.done, '4');
+    assert.equal(f.book.state.owned.BINANCE, '-4');
+    const hedge = f.book.state.job!.pendingHedge!;
+    assert.equal(hedge.gateFilled, '10');
+    assert.equal(hedge.hedgedQty, '4');
+    assert.equal(f.book.state.job?.autoResume, undefined);
+    assert.deepEqual(f.book.currentExecutions(10).filter(o => o.text === text).map(o => o.filled), ['4']);
+    assert.deepEqual(f.book.state.job?.lastOrders.filter(o => o.text === text).map(o => o.filled), ['4']);
+    assert.equal(f.sends.length, 2);
+  });
+});
+
+test('KORU 干净关闭后异户同号不阻止正常补齐', async t => {
+  const f = fixture(t, 'koru-h-');
+  await f.first();
+  f.recent({ ...f.trade(), user_id: '99' });
+  f.restart();
+  f.hooks.reject = false;
+  await f.retry(4000);
+  assert.equal(f.sends.length, 3);
+  assert.equal(f.book.state.job?.done, '10');
 });
 
 test('KORU 旧拒单的反证写盘失败仍冻结本批，重启保留争议原号', async t => {

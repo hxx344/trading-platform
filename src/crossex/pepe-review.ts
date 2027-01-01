@@ -215,10 +215,16 @@ function verifyProgress(order: Order, rows: Trade[], veto: NonNullable<Ledger['h
     prefix['trade-' + trade.id] = { filled: trade.qty, tradePrice: trade.price };
     if (trade.at === sorted[i + 1]?.at) continue;
     const filled = qty.toFixed();
-    if (!pending.delete(filled)) continue;
+    if (!pending.has(filled)) continue;
     if (filled === order.filled || (!prices[filled] && (checks[filled] || amounts[filled] === undefined))) incomplete = true;
     if (amounts[filled] !== undefined && amounts[filled] !== amount.toFixed()) reject();
-    if (tradeAmountConflict({ filled, average: prices[filled], averageChecks: checks[filled] }, prefix)) reject();
+    if (tradeAmountConflict({ filled, averageChecks: checks[filled] }, prefix)) reject();
+    if (tradeAmountConflict({ filled, average: prices[filled] }, prefix)) {
+      // 分段刚好落在毫秒末尾时，主均价也可能被截短。仍须证明整笔归属、余量金额和固定截短值。
+      if (filled === order.filled || pepeTruncation(order) !== 6) reject();
+      continue;
+    }
+    pending.delete(filled);
   }
   if (pending.size) verifyTiedProgress(order, sorted, pending, prices, amounts, checks, reject);
   requireEvidence(!incomplete);

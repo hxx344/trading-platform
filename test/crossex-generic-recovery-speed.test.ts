@@ -1241,6 +1241,55 @@ test('CX-PEPE-STOP-TIED 同毫秒仅认可由整笔数量唯一确定且前后�
   }
 });
 
+test('CX-PEPE-STOP-BOUNDARY 六笔两毫秒的全部 17 个中间累计量按相同精度核验，拒绝错价、错额及额外约束冲突', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const seen = new Set<string>();
+  // 第一毫秒任意非空子集，或第一毫秒全部加第二毫秒其中一笔。不以成交编号推断先后。
+  const prefixes = [...Array.from({ length: 15 }, (_, i) => i + 1), 31, 47];
+  for (const mask of prefixes) {
+    const rows = sixFills.filter((_, i) => mask & (1 << i));
+    const qty = rows.reduce((sum, [q]) => sum.plus(q), new D(0));
+    const total = rows.reduce((sum, [q, p]) => sum.plus(new D(q).mul(p)), new D(0));
+    const price = total.div(qty).toDecimalPlaces(6, D.ROUND_DOWN).toFixed();
+    const { book, runtime, state, orders } = await sixthPlaceBatch(t, true, false, undefined, sixFills);
+    const key = qty.toFixed();
+    if (mask === 15) assert.deepEqual([key, price, total.toFixed()], ['39086', '0.003895', '152.2752886']);
+    book.update(s => { s.hedgeVeto!.progressAverages = { [orders[1].text]: { [key]: price } }; });
+    await verifyPepeStop(runtime, { revision: book.revision, bindingVersion: book.state.bindingVersion,
+      jobId: book.state.job!.id }, () => {}, () => { seen.add(key); });
+    assert.equal(state.placeCalls, 2, key);
+    assert.equal(state.cancelCalls, 0, key);
+  }
+  assert.equal(seen.size, 17);
+
+  for (const mode of ['七位', '六位', '错额', '向上取整', '额外均价冲突', '已锁定']) {
+    const { book, runtime, state, orders } = await sixthPlaceBatch(t, true, false, undefined, sixFills);
+    const hedge = orders[1].text;
+    const price = mode === '七位' ? '0.0038959' : mode === '向上取整' ? '0.003896' : '0.003895';
+    book.update(s => {
+      const veto = s.hedgeVeto!;
+      veto.progressAverages = { [hedge]: { '37674': '0.0038959', '39086': price, '49262': '0.0038959' } };
+      veto.progressAmounts = { [hedge]: { '39086': mode === '错额' ? '152.2752885' : '152.2752886' } };
+      if (mode === '额外均价冲突') veto.averageChecks = { [hedge]: { '39086': ['0.0038959037'] } };
+      if (mode === '已锁定') veto.confirmedConflict = true;
+    });
+    const pause = runtime.pause;
+    runtime.pause = async ms => { await pause(ms); state.historyTrades.reverse(); };
+    let accepted = false;
+    const pass = mode === '七位' || mode === '六位';
+    const action = verifyPepeStop(runtime, { revision: book.revision, bindingVersion: book.state.bindingVersion,
+      jobId: book.state.job!.id }, () => {}, () => { accepted = true; });
+    if (pass) await action;
+    else {
+      await assert.rejects(action, mode);
+      assert.equal(book.state.hedgeVeto?.confirmedConflict, true, mode);
+    }
+    assert.equal(accepted, pass, mode);
+    assert.equal(state.placeCalls, 2, mode);
+    assert.equal(state.cancelCalls, 0, mode);
+  }
+});
+
 test('CX-PEPE-STOP-AMOUNT 独立分段金额只能否决，均价尾零按固定精度核验，缺证不能遮住反证', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   for (const mode of ['错额', '去尾零', '五位错价', '缺均价异额', '无均价同额', '同量改额', '两轮间改额',

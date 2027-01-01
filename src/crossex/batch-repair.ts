@@ -63,12 +63,16 @@ function selectRepair(runtime: Runtime, reduce: boolean, maxReductions: number) 
     if (add && hedged.isZero()) throw conflict('未取得部分成交的对冲数量');
     return;
   }
-  const rollbackGap = () => hedged.isZero() ? remaining : remaining.minus(filled.times(hedged).div(target!));
+  // 数量配比统一在 B 腿单位内相减，循环小数仅用于显示，不能用除法后的反算等式决定能否只减。
+  const gapB = pair.ratioMode !== 'qty' ? undefined
+    : aFirst ? remaining.times(pair.ratio).minus(hedged) : remaining.minus(hedged.times(pair.ratio));
+  const rollbackGap = () => gapB ? (aFirst ? gapB.div(pair.ratio) : gapB)
+    : hedged.isZero() ? remaining : remaining.minus(filled.times(hedged).div(target!));
   const gap = rollback ? rollbackGap() : target!.minus(hedged);
   const leg = rollback ? lead : other;
   if (!gap.gt(0) || (!add && gap.gt(new D(ownedQtyFor(s, leg.symbol)).abs())) ||
       (!rollback && leg.symbol === legA.symbol && new D(job.done).plus(gap).gt(plan.qty)) ||
-      (rollback && !hedged.isZero() && !remaining.minus(gap).times(target!).eq(filled.times(hedged)))) return;
+      (rollback && !gapB && !hedged.isZero() && !remaining.minus(gap).times(target!).eq(filled.times(hedged)))) return;
   if (add && (target!.gt(maxOther) || s.leverage)) throw conflict('自动补齐超出原批次或杠杆待核对');
   const side = add ? openOrderSide(leg.side) : closeOrderSide(leg.side);
   let rejected: Order | undefined;
@@ -76,7 +80,8 @@ function selectRepair(runtime: Runtime, reduce: boolean, maxReductions: number) 
     const prev = rejects?.at(-1);
     // Read by the full original text, job, scope and binding, not lastOrders.
     // A repair has to leave room for a final legal order under both limits.
-    if (!prev || !batch.target || !target!.eq(batch.target) || target!.gt(maxOther) || s.leverage ||
+    if (!prev || !batch.target || target!.gt(maxOther) || s.leverage ||
+        (!target!.eq(batch.target) && (opening || !gapB || !hedged.isZero() || prev.qty !== batch.target)) ||
         !hedged.eq(prev.hedged) || (batch.slices ?? 0) + 1 >= MAX_GENERIC_REPAIR_SLICES ||
         (!opening && batch.reductions + 1 >= maxReductions)) return;
     rejected = book.currentMakerExecution('text', prev.text);
@@ -87,7 +92,7 @@ function selectRepair(runtime: Runtime, reduce: boolean, maxReductions: number) 
         rejected.reduceOnly !== !add || (rejected.orderType ?? 'LIMIT') !== 'LIMIT' ||
         (rejected.tif ?? 'FOK') !== (prev.text.startsWith('cx-i-') ? 'IOC' : 'FOK')) return;
   }
-  return { s, job, batch, first, pair, plan, aFirst, lead, other, filled, target, rollback, add, rollbackGap, gap, leg, side, rejected };
+  return { s, job, batch, first, pair, plan, aFirst, lead, other, filled, target, rollback, add, rollbackGap, gap, gapB, leg, side, rejected };
 }
 
 function priceRepair(now: () => number, repair: Repair, quotes: Market) {
@@ -103,8 +108,16 @@ function priceRepair(now: () => number, repair: Repair, quotes: Market) {
   }
   const leadQuote = aFirst ? quotes.gate : quotes.short;
   // 只减只取缺口内的整步。原目标及 gap 保留尾量，结算后仍须按两腿实际累计量复核。
-  const reduceSize = (size: Decimal, step: string) => pair.ratioMode === 'qty' ? size.minus(size.mod(step)) : size;
-  const tradable = add ? gap : reduceSize(gap, rule.step);
+  const reduceSize = (size: Decimal, step: string, onA: boolean) => {
+    if (!repair.gapB) return size;
+    const stepB = onA ? new D(step).times(pair.ratio) : new D(step);
+    const steps = repair.gapB.divToInt(stepB);
+    if (steps.times(stepB).gt(repair.gapB)) throw conflict('自动修复的合约、行情或数量规则不符');
+    return steps.times(step);
+  };
+  const tradable = add ? gap : reduceSize(gap, rule.step, leg.symbol === legA.symbol);
+  // 首轮对冲可落盘取整目标。仅允许已核零原号的数量也等于当前整步缺口，缩量后保留精确目标。
+  if (rejected && !repair.target!.eq(repair.batch.target!) && !tradable.eq(repair.batch.target!)) return;
   if (tradable.gt(gap) || tradable.gt(rule.maxLimit)) throw conflict('自动修复的合约、行情或数量规则不符');
   const untradeable = (size: Decimal, spec: typeof rule) => !size.gt(0) || size.lt(spec.min) || !size.mod(spec.step).isZero();
   const belowMinimum = (reason: string): never => {
@@ -112,7 +125,7 @@ function priceRepair(now: () => number, repair: Repair, quotes: Market) {
     const back = rollbackGap();
     if (leadQuote.venue === lead.venue && leadQuote.symbol === lead.symbol && leadQuote.rule &&
         !leadQuote.halted && !quoteErrors(leadQuote, now(), false).length && back.gt(0) &&
-        untradeable(reduceSize(back, leadQuote.rule.step), leadQuote.rule)) {
+        untradeable(reduceSize(back, leadQuote.rule.step, aFirst), leadQuote.rule)) {
       throw new ContractError(409, 'repair_dust', reason + '，只减零头 ' + back.toFixed() + ' 也不满足合约最小量或步长');
     }
     throw conflict(reason);
@@ -260,7 +273,7 @@ function repairGuard(
         cur.job.genericRepair.first?.text !== repair.first.text || cur.job.genericRepair.first.id !== repair.first.id ||
         cur.job.genericRepair.hedged !== batch.hedged || cur.job.genericRepair.reduced !== batch.reduced ||
         cur.job.genericRepair.slices !== batch.slices ||
-        (rejected && (cur.leverage || cur.job.genericRepair.target !== batch.target ||
+        (rejected && (cur.leverage || cur.job.genericRepair.target !== (cur.job.pending ? repair.target!.toFixed() : batch.target) ||
           cur.job.genericRepair.routerRejects?.at(-1)?.text !== rejected.text)) ||
         (cur.job.pending && cur.job.pending.text !== intent.text) || cur.job.ioc || cur.rebalance?.pending ||
         now() >= expires || (api.readBackoff?.() ?? 0) > 0 || quoteErrors(q, now(), add).length ||

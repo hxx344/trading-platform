@@ -1551,7 +1551,6 @@ export async function executeRebalance(
       // P0-7 / P2-28: 先校验连接与构造客户端再落盘 rebalance.pending，防凭据/锁失效误留未发单
       const checkDispatch = () => {
         opts.assertCanSend?.();
-        requireCurrentMarks();
         const at = now();
         if (close && (book.state.bindingVersion !== start.bindingVersion || book.state.job?.id !== start.job?.id ||
             book.state.rebalance?.authorization !== currentReb.authorization || book.state.rebalance?.config.mode !== 'close' ||
@@ -1577,8 +1576,14 @@ export async function executeRebalance(
             (!session.closeUtcMs || at > session.closeUtcMs - currentReb.config.windowEndBeforeCloseMin * 60000))
             || (currentReb.config.regularOnly && preview?.repair !== 'reduce' && koreaSession(at) !== '常规交易')) throw conflict('调仓数据过期或已离开交易窗口');
         }
+        let expired = false;
+        for (const quote of [gate, short]) if (market.isMarkCurrent?.(quote) === false) {
+          if (!market.isQuoteExpired?.(quote, true)) throw conflict('调仓预览已失效，请重新预览');
+          expired = true;
+        }
         if (market.isBookCurrent?.(target) === false) {
-          throw conflict('最新盘口已超出调仓预览保护价，请重新预览');
+          if (!market.isQuoteExpired?.(target, false)) throw conflict('最新盘口已超出调仓预览保护价，请重新预览');
+          expired = true;
         }
         if (!metrics.reduceOnly && book.state.leverage) {
           throw conflict('杠杆变更结果待核对，暂不能开仓');
@@ -1588,7 +1593,7 @@ export async function executeRebalance(
             book.state.bindingVersion !== start.bindingVersion || book.state.binding?.uid !== account.uid) {
           throw conflict('调仓状态已变化或服务正在停止，拒绝发单');
         }
-        if (clocks.some(([time, ttl]) => at >= time + ttl) ||
+        if (expired || clocks.some(([time, ttl]) => at >= time + ttl) ||
             (Number.isSafeInteger(account.at) && account.at > 0 && at >= account.at + 6000)) {
           expiredBeforeSend = true;
           throw conflict('调仓数据过期或已离开交易窗口');

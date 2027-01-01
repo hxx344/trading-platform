@@ -54,17 +54,20 @@ export function createSpecHistory() {
       return state.spec;
     };
   }
-  function current(q: Quote, markOnly = false) {
+  function status(q: Quote, markOnly = false): 'current' | 'expired' | 'revoked' {
     const now = Date.now();
-    if (markOnly && (!q.mark || !q.markAt || q.markAt > now + 1000 || now - q.markAt >= 12_000)) return false;
-    if (!needsBookSpec(q.venue)) return true;
-    const state = q.symbol ? states.get(q.symbol) : undefined;
-    const spec = q.bookSpec;
-    if (!state?.spec || !spec || !sameSpec(spec, state.spec) || spec.validAfter !== state.after
-      || now - spec.at >= 30_000 || (!markOnly && q.at <= state.after) || (q.markAt && q.markAt <= state.after)) return false;
-    return true;
+    if (markOnly && (!q.mark || !q.markAt || q.markAt > now + 1000)) return 'revoked';
+    if (needsBookSpec(q.venue)) {
+      const state = q.symbol ? states.get(q.symbol) : undefined;
+      const spec = q.bookSpec;
+      // 即使同时过期，也须优先识别规格变更、撤盘和失效的旧帧。
+      if (!state?.spec || !spec || !sameSpec(spec, state.spec) || spec.validAfter !== state.after ||
+          (!markOnly && q.at <= state.after) || (q.markAt && q.markAt <= state.after)) return 'revoked';
+      if (now - spec.at >= 30_000) return 'expired';
+    }
+    return markOnly && now - q.markAt >= 12_000 ? 'expired' : 'current';
   }
-  return { begin, current };
+  return { begin, current: (q: Quote, markOnly = false) => status(q, markOnly) === 'current', status };
 }
 
 // 合约的面值、下架状态和限额不都在 BookSpec 里。复核规则时同时撤销排队中的旧授权，

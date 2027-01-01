@@ -1069,13 +1069,18 @@ test('CX-PEPE-STOP-RACE 并行全户读取看见同仓号减仓或外部挂单�
 
 test('CX-PEPE-PAGES 固定窗口读到短页，后页反证、重叠和分页矛盾均保留争议', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
-  for (const mode of ['完整', '跨页重号', '总数变化', '错位', '后页反证', '超时', '超限']) {
+  let elapsed = 0;
+  t.mock.method(performance, 'now', () => elapsed);
+  for (const mode of ['完整', '跨页重号', '总数变化', '错位', '后页反证', '超时', '末行超时', '时钟回退', '超限']) {
     const { book, state, runtime } = await sixthPlaceBatch(t, true);
     const [maker] = state.historyTrades;
     const pages: number[] = [];
     let window = '', captured = 0;
     runtime.reads.routerVeto = (data, trade) => {
-      if (trade && Array.isArray(data) && data.some(row => row.transaction_id === maker.transaction_id)) captured++;
+      if (trade && Array.isArray(data) && data.some(row => row.transaction_id === maker.transaction_id)) {
+        captured++;
+        if (mode === '末行超时') queueMicrotask(() => queueMicrotask(() => t.mock.timers.tick(8001)));
+      }
     };
     state.tradePage = (url, trades) => {
       const page = Number(url.searchParams.get('page')), offset = (page - 1) * 100;
@@ -1093,6 +1098,10 @@ test('CX-PEPE-PAGES 固定窗口读到短页，后页反证、重叠和分页矛
         if (mode === '跨页重号') rows.push(others[0]);
         if (mode === '后页反证') rows[0] = { ...maker, price: '0.001' };
         if (mode === '超时') t.mock.timers.tick(8001);
+        if (mode === '时钟回退') {
+          t.mock.timers.setTime(Date.now() - 1000);
+          elapsed += 8001;
+        }
       }
       const total = mode === '超限' ? 1001 : mode === '跨页重号' || (mode === '总数变化' && page === 1) ? 102 : 101;
       return Response.json(rows, { headers: { 'x-pagination-total': String(total), 'x-pagination-limit': '100',
@@ -1111,6 +1120,7 @@ test('CX-PEPE-PAGES 固定窗口读到短页，后页反证、重叠和分页矛
       assert.equal(book.state.job!.status, 'review');
       if (mode === '后页反证') assert.equal(trace.check, 'trade-conflict');
       if (mode === '跨页重号') assert.equal(trace.check, 'trade-duplicate');
+      if (mode === '末行超时') assert.equal(trace.matched, 1);
     }
     assert.equal(captured, mode === '超限' ? 0 : mode === '完整' ? 2 : 1, mode);
     assert.equal(committed, mode === '完整', mode);

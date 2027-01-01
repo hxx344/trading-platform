@@ -182,13 +182,14 @@ function fixture(t: TestContext, left = defaultPair) {
       const monitor = createAdlMonitor(runtime, () => interrupts.push(id), () => { flags.fail = true; }, () => {});
       return { runtime, monitor, book, readPair };
     }
-    return { a: engine('primary', a, b), b: engine(secondary, b, a), interrupts,
+    return { a: engine('primary', a, b), b: engine(secondary, b, a), interrupts, risk,
       close() { b.close(); a.close(); } };
   }
   let session = connect(true);
   t.after(() => { session.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
     get a() { return session.a; }, get b() { return session.b; }, get interrupts() { return session.interrupts; },
+    get risk() { return session.risk; },
     dir, account, orders, events, positions, flags, lookups, reservations, purposes, writer(ok: boolean) { writer = ok; },
     restart() { session.close(); session = connect(false); },
     fire(qty: string) {
@@ -255,6 +256,9 @@ test('CX-ADL-PEER 共享腿另一组保护单未决时等待原号，不升档�
     const f = fixture(t);
     f.fire('8.5');
     await f.a.monitor.poll();
+    assert.equal(f.risk.enter(secondary, f.b.book.state), true);
+    assert.equal(f.risk.enter('primary', f.a.book.state), false);
+    f.risk.leave(secondary);
     f.flags.hidden = true;
     f.flags.fill = () => '0';
     await f.b.monitor.execute();
@@ -262,6 +266,8 @@ test('CX-ADL-PEER 共享腿另一组保护单未决时等待原号，不升档�
     f.flags.hidden = false;
     f.flags.fill = o => o.qty;
     const { monitor, book, runtime } = f.a;
+    assert.equal(f.risk.enter('primary', book.state), true);
+    f.risk.leave('primary');
     await monitor.execute();
     const blocked = book.state.adl!;
     assert.equal(blocked.incident?.status, 'checking', blocked.incident?.message);
@@ -291,7 +297,14 @@ test('CX-ADL-PEER 共享腿另一组保护单未决时等待原号，不升档�
       await resolvePendingRebalance(f.b.runtime, { keepArmForAdl: true });
       assert.equal(f.b.book.state.rebalance?.pending, null);
     }
-    await runtime.pause(mode === 'timeout' ? 90_000 : monitor.delay());
+    if (mode === 'timeout') {
+      assert.equal(f.risk.enter(secondary, f.b.book.state), true);
+      assert.equal(f.risk.enter('primary', book.state), false);
+      await runtime.pause(90_000);
+      f.risk.leave(secondary);
+      assert.equal(f.risk.enter('primary', book.state), true);
+      f.risk.leave('primary');
+    } else await runtime.pause(monitor.delay());
     await monitor.execute();
     const incident = book.state.adl!.incident!;
     if (mode === 'release') {
@@ -803,6 +816,29 @@ function routerFixture(t: TestContext, maker: 'A' | 'B' = 'B', close = false, sl
   f.flags.detail = o => o.status === 'FAIL' ? { ...orderFrame(o), reason: routerReason } : undefined;
   return f;
 }
+
+test('CX-REPAIR-SHRINK 平仓首轮整步目标路由核零只缩已证实的整步，错目标不重发', async t => {
+  for (const mode of ['match', 'target', 'step']) {
+    const f = routerFixture(t, 'A', true);
+    const adjust = f.flags.changeQuote;
+    f.flags.changeQuote = q => {
+      adjust(q);
+      if (q.symbol === hit) q.rule!.step = '0.001';
+    };
+    f.flags.fill = o => f.orders.length === 0 ? '0.095' : f.orders.length === 1 ? '0' : o.qty;
+    await executePairBatch(f.a.runtime);
+    const job = () => f.a.book.state.job!;
+    assert.equal(job().genericRepair?.target, '0.09', job().message);
+    assert.equal(job().genericRepair?.shrinkNext, true, job().message);
+    if (mode === 'target') f.a.book.update(s => { s.job!.genericRepair!.target = '0.08'; });
+    if (mode === 'step') f.flags.changeQuote = q => { adjust(q); q.rule!.step = '0.001'; };
+    f.restart();
+    for (let i = 0; i < 4 && job().autoResume; i++) await f.recover();
+    assert.deepEqual(f.orders.slice(2).map(o => [o.qty, o.reduceOnly]), mode === 'match' ? [['0.04', true], ['0.05', true]] : [], job().message);
+    assert.equal(job().autoResume, undefined);
+    if (mode === 'match') assert.match(job().message, /只减零头 0.005 .*人工/);
+  }
+});
 
 test('路由拒单核零后仅缩下一张 IOC，0.1 → 0.05 全成仍补余 0.05，开平和两种方向均按原批落账', async t => {
   for (const maker of ['A', 'B'] as const) for (const close of [false, true]) {

@@ -83,6 +83,8 @@ export function executionRead(plan: Plan, reduceOnly = false) {
 export interface MarketFeed {
   isBookCurrent?(quote: Quote): boolean;
   isMarkCurrent?(quote: Quote): boolean;
+  /** 临发校验失败后只用于判因，不能据此发单。 */
+  isQuoteExpired?(quote: Quote, markOnly: boolean): boolean;
   read(short: ShortVenue, fresh: boolean): Promise<Market>;
   readPair?(pair: PairConfig, fresh: boolean, fundingIntervals?: boolean, execution?: 'withCapacity' | 'reduceOnly'): Promise<Market>;
   readAdlPair?(pair: PairConfig, targetLeg: 'legA' | 'legB', needBothMarks: boolean): Promise<Market>;
@@ -780,9 +782,13 @@ export function createMarket(fetchImpl: typeof fetch = fetch): MarketFeed {
     return { gate: base(pair.legA, gateRule, first.bookSpec), short: base(pair.legB, shortRule, second.bookSpec) };
   }
 
+  const quoteStatus = (q: Quote, markOnly: boolean) =>
+    isTradingVenue(q.venue) && (markOnly || q.venue !== 'ASTER' || !!q.rule) && tradingRules.current(q)
+      ? specs.status(q, markOnly) : 'revoked';
   return {
-    isBookCurrent: q => isTradingVenue(q.venue) && (q.venue !== 'ASTER' || !!q.rule) && tradingRules.current(q) && specs.current(q),
-    isMarkCurrent: q => isTradingVenue(q.venue) && tradingRules.current(q) && specs.current(q, true),
+    isBookCurrent: q => quoteStatus(q, false) === 'current',
+    isMarkCurrent: q => quoteStatus(q, true) === 'current',
+    isQuoteExpired: (q, markOnly) => quoteStatus(q, markOnly) === 'expired',
     protection: (short, opening) => protection(legacyKoruPair(short), opening, symbols),
     protectionPair: protection,
     async read(short, fresh) {

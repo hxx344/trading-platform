@@ -2142,7 +2142,8 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
   }
   // 仅限人工核实正成交。原号查无和委托历史仍走严格单页；每一页都先交同户及本单核反证。
   async function* manualTradeRows(symbol: string, from: number, to: number, watch: EvidenceWatch, peers: ReadBatch['capture']) {
-    const trace = watch.stopTrace, deadline = Date.now() + 8000;
+    const trace = watch.stopTrace, deadline = Date.now() + 8000, monotonicDeadline = performance.now() + 8000;
+    const timeLeft = () => Math.min(deadline - Date.now(), monotonicDeadline - performance.now());
     const filter = '&limit=' + HISTORY_LIMIT + '&from=' + from + '&to=' + to + '&symbol=' + encodeURIComponent(symbol);
     const reader: ReadBatch = {
       uid: watch.uid, record: watch.record, openOrdersDone() {},
@@ -2153,7 +2154,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     let total: number | null = null;
     for (let offset = 0; ; offset += HISTORY_LIMIT) {
       if (trace) trace.check = 'trade-read';
-      const remaining = deadline - Date.now();
+      const remaining = Math.floor(timeLeft());
       check(remaining > 0);
       const query = 'page=' + (1 + offset / HISTORY_LIMIT) + filter;
       const reply = await historyReply('history_trades', query, reader, Math.min(remaining, 4000), trace, offset);
@@ -2163,11 +2164,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const h = parsePageHeaders(reply.headers), count = offset + page.length;
       total ??= h.total;
       // 即使 total 正好整页，也须读到短页；跨页的成交号由调用方在同一个集合中核重。
-      check(Date.now() <= deadline && !h.headerInvalid && !h.hasContentRange && count <= MANUAL_TRADE_LIMIT &&
+      check(timeLeft() > 0 && !h.headerInvalid && !h.hasContentRange && count <= MANUAL_TRADE_LIMIT &&
         (h.offset === null || h.offset === offset) && (h.limit === null || h.limit === HISTORY_LIMIT) &&
         (h.total === null || h.total === total) && (total === null || (total <= MANUAL_TRADE_LIMIT &&
           (page.length === HISTORY_LIMIT ? total >= count : total === count))), 'CrossEx 原号逐笔分页不完整');
       yield* page;
+      if (trace) trace.check = 'trade-page';
+      check(timeLeft() > 0, 'CrossEx 原号逐笔分页不完整');
       if (page.length < HISTORY_LIMIT) return;
     }
   }

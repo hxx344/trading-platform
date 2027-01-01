@@ -3239,12 +3239,13 @@ test('PEPE B 腿原号恢复不继承上一批退避和减仓决策，三轮回�
 });
 
 // 与状态机共用真实 SQLite、原号核对和定价，仅替换账户、行情、交易网关与时钟。
-function repairReplay(t: TestContext, opening = false, aFirst = false) {
+function repairReplay(t: TestContext, opening = false, aFirst = false, ratio = 1000) {
   const dir = mkdtempSync(join(tmpdir(), 'cx-repair-budget-'));
   let at = 1_800_000_000_000;
   const now = () => at;
-  const a = 'BINANCE_FUTURE_1000PEPE_USDT', b = 'OKX_FUTURE_PEPE_USDT';
-  const pair: PairConfig = { id: 'spread', ratioMode: 'qty', ratio: '1000',
+  const a = ratio === 1000 ? 'BINANCE_FUTURE_1000PEPE_USDT' : 'BINANCE_FUTURE_ETH_USDT';
+  const b = ratio === 1000 ? 'OKX_FUTURE_PEPE_USDT' : 'OKX_FUTURE_ETH_USDT';
+  const pair: PairConfig = { id: 'spread', ratioMode: 'qty', ratio: String(ratio),
     legA: { venue: 'BINANCE', symbol: a, side: 'LONG' }, legB: { venue: 'OKX', symbol: b, side: 'SHORT' } };
   const plan = parsePlan({ action: opening ? 'open' : 'close', short: 'OKX', mode: 'maker', makerLeg: aFirst ? 'A' : 'B', pair,
     qty: '100000', slice: '50000', spreadBps: '-10', slippageBps: '10', intervalSec: 2, feeBps: '5', dividend: '0',
@@ -3300,12 +3301,12 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
     const price = aFirst ? '0.0038468' : '0.0000038468';
     const first: Order = { text: 'cx-m-' + batch, venue: aFirst ? 'BINANCE' : 'OKX', symbol: aFirst ? a : b,
       side: opening === aFirst ? 'BUY' : 'SELL', reduceOnly: !opening, orderType: 'LIMIT', tif: 'POC',
-      qty: aFirst ? '50000' : '50000000', price,
-      id: String(100 + done), filled: String(firstFill * (aFirst ? 1 : 1000)), average: price, terminal: true,
+      qty: aFirst ? '50000' : String(50000 * ratio), price,
+      id: String(100 + done), filled: String(firstFill * (aFirst ? 1 : ratio)), average: price, terminal: true,
       status: 'CANCELLED', at: at - 1000 };
-    const deltaA = aFirst ? firstFill : hedged, deltaB = aFirst ? hedged : firstFill;
+    const deltaA = aFirst ? firstFill : hedged, deltaB = aFirst ? hedged : firstFill * ratio;
     positions[a] = String(base + (opening ? deltaA : -deltaA));
-    positions[b] = String(-1000 * (base + (opening ? deltaB : -deltaB)));
+    positions[b] = String(-base * ratio + (opening ? -deltaB : deltaB));
     book.update(s => {
       s.binding = { uid: '1001', fingerprint: 'fixture' };
       s.activePair = pair;
@@ -3317,9 +3318,9 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
         autoResume: { attempts: 1, generic: true, until, done: String(done + deltaA), reduces: priorReductions,
           tries: hedged ? 3 : 0, residual: positions[a] + '/' + positions[b], residualAt: at - 4000 },
         genericRepair: firstFill ? { batch, binding: s.bindingVersion, until, pair: pairKey(pair), beforeDone: String(done),
-          beforeA: String(base), beforeB: String(-base * 1000), maxA: '50000', maxB: '50000000',
-          first, target: String(firstFill * (aFirst ? 1000 : 1)), reduced: '0',
-          hedged: String(hedged * (aFirst ? 1000 : 1)), reductions: 0, priorReductions } : undefined,
+          beforeA: String(base), beforeB: String(-base * ratio), maxA: '50000', maxB: String(50000 * ratio),
+          first, target: String(firstFill * (aFirst ? ratio : 1)), reduced: '0',
+          hedged: String(hedged), reductions: 0, priorReductions } : undefined,
       };
     }, undefined, firstFill ? first : undefined);
     if (firstFill) await seedPositions(book, account());
@@ -3336,6 +3337,24 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
   return { get book() { return book; }, get job() { return book.state.job!; }, runtime, seed, resume, restart, now,
     attempts, options, positions, a, b, orders };
 }
+
+test('CX-REPAIR-RATIO 循环小数配比回退只减最大安全整步，留下原比例余量', async t => {
+  for (const ratio of [3, 7]) {
+    const f = repairReplay(t, true, true, ratio);
+    await f.seed(0, 10, 1);
+    await f.resume();
+    assert.deepEqual(f.attempts.map(i => [i.symbol, i.side, i.qty, i.reduceOnly]), [[f.a, 'SELL', '9', true]], f.job.message);
+    assert.equal(f.positions[f.a], '1');
+    assert.equal(f.positions[f.b], '-1');
+    assert.equal(f.job.done, '1');
+    assert.equal(f.job.genericRepair!.slices, 1);
+    f.restart();
+    await f.resume();
+    assert.match(f.job.message, /只减零头.*人工/);
+    assert.equal(f.job.autoResume, undefined);
+    assert.equal(f.attempts.length, 1);
+  }
+});
 
 test('CX-REPAIR-STEP 平仓补差和开仓回退先只减整步，余量留本批，重启不重复', async t => {
   for (const mode of ['no-hedge', 'zero', 'partial', 'rollback', 'dust', 'exact', 'late'] as const) {

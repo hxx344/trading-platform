@@ -14,6 +14,7 @@ import type { Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch } from '../src/crossex/generic-exec.ts';
 import { D, parsePlan } from '../src/crossex/guards.ts';
 import { digest, ledgerStore, openLedger, recordJoblessExecution } from '../src/crossex/ledger.ts';
+import { createSpecHistory } from '../src/crossex/book-spec.ts';
 import type { Market, Quote, Rule, Tier } from '../src/crossex/market.ts';
 import { legacyKoruPair, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { computePairPricing, pairWaitRisk, requiredMarginForGenericLeg } from '../src/crossex/pair-pricing.ts';
@@ -363,9 +364,13 @@ test('P1-4: rebalance 同步 OrderRejected 在 auto 下指数退避、满 5 次�
 });
 
 test('CX-REBALANCE-QUEUE 临发排队过期保留自动授权和原计数，冷却重采，反证保留原号', async t => {
-  for (const mode of ['account', 'book', 'evidence', 'revoked'] as const) {
+  const start = Date.parse('2026-12-24T15:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  for (const mode of ['account', 'book', 'mark', 'spec', 'spec-revoked', 'evidence', 'revoked'] as const) {
     const dir = mkdtempSync(join(tmpdir(), 'cx-reb-queue-'));
-    let now = Date.parse('2026-12-24T15:00:00Z');
+    let now = start;
+    t.mock.timers.setTime(now);
+    const specs = createSpecHistory();
     const store = ledgerStore(), risk = portfolioRisk(store, () => now);
     const book = openLedger(dir, () => {}, undefined, () => now, undefined, store);
     t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -381,12 +386,16 @@ test('CX-REBALANCE-QUEUE 临发排队过期保留自动授权和原计数，冷�
     let posts = 0, reads = 0, markets = 0, queued = true;
     const read = async () => {
       markets++;
-      return { gate: quoteOf('GATE', a, '100', '100.1', '100', now),
+      const gate = quoteOf('GATE', a, '100', '100.1', '100', now);
+      gate.bookSpec = specs.begin(a)({ at: now - (mode === 'spec' && queued ? 25_000 : 0), value: '1' });
+      return { gate,
         short: quoteOf('BINANCE', b, '100', '100.1', '100', now - (mode === 'book' && queued ? 100 : 0)) };
     };
     const texts: string[] = [];
     const rt: Runtime = {
-      book, market: { read, readPair: read }, reads: privateReads(book), now: () => now,
+      book, market: { read, readPair: read, isBookCurrent: q => specs.current(q),
+        isMarkCurrent: q => specs.current(q, true), isQuoteExpired: (q, markOnly) => specs.status(q, markOnly) === 'expired' },
+      reads: privateReads(book), now: () => now,
       pause: async ms => { now += ms; }, stopping: () => false, async cancelMaker() { assert.fail(); },
       client: guard => {
         const api = createClient({ key: 'fixture', secret: 'fixture' }, async (_url, init) => {
@@ -401,7 +410,9 @@ test('CX-REBALANCE-QUEUE 临发排队过期保留自动授权和原计数，冷�
             for (let n = 0; n < risk.config().limits.concurrency; n++) risk.dispatch('peer-' + n, intent, () => false);
             const waiting = risk.dispatch('primary', intent, () => false);
             assert.ok(waiting);
-            now += mode === 'book' ? 5901 : 6001;
+            now += mode === 'book' ? 5901 : mode === 'spec' ? 5000 : mode === 'mark' || mode === 'spec-revoked' ? 12_000 : 6001;
+            t.mock.timers.setTime(now);
+            if (mode === 'spec-revoked') specs.begin(a)({ at: now, value: '2' });
             risk.leave('peer-0');
             await waiting;
             queued = false;
@@ -420,7 +431,8 @@ test('CX-REBALANCE-QUEUE 临发排队过期保留自动授权和原计数，冷�
     const run = () => executeRebalance(rt, pair, { auto: true, assertCanSend() {
       if (!queued && mode === 'revoked') throw new Error('revoked');
     } }).finally(() => risk.leave('primary'));
-    await assert.rejects(run(), mode === 'evidence' ? /证据/ : mode === 'revoked' ? /未发出/ : /过期/);
+    const revoked = mode === 'revoked' || mode === 'spec-revoked';
+    await assert.rejects(run(), mode === 'evidence' ? /证据/ : revoked ? /未发出/ : /过期/);
     const reb = book.state.rebalance!;
     assert.equal(posts, 0);
     assert.equal(reb.daily?.attempts, 1);
@@ -431,11 +443,12 @@ test('CX-REBALANCE-QUEUE 临发排队过期保留自动授权和原计数，冷�
       continue;
     }
     assert.equal(reb.pending, null);
-    assert.equal(reb.config.enabled, mode !== 'revoked');
-    if (mode === 'revoked') continue;
+    assert.equal(reb.config.enabled, !revoked, mode);
+    if (revoked) continue;
     assert.equal(reb.cooldownUntil, now + 60_000);
     assert.match(reb.lastResult!.message, /过期.*未发出.*冷却/);
     now += 60_000;
+    t.mock.timers.setTime(now);
     await run();
     assert.equal(posts, 1);
     assert.equal(new Set(texts).size, 2);

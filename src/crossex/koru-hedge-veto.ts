@@ -28,7 +28,9 @@ export async function verifyKoruDispute({ book, reads }: Runtime, api: CrossExCl
     throw conflict('拒单原号仍需人工核对，不得重复结算');
   }
   if (order.filled === '0') {
-    if (prior.id || prior.interrupted) throw conflict('原号核零或反证记录中断，不能按零成交重复结算');
+    if (prior.id || prior.interrupted || book.evidence.pendingIdentityConflict) {
+      throw conflict('原号核零或反证记录中断，不能按零成交重复结算');
+    }
     return;
   }
   const zero = book.currentMakerExecution('text', intent.text);

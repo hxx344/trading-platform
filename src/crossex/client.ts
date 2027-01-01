@@ -1635,13 +1635,15 @@ export function boundKoruEcho(watch: EvidenceWatch, row: Row, trade: boolean, no
 export function paramConflict(row: Row, intent: Intent, trade: boolean) {
   const inc = isIncrementalOrder(intent);
   const generic = isGenericBatchOrder(intent.text);
+  // 详情、逐笔和迟到回声都须把异常属性留作身份反证，后续省略这些字段不能自动解封。
+  const repair = isKoruRepairIntent(intent);
   const market = isMarketOrder(intent);
   if ((!absent(row.text) && row.text !== intent.text) ||
       (!absent(row.client_order_id) && row.client_order_id !== intent.text) ||
       otherOrderContract(row, intent) || (row.side != null && row.side !== intent.side) ||
       (row.business_type != null && row.business_type !== 'FUTURE') ||
-      ((inc || generic) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
-      (generic && !absent(row.attribute) && row.attribute !== 'COMMON') ||
+      ((inc || generic || repair) && !absent(row.position_mode) && row.position_mode !== 'SINGLE') ||
+      ((generic || repair) && !absent(row.attribute) && row.attribute !== 'COMMON') ||
       (row.position_side != null && row.position_side !== 'NONE' && !(inc && trade && row.position_side === '')) ||
       (row.reduce_only != null && row.reduce_only !== String(intent.reduceOnly))) return true;
   if (trade) return false;

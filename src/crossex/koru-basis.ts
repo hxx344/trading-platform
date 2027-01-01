@@ -295,13 +295,15 @@ export function captureMakerGate(book: Book, link: MakerLink) {
 export function verifyKoruCorrectionPositions(s: Ledger, a: Account, order: Order, sentAt: number) {
   const job = s.job!, basis = basisOf(job), short = job.plan.short;
   const fail = (): never => { throw conflict('原号成交后的持仓身份或更新时间无法确认'); };
-  if (!basis || !s.activePair || !a.positionVersion || basis.gateRevoked || a.uid !== s.binding?.uid ||
+  if (!basis || !s.activePair || basis.gateRevoked || a.uid !== s.binding?.uid ||
       basis.binding !== s.bindingVersion || basis.job !== job.id || basis.action !== job.plan.action ||
       basis.pair !== pairKey(s.activePair) || basis.pair !== pairKey(resolvePair(job.plan))) return fail();
   const meta = makerBase(a);
   for (const v of legs(job)) {
+    if (vetoed(basis, v, a)) return fail();
+    // 最后一笔只减后全户为空时接口没有仓号或版本，仍由调用方双读完整列表并逐腿比对。
     if (total(a, v).isZero()) continue;
-    if (vetoed(basis, v, a) || (v === order.venue && (meta?.positionUpdates[v] ?? 0) < order.at)) return fail();
+    if (!a.positionVersion || (v === order.venue && (meta?.positionUpdates[v] ?? 0) < order.at)) return fail();
     if (v === short && !basis.short) {
       const id = closePositionId(a, short), created = Number(meta?.positions[short]?.[1]);
       if (!basis.flatShort || basis.shortAt || !basis.gate || basis.action !== 'open' ||

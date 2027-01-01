@@ -37,7 +37,7 @@
 
 | 等级与编号 | 触发条件和处理 | 回归断言 |
 | --- | --- | --- |
-| P1 `CX-NEXT-MAKER` | 上批完成或撤余的旧文案使下一批正常挂单仍报未决。`crossex-display.ts` 按原单终态、批号、方向和数量核对上一批进度，同时核对当前组合与任务。 | [组合单测](../../web/test/crossex-portfolio.test.mjs#L581)和[工作台](../../web/browser/crossex-portfolio.test.mjs#L1747)覆盖 PEPE 双向挂单。正常下一批仍占用组合并显示在途。缺回号、拒绝、未知、冲突、过期或批号矛盾仍警示。 |
+| P1 `CX-NEXT-MAKER` | 上批完成或撤余的旧文案使下一批正常挂单仍报未决。`crossex-display.ts` 按原单终态、批号、方向和数量核对上一批进度，同时核对当前组合与任务。 | [组合单测](../../web/test/crossex-portfolio.test.mjs#L581)和[工作台](../../web/browser/crossex-portfolio.test.mjs#L406)覆盖 PEPE 双向挂单。正常下一批仍占用组合并显示在途。缺回号、拒绝、未知、冲突、过期或批号矛盾仍警示。 |
 | P2 `CX-LEGACY-HISTORY` | 旧 KORU 与其他合约的同号历史误报。`conflictingOrder` 按客户号、场所和合约判定。 | [组合单测](../../web/test/crossex-portfolio.test.mjs#L639)区分 KORU 和 PEPE。客户号命中、身份缺失和活动单矛盾不能忽略。 |
 | P2 `CX-RECEIPT-RISK` | 一键平衡的部分未核实回执可以关闭。`use-crossex-session.ts` 和 `CrossExPage.tsx` 改按操作匹配完整成功回执。 | [表单单测](../../web/test/crossex-form.test.mjs#L46)和[平衡页](../../web/browser/crossex-balance.test.mjs#L595)检查受理号不符、持仓未能核实和未知结果。仅确认成功的回执提供关闭按钮。 |
 
@@ -74,7 +74,7 @@ node --test --test-reporter=spec --test-concurrency=2 --test-timeout=90000 --tes
 
 首轮候选 `2cdc5ac5` 的[运行 52767073633](https://github.com/hxx344/trading-platform/actions/runs/52767073633)失败，未合入主线。浏览器分片 1、3 分别在该版 `web/browser/crossex-books.test.mjs:400`、`web/browser/crossex-pairs.test.mjs:72` 等待「挂单在途」时超时。自动重试仍在同两处失败，Windows 原生替身也复现了两个超时。
 
-**CX-MAKER-FIXTURES**　正常开仓场景缺少 `reduceOnly: false` 或对应组合行，页面按证据不全保留警示。`2cdc5ac5..b9d32c05` 只修改上述两个测试，按首腿意图和组合投影同步任务、持仓、开仓标志及零成交进度。保留[Gate 缺开仓标志](../../web/browser/crossex-books.test.mjs#L403)及[PEPE 缺组合行、实仓矛盾和过期](../../web/browser/crossex-pairs.test.mjs#L110)的反例。缺证时仍显示原号和警示，证据齐全时恢复在途展示。生产代码和已复核结论不变。
+**CX-MAKER-FIXTURES**　正常开仓场景缺少 `reduceOnly: false` 或对应组合行，页面按证据不全保留警示。`2cdc5ac5..b9d32c05` 只修改上述两个测试，按首腿意图和组合投影同步任务、持仓、开仓标志及零成交进度。保留[Gate 缺开仓标志](../../web/browser/crossex-books.test.mjs#L403)及[PEPE 缺组合行、实仓矛盾和过期](../../web/browser/crossex-pairs.test.mjs#L81)的反例。缺证时仍显示原号和警示，证据齐全时恢复在途展示。生产代码和已复核结论不变。
 
 修复分支 `8ef6323f` 在 1280、390 两种宽度定向执行两次，每次 2/2 通过。集成版 `b9d32c05` 的 `pnpm lint:ts` 通过，`node --test --test-reporter=spec --test-concurrency=2 web/browser/crossex-books.test.mjs web/browser/crossex-pairs.test.mjs` 通过 16/16。`2cdc5ac5..b9d32c05` 独立增量复核通过，缺证、账实差异、过期和零发单断言保留，未发现新增 P0、P1 或 P2。
 

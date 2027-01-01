@@ -18,7 +18,7 @@ import { isGenericBalanceHedgeText, isGenericBatchOrder, isGenericHedgeText, isG
   koruBalanceKind, mentionsOrderText } from './order-identity.ts';
 import { confirmedOtherContract, otherOrderContract, sameOrderContract } from './order-contract.ts';
 import { ALL_VENUES, isAdlRebalanceOrderText, isMarketOrderVenue, isTradingVenue, batchPrefix, incremental, iocBatch, isGenericChildOrder, isGenericFirstText, isGenericLimitIoc, isIncrementalOrder, isMakerTif, isMarketOrder, isRebalanceOrderText, LEGACY_VENUES, makerBatch, usesKoruOpenRecovery } from './types.ts';
-import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadWatch, Trade, Venue } from './types.ts';
+import type { Account, Credentials, CrossExClient, EvidenceWatch, HistoryKind, HistoryPageHeaders, HistoryPageReply, Intent, LegacyVenue, Observation, Order, Plan, PositionDetail, ReadBatch, ReadWatch, Trade, Venue } from './types.ts';
 
 const HOST = 'https://api.gateio.ws';
 const PREFIX = '/api/v4/crossex/';
@@ -32,6 +32,7 @@ const isLegacySym = (sym: string) => {
 const FINISHED = new Set(['FILLED', 'FAIL', 'REJECT', 'CANCELLED']);
 const PENDING = new Set(['NEW', 'OPEN', 'PARTIALLY_FILLED']);
 const HISTORY_LIMIT = 100;
+const MANUAL_TRADE_LIMIT = 1000;
 const LIVE_LEG_TIMEOUT = 2000;
 const DENIED = new Set(['INVALID_KEY', 'INVALID_CREDENTIALS', 'INVALID_SIGNATURE', 'IP_FORBIDDEN',
   'READ_ONLY', 'FORBIDDEN', 'REQUEST_EXPIRED', 'ACCOUNT_LOCKED']);
@@ -61,6 +62,8 @@ export class OrderRejected extends Error {
     this.code = code;
   }
 }
+// 组合调度在调用交易通道之前明确拦截。交易所返回的拒单码不能产生此类型。
+export class AdlPeerBusy extends OrderRejected {}
 const transientReadStatus = (status: number) => [408, 429, 500, 502, 503, 504].includes(status);
 // Keep order IDs, client text, symbols and query strings out of diagnostics.
 function readSource(path: string) {
@@ -2102,11 +2105,11 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
-  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number,
-    trace?: EvidenceWatch['stopTrace']) {
+  async function historyReply(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number,
+    trace?: EvidenceWatch['stopTrace'], offset = 0) {
     const reply = await request('GET', path, query, undefined, timeoutMs);
     if (trace && Array.isArray(reply.data)) {
-      trace.rows = reply.data.length;
+      trace.rows = offset + reply.data.length;
       try {
         const total = reply.headers.get('x-pagination-total');
         if (total && /^\d{1,15}$/.test(total)) trace.reportedTotal = Number(total);
@@ -2116,7 +2119,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
       throw new OrderEvidence();
     }
-    const data = dataOf(reply);
+    return { data: dataOf(reply), headers: reply.headers };
+  }
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number,
+    trace?: EvidenceWatch['stopTrace']) {
+    const reply = await historyReply(path, query, watch, timeoutMs, trace);
+    const { data } = reply;
     // Some API v4 responses add pagination headers. A short body must not overrule contrary metadata.
     if (Array.isArray(data)) {
       const total = reply.headers.get('x-pagination-total');
@@ -2131,6 +2139,37 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       }
     }
     return data;
+  }
+  // 仅限人工核实正成交。原号查无和委托历史仍走严格单页；每一页都先交同户及本单核反证。
+  async function* manualTradeRows(symbol: string, from: number, to: number, watch: EvidenceWatch, peers: ReadBatch['capture']) {
+    const trace = watch.stopTrace, deadline = Date.now() + 8000;
+    const filter = '&limit=' + HISTORY_LIMIT + '&from=' + from + '&to=' + to + '&symbol=' + encodeURIComponent(symbol);
+    const reader: ReadBatch = {
+      uid: watch.uid, record: watch.record, openOrdersDone() {},
+      capture(data, trade) {
+        try { peers(data, trade); } finally { observe(watch, data, 'trades'); }
+      },
+    };
+    let total: number | null = null;
+    for (let offset = 0; ; offset += HISTORY_LIMIT) {
+      if (trace) trace.check = 'trade-read';
+      const remaining = deadline - Date.now();
+      check(remaining > 0);
+      const query = 'page=' + (1 + offset / HISTORY_LIMIT) + filter;
+      const reply = await historyReply('history_trades', query, reader, Math.min(remaining, 4000), trace, offset);
+      if (trace) trace.check = 'trade-fields';
+      const page = rows(reply.data, HISTORY_LIMIT);
+      if (trace) trace.check = 'trade-page';
+      const h = parsePageHeaders(reply.headers), count = offset + page.length;
+      total ??= h.total;
+      // 即使 total 正好整页，也须读到短页；跨页的成交号由调用方在同一个集合中核重。
+      check(Date.now() <= deadline && !h.headerInvalid && !h.hasContentRange && count <= MANUAL_TRADE_LIMIT &&
+        (h.offset === null || h.offset === offset) && (h.limit === null || h.limit === HISTORY_LIMIT) &&
+        (h.total === null || h.total === total) && (total === null || (total <= MANUAL_TRADE_LIMIT &&
+          (page.length === HISTORY_LIMIT ? total >= count : total === count))), 'CrossEx 原号逐笔分页不完整');
+      yield* page;
+      if (page.length < HISTORY_LIMIT) return;
+    }
   }
   async function listReply(path: 'open_orders' | 'history_orders' | 'history_trades', query: string, watch?: ReadWatch,
     timeoutMs = 6000, allowUnparsed = false, auditMaker = false) {
@@ -2765,21 +2804,9 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       check(cleanReports.has(order) && order.terminal && order.status === 'FILLED' && order.filled === order.qty && id(order.id) &&
         Number.isSafeInteger(order.at) && order.at > PROOF_GUARD_MS && order.at <= Date.now() + 1000);
       const from = order.at - PROOF_GUARD_MS, to = Math.min(Date.now(), order.at + PROOF_GUARD_MS);
-      const query = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + from + '&to=' + to + '&symbol=' + encodeURIComponent(symbol);
-      // 完整原页在分页与解析之前送给同户其他组合，不能用它为别组绑定原号或确认成交。
-      const page = await historyRows('history_trades', query, {
-        uid: owner, record: watch.record, openOrdersDone() {},
-        capture(data, trade) {
-          try { peers(data, trade); } finally { observe(watch, data, 'trades'); }
-        },
-      }, 4000, trace);
-      if (trace) trace.check = Array.isArray(page) && page.length >= HISTORY_LIMIT ? 'trade-page' : 'trade-fields';
-      const raw = rows(page, HISTORY_LIMIT);
-      if (trace) trace.check = 'trade-page';
-      check(raw.length < HISTORY_LIMIT);
       const seen = new Set<string>(), result: Trade[] = [];
       if (trace) trace.matched = 0;
-      for (const row of raw) {
+      for await (const row of manualTradeRows(symbol, from, to, watch, peers)) {
         if (trace) trace.check = 'trade-identity';
         check(row.user_id === owner && row.symbol === symbol && cleanMakerFields(row) &&
           contractInfo(row, owner, new Set([symbol]))?.venue === order.venue);
@@ -2843,17 +2870,12 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       check(batch.uid === user && accountOrderChecks.get(order) === true && isKoruRepairIntent(intent) &&
         order.text === intent.text && order.terminal && order.filled !== '0' &&
         Number.isSafeInteger(sentAt) && sentAt > 0 && sentAt <= order.at && order.at <= Date.now());
-      const query = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + (sentAt - PROOF_GUARD_MS) +
-        '&to=' + Date.now() + '&symbol=' + encodeURIComponent(sym);
-      // 整页先交给同户各组合否决旧原号，分页损坏和后续定向校验失败也不能丢掉反证。
-      const raw = await historyRows('history_trades', query, batch);
-      observe(watch, raw, 'trades');
-      check(Array.isArray(raw) && raw.length < HISTORY_LIMIT, 'CrossEx 原号逐笔分页不完整');
+      const from = sentAt - PROOF_GUARD_MS, to = Date.now();
       const fills: Trade[] = [], seen = new Set<string>();
-      for (const row of rows(raw, HISTORY_LIMIT)) {
+      for await (const row of manualTradeRows(sym, from, to, watch, (data, trade) => batch.capture(data, trade))) {
         check(row.user_id === user && row.symbol === sym && contractInfo(row, user)?.venue === intent.venue);
         const fill = parseTrade(row, intent.venue, sym);
-        check(fill.orderId && fill.text && !seen.has(fill.id));
+        check(fill.orderId && fill.text && fill.at >= from && fill.at <= to && !seen.has(fill.id));
         seen.add(fill.id);
         if (fill.text !== intent.text && fill.orderId !== order.id) continue;
         check(fill.text === intent.text && fill.orderId === order.id && fill.side === intent.side &&

@@ -1541,6 +1541,8 @@ export async function executeRebalance(
       },
     });
     let acknowledged = false;
+    // 通道可能重包临发异常。此标记只属于本张意图，仍须核实未发和全部反证。
+    let expiredBeforeSend = false;
     try {
       opts.assertCanSend?.();
       if (!metrics.reduceOnly && book.state.leverage) {
@@ -1551,7 +1553,6 @@ export async function executeRebalance(
         opts.assertCanSend?.();
         requireCurrentMarks();
         const at = now();
-        requireOwned(book.state, account, at);
         if (close && (book.state.bindingVersion !== start.bindingVersion || book.state.job?.id !== start.job?.id ||
             book.state.rebalance?.authorization !== currentReb.authorization || book.state.rebalance?.config.mode !== 'close' ||
             !closeWindow(pair, currentReb.config, at) || day !== nyseMarketCloseInfo(at).nyDate)) {
@@ -1559,12 +1560,14 @@ export async function executeRebalance(
         }
         const { gate, short } = freshMarket;
         const target = metrics.targetLeg === 'legA' ? gate : short;
+        const clocks: [number, number][] = [[gate.markAt, 12_000], [short.markAt, 12_000],
+          [target.ruleAt, 30_000], [target.at, 6000]];
+        if (!metrics.reduceOnly) clocks.push([target.capacityAt, 6000]);
         if (gate.symbol !== pair.legA.symbol || short.symbol !== pair.legB.symbol ||
             gate.venue !== pair.legA.venue || short.venue !== pair.legB.venue ||
-            Math.abs(gate.markAt - short.markAt) > 2000 ||
-            [gate, short].some(q => !q.mark || stale(q.markAt, at, 12_000)) ||
-            !target.rule || stale(target.ruleAt, at, 30_000) || stale(target.at, at, 6000) ||
-            (!metrics.reduceOnly && (target.capacityError || stale(target.capacityAt, at, 6000)))) {
+            Math.abs(gate.markAt - short.markAt) > 2000 || !gate.mark || !short.mark ||
+            !target.rule || (!metrics.reduceOnly && target.capacityError) ||
+            clocks.some(([time]) => !Number.isSafeInteger(time) || time <= 0 || time > at + 1000)) {
           throw conflict('调仓数据过期或已离开交易窗口');
         }
         if (koreaPair(pair)) {
@@ -1581,9 +1584,16 @@ export async function executeRebalance(
           throw conflict('杠杆变更结果待核对，暂不能开仓');
         }
         const live = book.state.rebalance?.pending;
-        if (runtime.stopping() || book.blocked || live?.intent.text !== intent.text || live.evidenceSeen || live.conflict) {
+        if (runtime.stopping() || book.blocked || live?.intent.text !== intent.text || live.evidenceSeen || live.conflict ||
+            book.state.bindingVersion !== start.bindingVersion || book.state.binding?.uid !== account.uid) {
           throw conflict('调仓状态已变化或服务正在停止，拒绝发单');
         }
+        if (clocks.some(([time, ttl]) => at >= time + ttl) ||
+            (Number.isSafeInteger(account.at) && account.at > 0 && at >= account.at + 6000)) {
+          expiredBeforeSend = true;
+          throw conflict('调仓数据过期或已离开交易窗口');
+        }
+        requireOwned(book.state, account, at);
       };
       const beforeSend = () => {
         try { checkDispatch(); }
@@ -1632,7 +1642,8 @@ export async function executeRebalance(
       if (error instanceof OrderRejected) {
         await runtime.reads.settle(intent.text, () => {
           const curPending = book.state.rebalance?.pending;
-          if (curPending && hasRebalanceEvidence(curPending)) {
+          if (curPending?.intent.text !== intent.text) throw conflict('调仓状态已变化或服务正在停止，拒绝发单');
+          if (hasRebalanceEvidence(curPending)) {
             const hasDirectEvidence = Boolean(
               curPending.evidenceSeen || curPending.orderId || curPending.positive || curPending.filled !== '0',
             );
@@ -1648,7 +1659,10 @@ export async function executeRebalance(
             const at = now();
             let stopMsg: string | undefined;
             if (auto) {
-              if (error.fatal) {
+              if (expiredBeforeSend) {
+                reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
+                stopMsg = '自动调仓发送前账户或行情已过期，委托未发出（' + intent.text + '），冷却后重新核对账户和行情';
+              } else if (error.fatal) {
                 reb.config = { ...reb.config, enabled: false };
                 reb.cooldownUntil = at + REBALANCE_COOLDOWN_MS;
                 stopMsg = '自动调仓委托未发出或被拒绝（' + intent.text + '）' + error.message + '，已自动暂停自动调仓';
@@ -1687,7 +1701,7 @@ export async function executeRebalance(
         if (sliceIdx > 0 && anySent) {
           return `${lastMessage}；后续切片被拒绝：${error.message}`;
         }
-        throw conflict(error.message);
+        throw conflict(auto && expiredBeforeSend ? '自动调仓发送前账户或行情已过期，委托未发出' : error.message);
       }
       opts.onDispatched?.();
       if (error instanceof OrderEvidence && !error.unrelated) {

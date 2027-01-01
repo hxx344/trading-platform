@@ -98,24 +98,26 @@ function priceRepair(now: () => number, repair: Repair, quotes: Market) {
   const buy = side === 'BUY';
   const rule = q.rule;
   if (!rule || q.halted || quoteErrors(q, now(), add).length ||
-      !new D(q.ask!).gt(q.bid!) || !new D(q.bid!).gt(0) || !new D(q.mark!).gt(0) ||
-      gap.gt(rule.maxLimit)) {
+      !new D(q.ask!).gt(q.bid!) || !new D(q.bid!).gt(0) || !new D(q.mark!).gt(0)) {
     throw conflict('自动修复的合约、行情或数量规则不符');
   }
   const leadQuote = aFirst ? quotes.gate : quotes.short;
-  // 只在核清原单、归属和规则后判断零头。沿用原目标精确反算，只减不检查开仓最低名义额。
-  const untradeable = (size: Decimal, spec: typeof rule) => size.lt(spec.min) || !size.mod(spec.step).isZero();
+  // 只减只取缺口内的整步。原目标及 gap 保留尾量，结算后仍须按两腿实际累计量复核。
+  const reduceSize = (size: Decimal, step: string) => pair.ratioMode === 'qty' ? size.minus(size.mod(step)) : size;
+  const tradable = add ? gap : reduceSize(gap, rule.step);
+  if (tradable.gt(gap) || tradable.gt(rule.maxLimit)) throw conflict('自动修复的合约、行情或数量规则不符');
+  const untradeable = (size: Decimal, spec: typeof rule) => !size.gt(0) || size.lt(spec.min) || !size.mod(spec.step).isZero();
   const belowMinimum = (reason: string): never => {
     if (!add) throw new ContractError(409, 'repair_dust', '只减零头 ' + gap.toFixed() + ' 不满足合约最小量或步长');
     const back = rollbackGap();
     if (leadQuote.venue === lead.venue && leadQuote.symbol === lead.symbol && leadQuote.rule &&
         !leadQuote.halted && !quoteErrors(leadQuote, now(), false).length && back.gt(0) &&
-        untradeable(back, leadQuote.rule)) {
+        untradeable(reduceSize(back, leadQuote.rule.step), leadQuote.rule)) {
       throw new ContractError(409, 'repair_dust', reason + '，只减零头 ' + back.toFixed() + ' 也不满足合约最小量或步长');
     }
     throw conflict(reason);
   };
-  if (untradeable(gap, rule)) belowMinimum('自动修复的数量规则不符（最小量或步长）');
+  if (untradeable(tradable, rule)) belowMinimum('自动修复的数量规则不符（最小量或步长）');
   const slip = new D(plan.slippageBps).div(10_000);
   let limit = buy ? down(new D(q.ask!).times(slip.plus(1)), rule.tick)
     : up(new D(q.bid!).times(new D(1).minus(slip)), rule.tick);
@@ -125,10 +127,10 @@ function priceRepair(now: () => number, repair: Repair, quotes: Market) {
     limit = pepeSecondLimit(sizes, aFirst, first, buy, plan.spreadBps, rule.tick, limit);
   }
   limit = inwardPrice(q, limit, buy);
-  const qty = rejected ? down(new D(rejected.qty).div(2), rule.step) : gap;
+  const qty = rejected ? down(new D(rejected.qty).div(2), rule.step) : tradable;
   if (rejected) {
     const minPx = D.min(limit, buy ? q.ask! : q.bid!);
-    if (!qty.gt(0) || !qty.lt(rejected.qty) || [qty, gap.minus(qty)].some(size =>
+    if (!qty.gt(0) || !qty.lt(rejected.qty) || [qty, tradable.minus(qty)].some(size =>
       size.lt(rule.min) || size.gt(rule.maxLimit) || !size.mod(rule.step).isZero() ||
       (add && rule.minNotional !== null && size.times(minPx).lt(rule.minNotional)) ||
       limitOrderIssue(q, size.toFixed(), limit.toFixed(), !add, side))) return;

@@ -18,6 +18,7 @@ import type { Market, Quote, Rule, Tier } from '../src/crossex/market.ts';
 import { legacyKoruPair, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { computePairPricing, pairWaitRisk, requiredMarginForGenericLeg } from '../src/crossex/pair-pricing.ts';
 import { emptyRebalanceState } from '../src/crossex/portfolio-ledger.ts';
+import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
 import { priceBalance } from '../src/crossex/pricing.ts';
 import {
   computeRebalanceMetrics,
@@ -359,6 +360,88 @@ test('P1-4: rebalance 同步 OrderRejected 在 auto 下指数退避、满 5 次�
   });
   assert.equal(isDueAutoRebalance(book.state.rebalance!, metricsNow, now), false);
   await assert.rejects(executeRebalance(rt, genericEthPair, { auto: true }), /今日调仓尝试已达上限/);
+});
+
+test('CX-REBALANCE-QUEUE 临发排队过期保留自动授权和原计数，冷却重采，反证保留原号', async t => {
+  for (const mode of ['account', 'book', 'evidence', 'revoked'] as const) {
+    const dir = mkdtempSync(join(tmpdir(), 'cx-reb-queue-'));
+    let now = Date.parse('2026-12-24T15:00:00Z');
+    const store = ledgerStore(), risk = portfolioRisk(store, () => now);
+    const book = openLedger(dir, () => {}, undefined, () => now, undefined, store);
+    t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
+    const pair = genericEthPair, a = pair.legA.symbol, b = pair.legB.symbol;
+    const held = { [a]: '10', [b]: '-6' };
+    book.update(s => {
+      s.binding = { uid: '1001', fingerprint: 'fixture' };
+      s.activePair = pair;
+      s.ownedBySymbol = { ...held };
+      s.rebalance = { ...emptyRebalanceState(), consecutiveZeroFills: 2,
+        config: { ...DEFAULT_REBALANCE_CONFIG, enabled: true, mode: 'interval', intervalMin: 5, minDeltaUsd: 100, minDriftPct: 1 } };
+    });
+    let posts = 0, reads = 0, markets = 0, queued = true;
+    const read = async () => {
+      markets++;
+      return { gate: quoteOf('GATE', a, '100', '100.1', '100', now),
+        short: quoteOf('BINANCE', b, '100', '100.1', '100', now - (mode === 'book' && queued ? 100 : 0)) };
+    };
+    const texts: string[] = [];
+    const rt: Runtime = {
+      book, market: { read, readPair: read }, reads: privateReads(book), now: () => now,
+      pause: async ms => { now += ms; }, stopping: () => false, async cancelMaker() { assert.fail(); },
+      client: guard => {
+        const api = createClient({ key: 'fixture', secret: 'fixture' }, async (_url, init) => {
+          posts++;
+          return Response.json({ order_id: '101', text: JSON.parse(String(init?.body)).text });
+        }, guard, '1001');
+        const send = api.place.bind(api);
+        api.account = async () => { reads++; return accountOf(now, { positionsBySymbol: { ...held } }); };
+        api.place = async (intent, watch) => {
+          texts.push(intent.text);
+          if (queued) {
+            for (let n = 0; n < risk.config().limits.concurrency; n++) risk.dispatch('peer-' + n, intent, () => false);
+            const waiting = risk.dispatch('primary', intent, () => false);
+            assert.ok(waiting);
+            now += mode === 'book' ? 5901 : 6001;
+            risk.leave('peer-0');
+            await waiting;
+            queued = false;
+            if (mode === 'evidence') watch!.record([{ orderId: '99' }]);
+          }
+          risk.guardOrder('primary', book.state, intent);
+          return send(intent, watch);
+        };
+        api.lookup = async intent => {
+          held[b] = '-10';
+          return { ...intent, id: '101', status: 'FILLED', filled: intent.qty, average: intent.price, terminal: true, at: now };
+        };
+        return api;
+      },
+    };
+    const run = () => executeRebalance(rt, pair, { auto: true, assertCanSend() {
+      if (!queued && mode === 'revoked') throw new Error('revoked');
+    } }).finally(() => risk.leave('primary'));
+    await assert.rejects(run(), mode === 'evidence' ? /证据/ : mode === 'revoked' ? /未发出/ : /过期/);
+    const reb = book.state.rebalance!;
+    assert.equal(posts, 0);
+    assert.equal(reb.daily?.attempts, 1);
+    assert.equal(reb.consecutiveZeroFills, 2);
+    if (mode === 'evidence') {
+      assert.equal(reb.pending?.intent.text, texts[0]);
+      assert.ok(reb.pending?.conflict);
+      continue;
+    }
+    assert.equal(reb.pending, null);
+    assert.equal(reb.config.enabled, mode !== 'revoked');
+    if (mode === 'revoked') continue;
+    assert.equal(reb.cooldownUntil, now + 60_000);
+    assert.match(reb.lastResult!.message, /过期.*未发出.*冷却/);
+    now += 60_000;
+    await run();
+    assert.equal(posts, 1);
+    assert.equal(new Set(texts).size, 2);
+    assert.ok(reads >= 3 && markets >= 2);
+    assert.equal(book.state.rebalance?.consecutiveZeroFills, 0);
+  }
 });
 
 async function closeRemainderCases(modes: string[]) {

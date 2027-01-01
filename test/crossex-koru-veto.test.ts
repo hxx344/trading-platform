@@ -58,6 +58,7 @@ function fixture(t: TestContext, route: Route, closing = false) {
     executedZero: '0',
     history: [] as Record<string, unknown>[],
     trades: [] as Record<string, unknown>[],
+    tradePage: undefined as ((url: URL) => Response) | undefined,
     positionLag: 0,
     position(_order: Record<string, unknown>): Record<string, unknown> { return {}; },
     latest: {} as Record<string, unknown>,
@@ -101,7 +102,7 @@ function fixture(t: TestContext, route: Route, closing = false) {
       if (original) return hooks.directed('历史', original) ?? Response.json(hooks.history);
       return Response.json(hooks.history);
     }
-    if (path === 'history_trades') return Response.json(hooks.trades);
+    if (path === 'history_trades') return hooks.tradePage?.(new URL(String(url))) ?? Response.json(hooks.trades);
     if (path === 'orders' && init?.method === 'POST') {
       const body = JSON.parse(String(init.body));
       sends.push(body.text);
@@ -1349,6 +1350,48 @@ test('CX-VETO-PAGE 人工更正逐笔整页保留同批与同户其他组合的�
     }
     assert.equal(f.sends.length, 3);
   });
+});
+
+test('CX-KORU-PAGES 拒单原号第二页补记一次，重叠或缺页不得认领仓位', async t => {
+  const f = fixture(t, 'koru-h-');
+  f.book.update(s => { s.activePair = legacyKoruPair('BINANCE'); });
+  await f.first();
+  const trade = { ...f.trade(), qty: '4' };
+  f.failWrites(2);
+  assert.throws(() => f.recent(trade), /模拟写入失败/);
+  f.restart();
+  f.orders.set('22', { ...f.hooks.latest, executed_qty: '4', state: 'CANCELLED' });
+  const unrelated = Array.from({ length: 100 }, (_, i) => ({
+    ...trade, order_id: '9999', text: 'other', transaction_id: String(1000 + i),
+  }));
+  for (const mode of ['重叠', '缺页', '完整']) {
+    const pages: number[] = [];
+    let end: string | null = null;
+    f.hooks.tradePage = url => {
+      const page = Number(url.searchParams.get('page'));
+      pages.push(page);
+      if (page === 1) {
+        end = url.searchParams.get('to');
+        f.advance(1);
+        return Response.json(unrelated);
+      }
+      assert.equal(url.searchParams.get('to'), end);
+      if (mode === '缺页') return Response.json([trade], { headers: { 'x-pagination-total': '102' } });
+      return Response.json(mode === '重叠' ? [trade, unrelated[0]] : [trade]);
+    };
+    if (mode === '完整') await settleConflict(f, '4');
+    else {
+      await assert.rejects(settleConflict(f, '4'));
+      assert.equal(f.book.state.owned.BINANCE, '0');
+      assert.equal(f.book.state.job!.done, '0');
+    }
+    assert.deepEqual(pages, [1, 2]);
+  }
+  f.restart();
+  await assert.rejects(settleConflict(f, '4'));
+  assert.equal(f.book.state.owned.BINANCE, '-4');
+  assert.equal(f.book.state.job!.done, '4');
+  assert.equal(f.sends.length, 2);
 });
 
 test('CX-VETO-BOOK 原号正成交须逐笔齐全且仓位追上，核零更正与拒单补记均只结算一次', async t => {

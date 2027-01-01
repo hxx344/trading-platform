@@ -34,6 +34,8 @@ export interface GenericRepair {
   /** 首轮对冲与平仓修复同用 cx-i-。只有随意图落盘的本单预扣可以退回。 */
   pendingReduction?: string;
   reductionRefusals?: number;
+  /** 平仓只减核零或明确未受理后，下一张修复单最早可发时间。 */
+  closeRetryAt?: number;
   /** 仅用于本张未决单的查单间隔，不能给任务的恢复/只减额度退款。 */
   pendingChecks?: number;
   residualChecks?: number;

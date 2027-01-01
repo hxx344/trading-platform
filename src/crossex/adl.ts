@@ -13,7 +13,7 @@ import {
   pairKey, quoteCoinOf, resolvePair, setOwnedSymbol,
 } from './pair.ts';
 import { emptyRebalanceState, hasRebalanceEvidence, resolvePendingRebalance, watchRebalanceEvidence } from './rebalance.ts';
-import { AccountDataError, adlPositions, adlTerminalSnapshot, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure, TerminalOpenOrdersError } from './client.ts';
+import { AccountDataError, AdlPeerBusy, adlPositions, adlTerminalSnapshot, completeOpenOrderList, makerBase, OrderEvidence, OrderRejected, parseAdlOrder, ReadFailure, TerminalOpenOrdersError } from './client.ts';
 import { classifyOpenOrders, STALE_SETTLED_OPEN_WINDOW_MS, type SettledOrder } from './rpi.ts';
 import {
   checkAdlStep, hasAdlShares, observePortfolioAdl, outstandingAdlTime, portfolioAdlHistory, reportPortfolioAdl, sameAdlOrder as sameOrder,
@@ -1836,6 +1836,12 @@ export async function protectAdl(
           delete cur.incident!.currentBatchQty;
           s.rebalance!.pending = null;
           s.inBatch = false;
+          if (err instanceof AdlPeerBusy && dispatchedAt === undefined && !rt.stopping() &&
+              cur.arm?.since === arm.since && cur.event?.id === event.id && rt.killFence?.() === fence) {
+            // 等待仍消耗原恢复预算。为持续占用留出首单窗口，不消耗 IOC 零成次数或提升档位。
+            const wait = ladderDelay([500, 1000, 2000, 4000], (cur.recovery?.transientStreak ?? 0) + 1);
+            preSendRetry = new AdlRetryError('conflict', err.message, 'verifying', 'transient', wait);
+          }
           if (preSendRetry && !preSendStop && cur.arm) {
             const outcome = applyRetryBudget(s, preSendRetry, now(), backoffFloor);
             if (!outcome.exhausted) {

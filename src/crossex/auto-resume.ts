@@ -284,6 +284,15 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
         if (resolvingFirst && book.state.job?.genericRepair?.first) {
           book.update(s => beginRecoveredFill(s, residualKey, now));
         }
+        // 本轮可能刚按原号核零。先复核实仓，再等待下一次只减，不能在同一轮立即重发。
+        const retryAt = book.state.job!.genericRepair?.closeRetryAt;
+        if (retryAt && retryAt > now()) {
+          book.update(s => {
+            s.job!.autoResume!.nextAt = retryAt;
+            s.job!.message = '平仓只减修复未成交，等待重新核对持仓和行情';
+          });
+          return;
+        }
         const action = genericResidualAction(book.state, plan.action, now);
         if (action.kind === 'wait') {
           book.update(s => {
@@ -342,7 +351,8 @@ export async function runAutoResume({ runtime, lock, checkLock, guardL205, notif
     if (failure.kind === 'done') return;
     if (failure.kind === 'stop') return giveUp(failure.reason);
     const { reason, retry, attempts, warn } = failure;
-    const wait = Math.max(limitedMs(), retry);
+    const retryAt = book.state.job!.genericRepair?.closeRetryAt;
+    const wait = Math.max(limitedMs(), retry, retryAt ? retryAt - now() : 0);
     book.update(s => {
       const j = s.job!;
       j.autoResume!.nextAt = now() + wait;

@@ -41,7 +41,8 @@ export function autoResumeAt(s: Ledger) {
   const job = autoResumeJob(s);
   if (!job) return null;
   const auto = job.autoResume!;
-  return auto.nextAt ?? job.updatedAt + delayMs(s, used(s));
+  const next = auto.nextAt ?? job.updatedAt + delayMs(s, used(s));
+  return !job.pending && job.genericRepair?.closeRetryAt ? Math.max(next, job.genericRepair.closeRetryAt) : next;
 }
 
 export { nextRepairTry } from './batch-budget.ts';

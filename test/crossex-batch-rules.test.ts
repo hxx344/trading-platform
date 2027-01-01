@@ -94,10 +94,10 @@ test('只减预扣限本原号退款，首轮与旧平仓补差无预扣标记�
   const closing: Order = { ...child, reduceOnly: true, side: 'SELL', qty: '3', filled: '1' };
   reserveBatchIntent(job, closing, { reduction: true });
   assert.equal(repair.pendingReduction, closing.text);
-  rejectBatchIntent(s, { ...closing, text: closing.text.slice(0, -1) + '0' });
+  rejectBatchIntent(s, { ...closing, text: closing.text.slice(0, -1) + '0' }, at);
   assert.equal(repair.reductions, 1);
   assert.equal(repair.pendingReduction, closing.text);
-  rejectBatchIntent(s, closing);
+  rejectBatchIntent(s, closing, at);
   assert.equal(repair.reductions, 0);
   assert.equal(repair.reductionRefusals, 1);
   reserveBatchIntent(job, closing, { reduction: true });

@@ -50,14 +50,20 @@ export function reserveBatchIntent(job: Job, intent: Intent, opts?: BatchCharge)
     delete job.genericRepair.shrinkNext;
     if (opts?.secondTarget) job.genericRepair.target = opts.secondTarget;
     if (opts?.reduction) {
+      delete job.genericRepair.closeRetryAt;
       job.genericRepair.reductions++;
       job.genericRepair.pendingReduction = intent.text;
     }
   }
 }
 
+// 只推迟已核清后的下一张平仓修复单。随本单结算落盘，重启和迟到回执不能跳过间隔。
+function delayCloseRetry(job: Job, repair: GenericRepair, attempts: number, now: number) {
+  if (job.plan.action === 'close' && attempts < MAX_REDUCES) repair.closeRetryAt = now + attempts * 1000;
+}
+
 // 调用方已等待反证并确认本单未获受理。超时、查无或零成交终态均不走此路径。
-export function rejectBatchIntent(s: Ledger, intent: Intent, started?: GenericRepair) {
+export function rejectBatchIntent(s: Ledger, intent: Intent, now: number, started?: GenericRepair) {
   if (started) delete s.job!.genericRepair;
   const repair = s.job!.genericRepair;
   if (repair?.first && isGenericChildOrder(intent.text, repair.batch)) {
@@ -67,6 +73,7 @@ export function rejectBatchIntent(s: Ledger, intent: Intent, started?: GenericRe
       delete repair.pendingReduction;
       repair.reductions = Math.max(0, repair.reductions - 1);
       repair.reductionRefusals = (repair.reductionRefusals ?? 0) + 1;
+      delayCloseRetry(s.job!, repair, repair.reductionRefusals, now);
     }
   }
 }
@@ -119,6 +126,7 @@ export function settleBatchOrder(s: Ledger, order: Order, now: number, filled: D
     if (charged) {
       delete repair.pendingReduction;
       delete repair.reductionRefusals;
+      if (filled.isZero()) delayCloseRetry(job, repair, repair.reductions, now);
     }
     if (first) {
       if (filled.gt(0)) repair.first = order;
@@ -155,8 +163,11 @@ export function settleBatchOrder(s: Ledger, order: Order, now: number, filled: D
 export function recordRollback(s: Ledger, pair: PairConfig, order: Order, repair: GenericRepair, now: number) {
   const job = s.job!, auto = job.autoResume!;
   auto.done = job.done;
+  const matched = isPairCleanlyMatched(s, pair, order);
+  // 子单整步满成仍可能留下不足一步的首腿。与部分成交一样，只计一次分片。
+  if (pair.ratioMode === 'qty' && !matched && new D(order.filled).eq(order.qty)) countSlice(repair, true);
   // 只按回减后已配平的净进度重置。分片暂时多出的首腿不能解除原地回退熔断。
-  const advanced = new D(job.done).gt(repair.beforeDone) && isPairCleanlyMatched(s, pair, order);
+  const advanced = new D(job.done).gt(repair.beforeDone) && matched;
   auto.reduces = advanced ? 0 : repair.priorReductions + 1;
   auto.lastReductionAt = now;
 }

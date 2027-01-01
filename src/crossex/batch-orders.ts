@@ -483,7 +483,7 @@ export async function submitAndWait(
           book.update(s => {
             s.job!.pending = null;
             if (opts?.firstCheck) delete s.job!.hedgeCheck;
-            rejectBatchIntent(s, intent, opts?.start);
+            rejectBatchIntent(s, intent, now(), opts?.start);
             if (shrinking) {
               // No verified new exchange order exists to derive another size.
               // Never silently re-expand to the original amount on the next tick.

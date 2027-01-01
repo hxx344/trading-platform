@@ -3253,11 +3253,11 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
   let book = openLedger(dir, () => {}, undefined, now);
   t.after(() => { book.close(); rmSync(dir, { recursive: true, force: true }); });
   const orders = new Map<string, Order>(), attempts: Intent[] = [];
-  const options = { place: 'fill', fill: '10000', hidden: false, stale: false, minA: '1', accounts: 0 };
+  const options = { place: 'fill', fill: '10000', firstFill: '', noAdd: false, hidden: false, stale: false, minA: '1', accounts: 0 };
   const account = () => withPositionEvidence(accountOf(at, { positionsBySymbol: { ...positions }, leverageBySymbol: { [a]: '5', [b]: '5' } }));
   const read = async (): Promise<Market> => ({
     gate: { ...quoteOf('BINANCE', a, '0.0038469', at, ruleOf({ step: '1', min: options.minA, tick: '0.0000001', maxLimit: '500000' })),
-      bid: '0.0038468', ask: '0.0038469', bids: [['0.0038468', '500000']], asks: [['0.0038469', '500000']] },
+      bid: '0.0038468', ask: '0.0038469', bids: [['0.0038468', '500000']], asks: [['0.0038469', options.noAdd ? '1' : '500000']] },
     short: { ...quoteOf('OKX', b, '0.0000038468', at, ruleOf({ step: '1000000', min: '1000000', tick: '0.0000000001', maxLimit: '100000000' })),
       ruleAt: options.stale ? at - 30_000 : at, bid: '0.0000038467', ask: '0.0000038468',
       bids: [['0.0000038467', '50000000']], asks: [['0.0000038468', '50000000']] },
@@ -3284,7 +3284,8 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
         }
         if (options.place === 'refused') throw new OrderRejected('明确拒单');
         const id = String(200 + attempts.length);
-        const filled = i.text.startsWith('cx-br-') ? i.qty : D.min(i.qty, new D(options.fill).times(aFirst ? 1000 : 1)).toFixed();
+        const filled = i.tif === 'POC' ? options.firstFill : i.text.startsWith('cx-br-') ? i.qty
+          : D.min(i.qty, new D(options.fill).times(aFirst ? 1000 : 1)).toFixed();
         positions[i.symbol!] = new D(positions[i.symbol!]).plus(i.side === 'BUY' ? filled : '-' + filled).toFixed();
         orders.set(i.text, { ...i, id, filled, average: filled === '0' ? null : i.price, at, terminal: true,
           status: filled === i.qty ? 'FILLED' : 'CANCELLED' });
@@ -3335,6 +3336,54 @@ function repairReplay(t: TestContext, opening = false, aFirst = false) {
   return { get book() { return book; }, get job() { return book.state.job!; }, runtime, seed, resume, restart, now,
     attempts, options, positions, a, b, orders };
 }
+
+test('CX-REPAIR-STEP 平仓补差和开仓回退先只减整步，余量留本批，重启不重复', async t => {
+  for (const mode of ['no-hedge', 'zero', 'partial', 'rollback', 'dust', 'exact', 'late'] as const) {
+    const opening = mode === 'rollback';
+    const f = repairReplay(t, opening, !opening);
+    await f.seed(0, 0);
+    f.options.firstFill = opening ? '40000000' : mode === 'exact' ? '40000' : '40500';
+    f.options.fill = opening ? '10500' : mode === 'partial' ? '10000' : mode === 'dust' ? '40000' : '0';
+    const rt = f.runtime(), read = rt.market.readPair!;
+    if (mode === 'no-hedge') rt.market.readPair = async (...args) => {
+      const q = await read(...args);
+      if (f.attempts.length) q.short.asks = [[q.short.ask!, '1']];
+      return q;
+    };
+    await executePairBatch(rt);
+    const sent = f.attempts.length;
+    assert.equal(sent, mode === 'no-hedge' ? 1 : 2, f.job.message);
+    assert.equal(f.job.genericRepair?.target, opening ? '40000' : '40000000');
+    f.options.fill = '50000';
+    f.options.noAdd = opening;
+    f.options.hidden = mode === 'late';
+    if (mode === 'late') {
+      await f.resume();
+      assert.equal(f.job.pending?.text, f.attempts[sent].text);
+      f.restart();
+      f.options.hidden = false;
+    }
+    for (let n = 0; n < 12 && autoResumeAt(f.book.state) !== null; n++) await f.resume();
+    const qty = opening ? '29000000' : mode === 'partial' ? '30000000' : '40000000';
+    assert.deepEqual(f.attempts.slice(sent).map(i => [i.symbol, i.side, i.qty, i.reduceOnly, i.tif]),
+      mode === 'dust' ? [] : [[f.b, 'BUY', qty, true, 'IOC']], mode + ' ' + f.job.message);
+    if (mode === 'exact') {
+      assert.equal(f.job.status, 'running');
+      continue;
+    }
+    assert.equal(f.job.autoResume, undefined);
+    assert.match(f.job.message, /只减零头 500000 .*人工/);
+    assert.equal(f.positions[f.a], opening ? '10500' : '59500');
+    assert.equal(f.positions[f.b], opening ? '-11000000' : '-60000000');
+    const batch = f.job.genericRepair!;
+    assert.equal(batch.hedged, opening ? '10500' : '40000000');
+    assert.equal(batch.reduced, opening ? qty : '0');
+    assert.equal(batch.slices ?? 0, mode === 'dust' ? 0 : opening || mode === 'partial' ? 2 : 1);
+    assert.equal(batch.reductions, 0);
+    f.restart();
+    assert.equal(autoResumeAt(f.book.state), null);
+  }
+});
 
 test('CX-POS-REPAIR 旧账缺持仓证据、证据错批或错任务只保留原进度，不补差也不回退', async t => {
   for (const mode of ['legacy', 'rollback', 'task', 'batch']) {
@@ -3430,6 +3479,39 @@ test('通用修复预算 · 平仓三次正成交按净敞口发第四笔，重�
   }
 });
 
+test('CX-CLOSE-RETRY 平仓只减核零或拒绝后至少等一秒、两秒，重启仍快查未决且不多发', async t => {
+  for (const mode of ['zero', 'refused', 'late']) {
+    const f = repairReplay(t);
+    await f.seed();
+    f.options.fill = '0';
+    f.options.hidden = mode === 'late';
+    if (mode === 'refused') f.options.place = 'refused';
+    await f.resume();
+    assert.equal(f.attempts.length, 1);
+    if (mode === 'late') {
+      assert.equal(f.job.pending?.text, f.attempts[0].text);
+      assert.equal(f.job.genericRepair?.closeRetryAt, undefined);
+      assert.ok(autoResumeAt(f.book.state)! - f.now() < 1000);
+      f.restart();
+      f.options.hidden = false;
+      await f.resume();
+      assert.equal(f.job.pending, null);
+      assert.equal(f.attempts.length, 1);
+    }
+    for (const delay of [1000, 2000]) {
+      const due = f.now() + delay;
+      f.restart();
+      assert.equal(autoResumeAt(f.book.state), due, mode);
+      await f.resume();
+      assert.ok(f.now() >= due);
+    }
+    if (f.job.autoResume) await f.resume();
+    assert.equal(f.attempts.length, 3);
+    assert.equal(f.job.autoResume, undefined);
+    assert.equal(f.job.pending, null);
+  }
+});
+
 test('通用修复预算 · 仅退回本单预扣，连续拒绝有上限，未知、逐笔反证和终态核零保留次数', async t => {
   for (const mode of ['refused', 'timeout', 'trade', 'zero', 'partial', 'first'] as const) {
     const f = repairReplay(t);
@@ -3510,7 +3592,7 @@ async function pendingMaker(t: TestContext, bound: boolean) {
   return { f, start, intent, live };
 }
 
-async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002' | '100005' | 'conflict' | 'limited' | 'settled',
+async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002' | '100005' | '199999' | 'conflict' | 'limited' | 'settled',
   { cancelMs = 0, limitedMs = 0, renew = false, slowLookup = false } = {}) {
   const { f, start, intent, live } = await pendingMaker(t, true);
   const attempts: number[] = [], lookups: number[] = [];
@@ -3553,7 +3635,7 @@ async function cancelReplay(t: TestContext, mode: '100004' | '100007' | '100002'
 }
 
 test('通用修复预算 · WS 撤单超时与网络错误每秒只重试原号，鉴权、查无、冲突、限频不重撤', async t => {
-  for (const mode of ['100004', '100007', '100002', '100005', 'conflict', 'limited', 'settled'] as const) {
+  for (const mode of ['100004', '100007', '100002', '100005', '199999', 'conflict', 'limited', 'settled'] as const) {
     const { attempts } = await cancelReplay(t, mode);
     assert.deepEqual(attempts, mode === '100004' || mode === '100007' ? [0, 1000, 2000] : [0], mode);
   }

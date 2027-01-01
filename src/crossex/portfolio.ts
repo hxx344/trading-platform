@@ -3,7 +3,7 @@ import type { RunContext } from '../executor-module.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import { disarmAdl } from './adl-outcome.ts';
 import { observeMakerConflict } from './auto-conflict.ts';
-import { makerBase, OrderRejected, type PositionVeto } from './client.ts';
+import { AdlPeerBusy, makerBase, OrderRejected, type PositionVeto } from './client.ts';
 import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
@@ -212,6 +212,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
             if (cancelled()) throw conflict(error.changed);
             risk.guardOrder(id, book.state, intent);
           } catch (err) {
+            if (err instanceof AdlPeerBusy) throw err;
             throw new OrderRejected(err instanceof ContractError ? err.message : error.changed);
           }
           return place(intent, ...args);

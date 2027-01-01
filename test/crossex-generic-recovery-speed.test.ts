@@ -173,6 +173,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     openOrdersHeaders: {} as Record<string, string>,
     historyTrades: [] as Row[],
     historyHeaders: {} as Record<string, string>,
+    tradePage: undefined as ((url: URL, rows: Row[]) => Response) | undefined,
     protectionBookSpecB: undefined as Quote['bookSpec'] | undefined,
     checkL205Error: null as Error | null,
     cancelCalls: 0,
@@ -327,7 +328,8 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     }
     if (method === 'GET' && path === 'history_trades') {
       const symbol = url.searchParams.get('symbol');
-      return json(state.historyTrades.filter(o => !symbol || o.symbol === symbol), 200, state.historyHeaders);
+      const rows = state.historyTrades.filter(o => !symbol || o.symbol === symbol);
+      return state.tradePage?.(url, rows) ?? json(rows, 200, state.historyHeaders);
     }
     if (method === 'GET' && path === 'history_orders') {
       if (state.hideOrders) return json([]);
@@ -1062,6 +1064,58 @@ test('CX-PEPE-STOP-RACE 并行全户读取看见同仓号减仓或外部挂单�
       assert.equal(h.state.placeCalls, 2, mode);
       assert.equal(h.state.cancelCalls, 0, mode);
     } finally { service.close(); }
+  }
+});
+
+test('CX-PEPE-PAGES 固定窗口读到短页，后页反证、重叠和分页矛盾均保留争议', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['完整', '跨页重号', '总数变化', '错位', '后页反证', '超时', '超限']) {
+    const { book, state, runtime } = await sixthPlaceBatch(t, true);
+    const [maker] = state.historyTrades;
+    const pages: number[] = [];
+    let window = '', captured = 0;
+    runtime.reads.routerVeto = (data, trade) => {
+      if (trade && Array.isArray(data) && data.some(row => row.transaction_id === maker.transaction_id)) captured++;
+    };
+    state.tradePage = (url, trades) => {
+      const page = Number(url.searchParams.get('page')), offset = (page - 1) * 100;
+      pages.push(page);
+      const filter = url.search.replace(/page=\d+/, '');
+      if (page === 1) window = filter;
+      else assert.equal(filter, window);
+      const first = trades[0].symbol === maker.symbol;
+      const others = Array.from({ length: first ? 100 : 98 }, (_, i) => ({
+        ...trades[0], order_id: '88888', text: 'other', transaction_id: String(2000 + i),
+      }));
+      const rows = [...others, ...trades].slice(offset, offset + 100);
+      if (!first) return Response.json(rows); // 无页头，100 条后必须再查空页。
+      if (page === 2) {
+        if (mode === '跨页重号') rows.push(others[0]);
+        if (mode === '后页反证') rows[0] = { ...maker, price: '0.001' };
+        if (mode === '超时') t.mock.timers.tick(8001);
+      }
+      const total = mode === '超限' ? 1001 : mode === '跨页重号' || (mode === '总数变化' && page === 1) ? 102 : 101;
+      return Response.json(rows, { headers: { 'x-pagination-total': String(total), 'x-pagination-limit': '100',
+        'x-pagination-offset': String(mode === '错位' ? 0 : offset) } });
+    };
+    let committed = false;
+    const trace = new StopTrace();
+    const action = verifyPepeStop(runtime, { revision: book.revision, jobId: book.state.job!.id,
+      bindingVersion: book.state.bindingVersion }, () => {}, () => { committed = true; }, trace);
+    if (mode === '完整') {
+      await action;
+      assert.deepEqual(pages, [1, 2, 1, 2, 1, 2, 1, 2]);
+    } else {
+      await assert.rejects(action, mode);
+      assert.deepEqual(pages, mode === '超限' ? [1] : [1, 2], mode);
+      assert.equal(book.state.job!.status, 'review');
+      if (mode === '后页反证') assert.equal(trace.check, 'trade-conflict');
+      if (mode === '跨页重号') assert.equal(trace.check, 'trade-duplicate');
+    }
+    assert.equal(captured, mode === '超限' ? 0 : mode === '完整' ? 2 : 1, mode);
+    assert.equal(committed, mode === '完整', mode);
+    assert.equal(state.placeCalls, 2);
+    assert.equal(state.cancelCalls, 0);
   }
 });
 

@@ -1,5 +1,5 @@
 import { pepeHedge } from './pepe.ts';
-import { makerBase, truncatedPositionList } from './client.ts';
+import { AdlPeerBusy, makerBase, truncatedPositionList } from './client.ts';
 import { batchBelongsTo, eligibleResumeJob, isPairCleanlyMatched, matchesBatchLead } from './batch-rules.ts';
 import { active, D, isFlat, requireJobWindow } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
@@ -381,10 +381,17 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
     const leg = legs(p).find(x => x.symbol === sym);
     if (!leg || (intent.side === 'BUY') !== ((leg.side === 'LONG') !== intent.reduceOnly)) throw conflict(error.changed);
     if (intent.reduceOnly && new D(intent.qty).gt(new D(ownedQtyFor(s, sym)).abs())) throw conflict(error.shared);
-    for (const [key, other] of running) if (key !== id && overlaps(other, p)) throw conflict(error.shared);
+    function blockPeer(): never {
+      const pending = s.rebalance?.pending;
+      if (intent.reduceOnly && pending?.adlOrderId && pending.intent.text === intent.text) {
+        throw new AdlPeerBusy('其他组合正在使用共享合约，ADL 保护单未发出');
+      }
+      throw conflict(error.shared);
+    }
+    for (const [key, other] of running) if (key !== id && overlaps(other, p)) blockPeer();
     for (const [, {state}] of peers(id)) {
       const other = currentPair(state);
-      if (other && overlaps(other, p) && (state.job?.pending || state.job?.ioc || state.rebalance?.pending)) throw conflict(error.shared);
+      if (other && overlaps(other, p) && (state.job?.pending || state.job?.ioc || state.rebalance?.pending)) blockPeer();
       if (!intent.reduceOnly && state.leverage) {
         // An unrelated adjustment must not strand the first fill of an already reserved batch.
         const target = leverageSymbol(state.leverage);

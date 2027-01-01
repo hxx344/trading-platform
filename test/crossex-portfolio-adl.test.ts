@@ -23,6 +23,8 @@ import type { Quote } from '../src/crossex/market.ts';
 import { legacyKoruPair, ownedQtyFor, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { portfolioClient } from '../src/crossex/portfolio-account.ts';
 import { adlPeerOwned, portfolioAdlHistory, registerPortfolioAdl } from '../src/crossex/portfolio-adl.ts';
+import { portfolioRisk } from '../src/crossex/portfolio-risk.ts';
+import { resolvePendingRebalance } from '../src/crossex/rebalance.ts';
 import type { Account, AdlOrder, CrossExClient, Intent, Job, LegSpec, Order, PairConfig } from '../src/crossex/types.ts';
 
 const left: PairConfig = {
@@ -92,6 +94,7 @@ function fixture(t: TestContext, left = defaultPair) {
   });
   function connect(init: boolean) {
     const root = ledgerStore();
+    const risk = portfolioRisk(root, now);
     const a = openLedger(dir, assertWriter, undefined, now, undefined, root);
     const initGroup = (book: Book, pair: PairConfig, qty: string, at: number) => book.update(s => {
       s.binding = { uid, fingerprint: 'fake' };
@@ -146,6 +149,7 @@ function fixture(t: TestContext, left = defaultPair) {
               [hit]: { identity: 'same', updated: time }, [pair.legB.symbol]: { identity: 'short', updated: time },
             } }),
             async place(intent) {
+              if (intent.text.startsWith('cx-reb-adl-')) risk.guardOrder(id, book.state, intent);
               await flags.beforeSend();
               guard!();
               assert.equal(book.state.rebalance?.pending?.intent.text ?? book.state.job!.pending?.text, intent.text);
@@ -244,6 +248,63 @@ test('共享 ADL 首次跨两组分摊原始 8.5，重开 SQLite 按原号各减
   assert.equal(f.b.monitor.delay(), Infinity);
   assert.equal(f.a.book.state.portfolioAdl!.events.length, 1);
   assert.equal(f.orders.length, 2);
+});
+
+test('CX-ADL-PEER 共享腿另一组保护单未决时等待原号，不升档，释放后只减本组且首单不越窗', async t => {
+  for (const mode of ['release', 'timeout', 'budget'] as const) {
+    const f = fixture(t);
+    f.fire('8.5');
+    await f.a.monitor.poll();
+    f.flags.hidden = true;
+    f.flags.fill = () => '0';
+    await f.b.monitor.execute();
+    const original = f.b.book.state.rebalance!.pending!.intent.text;
+    f.flags.hidden = false;
+    f.flags.fill = o => o.qty;
+    const { monitor, book, runtime } = f.a;
+    await monitor.execute();
+    const blocked = book.state.adl!;
+    assert.equal(blocked.incident?.status, 'checking', blocked.incident?.message);
+    assert.match(blocked.incident!.message, /共享合约.*未发出/);
+    assert.ok(blocked.arm);
+    assert.equal(blocked.incident!.firstSentAt, undefined);
+    assert.equal(blocked.recovery!.zeroFillStreak, 0);
+    assert.equal(blocked.recovery!.progressRecoveries, 1);
+    assert.equal(book.state.rebalance?.pending, null);
+    assert.equal(book.state.inBatch, false);
+    assert.equal(f.b.book.state.rebalance?.pending?.intent.text, original);
+    assert.equal(f.orders.length, 1);
+    assert.ok(monitor.delay() >= 500);
+    if (mode === 'release') {
+      for (let i = 0; i < 12; i++) {
+        await runtime.pause(monitor.delay());
+        await monitor.execute();
+      }
+      assert.equal(book.state.adl!.recovery?.progressRecoveries, 13);
+      assert.equal(book.state.adl!.recovery?.zeroFillStreak, 0);
+      assert.ok(book.state.adl!.arm);
+      assert.equal(f.orders.length, 1);
+    }
+    if (mode === 'budget') {
+      book.update(s => { s.adl!.recovery!.progressRecoveries = 30; });
+    } else {
+      await resolvePendingRebalance(f.b.runtime, { keepArmForAdl: true });
+      assert.equal(f.b.book.state.rebalance?.pending, null);
+    }
+    await runtime.pause(mode === 'timeout' ? 90_000 : monitor.delay());
+    await monitor.execute();
+    const incident = book.state.adl!.incident!;
+    if (mode === 'release') {
+      assert.equal(incident.status, 'done', incident.message);
+      assert.deepEqual(f.orders.map(o => [o.symbol, o.qty]), [[y, '2.5'], [x, '6']]);
+      assert.equal(ownedQtyFor(book.state, hit), '0');
+      assert.equal(f.positions[hit], '7.5');
+    } else {
+      assert.equal(incident.stopReason, mode === 'timeout' ? 'timeout' : 'transient-exhausted', incident.message);
+      assert.equal(book.state.adl?.arm, undefined);
+      assert.equal(f.orders.length, 1);
+    }
+  }
 });
 
 test('共享 ADL 同单跨组去重、连续事件只分剩余份额，未分配组不触发保护', async t => {

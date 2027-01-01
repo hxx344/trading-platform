@@ -148,6 +148,51 @@ function parseJobMarket(jobJson: string | null): 'oil' | 'hynix' | 'goldoil' | '
   return null;
 }
 
+function readPendingNativeHandoffs(db: DatabaseSync): { venue: string; accountKey: string; symbol: string }[] {
+  if (!hasTable(db, 'jobs') || !hasTable(db, 'operations')) return [];
+  const cache = stmtCacheFor(db);
+  if (cache.pendingNativeHandoffs === undefined) {
+    const jobCols = new Set((db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+    const opCols = new Set((db.prepare('PRAGMA table_info(operations)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+    cache.pendingNativeHandoffs = jobCols.has('id') && jobCols.has('status') && jobCols.has('json')
+      && opCols.has('job_id') && opCols.has('leg') && opCols.has('settled') && opCols.has('json')
+      ? db.prepare(`SELECT o.leg AS leg, o.settled AS settled, o.json AS opJson, j.json AS jobJson
+          FROM operations o JOIN jobs j ON j.id = o.job_id
+          WHERE j.status = 'attention'`)
+      : false;
+  }
+  if (cache.pendingNativeHandoffs === false) return [];
+  const rows = cache.pendingNativeHandoffs.all() as Array<{ leg?: unknown; settled?: unknown; opJson?: unknown; jobJson?: unknown }>;
+  const out: { venue: string; accountKey: string; symbol: string }[] = [];
+  for (const row of rows) {
+    if (typeof row.jobJson !== 'string' || typeof row.opJson !== 'string' || typeof row.leg !== 'number' || !Number.isSafeInteger(row.leg)) {
+      throw new Error('原生跨所 attention 任务记录字段异常（L205 fail-closed）');
+    }
+    const job = JSON.parse(row.jobJson) as {
+      market?: unknown;
+      acknowledgedAt?: unknown;
+      legs?: readonly { index?: unknown; venue?: unknown; accountKey?: unknown; symbol?: unknown }[];
+    };
+    if (job.market !== 'native' || job.acknowledgedAt == null) continue;
+    const op = JSON.parse(row.opJson) as { nativeManualAt?: unknown; nativePositionPending?: unknown };
+    if (op.nativeManualAt != null) continue;
+    if (Number(row.settled) !== 0 && op.nativePositionPending !== true && op.nativePositionPending !== 1) continue;
+    const legs = Array.isArray(job.legs) ? job.legs : null;
+    const leg = legs?.find(item => item?.index === row.leg) ?? legs?.[row.leg];
+    if (!leg || typeof leg.venue !== 'string' || typeof leg.accountKey !== 'string' || typeof leg.symbol !== 'string') {
+      throw new Error('原生跨所人工接管后待核实委托缺少账户或合约归属（L205 fail-closed）');
+    }
+    const venue = normalizeL205Venue(leg.venue);
+    const accountKeyVal = normalizeL205AccountKey(venue, leg.accountKey);
+    const symbol = normalizeL205Symbol(leg.symbol, venue);
+    if (!venue || !accountKeyVal || !symbol) {
+      throw new Error('原生跨所人工接管后待核实委托归属无法归一化（L205 fail-closed）');
+    }
+    out.push({ venue, accountKey: accountKeyVal, symbol });
+  }
+  return out;
+}
+
 interface DbStmtCache {
   knownTables: Set<string>;
   hasTable: StatementSync;
@@ -156,6 +201,7 @@ interface DbStmtCache {
   activeJobs?: StatementSync;
   accounts?: StatementSync;
   nativeRules?: StatementSync;
+  pendingNativeHandoffs?: StatementSync | false;
 }
 
 const dbStmtCaches = new WeakMap<DatabaseSync, DbStmtCache>();
@@ -539,6 +585,9 @@ export function wireL205Arbiter(
       try {
         for (const claim of nativeAdlClaims(db)) push(claim.venue, claim.accountKey);
       } catch { /* read() 统一报告损坏的 ADL 记录 */ }
+      try {
+        for (const claim of readPendingNativeHandoffs(db)) push(claim.venue, claim.accountKey);
+      } catch { /* read() 统一按 fail-closed 上报损坏记录 */ }
       if (hasTable(db, 'native_spread_rules')) {
         try {
           const cache = stmtCacheFor(db);
@@ -586,6 +635,15 @@ export function wireL205Arbiter(
       for (const claim of nativeAdlClaims(db)) {
         claims.push({ ...claim, symbol: normalizeL205Symbol(claim.symbol, claim.venue), kind: 'lock',
           reason: '原生跨所 ADL 未结清，双腿合约占用（L205 隔离）' });
+      }
+      for (const claim of readPendingNativeHandoffs(db)) {
+        claims.push({
+          venue: claim.venue,
+          accountKey: claim.accountKey,
+          symbol: claim.symbol,
+          kind: 'lock',
+          reason: '原生跨所人工接管后原委托或持仓仍待核实（L205 隔离）',
+        });
       }
       if (hasTable(db, 'native_spread_rules')) {
         const cache = stmtCacheFor(db);

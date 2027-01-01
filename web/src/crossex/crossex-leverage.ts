@@ -7,7 +7,7 @@ import { D, pickTierForNotional } from '../../../src/crossex/pair-pricing.ts';
 import { accountLevFor, accountMaxLevFor, accountPosFor, accountRisksFor, fxRateForCoin, isLegacyVenue,
   isTradingSymbol, pairKey, isTradingPair, legacyKoruSymbol, parseSymbolInfo, quoteCoinOf, READ_ONLY_MARKET, samePair,
 } from '../../../src/crossex/pair.ts';
-import { leverageCheck } from '../../../src/crossex/pricing.ts';
+import { leverageCheck, riskHeld } from '../../../src/crossex/pricing.ts';
 import Decimal from '../../../src/vendor/decimal.mjs';
 import { koruQuote } from './crossex-funding.ts';
 
@@ -73,11 +73,12 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
     let tierErr: string | null = valid ? null : '目标杠杆须为 1 至 999 的整数';
     const q = market.gate.symbol === effectiveSymbol ? market.gate : market.short.symbol === effectiveSymbol ? market.short : null;
     const tiers = accountRisksFor(account, effectiveSymbol) ?? q?.rule?.tiers;
+    const shares = new Decimal(riskHeld(account, effectiveSymbol, new D(expectedPosition).abs()).toFixed());
+    const fail = (error: string) => ({ error, detail: '', request: null });
     if (venue === 'ASTER') {
-      const fail = (error: string) => ({ error, detail: '', request: null });
       if (!currentAsterQuote(q, effectiveSymbol, now) || !tiers?.length) return fail(pairLeverageErrors.rules);
       if (!/^[1-9]\d{0,2}$/.test(expectedLeverage)) return fail(pairLeverageErrors.invalid);
-      if (!new D(expectedPosition).isZero()) {
+      if (!shares.isZero()) {
         if (!q.mark || !Number.isSafeInteger(q.markAt) || q.markAt <= (q.bookSpec?.validAfter ?? 0) ||
             q.markAt > now + 1000 || now - q.markAt >= 12_000 || !fxRateForCoin(quoteCoinOf(effectiveSymbol), account.assetPrices)) {
           return fail(pairLeverageErrors.price);
@@ -88,27 +89,44 @@ export function leverageDraft(state: State, venue: Venue, target: string, now: n
         } catch { return fail(pairLeverageErrors.price); }
         if (accountMaxLevFor(account, effectiveSymbol) === null) return fail(pairLeverageErrors.position);
       }
+    } else if (!shares.isZero()) {
+      if (!q) return fail('请先切换到目标合约对应的行情');
+      if (!tiers?.length || (q.ruleAt !== undefined && (!Number.isSafeInteger(q.ruleAt) || q.ruleAt > now + 1000 || now - q.ruleAt >= 30_000))) {
+        return fail(pairLeverageErrors.rules);
+      }
+      if (!/^[1-9]\d{0,2}$/.test(expectedLeverage)) return fail(pairLeverageErrors.invalid);
+      const markFresh = q.markAt === undefined || (Number.isSafeInteger(q.markAt) && q.markAt <= now + 1000 && now - q.markAt < 12_000);
+      let markPositive = false;
+      if (q.mark && markFresh) {
+        try {
+          const mark = new D(q.mark);
+          markPositive = mark.isFinite() && mark.gt(0);
+        } catch { markPositive = false; }
+      }
+      if (!markPositive) {
+        return fail(venue === 'HYPERLIQUID' ? '缺少主盘标记价或 USDC 估值，请刷新后核对杠杆' : '标记价缺失或过期，暂不能带仓调整杠杆');
+      }
+      if (!fxRateForCoin(quoteCoinOf(effectiveSymbol), account.assetPrices)) {
+        return fail(venue === 'HYPERLIQUID' ? '缺少主盘标记价或 USDC 估值，请刷新后核对杠杆' : '缺少计价币折 USD 汇率，暂不能带仓调整杠杆');
+      }
+      if (accountMaxLevFor(account, effectiveSymbol) === null) return fail(pairLeverageErrors.position);
     }
     if (!tierErr && tiers?.length) {
-      const shares = new Decimal(expectedPosition).abs();
       let notUsd = new Decimal(0);
       if (!shares.isZero() && q?.mark) {
         const fx = fxRateForCoin(quoteCoinOf(effectiveSymbol), account.assetPrices);
         if (fx) notUsd = shares.times(q.mark).times(fx);
       }
-      if (venue === 'HYPERLIQUID' && !shares.isZero() && !notUsd.gt(0)) tierErr = '缺少主盘标记价或 USDC 估值，请刷新后核对杠杆';
-      const picked = tierErr ? null : pickTierForNotional(tiers, notUsd);
+      const picked = pickTierForNotional(tiers, notUsd);
       const posMax = !shares.isZero() ? accountMaxLevFor(account, effectiveSymbol) : undefined;
-      if (venue === 'ASTER' && (!picked || notUsd.lt(tiers[picked.tier - 1]!.min))) {
-        return { error: pairLeverageErrors.tier, detail: '', request: null };
+      if (!picked || (venue === 'ASTER' && notUsd.lt(tiers[picked.tier - 1]!.min))) {
+        return fail(pairLeverageErrors.tier);
       }
-      if (picked) {
-        const cap = posMax ? Decimal.min(picked.maxLeverage, posMax) : new Decimal(picked.maxLeverage);
-        maxLev = cap.toFixed();
-        if (new Decimal(target).gt(cap)) tierErr = `目标杠杆超过当前档位上限 ${maxLev}×`;
-        if (!shares.isZero() && expectedLeverage && new Decimal(target).lt(expectedLeverage)) {
-          additionalIM = notUsd.times(new Decimal(1).div(target).minus(new Decimal(1).div(expectedLeverage))).toFixed();
-        }
+      const cap = posMax ? Decimal.min(picked.maxLeverage, posMax) : new Decimal(picked.maxLeverage);
+      maxLev = cap.toFixed();
+      if (new Decimal(target).gt(cap)) tierErr = `目标杠杆超过当前档位上限 ${maxLev}×`;
+      if (!shares.isZero() && expectedLeverage && new Decimal(target).lt(expectedLeverage)) {
+        additionalIM = notUsd.times(new Decimal(1).div(target).minus(new Decimal(1).div(expectedLeverage))).toFixed();
       }
     }
     const error = marginBlocked && !new D(expectedPosition).isZero() ? '账户保证金率不足，暂不能带仓调整杠杆' :

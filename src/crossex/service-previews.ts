@@ -170,6 +170,12 @@ export function createServicePreviews(options: PreviewOptions) {
       now: now(),
     });
     assertRebalancePreviewReady(metrics, Boolean(book.state.leverage));
+    if (!metrics.reduceOnly) {
+      const est = metrics.estimatedNotionalUsd ? Number(metrics.estimatedNotionalUsd) : null;
+      guardL205Open(pair.legB.venue === 'OKX' ? 'OKX' : 'BINANCE',
+        est !== null && Number.isFinite(est) && est > 0 ? est : null, false, pair, undefined,
+        metrics.repair === 'hedge' ? 'hedge' : 'new-risk');
+    }
     const view: RebalancePreview = {
       previewId: randomUUID(),
       expiresAt: now() + 30_000,
@@ -230,6 +236,7 @@ export function createServicePreviews(options: PreviewOptions) {
       };
       const [targetQuote, account] = await Promise.all([readTarget(), client().account()]);
       if (book.revision !== revision || options.busy) throw conflict('账户或任务有变更，请重新预览');
+      rebalancePositionVersion(account, jobPair);
       const info = requirePairBalanceReady(book.state, account, now(), strategy, jobPair);
       requireExitBalance(book.state, jobPair, account);
       const spec = strategy === 'reduce' ? info.reduceOrder : info.hedgeOrder;

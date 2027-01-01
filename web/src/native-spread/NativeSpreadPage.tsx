@@ -24,8 +24,8 @@ import { StatePanel } from '../StateViews.tsx';
 import { startCoarseClock, useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import { PREVIEW_EXPIRED_TITLE, previewCountdown } from '../dual-leg/dual-leg-form-shared.ts';
 import {
-  advanceNativePortfolio, balanceCurrencyLabel, checkNativePreview, emptyLadder, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
-  nativeAdlWaitReason, nativeAssetClassLabel, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, nativeLegLive, nativeCloseIssue, nativeClosePortions, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
+  advanceNativePortfolio, advanceServerNow, balanceCurrencyLabel, checkNativePreview, emptyLadder, formatNativeMoney, formatNativePercent, formatNativePrice, formatNativeQty, hasOkxMarginMismatch, makeNativeTicket,
+  nativeAdlWaitReason, nativeAssetClassLabel, nativeConfirmedRefusalDetail, nativeFundingSummary, nativeMakerLeadIsShort, nativeMarginModeLabel, nativeReadState, nativeLegLive, nativeCloseIssue, nativeClosePortions, exitNativeIncrease, prefillNativeClose, prefillNativeIncrease, resetNativeRepeat, setNativeTimed, supportsFirstLegMaker, VENUE_SETTLE, type NativeForm, type NativeFundingDraft, type NativeSlotState,
 } from './native-spread-form.ts';
 import { peekFundingDraft, releaseFundingDraft } from '../funding-arb/funding-arb-portfolio-draft.ts';
 import { nativePairSupported } from '../../../src/live/pepe-units.ts';
@@ -416,19 +416,23 @@ const AssetsPanel = memo(function AssetsPanel({ portfolio, stale, now }: { portf
   </section>;
 });
 
-const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh, captureNative, writeDisabledReason }: {
+const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, now, formLocked, live, onPrefill, onExpired, onRefresh, captureNative, writeDisabledReason, onBusyChange }: {
   captureNative: () => () => boolean;
   writeDisabledReason: string | undefined;
+  onBusyChange?: (busy: boolean) => void;
   portfolio: NativePortfolioView; rates: PairRates; stale: boolean; now: number; formLocked: boolean; live: boolean;
   onPrefill: (pair: NativeSpreadPositionPair, action: 'increase' | 'close') => void; onExpired: () => void; onRefresh: () => Promise<unknown> | void;
 }) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [single, setSingle] = useState<SingleDraft | null>(null);
+  const [singleBusy, setSingleBusy] = useState(false);
   const guard = useDialogGuard();
   const latest = useRef({ portfolio, single });
   latest.current = { portfolio, single };
   const manualLock = useRef(false);
   const [manualPending, setManualPending] = useState<string | null>(null), [manualError, setManualError] = useState('');
+  const panelBusy = Boolean(manualPending) || singleBusy;
+  useLayoutEffect(() => { onBusyChange?.(panelBusy); }, [panelBusy, onBusyChange]);
   const setManual = async (item: NativeUnmatchedPosition, key: string, manual: boolean) => {
     const here = captureNative();
     const canReplay = () => {
@@ -525,18 +529,18 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
               const livePair = nativeLegLive(portfolio, pair.long, stale) && nativeLegLive(portfolio, pair.short, stale);
               const adl = livePair || pair.adlStatus === 'pending' ? pair.adlStatus : 'waiting';
               const pending = adl === 'pending';
-              const disabledReason = pending ? 'ADL 自动平衡尚未结清，请先核对事件' : !pair.canCloseManually
+              const disabledReason = writeDisabledReason ?? (pending ? 'ADL 自动平衡尚未结清，请先核对事件' : !pair.canCloseManually
                 ? !pair.tradableNative ? '非已核对 1:1 可交易原生永续合约（如非同名股票或其它品类）仅展示持仓，暂不支持在此带入平仓'
                   : okxMismatch ? 'OKX 持仓保证金模式与账户配置不一致，请先到交易所核对'
                   : pair.ruleId ? '自动规则管理中，请先停止规则后再手动管理' : '同币同所存在运行中的自动规则或缺少账户绑定'
                 : stale ? '执行状态已过期，请等待连接恢复'
-                : formLocked ? '双腿委托表单正在预览或核对原请求，请先完成或返回修改' : nativeCloseIssue(portfolio, pair, stale) || undefined;
+                : formLocked ? '双腿委托表单正在预览或核对原请求，请先完成或返回修改' : nativeCloseIssue(portfolio, pair, stale) || undefined);
               const increaseReason = disabledReason ?? (!pair.increaseBaselineId
                 ? unbalanced ? '双腿持仓不等量，请先核实敞口' : '需要持仓新鲜、归属唯一、无在途任务的等量配对'
                 : undefined);
-              const balanceReason = pending ? 'ADL 正在处理中，请先核对事件' : pair.ruleId ? '请先核清原单并停止自动规则'
+              const balanceReason = writeDisabledReason ?? (pending ? 'ADL 正在处理中，请先核对事件' : pair.ruleId ? '请先核清原单并停止自动规则'
                 : single ? '请先关闭当前单腿操作' : formLocked || manualPending ? '请先完成当前操作'
-                : !balance ? '请核实单腿归属和手动保留标记' : balance.row.single?.reason;
+                : !balance ? '请核实单腿归属和手动保留标记' : balance.row.single?.reason);
               const legCell = (side: 'long' | 'short') => {
                 const leg = pair[side], meta = legMetaLine(leg, pair.symbol);
                 return <div className="native-leg">
@@ -644,8 +648,8 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
                 : !item.manual && !summary.complete ? '部分账户持仓尚未同步完成，请等待完整后再标记' : undefined);
               const singleButton = (method: SingleDraft['method']) => {
                 const draft = { method, row: item };
-                const reason = single ? '请先关闭当前单腿操作' : formLocked || manualPending ? '请先完成当前操作'
-                  : writeDisabledReason ?? singleIssue(draft, portfolio, stale);
+                const reason = writeDisabledReason ?? (single ? '请先关闭当前单腿操作' : formLocked || manualPending ? '请先完成当前操作'
+                  : singleIssue(draft, portfolio, stale));
                 return <button type="button" className="button secondary" title={reason || undefined} disabled={!!reason}
                   onClick={() => setSingle(draft)}>{method === 'add' ? '带入补齐' : '带入减仓'}</button>;
               };
@@ -711,7 +715,8 @@ const PositionsPanel = memo(function PositionsPanel({ portfolio, rates, stale, n
         </div>
       </> : null}
 
-      {single && <NativeSingleOrder draft={single} portfolio={portfolio} stale={!!writeDisabledReason || formLocked} live={live}
+      {single && <NativeSingleOrder draft={single} portfolio={portfolio} stale={stale || formLocked || Boolean(writeDisabledReason)} live={live}
+        captureNative={captureNative} onBusyChange={setSingleBusy}
         onClose={() => setSingle(null)} onRefresh={onRefresh} onExpired={onExpired} />}
       {legs.length ? <details className="native-raw-details" open={detailsOpen} onToggle={e => setDetailsOpen(e.currentTarget.open)}>
         <summary><ChevronDown size={15} aria-hidden="true" /><span>各账户持仓明细（{legs.length} 条 · OKX 张数已按合约面值换算）</span></summary>
@@ -795,7 +800,11 @@ function Ticket({
   state,
   writable,
   stale,
+  writeDisabledReason,
+  captureNative,
+  serverClock,
   onLockChange,
+  onBusyChange,
   onAccepted,
   onExpired,
 }: {
@@ -808,7 +817,11 @@ function Ticket({
   state: Desk;
   writable: boolean;
   stale: boolean;
+  writeDisabledReason: string | undefined;
+  captureNative: () => () => boolean;
+  serverClock: { baseNow: number | undefined; receivedAt: number | null };
   onLockChange: (locked: boolean) => void;
+  onBusyChange: (busy: boolean) => void;
   onAccepted: (job: string | null) => void;
   onExpired: () => void;
 }) {
@@ -828,21 +841,37 @@ function Ticket({
     setLookup(isNativeCommand(saved) ? saved : null);
   }, [ready, store]);
   const [plan, setPlan] = useState<NativePreview | null>(null), [busy, setBusy] = useState(false);
-  const [previewNow, setPreviewNow] = useState(() => Date.now());
+  const [planClock, setPlanClock] = useState<{ baseNow: number; receivedAt: number } | null>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [localClockNow, setLocalClockNow] = useState(() => Date.now());
+  const clockRef = useRef(serverClock);
+  clockRef.current = serverClock;
+  const planClockRef = useRef(planClock);
+  planClockRef.current = planClock;
+  const calibratedNow = (localTs: number, extraClock = planClockRef.current) => {
+    const fromState = advanceServerNow(clockRef.current.baseNow, clockRef.current.receivedAt, localTs);
+    return extraClock ? Math.max(fromState, advanceServerNow(extraClock.baseNow, extraClock.receivedAt, localTs)) : fromState;
+  };
+  const readServerNow = () => calibratedNow(Date.now());
+  const previewNow = calibratedNow(localClockNow, planClock);
   useEffect(() => {
     if (!plan) return undefined;
-    setPreviewNow(Date.now());
-    return startCoarseClock(1_000, setPreviewNow);
+    setLocalClockNow(Date.now());
+    return startCoarseClock(1_000, setLocalClockNow);
   }, [plan]);
   const [message, setMessage] = useState<OrderConfirmMessage | null>(null);
   const dialog = useDialogGuard(), sending = useRef(false), planRef = useRef(plan);
+  const previewAbort = useRef<AbortController | null>(null);
   const panelRef = useRef<HTMLElement | null>(null), quantityInputRef = useRef<HTMLInputElement | null>(null);
   const deskHash = useRef(location.hash), navigation = useRef(0), appliedPrefill = useRef(0);
   const isAlive = dialog.isAlive;
   const here = useCallback((epoch: number) => isAlive() && location.hash === deskHash.current && navigation.current === epoch, [isAlive]);
   planRef.current = plan;
   const formLocked = plan !== null || pending !== null || record === 'invalid' || busy;
+  const ticketBusy = confirming || lookup !== null;
   useLayoutEffect(() => { onLockChange(formLocked); }, [formLocked, onLockChange]);
+  useLayoutEffect(() => { onBusyChange(ticketBusy); }, [ticketBusy, onBusyChange]);
+  useEffect(() => () => { onBusyChange(false); }, [onBusyChange]);
   const wasReviewing = useRef(false);
   useLayoutEffect(() => {
     if (plan || wasReviewing.current) focusNativeTicket();
@@ -856,15 +885,19 @@ function Ticket({
     quantityInputRef.current?.focus();
   }, [prefillNonce, formLocked]);
   useEffect(() => {
-    const hide = () => { navigation.current++; };
+    const hide = () => { navigation.current++; previewAbort.current?.abort(); };
     const show = (event: PageTransitionEvent) => {
       if (!event.persisted || !tradeSessionReady()) return;
       const saved = store.read();
-      sending.current = false; setBusy(false); setPlan(null); setMessage(null); setRecord(saved);
+      sending.current = false; setBusy(false); setConfirming(false); setPlan(null); setPlanClock(null); setMessage(null); setRecord(saved);
       setLookup(isNativeCommand(saved) ? saved : null);
     };
     window.addEventListener('pagehide', hide); window.addEventListener('pageshow', show);
-    return () => { window.removeEventListener('pagehide', hide); window.removeEventListener('pageshow', show); };
+    return () => {
+      previewAbort.current?.abort();
+      window.removeEventListener('pagehide', hide);
+      window.removeEventListener('pageshow', show);
+    };
   }, [store]);
   const block = (value: boolean) => { sending.current = value; if (dialog.isAlive()) setBusy(value); };
   const validSymbol = isNativeSymbol(form.symbol);
@@ -882,19 +915,19 @@ function Ticket({
   const portionBlocked = useRef(false);
   portionBlocked.current = !!portion && (portionChanged || stale);
   const marketNow = state.portfolio?.now ?? NaN;
-  const sampledAt = Date.now();
   const amount = form.openAmount !== undefined ? nativeOpenAmount(form, stale ? null : details, marketNow) : null;
   const checkAmount = useRef<(preview: NativePreview) => string>(() => '');
-  checkAmount.current = preview => nativeAmountIssue(form, stale || state.error ? null : details, marketNow + Math.max(0, Date.now() - sampledAt), preview);
+  checkAmount.current = preview => nativeAmountIssue(form, stale || state.error || writeDisabledReason ? null : details, readServerNow(), preview);
   const canConfirm = useRef(false);
+  const refusalDetailRef = useRef<{ requestId: string; detail: string } | null>(null);
   const amountIssue = plan && amount ? checkAmount.current(plan) : '';
-  const unavailable = (!ready ? '正在核实交易登录' : !writable ? '原生交易暂不可用，当前只读' : '') || state.error || (portionChanged ? '配对量或合约规格已变化，请核对后重选比例或手动输入数量。' : '') || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
+  const unavailable = (!ready ? '正在核实交易登录' : !writable ? '原生交易暂不可用，当前只读' : '') || writeDisabledReason || state.error || (portionChanged ? '配对量或合约规格已变化，请核对后重选比例或手动输入数量。' : '') || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
     ? (missingVenues.length === 1
       ? `所选方向包含 ${VENUE_NAMES[missingVenues[0]!]}，尚未绑定可用的 ${VENUE_NAMES[missingVenues[0]!]} 账户。`
       : state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' : '所选组合有交易所尚未绑定执行账户。')
     : '');
   const clear = useCallback((command: NativeCommand | 'invalid') => {
-    setPlan(null);
+    setPlan(null); setPlanClock(null);
     try { store.clear(command); }
     catch (cause) { setMessage({ tone: 'err', text: errorText(cause) }); return false; }
     setRecord(store.read()); return true;
@@ -908,14 +941,17 @@ function Ticket({
         const result = await readTradeRequest('execution', auto ? 'native-start' : 'confirm', command.requestId, controller.signal);
         if (controller.signal.aborted || !here(epoch)) return;
         if (result.state === 'accepted' && result.receipt.reference.kind === (auto ? 'native-rule' : 'job')) {
+          refusalDetailRef.current = null;
           const id = nativeAcceptedId(command, result.receipt.reference.id);
           onAccepted(auto ? null : id);
           if (!clear(command)) return;
           setMessage({ tone: 'ok', text: tradeAcceptanceText(result) });
         } else if (result.state === 'rejected') {
+          const detail = refusalDetailRef.current?.requestId === command.requestId ? refusalDetailRef.current.detail : undefined;
+          refusalDetailRef.current = null;
           if (!clear(command)) return;
           setPlan(null);
-          setMessage({ tone: 'err', text: tradeRejectionText(result.code) });
+          setMessage({ tone: 'err', text: tradeRejectionText(result.code, detail) });
         } else {
           setPlan(null);
           setMessage({ tone: 'err', text: result.state === 'unknown'
@@ -939,32 +975,52 @@ function Ticket({
   };
   async function preview() {
     if (sending.current || plan || pending || record === 'invalid' || stale || unavailable || amount?.issue) return;
+    const nativeHere = captureNative();
+    if (!nativeHere()) return;
     const epoch = navigation.current;
     const normalizedSymbol = normalizeNativeSymbol(form.symbol) ?? form.symbol.trim().toUpperCase();
     if (normalizedSymbol !== form.symbol) set('symbol', normalizedSymbol);
+    previewAbort.current?.abort();
+    const abort = new AbortController();
+    previewAbort.current = abort;
     block(true); setMessage(null);
     try {
-      const ticket = makeNativeTicket({ ...form, symbol: normalizedSymbol }, details, marketNow + Math.max(0, Date.now() - sampledAt));
+      const ticket = makeNativeTicket({ ...form, symbol: normalizedSymbol }, details, readServerNow());
       const hasVar = ticket.longVenue === 'variational' || ticket.shortVenue === 'variational';
-      const result = nativePreview(await api('/api/native-spread/preview', { body: ticket, timeoutMs: hasVar ? 60_000 : 30_000 }));
+      const result = nativePreview(await api('/api/native-spread/preview', { body: ticket, signal: abort.signal, timeoutMs: hasVar ? 60_000 : 30_000 }));
+      if (!nativeHere()) return;
       checkNativePreview(ticket, result.intent.native);
+      const receivedAt = Date.now();
+      const nextPlanClock = {
+        baseNow: Math.max(
+          advanceServerNow(clockRef.current.baseNow, clockRef.current.receivedAt, receivedAt),
+          result.legs[0].quote.receivedAt,
+          result.legs[1].quote.receivedAt,
+        ),
+        receivedAt,
+      };
+      planClockRef.current = nextPlanClock;
       const changed = checkAmount.current(result);
       if (changed) throw new Error(changed + '，请重新预览。');
-      if (here(epoch)) setPlan(result);
+      if (here(epoch)) { setPlanClock(nextPlanClock); setPlan(result); }
     } catch (error) {
-      if (!here(epoch)) return;
+      if (abort.signal.aborted || !here(epoch)) return;
       if (error instanceof ApiError && error.status === 401) onExpired();
       setMessage({ tone: 'err', text: error instanceof Error ? error.message : '预览失败' });
-    } finally { if (here(epoch)) block(false); }
+    } finally {
+      if (previewAbort.current === abort) previewAbort.current = null;
+      if (here(epoch)) block(false);
+    }
   }
   async function confirm(current: NativePreview) {
     const ticket = current.intent.native, auto = !!ticket.automation;
     const epoch = navigation.current;
-    if (sending.current || lookup) return;
+    const nativeHere = captureNative();
+    if (sending.current || lookup || !nativeHere()) return;
     if (pending) { setPlan(null); setLookup(pending); return; }
     if (!await dialog.confirm((state.transport === 'live' ? '实盘账户。' : '模拟账户。') + orderText(ticket) + '\n' + protectionText(current),
     { title: ticket.automation?.timed ? `启动${timedName(ticket)}` : ticket.increase ? '确认配对加仓' : auto ? '启动自动开平仓规则' : '确认原生双腿委托', confirmLabel: '确定发送', tone: 'danger' })) return;
-    if (!here(epoch) || sending.current || planRef.current?.id !== current.id) return;
+    if (!here(epoch) || !nativeHere() || sending.current || planRef.current?.id !== current.id) return;
     const changed = checkAmount.current(current);
     if (changed) {
       setMessage({ tone: 'err', text: changed + '，请返回修改后重新预览。' });
@@ -978,7 +1034,7 @@ function Ticket({
       setMessage({ tone: 'err', text: '账户或持仓状态已变化，请刷新后重新预览。' });
       return;
     }
-    if (current.expiresAt <= Date.now()) {
+    if (current.expiresAt <= readServerNow()) {
       setMessage({ tone: 'err', text: '预览已过期，请返回修改后重新预览。' });
       return;
     }
@@ -990,12 +1046,12 @@ function Ticket({
       if (isNativeCommand(currentRecord)) { setPlan(null); setLookup(currentRecord); }
       setMessage({ tone: 'err', text: errorText(cause) }); return;
     }
-    setRecord(command); block(true); setMessage({ tone: 'muted', text: '正在提交…' });
+    setRecord(command); block(true); setConfirming(true); setMessage({ tone: 'muted', text: '正在提交…' });
     try {
       const result = await writeTradeRequest<{ rule?: { id: string }; job?: { id: string } }>(auto ? '/api/native-spread/start' : '/api/confirm',
         { previewId: command.previewId, requestId: command.requestId, confirmLive: true }, {
-          canReplay: () => here(epoch) && canConfirm.current && planRef.current?.id === current.id
-            && Date.now() < current.expiresAt && !portionBlocked.current && !checkAmount.current(current),
+          canReplay: () => here(epoch) && nativeHere() && canConfirm.current && planRef.current?.id === current.id
+            && readServerNow() < current.expiresAt && !portionBlocked.current && !checkAmount.current(current),
         });
       const id = nativeAcceptedId(command, auto ? result.rule?.id : result.job?.id);
       if (!here(epoch)) return;
@@ -1013,9 +1069,14 @@ function Ticket({
       }
       setPlan(null);
       if (cause instanceof ApiError && cause.status === 401) onExpired();
+      const refusalDetail = nativeConfirmedRefusalDetail(cause);
+      refusalDetailRef.current = refusalDetail ? { requestId: command.requestId, detail: refusalDetail } : null;
       setMessage({ tone: 'err', text: `提交结果待核对，已保留原请求编号。 ${errorText(cause)}` });
       setLookup(command);
-    } finally { if (here(epoch)) block(false); }
+    } finally {
+      if (dialog.isAlive()) setConfirming(false);
+      if (here(epoch)) block(false);
+    }
   }
   function readRecord() {
     if (pending) { setPlan(null); setLookup(pending); return; }
@@ -1065,7 +1126,7 @@ function Ticket({
   const planName = !planTicket ? '' : timedPlan ? timedName(planTicket) : planTicket.increase ? '配对加仓' : modes[planTicket.automation ? 'auto' : planTicket.action];
   const increasePair = form.increase && state.portfolio?.pairs.find(pair => pair.increaseBaselineId === form.increase!.baselineId);
   const increaseChanged = !!form.increase && !increasePair;
-  const planUnavailable = !ready || !writable || !!amountIssue || portionChanged || increaseChanged || !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
+  const planUnavailable = !ready || !writable || Boolean(writeDisabledReason) || !!amountIssue || portionChanged || increaseChanged || !!state.error || !!planTicket && (!state.venues.includes(planTicket.longVenue) || !state.venues.includes(planTicket.shortVenue));
   canConfirm.current = !stale && !planUnavailable;
   const includesVar = form.longVenue === 'variational' || form.shortVenue === 'variational';
   const includesHl = form.longVenue === 'hyperliquid' || form.shortVenue === 'hyperliquid' || form.longVenue === 'hl-xyz' || form.shortVenue === 'hl-xyz';
@@ -1290,7 +1351,7 @@ function Ticket({
       <NativeCostPanel key={plan.id} plan={plan} details={details} portfolio={state.portfolio}
         stale={stale || planUnavailable || expired} />
       <p>{protectionText(plan)}</p>
-      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || confirmBlockedByExpiry || stale || planUnavailable || typeof record === 'string'} title={confirmBlockedByExpiry ? PREVIEW_EXPIRED_TITLE : portionChanged ? '配对量或状态已变化，请返回修改后重新核对' : busy ? '正在提交确认请求，请稍候' : lookup ? '正在查询原请求结果，请稍候' : stale ? '执行状态已过期，请等待连接恢复' : planUnavailable ? '所选组合存在未绑定或异常的执行账户' : typeof record === 'string' ? '请先处理此标签页的确认记录状态' : undefined} onClick={() => void confirm(plan)}>{confirmBlockedByExpiry ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : planTicket?.increase ? '确认配对加仓' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
+      <div className="execution-actions"><button type="button" className="button primary" disabled={busy || !!lookup || confirmBlockedByExpiry || stale || planUnavailable || typeof record === 'string'} title={confirmBlockedByExpiry ? PREVIEW_EXPIRED_TITLE : writeDisabledReason ? writeDisabledReason : portionChanged ? '配对量或状态已变化，请返回修改后重新核对' : busy ? '正在提交确认请求，请稍候' : lookup ? '正在查询原请求结果，请稍候' : stale ? '执行状态已过期，请等待连接恢复' : planUnavailable ? '所选组合存在未绑定或异常的执行账户' : typeof record === 'string' ? '请先处理此标签页的确认记录状态' : undefined} onClick={() => void confirm(plan)}>{confirmBlockedByExpiry ? '预览已过期' : pending ? '按原请求编号确认' : timedPlan ? `确认启动${planName}` : planTicket?.increase ? '确认配对加仓' : plan.intent.native.automation ? '确认启动规则' : '确认双腿委托'}</button>
         {!pending && <button type="button" className="button secondary" disabled={busy} onClick={() => { setPlan(null); setMessage(null); }}>返回修改</button>}</div>
     </section>}
     {message && <p role="status" className={message.tone === 'err' ? 'execution-message warning' : 'execution-message'}>{message.text}</p>}
@@ -1346,6 +1407,10 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
   const [refreshing, setRefreshing] = useState(false), [refreshError, setRefreshError] = useState('');
   const [prefillNonce, setPrefillNonce] = useState(0);
   const [formLocked, setFormLocked] = useState(false);
+  const [ticketBusy, setTicketBusy] = useState(false);
+  const [positionsBusy, setPositionsBusy] = useState(false);
+  const [ruleBusyCount, setRuleBusyCount] = useState(0);
+  const [stoppingId, setStoppingId] = useState<string | null>(null);
   const [adlAckId, setAdlAckId] = useState<string | null>(null), [adlError, setAdlError] = useState('');
   const adlAckIds = useRef<RequestIds | null>(null);
   const sessionExpired = useCallback(() => { track(null); setError(''); setRefreshError(''); onExpired(); }, [onExpired]);
@@ -1410,13 +1475,22 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
   }, [refresh, setForm]);
 
   const triggerPrefill = useCallback((target: NativeSpreadPositionPair, action: 'increase' | 'close') => {
-    if (formLocked || nativeCloseIssue(portfolio, target, staleStatus) || (action === 'increase' && !target.increaseBaselineId)) return;
+    if (formLocked || writeDisabledReason || nativeCloseIssue(portfolio, target, staleStatus) || (action === 'increase' && !target.increaseBaselineId)) return;
     setScreen('trade');
     setFormSynced(prev => action === 'increase' ? prefillNativeIncrease(prev, target) : prefillNativeClose(prev, target));
     setPrefillNonce(n => n + 1);
-  }, [formLocked, portfolio, staleStatus, setFormSynced, setScreen]);
+  }, [formLocked, writeDisabledReason, portfolio, staleStatus, setFormSynced, setScreen]);
 
-  const rates = useNativePairRates(desk.data?.portfolio?.pairs ?? emptyPortfolio.pairs, sessionExpired);
+  const onRuleBusyChange = useCallback((delta: 1 | -1) => {
+    setRuleBusyCount(count => Math.max(0, count + delta));
+  }, []);
+  const nativeBusy = ticketBusy || positionsBusy || ruleBusyCount > 0 || Boolean(stoppingId) || Boolean(adlAckId);
+
+  const rates = useNativePairRates(
+    desk.data?.portfolio?.pairs ?? emptyPortfolio.pairs,
+    sessionExpired,
+    desk.data?.portfolio ? portfolio.now : undefined,
+  );
   const symbol = form && normalizeNativeSymbol(form.symbol);
   const legQuantity = !form || (form.mode === 'auto' && form.sizingMode === 'ladder') ? '' : form.timed?.maxQuantity ?? form.quantity;
   const compareQuantity = form?.openAmount === undefined ? legQuantity
@@ -1424,10 +1498,10 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
   useDeskSelection(form && symbol ? {
     channel: 'native-spread', pair: { symbol, longVenue: form.longVenue, shortVenue: form.shortVenue },
     quantity: compareQuantity || undefined,
-  } : null);
+  } : null, nativeBusy);
   if (!desk.data || !form) return <StatePanel kind={desk.error ? 'error' : 'loading'} title={desk.error?.message ?? '正在读取原生执行账户…'} />;
   const state = { ...desk.data, portfolio }, stale = staleStatus;
-  const ruleControls = { stale: !!writeDisabledReason, refresh, sessionExpired, notify: setError };
+  const ruleControls = { stale, writeDisabledReason, captureNative, onBusyChange: onRuleBusyChange, refresh, sessionExpired, notify: setError };
   const now = portfolio.now;
   const pastJob = tracked && !listed && historical.data?.id === tracked && historical.data.market === 'native' ? historical.data : null;
   const jobs = pastJob ? [pastJob, ...state.jobs] : state.jobs;
@@ -1463,7 +1537,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
   }
 
   async function refreshPortfolio() {
-    if (refreshing) return;
+    if (!writable || refreshing) return;
     setRefreshing(true); setRefreshError('');
     try {
       await api<Desk>('/api/native-spread/refresh', { body: {}, timeoutMs: 25_000 });
@@ -1478,8 +1552,10 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
   }
 
   async function stop(rule: RuleView, closeOnly = false) {
-    const currentScope = captureNative();
-    const here = () => dialog.isAlive() && currentScope();
+    if (stoppingId || writeDisabledReason) return;
+    const origin = location.hash;
+    const nativeHere = captureNative();
+    const here = () => dialog.isAlive() && location.hash === origin && nativeHere();
     if (rule.stopping || !here()) return;
     const timed = rule.ticket.automation?.timed;
     const label = closeOnly ? '只平不开' : timed ? '停止计划' : '停止规则';
@@ -1487,7 +1563,8 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
       : timed ? `${rule.ticket.symbol} · ${VENUE_NAMES[rule.ticket.longVenue]} 多 / ${VENUE_NAMES[rule.ticket.shortVenue]} 空。停止后不再发起新批次，已受理的批次继续结清。剩余仓位交由手动管理。`
       : '停止新的开平仓触发，在途任务继续结清。剩余仓位交由手动管理。';
     const title = closeOnly ? '切换为只平不开' : timed ? '停止' + timedName(rule.ticket) : '停止这条自动规则';
-    if (!await dialog.confirm(message, { title, confirmLabel: label, tone: 'danger' }) || !here()) return;
+    if (!await dialog.confirm(message, { title, confirmLabel: label, tone: 'danger' }) || stoppingId || !here()) return;
+    setStoppingId(rule.id);
     try {
       await tradeRequests.submit({ slot: (closeOnly ? 'native-close-only:' : 'native-stop:') + rule.id, label: closeOnly ? '原生规则只平不开' : '停止原生规则', domain: 'execution', operation: 'native-stop' }, async requestId => {
         const result = await writeTradeRequest<RuleView>('/api/native-spread/stop', { id: rule.id, requestId, ...(closeOnly ? { closeOnly: true } : {}) },
@@ -1496,7 +1573,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
         return result;
       }, {
         allowUnstoredStop: true,
-        beforeNewRequest() { if (!here()) throw new Error('已离开原生工作台，请重新核对规则'); },
+        beforeNewRequest() { if (!here()) throw new Error('已离开原生工作台或写入状态已变化，请重新核对规则'); },
         replacePending: original => confirmPendingStop(dialog, original, async () => {
           const current = (await api<Desk>('/api/native-spread/state')).rules.find(item => item.id === rule.id);
           return !!current && current.phase !== 'ended' && !current.stopping && (!closeOnly || !current.closeOnly);
@@ -1509,6 +1586,8 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
       setError(closeOnly && e instanceof TradeRequestRejected ? '只平不开请求被拒绝，请核对规则状态。已停止的规则需人工管理余仓。'
         : e instanceof Error ? e.message : label + '未收到应答');
       void desk.refresh();
+    } finally {
+      if (dialog.isAlive()) setStoppingId(null);
     }
   }
   const synced = positionsSynced(portfolio, stale);
@@ -1530,7 +1609,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
           <KeyRound size={16} aria-hidden="true" /><span>管理交易账户</span>
         </a>
         <button type="button" className="spread-shortcut" aria-label={refreshing ? '正在刷新…' : '刷新持仓与资产'}
-          title="刷新持仓与资产" disabled={refreshing || desk.status === 'offline'} onClick={() => void refreshPortfolio()}>
+          title={!writable ? '原生交易暂不可用，当前只读' : '刷新持仓与资产'} disabled={!writable || refreshing || desk.status === 'offline'} onClick={() => void refreshPortfolio()}>
           <RefreshCw size={16} className={refreshing ? 'spin' : undefined} aria-hidden="true" />
           <span>{refreshing ? '正在刷新…' : '刷新持仓与资产'}</span>
         </button>
@@ -1566,7 +1645,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
         records={<NativeWorkspaceNav navigate={navigate} pairs={portfolio.pairs.length} rules={activeRules.length}
           jobs={jobs.length} adl={!!state.adl?.incidents.length} attention={attentionTotal} />}
         choose={next => {
-          if (formLocked || stale) return;
+          if (formLocked || stale || writeDisabledReason) return;
           setForm(defaultForm(next, state.venues));
           setScreen('trade');
           setPrefillNonce(n => n + 1);
@@ -1596,7 +1675,11 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
         state={state}
         writable={writable}
         stale={stale}
+        writeDisabledReason={writeDisabledReason}
+        captureNative={captureNative}
+        serverClock={{ baseNow: desk.data.portfolio?.now, receivedAt: desk.receivedAt }}
         onLockChange={setFormLocked}
+        onBusyChange={setTicketBusy}
         onExpired={sessionExpired}
         onAccepted={accepted}
       />
@@ -1643,7 +1726,7 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
       })}
     </section> : null}
 
-    <PositionsPanel captureNative={captureNative} writeDisabledReason={writeDisabledReason} portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
+    <PositionsPanel captureNative={captureNative} writeDisabledReason={writeDisabledReason} onBusyChange={setPositionsBusy} portfolio={portfolio} rates={rates} stale={stale} now={now} formLocked={formLocked} live={state.transport === 'live'} onPrefill={triggerPrefill} onExpired={sessionExpired} onRefresh={refresh} />
     <AssetsPanel portfolio={portfolio} stale={stale} now={now} />
 
     <section className="trading-panel execution-panel" id="native-rules" tabIndex={-1}><header className="trading-panel-heading"><h2>自动规则</h2>
@@ -1656,8 +1739,8 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
         return <article key={rule.id} id={'native-rule-' + rule.id} tabIndex={-1} className="execution-job"><header><div><h3>{spec?.timed && `${timedName(rule.ticket)} · `}{rule.ticket.symbol} · {VENUE_NAMES[rule.ticket.longVenue]} 多 / {VENUE_NAMES[rule.ticket.shortVenue]} 空</h3>
           <p><span className="ns-phase" data-phase={rule.phase}>{ruleStatus(rule)}</span> {rule.note}</p></div>{rule.phase !== 'ended' && <div className="execution-actions">
             <PauseRules key={rule.revision} rules={[rule]} {...ruleControls} />
-            {ladder && !rule.closeOnly && rule.phase !== 'review' && rule.paused !== 'all' && <button type="button" className="button secondary" disabled={rule.stopping || !!writeDisabledReason} title={writeDisabledReason} onClick={() => void stop(rule, true)}>只平不开</button>}
-            <button type="button" className="button secondary" disabled={rule.stopping || !!writeDisabledReason} title={writeDisabledReason} onClick={() => void stop(rule)}>{spec?.timed ? '停止计划' : '停止规则'}</button></div>}</header>
+            {ladder && !rule.closeOnly && rule.phase !== 'review' && rule.paused !== 'all' && <button type="button" className="button secondary" disabled={rule.stopping || Boolean(stoppingId) || stale || Boolean(writeDisabledReason)} title={writeDisabledReason} onClick={() => void stop(rule, true)}>只平不开</button>}
+            <button type="button" className="button secondary" disabled={rule.stopping || Boolean(stoppingId) || stale || Boolean(writeDisabledReason)} title={writeDisabledReason} onClick={() => void stop(rule)}>{spec?.timed ? '停止计划' : '停止规则'}</button></div>}</header>
           <div className="ns-rule-body">
           {spec?.timed ? <TimedProgress rule={rule} base={rBase} /> : ladder ? <>
             <p>金额梯度 · {rule.closeOnly ? '只平不开' : spec?.openStrategy === 'sustained-30s' ? '持续 30 秒开仓' : '即时开仓'} · 已完成 {rule.completed} {rule.closeOnly || rule.phase === 'ended' ? '轮' : ladder.repeat ? '轮 · 持续循环' : `/ ${spec?.rounds} 轮`}</p>
@@ -1668,9 +1751,9 @@ export default function NativeSpreadPage({ pair, writable, hasVarScreener = true
           {rule.fundingSwitch && <p className="ns-switch-hint">{rule.fundingSwitch.note}</p>}
           {rule.observation && <p>上次{rule.observation.action === 'open' ? '开仓' : '平仓'}毛价差 {pct(rule.observation.percent)} · {time(rule.observation.at)} 北京时间</p>}
           <RuleMaintenance key={rule.revision} rule={rule} base={rBase} {...ruleControls} />
-          {spec && !rule.ticket.increase && <button type="button" className="button secondary" disabled={formLocked || stale}
-            title="只填入参数，循环重置为单轮，需重新预览并确认" onClick={() => {
-              if (stale || formLocked) return;
+          {spec && !rule.ticket.increase && <button type="button" className="button secondary" disabled={formLocked || stale || Boolean(writeDisabledReason)}
+            title={writeDisabledReason ?? '只填入参数，循环重置为单轮，需重新预览并确认'} onClick={() => {
+              if (stale || formLocked || writeDisabledReason) return;
               setScreen('trade');
               setForm(copyRule(rule.ticket));
               setPrefillNonce(n => n + 1);

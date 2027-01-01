@@ -55,3 +55,17 @@ export function currentRateStatus(pair: NativePairFunding | undefined, fetchedAt
     [pair.long, pair.short].some(leg => now >= Math.min(leg.validUntil ?? Infinity, leg.nextAt ?? Infinity))) return '当前费率已过期';
   return Number.isFinite(pair.netAnnualized) && Number.isFinite(pair.net8h) ? '' : '当前费率缺失';
 }
+
+export function resolveCurrentPairRate(
+  pair: NativePairFunding | undefined,
+  resource: { status: string; resuming?: boolean; error: Error | null; fetchedAt?: number },
+  now: number,
+): { item: NativePairFunding | undefined; issue: string } {
+  if (resource.error) return { item: undefined, issue: '当前读取失败' };
+  if (resource.status === 'offline') return { item: undefined, issue: '网络离线，待刷新' };
+  if (resource.status !== 'ready' || resource.resuming) {
+    return { item: undefined, issue: resource.fetchedAt ? '当前费率待刷新' : '读取中…' };
+  }
+  const issue = currentRateStatus(pair, resource.fetchedAt, now, false);
+  return { item: issue ? undefined : pair, issue };
+}

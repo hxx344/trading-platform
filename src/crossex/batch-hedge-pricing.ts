@@ -163,7 +163,12 @@ function checkHedgeRisk(
   const { firstLabel, secondLeg, makerLeg, secondSide } = first;
   const { qSecondAfter, ruleSecond, markSecond } = quotes;
   if (!opening) return null;
-  const liveFxSecond = fxRateForCoin(quoteCoinOf(secondLeg.symbol), acc.assetPrices);
+  const secondCoin = quoteCoinOf(secondLeg.symbol);
+  if (ruleSecond.supportCross === false && secondCoin && secondCoin !== 'USDT' &&
+      acc.assetCoins?.length && !acc.assetCoins.includes(secondCoin)) {
+    return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿仅支持逐仓模式且账户未检测到保证金币种 ${secondCoin}，${recoveryHint}`;
+  }
+  const liveFxSecond = fxRateForCoin(secondCoin, acc.assetPrices);
   if (!liveFxSecond) {
     return `${firstLabel} 已成交 ${orderFirst.filled} 股，但对冲腿计价币折 USD 汇率缺失，${recoveryHint}`;
   }

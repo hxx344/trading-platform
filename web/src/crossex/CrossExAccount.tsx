@@ -159,10 +159,11 @@ function BalanceBox({ vm, state, pair, residual, genericResidual }: {
   const [slippageBps, setSlippageBps] = useState(vm.balancePreview?.slippageBps ?? '10');
   const isLegacy = isLegacyKoruPair(pair);
   const barrier = balanceBarrier(state, vm.now, strategy, vm.draft.short, isLegacy ? undefined : pair);
-  // 布局切换可重挂表单。迟到的预览也必须匹配当前可见策略与滑点。
+  // 布局切换可重挂表单。迟到的预览也必须匹配当前可见策略与有效滑点输入。
   const preview = vm.balancePreview;
+  const trimmedSlip = slippageBps.trim();
   const bp = preview && preview.strategy === strategy && preview.reduceOnly === (strategy === 'reduce')
-    && Number(preview.slippageBps) === Number(slippageBps) ? preview : null;
+    && /^\d{1,4}(?:\.\d{1,8})?$/.test(trimmedSlip) && new Decimal(preview.slippageBps).eq(trimmedSlip) ? preview : null;
   const bpRemaining = bp ? Math.min(30, Math.ceil((bp.expiresAt - vm.now) / 1000)) : 0;
   const quoteCoin = bp?.quoteCoin ?? 'USDT';
   const marginCoin = isLegacy ? 'USDT' : 'USD';

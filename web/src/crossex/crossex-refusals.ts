@@ -287,13 +287,49 @@ for (const message of [
   '海力士实盘自动规则启用或持有未结仓位/待核对任务（L205 隔离）',
   '原生跨所 locks 表存在无法解析的畸形合约锁（L205 fail-closed）',
   '原生跨所执行任务合约锁占用（L205 隔离）',
+  '原生跨所 ADL 未结清，双腿合约占用（L205 隔离）',
+  '原生跨所人工接管后原委托或持仓仍待核实（L205 隔离）',
   'native_spread_rules 含非字符串记录（L205 fail-closed）',
   'native_spread_rules 存在缺少 symbol 的活动规则（L205 fail-closed）',
+  '自动补齐无法核实保证金档位', '自动补齐可用保证金不足', '自动补齐额度无法核实', '自动补齐剩余开仓容量不足',
+  '自动补齐超出持仓或风险档位杠杆上限', '自动补齐时原批次配比已变化', '自动补齐时首腿持仓杠杆超限',
+  '自动补齐缺少计价币汇率或保证金币种', '自动补齐时账户、合约、行情或杠杆已变化', '自动补齐超出原批次或杠杆待核对',
+  '自动补齐数量低于最小名义额', '自动修复的合约、行情或数量规则不符', '自动修复的数量规则不符（最小量或步长）',
+  '单腿修复条件已变化', '自动修复期间账本已变化',
   '期权模块尚未启动成功，无法核实 Bybit 永续对冲占用（L205 fail-closed）',
   '期权对账异常且存在未决永续对冲（L205 fail-closed）',
   '资金费组合账本异常（L205 fail-closed）',
   'L205 配额检查模块键非法', 'L205 配额检查名义金额须为正有限数', 'L205 配额检查策略名义金额须为正有限数',
   'L205 配额预留模块键非法', 'L205 配额预留名义金额须为正有限数', 'L205 配额预留策略名义金额须为正有限数',
+  '核仓时原单或任务已变化，请重新核对',
+  '盘口与所选合约不匹配', '原生合约与除息授权不一致', '确认后价格步长已变更',
+  '除息退出归属、深度或共同步长不足', '除息退出无法为余批保留双腿最小量', '除息退出无法在当前双腿上限和步长内配对',
+  '缺少计价币汇率，无法计算对冲腿数量', '对冲数量与确认预览不符',
+  '首腿本批名义额超过未对冲上限，请降低每批上限', '本批后名义偏离超过 2%，请调整数量或先对齐持仓',
+  '平仓后剩余仓位低于起订量，请调整数量或全部退出', '两腿标记价时间差超过 2 秒', '两腿盘口时间差超过 2 秒',
+  '目标合约盘口不匹配', '当前仍有挂单，请先核对', '残腿数量格式无效',
+  '补齐数量不符合合约步长，请改用只减平仓模式', '残腿数量不符合合约步长',
+  '目标方向盘口深度不足以覆盖平衡数量', '缺少计价币折 USD 汇率或保证金币种，请改用只减平仓模式', '未能读取目标腿实时杠杆',
+  '行情或合约规则不可用，请核对', '挂单腿未确认支持 RPI', '对冲腿不支持市价单或缺少市价上限', '缺少计价币折 USD 实时估值，请核对',
+  '单笔超过限价单上限，请调低每批股数', '无法按最小价位生成有效的 Gate 挂单价',
+  '可用保证金不足（含剩余计划和最坏成交浮亏）', '行情与委托组合不一致',
+  '对冲场所不匹配', '对冲腿数量或保护价不符合最新规则', '原保护价内对冲深度不足',
+  '空腿账户风险或杠杆已变化', '对冲数量超出实际可平空仓', '对冲腿开仓容量不足',
+  '对冲腿风险档位或杠杆已变化', '无法核实对冲腿保证金档位', '对冲腿可用保证金不足',
+  '两腿标记价未同步', '等待组合净浮盈或贴水达到退出条件，缺数据不触发',
+  '等待 KORU 贴水达标', '等待 EWY 溢价达标', '等待日净资金费达标',
+  '缺少基差、深度或资金费周期', '等待扣除进场成本、退出手续费及一天资金费后收益达标',
+  '本次确认已满 24 小时或时钟异常，已暂停。继续执行须重新确认',
+  '平衡模式仅支持只减平仓（reduce）或补齐缺失腿（hedge）', '滑点上限须为 0 至 500 bp 的有效数值',
+  '空腿仅支持 Binance 或 OKX', '执行模式仅支持双 FOK、普通 Maker 或 RPI',
+  '须指定开仓或平仓', '间隔须为 1 至 86400 秒的整数', '总股数和每批股数须大于零且每批不超总量',
+  '预览较多，请稍后重试', '账户或任务有变更，请重新预览', '请先停止或核对当前任务',
+  '请先等待当前操作或恢复账本', '残腿方向已变化，请重新预览', '无法生成一键平衡报价',
+  '须确认封存的原请求操作及编号', '不可核对其他会话或操作', '原请求仍在处理中，暂不能封存',
+  '账户连接已变化，请刷新后重试', '尚未连接专用 Gate CrossEx 账户', '账户连接或服务状态已变化，请重试',
+  '当前连接不支持分页查询历史记录', '连接已变化，请刷新',
+  '私有连接重建期间任务、账户或委托状态已变化', '当前连接无法重建私有通道',
+  '重连后私有通道或账户不符', '重连核对期间私有推送已变化，请核对原单',
   ...Object.values(portfolioErrors),
 ]) refusalHints.set(message, message + '。');
 
@@ -327,10 +363,25 @@ for (const venue of Object.keys(VENUE) as Venue[]) {
   for (const issue of QUOTE_ERROR_ISSUES) {
     refusalHints.set(`${venue} ${issue}`, `${VENUE[venue]} ${issue}。`);
   }
+  for (const suffix of [
+    '剩余开仓容量不足',
+    '杠杆或委托名义额超出风险档位上限',
+    '杠杆或委托名义额超出计划总仓位风险档位',
+    '总仓位超出风险档位',
+    '杠杆无效',
+    '持仓杠杆上限无效，请刷新后核对',
+    '须使用通用双腿定价',
+    '请使用通用调仓而非 legacy 一键平衡',
+  ] as const) {
+    if (!refusalHints.has(`${venue} ${suffix}`)) {
+      refusalHints.set(`${venue} ${suffix}`, `${venue} ${suffix}。`);
+    }
+  }
 }
+const QUOTE_ERROR_SET = new Set(QUOTE_ERROR_ISSUES);
 
-const BALANCE_MIN_OPEN_RE = /^补齐股数低于最小委托量 (\d{1,18}(?:\.\d{1,12})?) 股（含最低名义额），请改用只减平仓模式$/;
-const BALANCE_MIN_CLOSE_RE = /^残腿股数低于合约最小委托量 (\d{1,18}(?:\.\d{1,12})?) 股$/;
+const BALANCE_MIN_OPEN_RE = /^补齐(?:股数|数量)低于最小委托量 (\d{1,18}(?:\.\d{1,24})?)(?: 股)?（含最低名义额），请改用只减平仓模式$/;
+const BALANCE_MIN_CLOSE_RE = /^残腿(?:股数|数量)低于合约最小委托量 (\d{1,18}(?:\.\d{1,24})?)(?: 股)?$/;
 const L205_MODULES_SRC = 'oil|hynix|goldoil|native-spread|apyx|exdiv-arb|crossex|options|fundingbook';
 const L205_MASKED_ACC_SRC = '(?:[a-z0-9-]+:(?:mainnet|simulated):)?(?:\\*|\\*\\*\\*[A-Za-z0-9_-]{0,4}|0x[0-9a-fA-F]{4}\\.\\.\\.[0-9a-fA-F]{4})';
 const L205_USD_SRC = '\\d{1,3}(?:,\\d{3})*(?:\\.\\d{1,2})?';
@@ -346,12 +397,13 @@ const L205_FB_POS_RE = /^资金费组合账户 [A-Za-z0-9_.:-]{1,64} 持有 [A-Z
 const L205_FB_RUN_RE = /^资金费组合正在求解\/执行 [A-Za-z0-9_.:-]{1,64} 的 [A-Za-z0-9_:-]{1,32} 调仓$/;
 const L205_EXDIV_DB_RE = /^除息套利状态库不可用（fail-closed）：/;
 const L205_OPT_DEGRADED_RE = /^期权对账异常且存在未决永续对冲单（/;
+const L205_CROSSEX_SYM_RE = /^CrossEx ([A-Z0-9_:-]{1,40}) 存在跨策略 L205 冲突$/;
 const L205_SHARED_BINANCE_RE = /^[A-Z0-9_:-]{1,32} 正在「(?:Apyx 脱锚执行|除息套利)」中使用(?:同一 )?Binance 账户(?:对冲或挂单|持仓或待核对异常)（L205 隔离）$/;
 
 const DYNAMIC_LEVERAGE_REJECT_RE = /^([A-Z0-9_]+) 杠杆未调整，(CrossEx (?:发送前检查未通过，请求未发出|拒绝授权，请检查密钥、交易权限与时间|拒绝调整杠杆，请核对风险档位和可用保证金))$/;
 const REBALANCE_DEPTH_RE = /^(对冲腿|锚腿)盘口在滑点保护价 (\d{1,18}(?:\.\d{1,12})?) 内深度不足（可成交 (\d{1,18}(?:\.\d{1,12})?) \/ 需 (\d{1,18}(?:\.\d{1,12})?)）$/;
 const REBALANCE_PARAM_RANGE_RE = /^调仓参数 (windowStartBeforeCloseMin|windowEndBeforeCloseMin|intervalMin|minDriftPct|minDeltaUsd|forceDeltaUsd|slippageBps) 超出合法范围（(\d{1,10}(?:\.\d{1,6})?)–(\d{1,10}(?:\.\d{1,6})?)）$/;
-const REBALANCE_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}|计价币) 折 USD 实时估值，已暂停调仓计算$/;
+const REBALANCE_FX_MISSING_RE = /^缺少 ([A-Z0-9]{1,16}|计价币) (?:折 USD 实时估值(?:，已暂停调仓计算)?|估值)$/;
 const REBALANCE_REDUCE_MIN_RE = /^建议减仓量 (\d{1,18}(?:\.\d{1,12})?) 低于最小下单量 (\d{1,18}(?:\.\d{1,12})?)$/;
 const REBALANCE_TIER_CAP_RE = /^加满将进入第 (\d{1,4}) 档（上限 (\d{1,6}(?:\.\d{1,4})?)×，当前 (\d{1,6}(?:\.\d{1,4})?)×），已按安全缓冲封顶$/;
 const REBALANCE_ADD_MIN_RE = /^封顶后可加量 (\d{1,18}(?:\.\d{1,12})?) 低于最小下单量 (\d{1,18}(?:\.\d{1,12})?)$/;
@@ -366,7 +418,24 @@ const PAIR_LABEL_SRC = `(?:${VENUE_ENUM_SRC}) [A-Z0-9_]{1,32}`;
 const UNSUPPORTED_VENUE_PAIR_RE = new RegExp(`^(主腿|对冲腿) 交易所 (${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持选择或交易$`);
 const UNSUPPORTED_VENUE_MARKET_RE = new RegExp(`^(${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持预览与下单$`);
 const UNSUPPORTED_VENUE_CATALOG_RE = new RegExp(`^交易所 (${VENUE_ENUM_SRC}) 暂未接入公开盘口行情，暂不支持查询或交易$`);
-const PAIR_BATCH_MIN_RE = /^无法按每批上限拆分，主腿每批至少 (\d{1,18}(?:\.\d{1,12})?) 股（含双腿最小量与最低名义额）$/;
+const PAIR_BATCH_MIN_RE = /^无法按每批上限拆分，主腿每批至少 (\d{1,18}(?:\.\d{1,24})?) 股（含双腿最小量与最低名义额）$/;
+const LEGACY_BATCH_MIN_RE = /^无法按每批上限拆分，每批至少 (\d{1,18}(?:\.\d{1,24})?) 股（含最低名义额）$/;
+const PAIR_STEP_MULTIPLE_RE = /^每批与剩余(?:主腿数量须为 |股数须为共同步长 )(\d{1,18}(?:\.\d{1,24})?) 的正整数倍$/;
+const PAIR_OPEN_FX_CALC_RE = /^缺少 ([A-Z0-9]{1,16}|计价币) 折 USD 实时估值，无法安全折算开仓金额（请先连接账户或刷新）$/;
+const PAIR_QUOTE_ISSUE_RE = new RegExp(`^(${PAIR_LABEL_SRC}) (.+)$`);
+const PAIR_RPI_UNSUPPORTED_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 不支持 RPI 挂单，请切换挂单腿或改选普通 Maker \\/ 双 FOK$`);
+const PAIR_LIMIT_PRICE_FAIL_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 无法按当前滑点生成有效限价$`);
+const PAIR_NO_MARKET_ORDER_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 当前合约不支持市价单或缺少市价上限$`);
+const PAIR_MAX_MARKET_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 单笔超过市价上限 (\\d{1,18}(?:\\.\\d{1,24})?)，请调低每批数量$`);
+const PAIR_LEAD_MAX_LIMIT_RE = /^主腿单笔超过限价上限 (\d{1,18}(?:\.\d{1,24})?)$/;
+const PAIR_LEG_MAX_LIMIT_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 单笔超过限价上限 (\\d{1,18}(?:\\.\\d{1,24})?)，请调低每批数量$`);
+const PAIR_CALC_BELOW_MIN_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 计算量 (\\d{1,18}(?:\\.\\d{1,24})?) 低于最小下单量 (\\d{1,18}(?:\\.\\d{1,24})?)，请适当增大本批金额$`);
+const PAIR_BOOK_DEPTH_SHORT_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 盘口深度不足以覆盖 (\\d{1,18}(?:\\.\\d{1,24})?) 股$`);
+const PAIR_SLIPPAGE_EXCEEDED_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 吃单滑点超出 (\\d{1,4}(?:\\.\\d{1,8})?) bp 上限$`);
+const PAIR_LEV_TIER_EXCEEDED_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 杠杆 ([1-9]\\d{0,2})× 超过当前档位上限 (\\d{1,6}(?:\\.\\d{1,4})?)×，请先调低杠杆$`);
+const PAIR_CAPACITY_SHORT_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 可开额度不足（剩余 (-?\\d{1,18}(?:\\.\\d{1,12})?)）$`);
+const PAIR_SPREAD_BELOW_RE = /^(?:当前|末档)价差 (-?\d{1,12}(?:\.\d{1,4})?) bp 低于目标 (-?\d{1,12}(?:\.\d{1,8})?) bp$/;
+const PARAM_KEY_RANGE_RE = /^请核对参数范围和小数格式（(qty|slice|spreadBps|slippageBps|capital|gateLeverage|shortLeverage|legALeverage|legBLeverage|feeBps|dividend)）$/;
 const PAIR_POS_MAX_LEV_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 持仓杠杆上限无效，请刷新后核对$`);
 const PAIR_TOTAL_TIER_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 总仓位超出风险档位或杠杆无效$`);
 const PAIR_ISOLATED_COIN_RE = new RegExp(`^(${PAIR_LABEL_SRC}) 仅支持逐仓模式，账户未检测到对应保证金币种 ([A-Z0-9]{1,16})$`);
@@ -381,15 +450,15 @@ function singlePartRefusalHint(part: string): string | undefined {
   let m = DYNAMIC_LEVERAGE_REJECT_RE.exec(part);
   if (m) return `${m[1]} 杠杆未调整，${m[2]}。`;
   m = BALANCE_MIN_OPEN_RE.exec(part);
-  if (m) return `补齐股数低于最小委托量 ${m[1]} 股（含最低名义额），请改用只减平仓模式。`;
+  if (m) return part + '。';
   m = BALANCE_MIN_CLOSE_RE.exec(part);
-  if (m) return `残腿股数低于合约最小委托量 ${m[1]} 股。`;
+  if (m) return part + '。';
   m = REBALANCE_DEPTH_RE.exec(part);
   if (m) return `${m[1]}盘口在滑点保护价 ${m[2]} 内深度不足（可成交 ${m[3]} / 需 ${m[4]}）。`;
   m = REBALANCE_PARAM_RANGE_RE.exec(part);
   if (m) return `调仓参数 ${m[1]} 超出合法范围（${m[2]}–${m[3]}）。`;
   m = REBALANCE_FX_MISSING_RE.exec(part);
-  if (m) return `缺少 ${m[1]} 折 USD 实时估值，已暂停调仓计算。`;
+  if (m) return part + '。';
   m = REBALANCE_REDUCE_MIN_RE.exec(part);
   if (m) return `建议减仓量 ${m[1]} 低于最小下单量 ${m[2]}。`;
   m = REBALANCE_TIER_CAP_RE.exec(part);
@@ -439,6 +508,28 @@ function singlePartRefusalHint(part: string): string | undefined {
   if (m) return `${m[1]} 夹紧挂单价后低于最低名义额要求，请增大每批股数。`;
   m = PAIR_MAKER_PRICE_FAIL_RE.exec(part);
   if (m) return `${m[1]} 无法计算安全 Maker 挂单价。`;
+  if (
+    LEGACY_BATCH_MIN_RE.test(part)
+    || PAIR_STEP_MULTIPLE_RE.test(part)
+    || PAIR_OPEN_FX_CALC_RE.test(part)
+    || PAIR_RPI_UNSUPPORTED_RE.test(part)
+    || PAIR_LIMIT_PRICE_FAIL_RE.test(part)
+    || PAIR_NO_MARKET_ORDER_RE.test(part)
+    || PAIR_MAX_MARKET_RE.test(part)
+    || PAIR_LEAD_MAX_LIMIT_RE.test(part)
+    || PAIR_LEG_MAX_LIMIT_RE.test(part)
+    || PAIR_CALC_BELOW_MIN_RE.test(part)
+    || PAIR_BOOK_DEPTH_SHORT_RE.test(part)
+    || PAIR_SLIPPAGE_EXCEEDED_RE.test(part)
+    || PAIR_LEV_TIER_EXCEEDED_RE.test(part)
+    || PAIR_CAPACITY_SHORT_RE.test(part)
+    || PAIR_SPREAD_BELOW_RE.test(part)
+    || PARAM_KEY_RANGE_RE.test(part)
+  ) {
+    return part + '。';
+  }
+  m = PAIR_QUOTE_ISSUE_RE.exec(part);
+  if (m && QUOTE_ERROR_SET.has(m[2])) return `${m[1]} ${m[2]}。`;
   return undefined;
 }
 
@@ -457,6 +548,7 @@ function dynamicRefusalHint(text: string): string | undefined {
   if (L205_FB_RUN_RE.test(text)) return '资金费组合正在同账户执行调仓（L205 隔离），请等待完成后再试。';
   if (text.length <= 320 && L205_EXDIV_DB_RE.test(text)) return '除息套利状态库不可用（L205 fail-closed），请核对除息套利服务状态。';
   if (text.length <= 320 && L205_OPT_DEGRADED_RE.test(text)) return '期权模块对账异常且存在未决对冲（L205 fail-closed），请先核对期权状态。';
+  if (L205_CROSSEX_SYM_RE.test(text)) return text + '。';
   if (L205_SHARED_BINANCE_RE.test(text)) return '关联策略正在共享账户占用该合约（L205 隔离），请到总览风控核对。';
   if (text.includes('；')) {
     const parts = text.split('；');

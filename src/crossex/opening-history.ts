@@ -40,6 +40,7 @@ type Stream = {
   kind: HistoryKind;
   next: number;
   pagesRead: number;
+  reportedTotal: number | null;
   seen: Map<string, string>;
   done: boolean;
   issue: string | null;
@@ -66,7 +67,7 @@ function streamFor(leg: LegSpec, orders: Order[], done: string): Stream {
     total = total.plus(order.filled);
   }
   if (!total.eq(done)) throw conflict('本次开仓的终态委托记录不全，无法确认实际成本');
-  return { leg, byId, byText, kind: 'trades', next: 1, pagesRead: 0, seen: new Map(), done: false, issue: null };
+  return { leg, byId, byText, kind: 'trades', next: 1, pagesRead: 0, reportedTotal: null, seen: new Map(), done: false, issue: null };
 }
 
 const covered = (t: Target) => t.received.eq(t.order.filled);
@@ -101,13 +102,16 @@ function acceptRow(stream: Stream, row: Trade | Order, trades: Trade[]) {
 function acceptPage(stream: Stream, page: HistoryPageReply, trades: Trade[]) {
   const { headers: h, rawCount, rows } = page;
   const offset = (stream.next - 1) * PAGE_SIZE;
+  const total = stream.reportedTotal ?? h.total;
   if (page.foreignVenueCount || page.nonKoruCount || rawCount !== rows.length || rawCount > PAGE_SIZE ||
       h.headerInvalid || h.hasContentRange || (h.offset !== null && h.offset !== offset) ||
       (h.limit !== null && (h.limit < rawCount || (rawCount < PAGE_SIZE && h.limit <= rawCount))) ||
-      (h.total !== null && (h.total < offset + rawCount || (rawCount < PAGE_SIZE && h.total > offset + rawCount)))) {
+      (stream.next > 1 && h.total !== stream.reportedTotal) ||
+      (total !== null && (total < offset + rawCount || (rawCount < PAGE_SIZE && total > offset + rawCount)))) {
     stream.issue = '交易所分页信息不一致';
     return;
   }
+  if (stream.next === 1) stream.reportedTotal = h.total;
   const before = stream.seen.size;
   for (const row of rows) {
     if (row.venue !== stream.leg.venue || intentSymbol(row) !== stream.leg.symbol ||
@@ -123,7 +127,7 @@ function acceptPage(stream: Stream, page: HistoryPageReply, trades: Trade[]) {
   }
   const targets = [...stream.byId.values()];
   const found = stream.kind === 'trades' ? targets.every(covered) : !targets.some(needsOrderFee);
-  const exhausted = rawCount < PAGE_SIZE || h.total === offset + rawCount;
+  const exhausted = rawCount < PAGE_SIZE || total === offset + rawCount;
   if (!found && !exhausted && stream.seen.size === before) stream.issue = '历史翻页没有新增记录';
   if (!found && !exhausted && stream.next >= MAX_PAGES) stream.issue = '已达自动补查页数上限';
   stream.next++;
@@ -131,6 +135,7 @@ function acceptPage(stream: Stream, page: HistoryPageReply, trades: Trade[]) {
   if (stream.kind === 'trades' && targets.some(needsOrderFee)) {
     stream.kind = 'orders';
     stream.next = 1;
+    stream.reportedTotal = null;
     stream.seen.clear();
   } else {
     stream.done = true;

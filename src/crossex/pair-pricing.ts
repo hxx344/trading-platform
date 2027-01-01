@@ -892,7 +892,10 @@ export function pairWaitRisk(
   const qMaker = makerLeg === 'A' ? qA : qB;
   const qHedge = makerLeg === 'A' ? qB : qA;
   if (plan.mode === 'rpi' && qMaker.rule?.supportRpi !== true) return '挂单腿未确认支持 RPI';
-  if (usesGenericMarketHedge(plan) && !new D(qHedge.rule!.maxMarket).gt(0)) return '对冲腿不支持市价单或缺少市价上限';
+  const marketHedge = usesGenericMarketHedge(plan);
+  const marketHedgeA = marketHedge && makerLeg === 'B';
+  const marketHedgeB = marketHedge && makerLeg === 'A';
+  if (marketHedge && !new D(qHedge.rule!.maxMarket).gt(0)) return '对冲腿不支持市价单或缺少市价上限';
   const quoteCoinA = quoteCoinOf(legA.symbol), quoteCoinB = quoteCoinOf(legB.symbol);
   const fxAStr = fxRateForCoin(quoteCoinA, account?.assetPrices);
   const fxBStr = fxRateForCoin(quoteCoinB, account?.assetPrices);
@@ -940,10 +943,17 @@ export function pairWaitRisk(
   if (posMaxA === null || posMaxB === null) return '持仓杠杆上限无效，请刷新后核对';
   const refA = (isMakerMode(plan.mode) && makerLeg === 'A' ? (sideA === 'BUY' ? qA.bid : qA.ask) : (sideA === 'BUY' ? qA.ask : qA.bid)) ?? qA.mark;
   const refB = (isMakerMode(plan.mode) && makerLeg === 'B' ? (sideB === 'BUY' ? qB.bid : qB.ask) : (sideB === 'BUY' ? qB.ask : qB.bid)) ?? qB.mark;
-  const limPxA = D.max(refA, qA.mark), lowPxA = D.min(refA, qA.mark);
-  const limPxB = D.max(refB, qB.mark), lowPxB = D.min(refB, qB.mark);
-  const worstPxA = D.max(qA.mark, limPxA, sideA === 'SELL' ? (qA.bid ?? '0') : '0');
-  const worstPxB = D.max(qB.mark, limPxB, sideB === 'SELL' ? (qB.bid ?? '0') : '0');
+  const marketBuySlip = new D(1).plus(new D(plan.slippageBps).div(10_000));
+  const limPxA = marketHedgeA
+    ? D.max(qA.mark, refA, sideA === 'BUY' ? new D(refA).times(marketBuySlip) : refA)
+    : D.max(refA, qA.mark);
+  const lowPxA = D.min(refA, qA.mark);
+  const limPxB = marketHedgeB
+    ? D.max(qB.mark, refB, sideB === 'BUY' ? new D(refB).times(marketBuySlip) : refB)
+    : D.max(refB, qB.mark);
+  const lowPxB = D.min(refB, qB.mark);
+  const worstPxA = marketHedgeA ? limPxA : D.max(qA.mark, limPxA, sideA === 'SELL' ? (qA.bid ?? '0') : '0');
+  const worstPxB = marketHedgeB ? limPxB : D.max(qB.mark, limPxB, sideB === 'SELL' ? (qB.bid ?? '0') : '0');
   const totalNotA = existingA.plus(remaining).times(qA.mark).times(effFxA);
   const totalNotB = existingB.plus(remainingB).times(qB.mark).times(effFxB);
   const mA = legMargin(totalNotA, remaining.times(qA.mark).times(effFxA), remaining.times(limPxA).times(effFxA), levA, tiersA, posMaxA);
@@ -962,10 +972,17 @@ export function pairWaitRisk(
     return `${legB.venue} 可开额度不足（剩余 ${qB.capacity}）`;
   }
   const legWaitMargin = (
-    side: 'BUY' | 'SELL', markPx: string, highPx: Decimal, lowPx: Decimal,
-    fx: Decimal, shares: Decimal, held: Decimal, lev: string, tiers: readonly Tier[],
+    side: 'BUY' | 'SELL', markPx: string, refPx: string, highPx: Decimal, lowPx: Decimal,
+    fx: Decimal, shares: Decimal, held: Decimal, lev: string, tiers: readonly Tier[], isMarketLeg: boolean,
   ) => {
     const markUsd = new D(markPx).times(fx);
+    if (isMarketLeg) {
+      const refUsd = new D(refPx).times(fx);
+      return requiredMarginForGenericMarketLeg({
+        side, markUsd, bestUsd: refUsd, refUsd, shares, held, leverage: new D(lev), tiers,
+        feeBps: plan.feeBps, slippageBps: plan.slippageBps,
+      });
+    }
     const highNeed = requiredMarginForGenericLeg({
       side, markUsd, limitUsd: highPx.times(fx), shares, held, leverage: new D(lev), tiers, feeBps: plan.feeBps,
     });
@@ -975,8 +992,8 @@ export function pairWaitRisk(
     });
     return lowNeed ? D.max(highNeed, lowNeed) : null;
   };
-  const needA = legWaitMargin(sideA, qA.mark, limPxA, lowPxA, effFxA, remaining, existingA, levA, tiersA);
-  const needB = legWaitMargin(sideB, qB.mark, limPxB, lowPxB, effFxB, remainingB, existingB, levB, tiersB);
+  const needA = legWaitMargin(sideA, qA.mark, refA, limPxA, lowPxA, effFxA, remaining, existingA, levA, tiersA, marketHedgeA);
+  const needB = legWaitMargin(sideB, qB.mark, refB, limPxB, lowPxB, effFxB, remainingB, existingB, levB, tiersB, marketHedgeB);
   if (!needA || !needB) return '无法核实已有仓位或计划仓位的保证金档位';
   const reqMargin = needA.plus(needB);
   const rawBudget = account?.available ?? partial?.available ?? null;

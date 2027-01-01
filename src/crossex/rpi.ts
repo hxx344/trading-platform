@@ -1996,6 +1996,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
     try {
       // 逐子单预留 L205 开仓配额（单挂上限 45s < 60s 配额有效期），避免批内追价跨 60s 静默失效。
       if (!closing && rt.checkL205BeforeOpen) {
+        if (continuingBatch) rt.priceRisk?.(orderPricing, orderBasis, fast ? fast.restrict(orderBase) : orderBase);
         const est = Number(new D(maker.qty).times(maker.price).toFixed(2));
         try {
           const fn = rt.checkL205BeforeOpen(plan, Number.isFinite(est) && est > 0 ? est : null);
@@ -2942,6 +2943,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
         nextPricing = readyPricing;
         nextBasis = readySnapshot;
         nextBase = readyAccount;
+        if (!closing) rt.priceRisk?.(readyPricing, readySnapshot, readyAccount);
         nextGuard = () => {
           guardState.cause = undefined;
           try {
@@ -3006,6 +3008,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               guardState.cause = { kind: 'reprice' };
               throw new PauseMaker('挂单前专户风险或报价已变化，已暂停');
             }
+            if (!closing) rt.priceRisk?.(recheck.pricing, readySnapshot, currentAccount);
           }
           if (stopBatch || rt.stopping() || book.state.job?.id !== job.id || book.state.job.status !== 'running') {
             const msg = label + ' 发送条件失效';

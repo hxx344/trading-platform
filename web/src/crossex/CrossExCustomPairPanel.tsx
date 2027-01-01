@@ -5,7 +5,9 @@ import {
   MARKET_SUPPORTED_VENUES, parseSymbolInfo, PAIR_PRESETS, PAIR_RATIO_MAX, pairKey, samePair, VENUE_SHORT_NAME,
 } from '../../../src/crossex/pair.ts';
 import { isTradingVenue, type CatalogItem, type CatalogResponse, type LegSide, type PairConfig, type Venue } from '../../../src/crossex/types.ts';
+import { useCrossCatalogGuard } from '../arbitrage/cross-tab.ts';
 import { api } from '../api.ts';
+import { readAccessDenied } from '../live-resource.ts';
 
 interface LegDraft {
   venue: Venue;
@@ -29,13 +31,16 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
   const [items, setItems] = useState<CatalogItem[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [denied, setDenied] = useState(false);
   const [stale, setStale] = useState(false);
+  useCrossCatalogGuard(denied);
   useEffect(() => {
     const ctrl = new AbortController();
     setStale(false);
     const timer = setTimeout(async () => {
       setLoading(true);
       setError(null);
+      setDenied(false);
       setStale(false);
       try {
         const qs = new URLSearchParams({ venue, limit: '80' });
@@ -51,6 +56,7 @@ function useCatalogSearch(venue: Venue, query: string, refreshNonce: number) {
         if (!ctrl.signal.aborted) {
           setItems([]);
           setStale(false);
+          setDenied(readAccessDenied(err));
           setError(err instanceof Error ? err.message : '读取合约目录失败');
         }
       } finally {

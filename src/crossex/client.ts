@@ -276,7 +276,7 @@ export function parseAdlOrder(row: Row, uid: string): AdlOrder {
 const EXECUTION_FIELDS = ['executed_amount', 'executed_avg_price', 'last_executed_qty',
   'last_executed_amount', 'last_executed_price', 'fee'];
 
-const NON_FATAL_REJECTION = '目标价位流动性不足，FOK/IOC 未成交';
+export const NON_FATAL_REJECTION = '目标价位流动性不足，FOK/IOC 未成交';
 export const LIGHTER_ORDER_LIMIT = 'TRADE_LIGHTER_ORDER_LIMIT_ERROR';
 export const LIGHTER_ORDER_LIMIT_MESSAGE = 'Lighter 下单请求额度不足，请等待额度恢复后重新核对';
 export const POST_ONLY_REJECTION = '触及盘口对侧，Post-Only 挂单未挂出';
@@ -1397,12 +1397,16 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
     const prices: Record<string, string> = {};
     const coins = new Set<string>();
     const usdcVenues = new Set<string>();
+    const coinVenues = new Set<string>();
+    const invalidCoins = new Set<string>();
     let invalidUsdc = false;
     for (const item of account.assets) {
       if (!isRecord(item)) continue;
       const coin = optionalCoin(item.coin);
       if (!coin) continue;
-      coins.add(coin);
+      const validOwner = (item.user_id == null || item.user_id === user) &&
+        (item.exchange_type == null || knownVenue(item.exchange_type)) && cleanMakerFields(item);
+      if (validOwner) coins.add(coin);
       const px = optionalPositiveDecimal(item.price);
       if (coin === 'USDC') {
         // Reports can contain one row per venue. Row order must never select the FX rate.
@@ -1413,14 +1417,26 @@ function completeAccount(result: Account, account: Row, user: string, initial: s
           continue;
         }
         usdcVenues.add(venue);
+        prices.USDC = px;
+        continue;
       }
-      if (px !== undefined) prices[coin] = px;
+      const venueKey = `${typeof item.exchange_type === 'string' ? item.exchange_type : ''}/${coin}`;
+      if (!validOwner || coinVenues.has(venueKey) || !px || (prices[coin] !== undefined && prices[coin] !== px)) {
+        invalidCoins.add(coin);
+        continue;
+      }
+      coinVenues.add(venueKey);
+      prices[coin] = px;
     }
     if (invalidUsdc) delete prices.USDC;
-    if (coins.size) {
-      result.assetCoins = [...coins].sort();
-      result.assetPrices = prices;
+    for (const coin of invalidCoins) {
+      if (coin === 'USDT') prices.USDT = '0';
+      else delete prices[coin];
     }
+    if (coins.size) result.assetCoins = [...coins].sort();
+    if (coins.size || Object.keys(prices).length) result.assetPrices = prices;
+  } else if (Array.isArray(account.assets) && account.assets.length > 128) {
+    result.assetPrices = { USDT: '0' };
   }
   const assets = inspectAccountAssets(account, user, result.equity, initial, maintenance, auditMaker || collectLimits ? result : undefined);
   const budget = { available: result.available };

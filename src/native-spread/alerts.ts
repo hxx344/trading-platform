@@ -33,7 +33,7 @@ export function ruleBlockCause(code: string): Cause | undefined {
     case 'notional_total_cap': case 'notional_job_cap':
       return 'limits';
     case 'l205_quota_exceeded': case 'l205_store_unavailable': case 'l205_conflict': case 'apyx_busy':
-    case 'exdiv_arb_busy': case 'symbol_locked': case 'loss_breaker_open': case 'loss_breaker_unknown':
+    case 'exdiv_arb_busy': case 'symbol_locked': case 'native_order_pending': case 'loss_breaker_open': case 'loss_breaker_unknown':
       return 'conflict';
   }
 }

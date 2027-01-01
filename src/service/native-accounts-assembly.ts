@@ -8,6 +8,7 @@ import type { VenueConnector } from '../connector.ts';
 import { CEX_VENUES, ContractError, VENUES, VENUE_NAMES, type AccountBinding, type CexVenue, type Venue } from '../contracts.ts';
 import { addressOf } from '../core/secp256k1.ts';
 import type { Executor } from '../executor.ts';
+import { nativeAdlClaims } from '../legs/native-adl-claims.ts';
 import { createAsterConnector } from '../live/aster.ts';
 import { createAsterAccount, verifyAsterAccount } from '../live/aster-account.ts';
 import { createAsterMarket } from '../live/aster-market.ts';
@@ -224,17 +225,70 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
     return false;
   };
 
+  const hasOpenLockForAccount = (accKey: string): boolean =>
+    !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(accKey.length + 1, `${accKey}:`);
+
+  const hasActiveAdlClaimForAccount = (accKey: string): boolean => {
+    try {
+      return nativeAdlClaims(db).some(claim => claim.accountKey === accKey);
+    } catch {
+      return true;
+    }
+  };
+
+  let handoffStmt: ReturnType<DatabaseSync['prepare']> | false | null = null;
+  const hasPendingNativeHandoffForAccount = (venue: Venue, accKey: string): boolean => {
+    try {
+      if (handoffStmt === null) {
+        const jobCols = new Set((db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+        const opCols = new Set((db.prepare('PRAGMA table_info(operations)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+        handoffStmt = jobCols.has('id') && jobCols.has('status') && jobCols.has('json')
+          && opCols.has('job_id') && opCols.has('leg') && opCols.has('settled') && opCols.has('json')
+          ? db.prepare(`SELECT 1 FROM operations o JOIN jobs j ON j.id = o.job_id
+              WHERE j.status = 'attention'
+                AND (
+                  NOT json_valid(j.json)
+                  OR NOT json_valid(o.json)
+                  OR (
+                    json_extract(j.json, '$.market') = 'native'
+                    AND json_extract(j.json, '$.acknowledgedAt') IS NOT NULL
+                    AND json_extract(o.json, '$.nativeManualAt') IS NULL
+                    AND (o.settled = 0 OR json_extract(o.json, '$.nativePositionPending') = 1)
+                    AND EXISTS (
+                      SELECT 1 FROM json_each(j.json, '$.legs') l
+                      WHERE (
+                        json_extract(l.value, '$.index') = o.leg
+                        OR (json_extract(l.value, '$.index') IS NULL AND l.key = o.leg)
+                      )
+                      AND (
+                        json_extract(l.value, '$.accountKey') = ?
+                        OR (json_extract(l.value, '$.accountKey') IS NULL AND json_extract(l.value, '$.venue') = ?)
+                      )
+                    )
+                  )
+                )
+              LIMIT 1`)
+          : false;
+      }
+      return handoffStmt !== false && Boolean(handoffStmt.get(accKey, venue));
+    } catch {
+      return true;
+    }
+  };
+
   const assertAccountChangeAllowed = (
     venue: Venue,
     current: { account_key: string; account_id: string; account_mode: string } | undefined,
     intent?: { action: 'update' | 'remove'; target?: { action?: string; accountId?: string; address?: string; accountMode?: string } },
   ): void => {
     if (!current) return;
-    const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
-    if (busy) {
-      throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户有未结束任务，先完成核对再更换或移除账户`);
+    if (hasOpenLockForAccount(current.account_key) || hasActiveAdlClaimForAccount(current.account_key)) {
+      throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户有未结束任务或 ADL 同步减仓原单待核，请先完成核对再更换或移除账户`);
     }
     if (!intent || intent.action === 'remove') {
+      if (hasPendingNativeHandoffForAccount(venue, current.account_key)) {
+        throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户仍有人工接管后待核实的原委托或持仓，请先刷新核实或确认人工处理后再移除账户`);
+      }
       if (hasActiveNativeRuleForAccount(venue, current.account_key)) {
         throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户仍有未结束的原生跨所规则，请先平仓并停止规则后再移除账户`);
       }
@@ -244,6 +298,9 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
       const nextId = intent.target.accountId ?? intent.target.address;
       const nextMode = intent.target.accountMode ?? 'one-way';
       if (intent.target.action !== 'register' || nextId !== current.account_id || nextMode !== current.account_mode) {
+        if (hasPendingNativeHandoffForAccount(venue, current.account_key)) {
+          throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户仍有人工接管后待核实的原委托或持仓，仅支持同 UID 同模式轮换密钥，请先刷新核实或确认人工处理后再更换账号或模式`);
+        }
         if (hasActiveNativeRuleForAccount(venue, current.account_key)) {
           throw new ContractError(409, 'account_busy', `该 ${VENUE_NAMES[venue]} 账户仍有未结束的原生跨所规则，仅支持无锁期同 UID 轮换密钥，请先平仓并停止规则后再更换账号或模式`);
         }
@@ -252,31 +309,51 @@ export function assembleNativeVenues(input: NativeVenuesAssemblyInput) {
   };
 
   const notifyVarRemovalBlocked = () => notifyJobFault('【执行账户】已移除 Variational 会话，但该钱包仍有未结束任务或活动规则，相关任务将转为人工处理');
-  const variationalSession = createVariationalSession({
+  const checkVariationalAccountChange = (nextAddress: string | null, willChangeBinding: boolean): void => {
+    if (!getExecutor()) return;
+    const current = db.prepare(
+      'SELECT account_key, account_id FROM accounts WHERE venue = ? AND environment = ?',
+    ).get('variational', 'mainnet') as { account_key: string; account_id: string } | undefined;
+    if (current && (willChangeBinding || !nextAddress || current.account_id !== nextAddress)) {
+      if (hasOpenLockForAccount(current.account_key) || hasActiveAdlClaimForAccount(current.account_key)) {
+        throw new ContractError(409, 'account_busy', '该 Variational 钱包有未结束任务或 ADL 同步减仓原单待核，请先完成核对再更换或移除钱包');
+      }
+    }
+    if (current && (!nextAddress || current.account_id !== nextAddress)) {
+      if (hasPendingNativeHandoffForAccount('variational', current.account_key)) {
+        throw new ContractError(409, 'account_busy', '该 Variational 钱包仍有人工接管后待核实的原委托或持仓，请先刷新核实或确认人工处理后再更换或移除钱包');
+      }
+      if (hasActiveNativeRuleForAccount('variational', current.account_key)) {
+        throw new ContractError(409, 'account_busy', '该 Variational 钱包仍有未结束的原生跨所规则，请先平仓并停止规则后再更换或移除钱包');
+      }
+    }
+  };
+  const rawVariationalSession = createVariationalSession({
     dir,
     fetcher: varFetch,
     initialBinding: storedVar ? { address: storedVar.account_id, credentialVersion: storedVar.credential_version } : undefined,
-    beforeSave: (nextAddress, willChangeBinding) => {
-      if (!getExecutor()) return;
-      const current = db.prepare(
-        'SELECT account_key, account_id FROM accounts WHERE venue = ? AND environment = ?',
-      ).get('variational', 'mainnet') as { account_key: string; account_id: string } | undefined;
-      if (current && (willChangeBinding || !nextAddress || current.account_id !== nextAddress)) {
-        const busy = !!db.prepare('SELECT 1 FROM locks WHERE substr(resource, 1, ?) = ? LIMIT 1').get(current.account_key.length + 1, `${current.account_key}:`);
-        if (busy) throw new ContractError(409, 'account_busy', '该 Variational 钱包有未结束任务，先完成核对再更换账号');
-      }
-      if (current && (!nextAddress || current.account_id !== nextAddress)) {
-        if (hasActiveNativeRuleForAccount('variational', current.account_key)) {
-          throw new ContractError(409, 'account_busy', '该 Variational 钱包仍有未结束的原生跨所规则，请先平仓并停止规则后再更换或移除钱包');
-        }
-      }
-    },
+    beforeSave: checkVariationalAccountChange,
     onChange: target => {
       const exec = getExecutor();
       if (exec) syncVariationalAccount(exec, target, notifyVarRemovalBlocked);
     },
     log,
   });
+  const variationalSession: typeof rawVariationalSession = {
+    ...rawVariationalSession,
+    async remove(removeInput: unknown) {
+      const body = removeInput as { revision?: unknown } | null;
+      if (
+        body && typeof body === 'object' && !Array.isArray(body)
+        && Object.keys(body).length === 1 && Object.hasOwn(body, 'revision')
+        && Number.isSafeInteger(body.revision) && (body.revision as number) >= 0
+        && body.revision === rawVariationalSession.current().revision
+      ) {
+        checkVariationalAccountChange(null, true);
+      }
+      return rawVariationalSession.remove(removeInput);
+    },
+  };
 
   const varConnector = createVariationalConnector({
     session: variationalSession,

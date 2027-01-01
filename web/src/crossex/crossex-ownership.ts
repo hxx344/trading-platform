@@ -7,9 +7,14 @@ import Decimal from '../../../src/vendor/decimal.mjs';
 export function availableToCloseForPair(state: Pick<State, 'owned' | 'ownedBySymbol'>, pair: PairConfig): string {
   if (isLegacyKoruPair(pair)) return availableToClose(state, pair.legB.venue as ShortVenue);
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
+  for (const [sym, raw] of Object.entries(ownedMap)) {
+    if (sym !== pair.legA.symbol && sym !== pair.legB.symbol && !new Decimal(raw).isZero()) return '';
+  }
   const legAQty = new Decimal(ownedMap[pair.legA.symbol] ?? '0');
-  const expectedSign = signedFactor(pair.legA.side);
-  if (legAQty.isZero() || legAQty.times(expectedSign).lte(0)) return '';
+  const legBQty = new Decimal(ownedMap[pair.legB.symbol] ?? '0');
+  if (legAQty.isZero() || legBQty.isZero()) return '';
+  if (legAQty.times(signedFactor(pair.legA.side)).lte(0) || legBQty.times(signedFactor(pair.legB.side)).lte(0)) return '';
+  if (pair.ratioMode === 'qty' && !legAQty.abs().times(pair.ratio).eq(legBQty.abs())) return '';
   return legAQty.abs().toFixed();
 }
 
@@ -20,13 +25,14 @@ export function genericOwnershipError(
   qty: string,
 ): string | null {
   const { account } = state;
-  if (!account) return null;
   const ownedMap = ownedSymbolMap(state.owned, state.ownedBySymbol);
-  const tracked = new Set<string>([...Object.keys(ownedMap), pair.legA.symbol, pair.legB.symbol]);
-  for (const sym of tracked) {
-    const owned = new Decimal(ownedMap[sym] ?? '0');
-    const actual = new Decimal(accountPosFor(account, sym));
-    if (!actual.eq(owned)) return `实仓与本模块记录不一致（${sym}），请先核对订单与持仓`;
+  if (account) {
+    const tracked = new Set<string>([...Object.keys(ownedMap), pair.legA.symbol, pair.legB.symbol]);
+    for (const sym of tracked) {
+      const owned = new Decimal(ownedMap[sym] ?? '0');
+      const actual = new Decimal(accountPosFor(account, sym));
+      if (!actual.eq(owned)) return `实仓与本模块记录不一致（${sym}），请先核对订单与持仓`;
+    }
   }
   for (const [sym, raw] of Object.entries(ownedMap)) {
     if (sym === pair.legA.symbol || sym === pair.legB.symbol) continue;
@@ -41,6 +47,11 @@ export function genericOwnershipError(
   }
   if (!legB.isZero() && legB.times(signedFactor(pair.legB.side)).lt(0)) {
     return `${pair.legB.symbol} 方向与所选组合相反，请核对组合方向`;
+  }
+  if (legA.isZero() !== legB.isZero() || (!legA.isZero() && pair.ratioMode === 'qty' && !legA.abs().times(pair.ratio).eq(legB.abs()))) {
+    return pair.ratioMode === 'qty'
+      ? '两腿持仓不匹配，请先使用一键平衡处理残腿'
+      : '单腿持仓残缺，请核对持仓并手动平仓或补齐';
   }
   if (action === 'close') {
     const avail = legA.abs();

@@ -236,7 +236,9 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
         if (authorizesAutomation && (body.authorizationEpoch ?? 0) !== (root().portfolioStopEpoch ?? 0)) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
         }
-        if ((op === 'start' || op === 'leverage' || authorizesAutomation) &&
+        const isDispatchOrResume = op === 'start' || op === 'leverage' || op === 'balance' || op === 'rebalance' ||
+          authorizesAutomation || (op === 'control' && (body.action === 'resume' || body.action === 'resume-hedge' || body.action === 'edit-plan'));
+        if (isDispatchOrResume &&
             all().some(e => e.dispatchBlocked() && e !== engine)) throw conflict(error.unknown);
         if (op === 'control' && body.action === 'handoff-conflict' && (store.rows.size > 1 || body.version !== undefined) &&
             body.version !== risk.handoffVersion()) throw conflict(error.changed);
@@ -633,7 +635,11 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       working: rows.some(s => s.working), commanding: rows.some(s => s.commanding),
       inBatch: rows.some(s => s.inBatch || s.job?.pending || s.job?.ioc || s.rebalance?.pending),
       pendingConflict: rows.some(s => s.pendingConflict), iocConflict: rows.some(s => s.iocConflict),
-      ledgerBlocked: rows.some(s => s.ledgerBlocked), pendingLeverage: rows.find(s => s.pendingLeverage)?.pendingLeverage ?? null };
+      ledgerBlocked: rows.some(s => s.ledgerBlocked),
+      leverageBlocked: base.leverageBlocked ?? rows.find(s => s.leverageBlocked)?.leverageBlocked ?? null,
+      pendingLeverage: rows.find(s => s.pendingLeverage)?.pendingLeverage ?? null,
+      rebalance: rows.find(s => s.rebalance?.pending?.conflict)?.rebalance ??
+        (base.rebalance?.pending ? base.rebalance : (rows.find(s => s.rebalance?.pending)?.rebalance ?? base.rebalance)) };
   }
   function readonlyStateForPair(pairKeyFilter: string): CrossExLocalSnapshot | null {
     const target = engineForKey(pairKeyFilter);

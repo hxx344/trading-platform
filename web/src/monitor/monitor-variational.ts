@@ -96,7 +96,13 @@ export function saveFailure(error: unknown): { message: string; reload: boolean 
   // about whether the save went through.
   if (error instanceof ApiError && error.code) {
     if (error.status === 409 && error.code === 'session_conflict') return { message: '配置已被其他页面更新，请先刷新配置，再确认后保存。', reload: true };
-    return { message: error.message || '保存失败，请稍后重试。', reload: false };
+    const raw = error.message.trim();
+    const message = raw && raw !== error.code
+      ? raw
+      : error.code === 'account_busy'
+        ? '该 Variational 钱包仍有未结束任务、ADL 同步减仓或人工接管待核原单，请先完成核对后再更换或移除钱包。'
+        : '保存失败，请稍后重试。';
+    return { message, reload: false };
   }
   // No answer (timeout, network), a gateway's answer, or one that cannot be checked: the outcome is unknown.
   return { message: '保存结果未确认，请刷新配置后再重试。', reload: true };

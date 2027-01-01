@@ -24,7 +24,7 @@ export function needsRejectCheck(s: Ledger, previous: Job | null) {
 // that clears the intent. A displayable message or an unfamiliar code is not a classification.
 export function recordFirstLegResult(job: Job, order: Order) {
   if (!order.terminal) return;
-  if (order.status !== 'REJECT' || order.filled !== '0' || order.rejection ||
+  if ((order.status !== 'REJECT' && order.status !== 'FAIL') || order.filled !== '0' || order.rejection ||
       order.makerZero === 'touch' || order.confirmedFokMiss) {
     delete job.unknownRejects;
     return;

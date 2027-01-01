@@ -365,7 +365,13 @@ export function classifyNativeAccountWriteFailure(
     return { expired: false, message: reason.message, needsReload: false };
   }
   if (reason instanceof ApiError && isDefinitiveAccountRejection(reason.status, reason.code)) {
-    return { expired: false, message: reason.message || '操作失败，请稍后重试。', needsReload: false };
+    const raw = reason.message.trim();
+    const message = raw && raw !== reason.code
+      ? raw
+      : reason.code === 'account_busy'
+        ? '该账户仍有未结束任务、ADL 同步减仓或人工接管待核原单，请先完成核对后再更换或移除账户。'
+        : '操作失败，请稍后重试。';
+    return { expired: false, message, needsReload: false };
   }
   return { expired: false, message: '操作结果未确认，请刷新状态后再重试。', needsReload: true };
 }

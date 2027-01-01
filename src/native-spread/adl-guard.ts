@@ -805,6 +805,37 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
     }
   }
 
+  let postAckHandoffStmt: ReturnType<typeof db.prepare> | false | null = null;
+  function hasPendingPostAckHandoff(symbol: string, shortKey: string, longKey: string): boolean {
+    if (postAckHandoffStmt === null) {
+      const jobCols = new Set((db.prepare('PRAGMA table_info(jobs)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+      const opCols = new Set((db.prepare('PRAGMA table_info(operations)').all() as Array<{ name?: unknown }>).map(col => String(col.name)));
+      postAckHandoffStmt = jobCols.has('id') && jobCols.has('status') && jobCols.has('json')
+        && opCols.has('job_id') && opCols.has('leg') && opCols.has('settled') && opCols.has('json')
+        ? db.prepare(`SELECT 1 FROM operations o JOIN jobs j ON j.id = o.job_id
+            WHERE j.status = 'attention'
+              AND (
+                NOT json_valid(j.json)
+                OR NOT json_valid(o.json)
+                OR (
+                  json_extract(j.json, '$.market') = 'native'
+                  AND json_extract(j.json, '$.acknowledgedAt') IS NOT NULL
+                  AND json_extract(o.json, '$.nativeManualAt') IS NULL
+                  AND (o.settled = 0 OR json_extract(o.json, '$.nativePositionPending') = 1)
+                  AND json_extract(j.json, '$.legs[' || o.leg || '].symbol') = ?
+                  AND json_extract(j.json, '$.legs[' || o.leg || '].accountKey') IN (?, ?)
+                )
+              )
+            LIMIT 1`)
+        : false;
+    }
+    try {
+      return postAckHandoffStmt !== false && Boolean(postAckHandoffStmt.get(symbol, shortKey, longKey));
+    } catch {
+      return true;
+    }
+  }
+
   function hasLocalExecutorActivity(symbol: string, shortKey: string, longKey: string, eventClientOrderId?: string | null, eventRemoteId?: string | null): {
     hasJob: boolean;
     hasLock: boolean;
@@ -819,7 +850,7 @@ export function createNativeAdlGuard(deps: NativeAdlGuardDeps) {
         (json_extract(json, '$.legs[0].symbol') = ? AND json_extract(json, '$.legs[0].accountKey') IN (?, ?))
         OR (json_extract(json, '$.legs[1].symbol') = ? AND json_extract(json, '$.legs[1].accountKey') IN (?, ?))
       ) LIMIT 1`).get(symbol, shortKey, longKey, symbol, shortKey, longKey),
-    );
+    ) || hasPendingPostAckHandoff(symbol, shortKey, longKey);
     const knownClientIds = new Set<string>();
     const knownRemoteIds = new Set<string>();
     if (eventClientOrderId) {

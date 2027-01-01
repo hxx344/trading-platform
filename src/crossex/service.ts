@@ -767,9 +767,17 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         if (action === 'reconcile-rebalance') {
           if (working) throw conflict('等待当前批次完成');
           if (!s.rebalance?.pending) return accept({ message: '当前无待核调仓委托' }, () => {});
+          const beforeRevision = book.revision;
           await acquireRecoveryLock();
-          const msg = await resolvePendingRebalance(runtime);
-          return journal.recordRebalance(msg);
+          try {
+            const msg = await resolvePendingRebalance(runtime, { onSettled: adl.recordSettled });
+            return journal.recordRebalance(msg);
+          } catch (error) {
+            if (!book.blocked && !book.state.rebalance?.pending && book.revision > beforeRevision) {
+              return journal.recordRebalance(executionReason(error, '调仓委托已入账，实仓待复核'));
+            }
+            throw error;
+          }
         }
         if (action === 'archive-missing' && jobId === 'rebalance') {
           if (working) throw conflict('等待当前批次完成');
@@ -951,16 +959,19 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           return journal.recordRebalance(msg);
         } catch (error) {
           if (manual.pending()) {
-            return journal.recordRebalance(error instanceof Error ? error.message : '调仓委托待核对，未重发');
+            return journal.recordRebalance(executionReason(error, '调仓委托待核对，未重发'));
           }
           throw error;
         }
       }
       if (active(s)) throw conflict('请先处理当前任务');
       if (operation === 'settle-leverage') {
+        const settledMargin = s.leverage?.additionalMargin ?? '0';
         await acquireRecoveryLock();
         const message = await verifyLeverage(runtime, body);
-        return accept({ message }, draft => { draft.leverage = null; draft.notice = message; });
+        const receipt = accept({ message }, draft => { draft.leverage = null; draft.notice = message; });
+        hooks.settledMargin(settledMargin);
+        return receipt;
       }
       if (operation === 'start') {
         const start = prepareStart({
@@ -1433,7 +1444,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         try {
           await acquireRecoveryLock(true);
           const keepArm = Boolean(book.state.rebalance?.pending?.adlOrderId && book.state.adl?.arm && !book.state.rebalance?.pending?.conflict);
-          await resolvePendingRebalance(drainRuntime, keepArm ? { keepArmForAdl: true, onSettled: adl.recordSettled } : undefined);
+          await resolvePendingRebalance(drainRuntime, { ...(keepArm ? { keepArmForAdl: true } : {}), onSettled: adl.recordSettled });
         } catch { /* Original IDs survive into the next lease. */ }
       }
     },

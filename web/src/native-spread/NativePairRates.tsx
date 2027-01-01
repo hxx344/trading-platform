@@ -1,35 +1,59 @@
 import { useListFilters } from '../shared/use-list-filters.ts';
-import { useMemo } from 'react';
+import { useCallback, useMemo, useRef } from 'react';
 import type { NativeSpreadPositionPair } from '../../../src/dual-leg/native-portfolio.ts';
 import type { NativeSpreadFunding } from '../../../src/native-spread/funding.ts';
 import type { ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { usePerpetualScannerData } from '../monitor-perpetual/use-perpetual-scanner-data.ts';
-import { useLiveResource } from '../use-live-resource.ts';
+import { useCoarseNow, useLiveResource } from '../use-live-resource.ts';
 import { Choice } from '../dual-leg/trading-shared.tsx';
-import { formatFundingRate, nativeFundingKey, nativeFundingPath } from './native-spread-form.ts';
-import { currentRateStatus, nativeHistoryPair, nativeHistoryRequests, realizedRates, windows, type RateWindow } from './native-pair-rates.ts';
+import { nativeBookNow } from './native-book.ts';
+import { advanceServerNow, formatFundingRate, nativeFundingKey, nativeFundingPath } from './native-spread-form.ts';
+import { nativeHistoryPair, nativeHistoryRequests, realizedRates, resolveCurrentPairRate, windows, type RateWindow } from './native-pair-rates.ts';
 
 const requirements: ScannerDataRequirements = { metrics: false, historyHours: [24, 168, 720] };
 const clock = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 
-export function useNativePairRates(pairs: readonly NativeSpreadPositionPair[], onExpired: () => void) {
+export function useNativePairRates(
+  pairs: readonly NativeSpreadPositionPair[],
+  onExpired: () => void,
+  serverNow?: number,
+) {
   const [{ window }, changeWindow] = useListFilters('native.rates', { window: ['24', '168', '720'] });
   const path = nativeFundingPath(pairs);
   const current = useLiveResource<NativeSpreadFunding>(path ?? '/api/native-spread/funding', {
     intervalMs: 30_000, timeoutMs: 20_000, enabled: !!path, onExpired,
   });
+  const anchorRef = useRef<{ serverNow: number | undefined; localAt: number }>({ serverNow, localAt: Date.now() });
+  if (anchorRef.current.serverNow !== serverNow) {
+    anchorRef.current = { serverNow, localAt: Date.now() };
+  }
+  const sourceNow = useCallback(
+    () => advanceServerNow(anchorRef.current.serverNow, anchorRef.current.localAt, Date.now()),
+    [],
+  );
   const requests = useMemo(() => nativeHistoryRequests(pairs), [pairs]);
-  const history = usePerpetualScannerData(requests, requirements, requests.length > 0, onExpired);
+  const history = usePerpetualScannerData(requests, requirements, requests.length > 0, onExpired, undefined, sourceNow);
   const byKey = useMemo(() => new Map((current.data?.pairs ?? []).map(item => [
     `${item.symbol}:${item.longVenue}:${item.shortVenue}`, item,
   ])), [current.data]);
-  const now = Date.now();
+  const localNow = useCoarseNow(1_000, current.receivedAt);
+  const syncedNow = nativeBookNow(serverNow, current.data?.fetchedAt, current.receivedAt, localNow);
+  const now = Number.isFinite(syncedNow)
+    ? syncedNow
+    : advanceServerNow(anchorRef.current.serverNow, anchorRef.current.localAt, localNow);
   const read = (pair: NativeSpreadPositionPair) => {
     const key = nativeFundingKey(pair);
-    const item = key ? byKey.get(key) : undefined;
-    const issue = key ? currentRateStatus(item, current.data?.fetchedAt, now, !!current.error) : '非标准配对';
+    const rawItem = key ? byKey.get(key) : undefined;
+    const { item, issue } = key
+      ? resolveCurrentPairRate(rawItem, {
+        status: current.status,
+        resuming: current.resuming,
+        error: current.error,
+        fetchedAt: current.data?.fetchedAt,
+      }, now)
+      : { item: undefined, issue: '非标准配对' };
     const settled = realizedRates(nativeHistoryPair(pair), history.report, window, now, history.error);
-    return { settled, item: issue ? undefined : item, issue };
+    return { settled, item, issue };
   };
   return { window, select: (window: RateWindow) => changeWindow({ window }), read };
 }

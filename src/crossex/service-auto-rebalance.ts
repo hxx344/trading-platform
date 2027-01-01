@@ -96,7 +96,8 @@ export function prepareAutoRebalance(
               throw conflict('自动调仓已停用或服务正在停止，拒绝发单');
             }
           },
-          checkL205: (n, reserve, p) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p, String(n)),
+          checkL205: (n, reserve, p, singleMargin) => guardL205Open(p.legB.venue === 'OKX' ? 'OKX' : 'BINANCE', n, reserve, p,
+            singleMargin ?? (n !== null ? String(n) : undefined)),
         });
       }
     }

@@ -18,17 +18,18 @@ import './overview.css';
 interface Props {
   native: boolean;
   cross: boolean;
+  busyReason?: string;
   onExpired: () => void;
   onOpen: (selection: Selection) => void;
 }
 
 const sources = { all: '全部通道', 'native-spread': '原生跨所', crossex: 'CrossEx' };
-type Filter = Pick<Props, 'onExpired' | 'onOpen'> & { section: Section; term: string };
+type Filter = Pick<Props, 'busyReason' | 'onExpired' | 'onOpen'> & { section: Section; term: string };
 const time = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false,
 });
 
-function Group({ source, rows, section, term, onOpen, resource, locked, note }: Filter & {
+function Group({ source, rows, section, term, busyReason, onOpen, resource, locked, note }: Filter & {
   source: Channel; rows: OverviewRow[]; resource: ResourceSnapshot<unknown>; locked?: string; note?: string;
 }) {
   const blocked = readFailure(resource) || (resource.status !== 'ready' || resource.resuming ? '正在核对最新状态…' : locked);
@@ -42,7 +43,8 @@ function Group({ source, rows, section, term, onOpen, resource, locked, note }: 
       <article key={id}>
         <div><strong>{title}</strong><small>{detail}</small></div>
         <div data-attention={!!attention}>{status}{at && Number.isFinite(at) ? <small>{time.format(at)}</small> : null}</div>
-        {selection && <button className="button secondary" type="button" aria-label={`查看${sources[source]}组合 ${title}`}
+        {selection && <button className="button secondary" type="button" disabled={!!busyReason} title={busyReason}
+          aria-label={`查看${sources[source]}组合 ${title}`}
           onClick={() => onOpen(selection)}>查看组合</button>}
       </article>)}
   </section>;
@@ -80,13 +82,13 @@ function ReadCrossGroup(props: Filter) {
   return <CrossGroup {...props} read={read} />;
 }
 
-export function Overview({ native, cross, onExpired, onOpen }: Props) {
+export function Overview({ native, cross, busyReason, onExpired, onOpen }: Props) {
   const active = useActiveCross();
   const [section, choose] = useState<Section>('positions');
   const [source, filter] = useState<keyof typeof sources>('all');
   const [query, search] = useState('');
   const selected = native && cross ? source : 'all';
-  const props = { section, term: query.trim().toLowerCase(), onExpired, onOpen };
+  const props = { section, term: query.trim().toLowerCase(), busyReason, onExpired, onOpen };
   return <div className="arb-overview">
     <div className="arb-filters">
       <div role="group" aria-label="记录类型">

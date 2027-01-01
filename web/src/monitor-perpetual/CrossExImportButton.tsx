@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { useCrossCatalogGuard } from '../arbitrage/cross-tab.ts';
 import { useCrossExEntry } from '../crossex/use-crossex-entry.ts';
 import { parseRoute } from '../route-parse.ts';
 import { withoutMonitorLink } from '../monitor/monitor-link.ts';
@@ -27,11 +28,22 @@ export function CrossExImportScope({ rows, expanded, options, readNow, onExpired
   children: ReactNode;
 }) {
   const [request, select] = useState<ImportRequest | null>(null);
+  const [wakeCount, setWakeCount] = useState(0);
   const previousExpanded = useRef(expanded);
   const row = request && request.priceMode === options.priceMode && request.opportunityKind === options.opportunityKind
     ? rows.find(candidate => rankingKey(candidate) === request.key) : undefined;
   const route = row && request ? parseRoute(request.href) : null;
   const entry = useCrossExEntry(route?.page === 'crossex' ? route.contracts : undefined, onExpired, 'ranking');
+  useCrossCatalogGuard(entry.denied);
+
+  useEffect(() => {
+    if (!request || typeof document === 'undefined') return undefined;
+    const onVisibility = () => {
+      if (!document.hidden) setWakeCount(n => n + 1);
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [request]);
 
   useEffect(() => {
     // 只在改选详情时撤销，允许从已展开的组合旁主动导入另一行。
@@ -53,7 +65,7 @@ export function CrossExImportScope({ rows, expanded, options, readNow, onExpired
     select(null);
     history.pushState(null, '', url);
     window.dispatchEvent(new PopStateEvent('popstate', { state: history.state }));
-  }, [request, row, expanded, options, readNow, entry.pair, entry.loading]);
+  }, [request, row, expanded, options, readNow, entry.pair, entry.loading, wakeCount]);
 
   return <ImportContext.Provider value={{ request, select, entry }}>{children}</ImportContext.Provider>;
 }

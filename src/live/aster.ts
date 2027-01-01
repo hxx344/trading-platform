@@ -59,6 +59,13 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
     return key;
   }
 
+  const assertReadKey = (binding: AccountBinding, key: AsterKey, signal: AbortSignal) => (): void => {
+    const current = credentialsOf(binding, false);
+    if (current.privateKey !== key.privateKey || current.signer !== key.signer || current.user !== key.user || signal.aborted) {
+      throw new VenueError('read-failed', 'Aster 读取期间账户已更换、移除或请求已取消');
+    }
+  };
+
   async function reading<T>(work: () => Promise<T>): Promise<T> {
     try { return await work(); }
     catch (error) {
@@ -68,7 +75,8 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
   }
 
   /** 签名读取；-2013 返回 null，其余失败都是读取失败。 */
-  async function signedRead(key: AsterKey, path: string, params: Record<string, string>, weight: number, signal: AbortSignal): Promise<unknown> {
+  async function signedRead(key: AsterKey, path: string, params: Record<string, string>, weight: number, signal: AbortSignal, beforeRead?: () => void): Promise<unknown> {
+    beforeRead?.();
     const reply = await client.signed(key, { method: 'GET', path, params, weight, priority: 'normal', withUser: true }, { signal });
     const failure = classify(reply, NATIVE_ORDER_REJECTIONS, client.requestBudget, path);
     if (failure?.kind === 'not-found' && isPlainCodeMsgRefusal(reply.data, { clientOrderId: params.origClientOrderId, symbol: params.symbol })) return null;
@@ -130,9 +138,13 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
   const lookupParams = (request: OrderRequest, remoteId?: string | null): Record<string, string> =>
     remoteId != null && ORDER_ID.test(remoteId) ? { symbol: request.symbol, orderId: remoteId } : { symbol: request.symbol, origClientOrderId: request.clientOrderId };
 
-  async function findOrder(key: AsterKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
+  async function findOrder(binding: AccountBinding, key: AsterKey, request: OrderRequest, signal: AbortSignal, kind: 'read-failed' | 'uncertain', remoteId?: string | null): Promise<OrderReport | null> {
+    const beforeRead = assertReadKey(binding, key, signal);
     let row: unknown;
-    try { row = await signedRead(key, '/fapi/v3/order', lookupParams(request, remoteId), 1, signal); }
+    try {
+      row = await signedRead(key, '/fapi/v3/order', lookupParams(request, remoteId), 1, signal, beforeRead);
+      beforeRead();
+    }
     catch (error) {
       if (kind === 'uncertain' && error instanceof VenueError && error.kind === 'read-failed') throw new VenueError('uncertain', error.message);
       throw error;
@@ -140,12 +152,12 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
     return row === null ? null : orderReport(row, request, kind, remoteId);
   }
 
-  async function openOrders(key: AsterKey, symbols: readonly string[], signal: AbortSignal): Promise<Record<string, unknown>[]> {
+  async function openOrders(key: AsterKey, symbols: readonly string[], signal: AbortSignal, beforeRead?: () => void): Promise<Record<string, unknown>[]> {
     const wanted = new Set(symbols);
     const batches = symbols.length > PER_SYMBOL_ORDER_READS ? [null] : symbols;
     const rows: Record<string, unknown>[] = [];
     for (const symbol of batches) {
-      const answer = await signedRead(key, '/fapi/v3/openOrders', symbol === null ? {} : { symbol }, symbol === null ? 40 : 1, signal);
+      const answer = await signedRead(key, '/fapi/v3/openOrders', symbol === null ? {} : { symbol }, symbol === null ? 40 : 1, signal, beforeRead);
       for (const item of list(answer, '活动委托', 10_000)) {
         const row = record(item, '活动委托');
         if (typeof row.symbol !== 'string') throw new ShapeError('活动委托缺少合约');
@@ -189,13 +201,15 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
 
     account: (binding: AccountBinding, symbols: readonly string[], { signal }: CallOptions) => reading(async (): Promise<AccountSnapshot> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol)) || new Set(symbols).size !== symbols.length) throw new VenueError('read-failed', '账户快照的合约无效');
       const wanted = new Set(symbols);
       // 快照的时效取开始取样的时刻；先委托后持仓：两次读取之间成交的委托，仍会出现在后读的持仓里。
       const startedAt = now();
-      const orders = await openOrders(key, symbols, signal);
-      const account = record(await signedRead(key, '/fapi/v3/accountWithJoinMargin', {}, 5, signal), '账户信息');
-      const risk = list(await signedRead(key, '/fapi/v3/positionRisk', {}, 5, signal), '持仓风险', 10_000);
+      const orders = await openOrders(key, symbols, signal, beforeRead);
+      const account = record(await signedRead(key, '/fapi/v3/accountWithJoinMargin', {}, 5, signal, beforeRead), '账户信息');
+      const risk = list(await signedRead(key, '/fapi/v3/positionRisk', {}, 5, signal, beforeRead), '持仓风险', 10_000);
+      beforeRead();
       const project = (rows: unknown[], name: string): Map<string, string> => {
         const out = new Map<string, string>();
         for (const item of rows) {
@@ -275,7 +289,7 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
 
     async query(binding: AccountBinding, request: OrderRequest, { signal, remoteId }: OrderLookupOptions): Promise<OrderReport | null> {
       if (!isNativeSymbol(request.symbol) || !CLIENT_ID.test(request.clientOrderId)) throw new VenueError('read-failed', 'Aster 查单：合约或客户订单号无效');
-      return findOrder(credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
+      return findOrder(binding, credentialsOf(binding, false), request, signal, 'read-failed', remoteId);
     },
 
     async cancel(binding: AccountBinding, request: OrderRequest, { signal, beforeSend, remoteId, onCancelEvidence }: SendOptions & OrderLookupOptions): Promise<OrderReport> {
@@ -292,7 +306,7 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
         throw new VenueError('uncertain', 'Aster 撤单拒单回报与委托信息冲突');
       }
       let report: OrderReport | null;
-      try { report = await findOrder(key, request, signal, 'uncertain', remoteId); }
+      try { report = await findOrder(binding, key, request, signal, 'uncertain', remoteId); }
       catch (error) {
         if (error instanceof OrderOwnerConflict) throw error;
         throw new VenueError('uncertain', `Aster 撤单被拒，委托回报读取失败：${describe(error)}`);
@@ -304,13 +318,15 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
 
     nativePositions: (binding: AccountBinding, { signal, symbols }: NativePositionsOptions) => reading(async (): Promise<NativePositionsSnapshot> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       let wanted: Set<string> | null = null;
       if (symbols !== undefined) {
         if (symbols.length === 0 || symbols.some(symbol => !isNativeSymbol(symbol))) throw new VenueError('read-failed', '原生持仓的合约无效');
         wanted = new Set(symbols);
       }
       const startedAt = now();
-      const [risk, catalog] = await Promise.all([signedRead(key, '/fapi/v3/positionRisk', {}, 5, signal), market.catalog(signal)]);
+      const [risk, catalog] = await Promise.all([signedRead(key, '/fapi/v3/positionRisk', {}, 5, signal, beforeRead), market.catalog(signal)]);
+      beforeRead();
       const positions: NativePositionRow[] = [];
       const seen = new Set<string>();
       for (const item of list(risk, '持仓风险', 10_000)) {
@@ -357,8 +373,10 @@ export function createAsterConnector(options: AsterConnectorOptions): VenueConne
 
     accountBalance: (binding: AccountBinding, { signal }: CallOptions) => reading(async (): Promise<AccountBalanceSnapshot> => {
       const key = credentialsOf(binding, false);
+      const beforeRead = assertReadKey(binding, key, signal);
       const startedAt = now();
-      const info = record(await signedRead(key, '/fapi/v3/accountWithJoinMargin', {}, 5, signal), '账户余额');
+      const info = record(await signedRead(key, '/fapi/v3/accountWithJoinMargin', {}, 5, signal, beforeRead), '账户余额');
+      beforeRead();
       const assets = list(info.assets ?? [], '资产列表', 1_000).map(item => record(item, '资产'));
       const usdtRows = assets.filter(row => row.asset === 'USDT');
       if (usdtRows.length > 1) throw new ShapeError('USDT 资产重复');

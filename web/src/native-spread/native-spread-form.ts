@@ -11,7 +11,7 @@ import type { BalanceCurrency, NativePortfolioView, NativeReadSlot, NativeSpread
 import { isDynamicNativeSymbol, isNativeBase, isNativeSymbol, isVenueExcludedTicker, knownEquityTickerOf, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol, verifiedEquityBase } from '../../../src/live/native-symbols.ts';
 import { verifiedPepePair } from '../../../src/live/pepe-units.ts';
 import { canonicalBase } from '../../../src/vendor/asset-identity.mjs';
-import { normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
+import { isQuoteReduceOnly, normalizedFunding8h, quoteIsFresh, quotePrice, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 import type { ExternalVenueFunding, VarScreenerItem, VarStatsListing } from '../../../src/var-screener/model.ts';
 
@@ -82,6 +82,7 @@ export function nativeOpportunity(row: Pick<PerpetualSpread, 'base' | 'long' | '
     || leg.symbol !== nativeVenueSymbol(targetVenue, ticker)
     || canonicalBase(leg.exchange, ticker) !== ticker
     || leg.delisting || (typeof leg.delistingAt === 'number' && Number.isFinite(leg.delistingAt) && leg.delistingAt > 0)
+    || leg.reduceOnly === true || leg.identityVerified === false
     || leg.comparable === false || (!verified && (leg.multiplier ?? 1) !== 1) || leg.contractKind === 'quanto'
     || !(leg.assetClass === undefined || leg.assetClass === 'crypto' || (leg.assetClass === 'equity' && verifiedEquityBase(leg.exchange, leg.symbol) === ticker)))) return null;
   return nativeSpreadHref(pair);
@@ -94,9 +95,10 @@ function checkNativeLeg(quote: PerpetualQuote, scaled: boolean): string | null {
   const ticker = nativeSpreadTicker(quote.base, quote.assetClass);
   const isCrypto = quote.assetClass === 'crypto';
   const isVerifiedEquity = quote.assetClass === 'equity' && verifiedEquityBase(quote.exchange, quote.symbol) === ticker;
-  if ((!isCrypto && !isVerifiedEquity) || quote.comparable === false) return '仅支持可比加密或已核对 1:1 股票/ETF 合约';
+  if ((!isCrypto && !isVerifiedEquity) || quote.comparable === false || quote.identityVerified === false) return '仅支持可比加密或已核对 1:1 股票/ETF 合约';
   if (typeof quote.identitySource !== 'string' || !quote.identitySource.trim()) return '合约身份资料不足';
   if (quote.delisting === true || (typeof quote.delistingAt === 'number' && Number.isFinite(quote.delistingAt) && quote.delistingAt > 0)) return '合约已公告下架';
+  if (quote.reduceOnly === true) return '合约当前仅限减仓';
   if (quote.contractKind === 'quanto') return '暂不支持双币/Quanto 合约';
   const settle = VENUE_SETTLE_ASSET[targetVenue];
   if (!matchesVenueCurrency(targetVenue, quote)) return `结算或计价币不符合该场所（须为 ${settle}）`;
@@ -124,6 +126,7 @@ export function prepareNativeSpreadImport(row: Pick<PerpetualSpread, 'base' | 'l
   const pair = nativePair(ticker + 'USDT', longVenue, shortVenue);
   if (!pair) return unavailable('组合暂不支持原生跨所');
   for (const [side, quote] of [['多腿', row.long], ['空腿', row.short]] as const) {
+    if (isQuoteReduceOnly(quote, options.now)) return unavailable(`${side}：合约当前仅限减仓`);
     const sourceAt = options.priceMode === 'book' ? quote.bidAskAt : quote.markAt;
     if ((typeof sourceAt === 'number' && sourceAt > options.now + 5_000)
       || !quoteIsFresh(quote, options.priceMode, options.now, options.staleAfterMs)) return unavailable(`${side}报价已过期，请刷新`);
@@ -235,7 +238,7 @@ export function prepareVarNativeSpreadImport(
   if (isCrypto && isEquityCollidingCrypto(peer as ScreenerPeerVenue, varItem.symbol)) {
     return unavailable('该外所同名标的为已核对股票代码，不支持按加密合约导入');
   }
-  if (extQuote.comparable === false) {
+  if (extQuote.comparable === false || extQuote.identityVerified === false) {
     return unavailable('外所合约不可比');
   }
   if ((extQuote.multiplier ?? 1) !== 1) {
@@ -249,6 +252,9 @@ export function prepareVarNativeSpreadImport(
   }
   if (extQuote.delisting === true || (typeof extQuote.delistingAt === 'number' && Number.isFinite(extQuote.delistingAt) && extQuote.delistingAt > 0)) {
     return unavailable('外所合约已公告下架');
+  }
+  if (isQuoteReduceOnly(extQuote, options.now)) {
+    return unavailable('外所合约当前仅限减仓');
   }
   if (extSymbol !== nativeVenueSymbol(peer as ScreenerPeerVenue, varItem.symbol)) {
     return unavailable('外所合约代码与原生不匹配');
@@ -561,6 +567,13 @@ export function exitNativeIncrease(form: NativeForm): NativeForm {
 }
 
 // 交易所快照按服务端时间判龄，浏览器只提供自收到本次状态起的增量。
+export function advanceServerNow(serverNow: number | undefined, anchorLocalAt: number | null, currentLocalAt: number): number {
+  return typeof serverNow === 'number' && Number.isFinite(serverNow) && serverNow > 0
+    && typeof anchorLocalAt === 'number' && Number.isFinite(anchorLocalAt)
+    ? serverNow + Math.max(0, currentLocalAt - anchorLocalAt)
+    : currentLocalAt;
+}
+
 export function advanceNativePortfolio(portfolio: NativePortfolioView, receivedAt: number | null, localNow: number): NativePortfolioView {
   const elapsed = receivedAt === null ? NaN : Math.max(0, localNow - receivedAt);
   return { ...portfolio, now: portfolio.now + elapsed };
@@ -726,4 +739,18 @@ export function formatNativeLegPosition(
   if (leg.positionStatus === 'unavailable' || leg.positionStatus === 'error') return '读取失败';
   if (leg.positionStatus === 'ok') return '0';
   return leg.bound ? '0' : '未绑定';
+}
+
+const NATIVE_CONFIRMED_REFUSAL_DETAILS: Readonly<Record<string, string>> = {
+  native_order_pending: '前次人工接管仍有待核对的原委托或持仓，请先刷新核实或确认人工处理后再发起新委托。',
+  account_busy: '该账户仍有未结束任务、ADL 同步减仓或人工接管待核原单，请先完成核对后再操作。',
+  symbol_locked: '该合约仍有未结束任务占用，请先完成或核对当前任务。',
+};
+
+/** 仅从已登记的 409 错误码映射本地固定拒绝说明，待原请求经 /status 确认为 rejected 后展示，严禁回显未核响应正文。 */
+export function nativeConfirmedRefusalDetail(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const { status, code } = error as { status?: unknown; code?: unknown };
+  if (status !== 409 || typeof code !== 'string') return undefined;
+  return NATIVE_CONFIRMED_REFUSAL_DETAILS[code];
 }

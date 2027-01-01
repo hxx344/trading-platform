@@ -89,6 +89,7 @@ export function stopReviewSnapshot(book: Book, pair: string) {
       truncatedPlaces: pepeTruncation(order), disputed: book.hedgeDisputed(order.text),
       strictAmount: veto.strictAmounts?.[order.text] === true, preciseAverage: veto.preciseAverages?.[order.text],
       progressCount: Object.keys(veto.progressAverages?.[order.text] ?? {}).length,
+      progress: Object.entries(veto.progressAverages?.[order.text] ?? {}).slice(0, 8).map(([filled, average]) => ({ filled, average })),
       averageCheckCount: Object.values(veto.averageChecks?.[order.text] ?? {}).reduce((n, list) => n + list.length, 0),
       fragments: Object.entries(veto.trades?.[order.text] ?? {}).map(([key, t]) => ({
         qty: t.filled, price: t.tradePrice, at: t.at,
@@ -120,7 +121,69 @@ function contradict(book: Book, start: Ledger, order: Order): never {
   throw conflict(ordersError);
 }
 
-// 同毫秒的多笔没有可信先后，不能按返回顺序拆开拼出有利均价。每个历史累计量都要落在可验证的边界上。
+// 只有数量强制决定每一笔的归属时，才能核对毫秒内的进度。整笔纳入或排除，不用价格、成交号或返回顺序选取。
+function forcedPrefix(sorted: Trade[], filled: string) {
+  let needed = new Exact(filled);
+  const selected = new Set<Trade>();
+  for (let start = 0; start < sorted.length;) {
+    let end = start, available = new Exact(0);
+    while (end < sorted.length && sorted[end].at === sorted[start].at) {
+      available = available.plus(sorted[end++].qty);
+    }
+    const group = sorted.slice(start, end);
+    if (needed.gte(available)) {
+      for (const t of group) selected.add(t);
+      needed = needed.minus(available);
+      start = end;
+      continue;
+    }
+    for (const t of group.sort((a, b) => new Exact(b.qty).cmp(a.qty))) {
+      available = available.minus(t.qty);
+      if (needed.lt(t.qty)) continue;
+      // 当前笔放得下，余下所有笔合起来却不够，说明当前笔必在其中。否则保留待核。
+      if (needed.lte(available)) return;
+      selected.add(t);
+      needed = needed.minus(t.qty);
+    }
+    if (needed.isZero()) return selected;
+    return;
+  }
+}
+
+function verifyTiedProgress(order: Order, sorted: Trade[], pending: Set<string>, prices: Record<string, string>,
+  checks: Record<string, string[]>, reject: () => never) {
+  // 仅限本次原号、全量逐笔及独立累计金额已经逐项相符的旧六位争议。
+  requireEvidence(pepeTruncation(order) === 6 && order.executedAmount && pending.size < sorted.length);
+  const targets = [...pending].map(filled => {
+    requireEvidence(prices[filled] && new Exact(filled).gt(0) && new Exact(filled).toFixed() === filled);
+    const selected = forcedPrefix(sorted, filled);
+    requireEvidence(selected);
+    return { filled, selected };
+  }).sort((a, b) => new Exact(a.filled).cmp(b.filled));
+  for (let i = 1; i < targets.length; i++) {
+    for (const t of targets[i - 1].selected) requireEvidence(targets[i].selected.has(t));
+  }
+  for (const { filled, selected } of targets) {
+    const trades: PendingEvidence['pendingTrades'] = {};
+    let amount = new Exact(0), rest = new Exact(0);
+    for (const t of sorted) {
+      const value = new Exact(t.qty).mul(t.price);
+      if (selected.has(t)) {
+        trades['trade-' + t.id] = { filled: t.qty, tradePrice: t.price };
+        amount = amount.plus(value);
+      } else rest = rest.plus(value);
+    }
+    requireEvidence(new Exact(order.executedAmount).minus(rest).eq(amount));
+    const average = prices[filled];
+    if (tradeAmountConflict({ filled, averageChecks: checks[filled] }, trades)) reject();
+    if (!tradeAmountConflict({ filled, average }, trades)) continue;
+    // 只检验原回报能否由这段逐笔精确截短得到。独立的其他精度约束仍须全部通过。
+    const places = new Exact(average).dp();
+    if ((places !== 6 && places !== 7) || !amount.div(filled).toDecimalPlaces(places, Exact.ROUND_DOWN).eq(average)) reject();
+  }
+}
+
+// 先核已知完整时间组的均价，不能让组内缺证遮住整组反证。
 function verifyProgress(order: Order, rows: Trade[], veto: NonNullable<Ledger['hedgeVeto']>, reject: () => never) {
   const prices = veto.progressAverages?.[order.text] ?? {}, checks = veto.averageChecks?.[order.text] ?? {};
   const pending = new Set([...Object.keys(prices), ...Object.keys(checks).filter(key => key !== order.filled)]);
@@ -137,7 +200,7 @@ function verifyProgress(order: Order, rows: Trade[], veto: NonNullable<Ledger['h
     requireEvidence(prices[filled] && filled !== order.filled);
     if (tradeAmountConflict({ filled, average: prices[filled], averageChecks: checks[filled] }, prefix)) reject();
   }
-  requireEvidence(!pending.size);
+  if (pending.size) verifyTiedProgress(order, sorted, pending, prices, checks, reject);
 }
 
 // 核验中原始回报先于分页、解析和持仓检查。两轮共用逐笔下限，同页重复、换号和改量不能被另一个错误遮住。
@@ -299,6 +362,10 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
     unchanged();
     const verified = await verifyFills(api, runtime, start, orders!, evidence).catch(error => {
       if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
+      if (trace.check === 'progress') {
+        const leg = trace.leg === 'hedge' ? 'Binance 对冲腿' : 'OKX 挂单腿';
+        throw conflict(leg + '总量与金额已核齐，中间成交进度未通过核验。请核对分段累计量和均价，重复提交相同记录无法消除差异');
+      }
       throw conflict(ordersError);
     });
     if (previous) for (const [i, order] of orders!.entries()) {

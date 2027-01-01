@@ -204,6 +204,7 @@ function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE') {
     truncatedPlaces: leg.truncatedPlaces === 6 || leg.truncatedPlaces === 7 ? leg.truncatedPlaces : null,
     disputed: leg.disputed === true, strictAmount: leg.strictAmount === true, preciseAverage: stopNumber(leg.preciseAverage),
     progressCount: stopCount(leg.progressCount), averageCheckCount: stopCount(leg.averageCheckCount),
+    progress: leg.progress.slice(0, 8).map(p => ({ filled: stopNumber(p.filled), average: stopNumber(p.average) })),
     retained: {
       count: fragments.length, quantified, priced, knownQty: quantified ? qty.toFixed() : null,
       knownAmount: priced ? amount.toFixed() : null,

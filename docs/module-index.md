@@ -26,6 +26,7 @@
 | CrossEx 1000PEPE 市价均价截短、迟到逐笔与普通 Maker 资产通知 | [成交复核和挂单保护](crossex.md#pepe-市价成交复核与普通-maker-资产通知2026-12-31r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) · [审查](reviews/2026-12-31-crossex-pepe-confirm.md) |
 | CrossEx 1000PEPE 六位截短和旧满成争议的人工停止 | [带仓停止](crossex.md#pepe-六位均价与带仓停止2027-01-01r3) · [原号核对](crossex-repair.md#同批对冲的统计冲突) · [审查](reviews/2027-01-01-crossex-pepe-stop.md) |
 | CrossEx PEPE 带仓停止、MCP 按组合查询本批留存逐笔和复核失败 | [只读诊断](mcp.md#crossex-带仓停止诊断2027-01-02r3) · [CrossEx](crossex.md#pepe-带仓停止的本地诊断2027-01-02r3) · [审查与验收](reviews/2027-01-02-crossex-mcp-review.md) |
+| CrossEx 满成对冲的同毫秒中间进度、带仓停止和待核出口 | [进度复核](crossex.md#pepe-带仓停止的毫秒内进度2027-01-02r3) |
 | CrossEx 普通 Maker 分批开仓同价排位、原量复核与撤单原因 | [CrossEx](crossex.md#分批开仓保留排位与零成交撤单原因2026-12-30r3) · [只读诊断](mcp.md#crossex-自动复查诊断2026-12-30r3) · [审查与回放](reviews/2026-12-30-crossex-maker-queue.md) |
 | CrossEx 统一工作台入口、多组合对比与带参直达 | [统一工作台入口](crossex.md#统一工作台入口2026-12-30r3) |
 | CrossEx 组合工作台、手机委托、成交历史图和实时一档 | [工作台与行情](crossex.md#统一交易工作台和按需成交行情2026-12-30r3) · [USDT 与 USDC 双腿历史价差](crossex.md#usdt-与-usdc-双腿历史价差2026-12-30r2) |

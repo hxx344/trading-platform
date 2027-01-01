@@ -1,7 +1,8 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { AssetDecimal, assetEvidence, assetLabel, classify, cleanMakerFields, cleanMakerReport, completeOpenOrderList, inspectAuxiliary, inspectPoolRow,
   fokZeroKey, makerBase, pooledRow, POST_ONLY_REJECTION, primaryAssetLimits, pushedOrder, verifiedAssets, type AssetEvidence } from './client.ts';
-import { FULL_FILL_TIME_SKEW_MS, sumObservedTrades } from './evidence-facts.ts';
+import { FULL_FILL_TIME_SKEW_MS, sameFillAverage, sumObservedTrades, tradeAmountConflict, truncation } from './evidence-facts.ts';
+import { Exact, forcedPrefix } from './fill-progress.ts';
 import { capturePush, validateReport, watchEvidence } from './evidence.ts';
 import { D, matched } from './guards.ts';
 import { logCheck } from './open-retry.ts';
@@ -380,8 +381,25 @@ function stamp(x: unknown) {
 function sameDecimal(a: string | null, b: string | null) {
   return a === b || (a !== null && b !== null && new D(a).eq(b));
 }
+function sameCumulative(a: Order, b: Order) {
+  if (a.executedAmount && b.executedAmount && !new Exact(a.executedAmount).eq(b.executedAmount)) return false;
+  if (sameDecimal(a.average, b.average)) return true;
+  // 两个回报都已通过原意图字段核验。只沿用本单原规格，不能跨单借用累计额。
+  return a.id === b.id && a.text === b.text && sameOrderContract(a, b) &&
+    !(a.fillTick && b.fillTick && a.fillTick !== b.fillTick) && sameFillAverage(a.fillTick ? a : b, a, b);
+}
+
+function matchesSample(order: Order, sample: FillSample) {
+  if (sample.id && sample.id !== order.id) return false;
+  if (sample.executedAmount && (order.executedAmount !== undefined
+    ? sample.executedAmount !== order.executedAmount
+    : !order.average || !new Exact(order.average).times(order.filled).eq(sample.executedAmount))) return false;
+  return sameDecimal(order.average, sample.average) || (sample.id === order.id && !!sample.status &&
+    sameFillAverage(order, order, { ...sample, filled: order.filled, status: sample.status }));
+}
+
 function sameTerminal(a: Order, b: Order) {
-  return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameDecimal(a.average, b.average) &&
+  return a.id === b.id && a.status === b.status && new D(a.filled).eq(b.filled) && sameCumulative(a, b) &&
     (a.status !== 'REJECT' || (a.rejection === POST_ONLY_REJECTION) === (b.rejection === POST_ONLY_REJECTION));
 }
 
@@ -591,34 +609,55 @@ export function coveredByOrder(order: Order, trades: PendingEvidence['pendingTra
   } else if (!order.terminal || !((order.status === 'FILLED' && filled.eq(order.qty)) ||
       (order.status === 'CANCELLED' && (maker ? filled.lt(order.qty) : filled.eq(order.qty))))) return false;
   const lastTrade = order.at + (order.status === 'FILLED' ? FULL_FILL_TIME_SKEW_MS : 0);
-  const rows = [];
-  for (const trade of Object.values(trades)) {
-    if (trade.orderId !== order.id || !trade.tradeId || !trade.filled || !new D(trade.filled).gt(0) ||
+  const rows: { at: number; qty: string; price: Decimal; value: Decimal }[] = [];
+  for (const [key, trade] of Object.entries(trades)) {
+    if (trade.orderId !== order.id || !trade.tradeId || key !== 'trade-' + trade.tradeId || !trade.filled || !new D(trade.filled).gt(0) ||
         !trade.tradePrice || !trade.at || trade.at < sentAt - 1000 || trade.at > Date.now() + 1000 ||
         trade.at > lastTrade) return false;
-    const qty = new D(trade.filled);
-    rows.push({ at: trade.at, qty, value: qty.times(trade.tradePrice) });
+    const price = new Exact(trade.tradePrice);
+    if (!price.gt(0) || (maker && price.gt(order.price))) return false;
+    rows.push({ at: trade.at, qty: trade.filled, price, value: price.times(trade.filled) });
   }
+  if (tradeAmountConflict({ ...order, strictAmount: true }, trades)) return false;
   // Repeated observations of the same cumulative amount are one endpoint.
   // A later equal cancellation may already have arrived while checking the
   // live increment. It does not move the fill time or add a new segment.
   const end = samples?.get(order.filled);
-  if (end && (!sameDecimal(end.average, order.average) || (!liveIncrement && end.last > order.at))) return false;
+  if (end && (!matchesSample(order, end) || (!liveIncrement && end.last > order.at))) return false;
   const points = [...samples ?? []].filter(([qty]) => qty !== order.filled).sort(([a], [b]) => new D(a).cmp(b));
-  points.push([order.filled, { first: Math.min(end?.first ?? lastTrade, lastTrade), last: order.at, average: order.average }]);
-  // Require a concrete assignment of whole trades to consecutive segments.
-  // Keep arrival order for ties. If it cannot prove consistency do not guess.
+  points.push([order.filled, { first: Math.min(end?.first ?? lastTrade, lastTrade), last: order.at, average: order.average,
+    id: order.id, status: order.status, executedAmount: order.executedAmount }]);
+  // 完整逐笔中，同毫秒的分段只按整笔数量证明。每个前缀都必须包含前一个前缀。
   rows.sort((a, b) => a.at - b.at);
-  let index = 0, from = sentAt - 1000, priorQty = new D(0), priorValue = new D(0);
+  if (points.length > 1 && rows.some((r, i) => i && r.at === rows[i - 1].at) && sumObservedTrades(trades).eq(filled)) {
+    const chosen = new Set<typeof rows[number]>();
+    for (const [size] of points) {
+      if (size === '0' || size === order.filled) continue;
+      const group = forcedPrefix(rows, size);
+      if (!group || [...chosen].some(r => !group.has(r))) return false;
+      for (const row of group) chosen.add(row);
+    }
+    for (const row of rows) chosen.add(row);
+    rows.splice(0, rows.length, ...chosen);
+  }
+  let index = 0, from = sentAt - 1000, priorQty = new Exact(0), priorValue = new Exact(0), truncated = false;
   for (const [filled, sample] of points) {
     if (filled === '0') { from = Math.max(from, sample.last); continue; }
     if (!sample.average || sample.first < from || sample.last > order.at) return false;
-    const qty = new D(filled), value = qty.times(sample.average);
+    if (sample.id && sample.id !== order.id) return false;
+    const qty = new Exact(filled);
+    let value = qty.times(sample.average);
+    if (sample.executedAmount && !value.eq(sample.executedAmount)) {
+      if (sample.id !== order.id || !sample.status || truncation({ ...order, filled, average: sample.average,
+        status: sample.status, executedAmount: sample.executedAmount }) === undefined) return false;
+      truncated = true;
+      value = new Exact(sample.executedAmount);
+    }
     let remaining = qty.minus(priorQty), cost = value.minus(priorValue);
     while (index < rows.length && rows[index].at <= sample.first) {
       const trade = rows[index];
       if (trade.at < from) return false;
-      if (trade.qty.gt(remaining)) break;
+      if (remaining.lt(trade.qty)) break;
       remaining = remaining.minus(trade.qty);
       cost = cost.minus(trade.value);
       index++;
@@ -629,7 +668,7 @@ export function coveredByOrder(order: Order, trades: PendingEvidence['pendingTra
     priorQty = qty;
     priorValue = value;
   }
-  return index === rows.length;
+  return index === rows.length && (!truncated || (!!order.fillTick && rows.every(r => r.price.mod(order.fillTick!).isZero())));
 }
 
 // Keep the same evidence through the end of a batch and the interval before
@@ -642,7 +681,7 @@ function tradeMatches(history: NonNullable<MakerLink['recent']>, order: Order, f
   if (old && ((old.filled && old.filled !== filled) || (old.tradePrice && old.tradePrice !== tradePrice) ||
       (old.at && old.at !== at) || (old.orderId && old.orderId !== order.id))) return false;
   const next = { ...known, [key]: { ...old, tradeId, orderId: order.id, filled, tradePrice, at } };
-  if (sumObservedTrades(next).gt(order.filled)) return false;
+  if (tradeAmountConflict(order, next)) return false;
   const sentAt = history.tradeRechecks.get(order.text);
   if (sentAt && !coveredByOrder(order, next, sentAt, history.samples.get(order.text))) return false;
   history.trades.set(order.text, next);
@@ -698,7 +737,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
             sample.first >= first.at! && sameDecimal(sample.average, first.tradePrice!)))) return;
     }
     const sample = cumulative.get(order.filled);
-    const incompatible = sample && !sameDecimal(sample.average, order.average);
+    const incompatible = sample && !matchesSample(order, sample);
     const reversed = [...cumulative].some(([filled, seen]) =>
       qty.lt(filled) ? order.at > seen.first : qty.gt(filled) && order.at < seen.last);
     if (incompatible || reversed || (!sample && cumulative.size >= 2048)) {
@@ -710,7 +749,12 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (sample) {
       sample.first = Math.min(sample.first, order.at);
       sample.last = Math.max(sample.last, order.at);
-    } else cumulative.set(order.filled, { first: order.at, last: order.at, average: order.average });
+      if (sample.id === order.id && !sample.executedAmount && order.executedAmount) {
+        sample.executedAmount = order.executedAmount;
+        sample.status = order.status;
+      }
+    } else cumulative.set(order.filled, { first: order.at, last: order.at, average: order.average,
+      id: order.id, status: order.status, executedAmount: order.executedAmount });
     // The partial report itself may be the last evidence to arrive, even
     // after this maker settled and a different order became active.
     const sentAt = tradeRechecks.get(order.text);
@@ -851,6 +895,10 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     watchEvidence(book, slot)?.record([{ conflict: true, makerReportConflict }]);
   }
   link.checkTerminal = (slot, order) => {
+    // 原号补读会先到这里再执行 validateReport。仅从当前已绑定的意图取回合约规则。
+    const intent = book.state.job?.[slot];
+    if (intent?.fillTick && intent.text === order.text && sameOrderContract(intent, order) &&
+        (slot === 'pending' ? book.evidence : book.iocEvidence)?.pendingId === order.id) order.fillTick = intent.fillTick;
     observeReport(order);
     if (!order.terminal) return;
     const sentAt = tradeRechecks.get(order.text);
@@ -1129,6 +1177,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
           if (!trade) {
             try {
               const past = pushedOrder(row, watch);
+              if (known.fillTick) past.fillTick = known.fillTick;
               // A terminal echo can have a later publication time. Do not
               // move the endpoint of a settled partial fill to that time.
               if (past.terminal && sameTerminal(past, known) && (!checkLate || cleanMakerReport(past)) &&
@@ -1142,7 +1191,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
               // the *current* live maker is withdrawn immediately.
               if (!external && (!checkLate || cleanMakerReport(past)) && new D(past.filled).lte(known.filled)) {
                 if (!past.terminal && past.at <= known.at &&
-                    (!new D(past.filled).eq(known.filled) || known.average === null || sameDecimal(past.average, known.average))) {
+                    (!new D(past.filled).eq(known.filled) || known.average === null || sameCumulative(past, known))) {
                   return false;
                 }
               }
@@ -1166,6 +1215,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     let order: Order;
     try { order = pushedOrder(row, watch); }
     catch { throw new PushProblem(watch.intent.venue + ' 委托推送原号、委托参数或成交字段不符'); }
+    if (watch.intent.fillTick) order.fillTick = watch.intent.fillTick;
     observeReport(order);
     const prior = reports.get(order.text)?.order;
     // Freshness gates positive evidence only. An authenticated contradiction
@@ -1187,7 +1237,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
     if (prior?.terminal) {
       if (!order.terminal) {
         if (order.at > prior.at || new D(order.filled).gt(prior.filled) ||
-            (new D(order.filled).eq(prior.filled) && prior.average !== null && !sameDecimal(order.average, prior.average))) {
+            (new D(order.filled).eq(prior.filled) && prior.average !== null && !sameCumulative(order, prior))) {
           reportConflict(slot, prior, order);
           throw new PushProblem(order.venue + ' 终态后收到时间更新或成交不符的活单');
         }
@@ -1215,7 +1265,7 @@ export function makerState(link: MakerLink, book: Book, initialBase: Account, si
         if ((order.at > prior.at && new D(order.filled).lt(prior.filled)) ||
             (order.at < prior.at && new D(order.filled).gt(prior.filled)) ||
             (order.at === prior.at && new D(order.filled).eq(prior.filled) &&
-              prior.average !== null && order.average !== null && !sameDecimal(order.average, prior.average))) {
+              prior.average !== null && order.average !== null && !sameCumulative(order, prior))) {
           throw new PushProblem(order.venue + ' 活单成交进度或均价与已见推送冲突');
         }
       }

@@ -128,6 +128,8 @@ export interface RebalancePending {
   evidenceSeen?: boolean;
   aliases?: Observation[];
   trades?: Record<string, Observation>;
+  fillEvidence?: Pick<import('./ledger.ts').PendingEvidence,
+    'pendingHedgeTerminal' | 'pendingAverages' | 'pendingAverageChecks' | 'pendingPepeAmounts' | 'pendingProgressProofs'>;
   positive: boolean;
   conflict: boolean;
   reads: number;
@@ -252,6 +254,8 @@ export const usesKoruOpenRecovery = (plan: Plan) => plan.action === 'open' && us
 
 export interface Credentials { key: string; secret: string }
 export interface Intent {
+  /** 下单当时本合约规则中的价格步长。只核验回报，不作为委托参数发送。 */
+  fillTick?: string;
   orderType?: OrderType;
   tif?: 'FOK' | 'IOC' | MakerTif;
   venue: Venue;
@@ -357,7 +361,9 @@ export interface Observation {
   orderAvg?: string;
   /** 与本行累计量对应的金额，只可核对矛盾，不能作为成交凭证。 */
   orderAmount?: string;
-  /** 同一行明确给出的 PEPE 市价单中途累计额。null 表示明确坏值，不能用最后一笔的数量补齐。 */
+  /** 同一行给出的中途累计额。null 表示明确坏值，不能用最后一笔的数量补齐。 */
+  progressAmount?: { filled: string; amount: string | null; partial?: true };
+  /** 兼容升级前已存的候选，仅供否决。 */
   pepeProgressAmount?: { filled: string; amount: string | null };
   /** 含 UID、合约、方向、委托和成交编号的完整逐笔，供原号撤单核对。 */
   verifiedTrade?: true;
@@ -882,7 +888,8 @@ export interface State {
   conflictHandoffAfter?: number | null;
   unknownIocHandoffAfter?: number | null;
   /** 在途批次不能直接停。只有服务端识别的旧均价争议可申请带仓核验。 */
-  reviewBatch?: 'unsettled' | 'pepe';
+  reviewBatch?: 'unsettled' | 'pepe' | 'precision';
+  reviewBlock?: 'identity' | 'amount' | 'progress' | 'conflict' | 'residual' | 'orders' | 'scope';
   /** 本组可单独申请人工全平交接。服务端仍须检查原号与两次全户实仓。 */
   flatKoruHandoff?: true;
   /** 只减成交后原仓身份待核，区别于旧批次缺少拒单原号。仅供确认提示。 */

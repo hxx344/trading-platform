@@ -11,7 +11,6 @@ import { historyRowKey } from './history.ts';
 import { diagnosticLabel, rejectionReason } from './rejection-reason.ts';
 import { HL_MAX_NOTIONAL } from './limit-orders.ts';
 import { parseTiers } from './market.ts';
-import { BN_PEPE_CONTRACT } from './pepe.ts';
 import { openPrivate, subscribePrivate, type PrivateSocket } from './private-stream.ts';
 import { executionPrices } from './maker-market.ts';
 import { canRestoreClose, intentSymbol, limitOnlyVenue, isTradingSymbol, isLegacyKoruPair, isLegacyVenue, legacyKoruSymbol, ownedSymbolMap, parseSymbolInfo, resolvePair, splitKoruOpen } from './pair.ts';
@@ -480,6 +479,8 @@ const cleanReports = new WeakSet<Order>();
 const accountOrderChecks = new WeakMap<Order, boolean>();
 export const accountOrderVerified = (order: Order) => accountOrderChecks.get(order) !== false;
 export const cleanMakerReport = (order: Order) => cleanReports.has(order);
+export const cleanReviewReport = (order: Order) => cleanMakerReport(order) ||
+  ((order.tif ?? 'FOK') === 'FOK' && accountOrderChecks.get(order) === true);
 export function cleanMakerFields(row: Row) {
   return absent(row.error) && absent(row.label) && absent(row.reason);
 }
@@ -1759,9 +1760,11 @@ function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?
     }
     // 末笔量也能抬高成交下限，但不能把这一行的均价挂到恰好相等的旧累计量上。
     const cumulative = !trade && !absent(row.executed_qty) ? usable(() => amount(row.executed_qty, 'nonnegative')) : undefined;
-    if (cumulative && cumulative !== '0' && intent.symbol === BN_PEPE_CONTRACT && isMarketOrder(intent) &&
-        isGenericHedgeText(intent.text) && cmp(cumulative, intent.qty) < 0 && !absent(row.executed_amount)) {
-      fact.pepeProgressAmount = { filled: cumulative, amount: usable(() => amount(row.executed_amount, 'positive')) ?? null };
+    if (cumulative && cumulative !== '0' && (child || first || intent.text.startsWith('koru-') || intent.fillTick) &&
+        cmp(cumulative, intent.qty) < 0 && !absent(row.executed_amount)) {
+      fact.progressAmount = { filled: cumulative, amount: usable(() => amount(row.executed_amount, 'positive')) ?? null,
+        ...(row.state === 'PARTIALLY_FILLED' && row.user_id === uid && row.symbol === intentSymbol(intent) &&
+          row.side === intent.side && cleanMakerFields(row) && { partial: true as const }) };
     }
     // 缺失或无效的时间不能授予结算，但同一行的明确累计量与均价仍可否决。
     const average = !trade && !absent(row.executed_avg_price) ? usable(() => amount(row.executed_avg_price, 'positive')) : undefined;
@@ -1787,7 +1790,10 @@ function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?
       }
       fact.conflict = conflict = true;
     }
-    if (!trade && (child || first)) {
+    // ADL 独立流缺少累计额时仅提供下限。冲突回声交原有 REST 原号复核，不能升级为可信终态。
+    const scaledReport = intent.fillTick && intent.text.startsWith('cx-') &&
+      (!isAdlRebalanceOrderText(intent.text) || !absent(row.executed_amount));
+    if (!trade && (child || first || scaledReport)) {
       const last = usable(() => amount(row.last_executed_qty, 'nonnegative'));
       // 金额和均价只能与本行累计量对应。显式坏值不能被后续正常查单洗掉。
       if ((!absent(row.executed_qty) && cumulative === undefined) || (!absent(row.last_executed_qty) && last === undefined)) {
@@ -2809,7 +2815,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       validIntent(order);
       bound(watch, order, order.id);
       const owner = id(uid), symbol = intentSymbol(order);
-      check(cleanReports.has(order) && order.terminal && order.status === 'FILLED' && order.filled === order.qty && id(order.id) &&
+      check(cleanReviewReport(order) && order.terminal && order.status === 'FILLED' && order.filled === order.qty && id(order.id) &&
         Number.isSafeInteger(order.at) && order.at > PROOF_GUARD_MS && order.at <= Date.now() + 1000);
       const from = order.at - PROOF_GUARD_MS, to = Math.min(Date.now(), order.at + PROOF_GUARD_MS);
       const seen = new Set<string>(), result: Trade[] = [];

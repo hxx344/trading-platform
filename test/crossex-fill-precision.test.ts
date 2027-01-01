@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { classify } from '../src/crossex/client.ts';
+import {
+  lateEvidence, partialCancelMatchesTrades, peerVeto, progressVerdict, reportVerdict,
+  settledReport, tradeAmountConflict, truncation,
+} from '../src/crossex/evidence-facts.ts';
+import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
+import { emptyEvidence, type PendingEvidence } from '../src/crossex/ledger.ts';
+import type { Intent, Observation, Order } from '../src/crossex/types.ts';
+
+const at = 1_800_000_100_000, batch = '12345678-1234-1234-1234-123456789abc';
+const base: Order = {
+  venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'BUY', qty: '5', price: '',
+  tif: 'IOC', orderType: 'MARKET', text: 'cx-i-' + batch + '-0123456789abcdef', id: '71',
+  reduceOnly: true, filled: '5', terminal: true, status: 'FILLED', at, fillTick: '0.0000100',
+  average: '3.85494', executedAmount: '19.27474',
+};
+function push(intent: Intent, state: PendingEvidence, ...rows: Observation[]) {
+  return mergeObservations(state, intent, identifyObservations(state.pendingId, rows), {
+    slot: 'pending', aliases: [], siblingAliases: [], readDelta: 0, provisional: false,
+    checkingConflict: false, genericRepair: true,
+  }) ?? state;
+}
+function terminal({ id: orderId, filled, average, status, executedAmount }: Order): Observation {
+  return { orderId, at, filled, orderAvg: average!, orderAmount: executedAmount,
+    hedgeTerminal: { filled, status, average: average!, executedAmount } };
+}
+const first = { orderId: '71', tradeId: '11', at, filled: '4', tradePrice: '3.85495', verifiedTrade: true as const };
+const last = { ...first, tradeId: '12', filled: '1', tradePrice: '3.85494' };
+const trades = { 'trade-11': first, 'trade-12': last };
+
+test('CX-FILL-SCALE 两组模拟成交在订单、逐笔、精确回声与迟到回报的不同顺序下只核原额', () => {
+  for (const [average, executedAmount, x, y, exact] of [
+    ['3.85494', '19.27474', '3.85495', '3.85494', '3.854948'],
+    ['3.84231', '19.21157', '3.84231', '3.84233', '3.842314'],
+    ['3.8423', '19.21154', '3.84231', '3.84230', '3.842308'],
+  ]) {
+    const order = { ...base, average, executedAmount }, fine = { ...order, average: exact };
+    const a = { ...first, tradePrice: x }, b = { ...last, tradePrice: y };
+    for (const [one, two] of [[order, fine], [fine, order]]) {
+      const o = terminal(one), echo = terminal(two);
+      for (const rows of [[a, b, o, echo], [o, a, echo, b], [o, echo, b, a], [b, o, a, a]]) {
+        const state = rows.reduce((s, row) => push(order, s, row), emptyEvidence());
+        assert.equal(state.pendingConflict, false);
+        assert.equal(reportVerdict(two, order, state, false), undefined);
+        assert.equal(push(order, state, { ...a, tradePrice: y }).pendingConflict, true);
+        assert.equal(push(order, state, { ...a, filled: '3' }).pendingConflict, true);
+        assert.equal(push(order, state, { ...a, orderId: '72' }).pendingConflict, true);
+      }
+      const veto = { batch, trades: { [one.text]: { 'trade-11': a } } };
+      assert.notEqual(lateEvidence(one, b, undefined, true, undefined, veto), true);
+      assert.equal(lateEvidence(one, { ...b, filled: '2' }, undefined, true, undefined, veto), true);
+      assert.equal(lateEvidence(one, { ...b, tradePrice: x }, undefined, true, undefined, veto), true);
+    }
+  }
+});
+
+test('CX-FILL-UNITS 所有交易场所和方向按本合约基础量计价，拒绝错额、错价、错步长及拼接证明', () => {
+  for (const venue of ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'ASTER', 'LIGHTER'] as const) {
+    for (const side of ['BUY', 'SELL'] as const) for (const reduceOnly of [false, true]) {
+      for (const tif of ['IOC', 'FOK', 'POC', 'RPI'] as const) {
+        const order = { ...base, venue, symbol: venue + '_FUTURE_TEST_USDT', tif, orderType: undefined,
+          price: side === 'BUY' ? '3.86' : '3.84', side, reduceOnly };
+        assert.equal(tradeAmountConflict(order, trades), false);
+        for (const patch of [{ fillTick: undefined }, { fillTick: '0.000001' }, { fillTick: '0.00002' },
+          { executedAmount: undefined }, { executedAmount: '19.274740000001' }, { executedAmount: '19274.74' },
+          { average: '3.85493' }, { average: '3.85495' }, { filled: '4' }, { price: side === 'BUY' ? '3.85494' : '3.85495' }]) {
+          assert.equal(tradeAmountConflict({ ...order, ...patch }, trades), true, JSON.stringify(patch));
+        }
+      }
+    }
+  }
+  const noAmount = { ...base, executedAmount: undefined };
+  const precise = terminal({ ...base, average: '3.854948' });
+  for (const row of [peerVeto(terminal(base)), { ...terminal(base), orderId: undefined }, terminal(noAmount)]) {
+    assert.equal(push(base, emptyEvidence(), row, first, last, precise).pendingConflict, true);
+  }
+  assert.equal(tradeAmountConflict(settledReport(noAmount, { batch, amounts: { [base.text]: base.executedAmount! } }), trades), true);
+  assert.equal(tradeAmountConflict({ ...base, filled: '0.005', qty: '0.005', executedAmount: '0.01927474' },
+    { x: { ...first, filled: '0.004' }, y: { ...last, filled: '0.001' } }), false);
+  assert.equal(truncation({ ...base, fillTick: '1', average: '3', executedAmount: '19' }), 0);
+});
+
+test('CX-FILL-PROGRESS 同毫秒分段先证明整笔数量，显式金额和其他精度可否决，歧义保留待核', () => {
+  const rows = [{ qty: '3', price: '3.85495', at }, { qty: '1', price: '3.85494', at },
+    { qty: '1', price: '3.85495', at: at + 1 }];
+  for (const order of [rows, [...rows].reverse()]) {
+    assert.equal(progressVerdict(base, order, { '3': '3.85495', '4': '3.85494' }, { '4': '15.41979' }), undefined);
+    assert.equal(progressVerdict(base, order, { '4': '3.85495' }), 'conflict');
+    assert.equal(progressVerdict(base, order, { '4': '3.85494' }, { '4': '15.41979001' }), 'conflict');
+    assert.equal(progressVerdict(base, order, { '4': '3.85494' }, {}, { '4': ['3.854949'] }), 'conflict');
+    assert.equal(progressVerdict(base, order, { '2': '3.85495' }), 'missing');
+  }
+  const progress = { user_id: '42', symbol: base.symbol, text: base.text, order_id: base.id, side: base.side,
+    state: 'PARTIALLY_FILLED', executed_qty: '4.00', executed_avg_price: '3.8549500', executed_amount: '15.419800', update_time: String(at) };
+  const parse = (row: typeof progress) => classify({ uid: '42', intent: base, orderId: base.id, record() {} }, [{ row, trade: false }]).seen[0];
+  const current = push(base, emptyEvidence(), parse(progress), first, last, terminal(base));
+  assert.equal(current.pendingConflict, false);
+  assert.equal(push(base, current, parse({ ...progress, executed_amount: '15.41981' })).pendingConflict, true);
+  const wrong = parse({ ...progress, executed_amount: '15.41982' });
+  assert.equal(lateEvidence(base, wrong, 'PARTIALLY_FILLED', false, undefined,
+    { batch, trades: { [base.text]: trades } }), true);
+});
+
+test('CX-FILL-CANCEL 只减 IOC 部分撤余跨一毫秒必须独立精确核额且逐笔完整', () => {
+  const order = { ...base, orderType: undefined, price: '3.86', qty: '7', status: 'CANCELLED' };
+  const state = push(order, emptyEvidence(), terminal(order), first, { ...last, at: at + 1 });
+  assert.equal(partialCancelMatchesTrades(order, state, at), true);
+  assert.equal(partialCancelMatchesTrades({ ...order, executedAmount: undefined }, state, at), false);
+  assert.equal(partialCancelMatchesTrades(order, { ...state, pendingReads: 1 }, at), false);
+  assert.equal(partialCancelMatchesTrades(order, { ...state, pendingTrades: { 'trade-11': first } }, at), false);
+});

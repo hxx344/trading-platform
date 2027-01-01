@@ -360,6 +360,10 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
     if (root().binding && store.rows.size > 1 && (result.pendingConflict || result.iocConflict || result.unknownIocHandoffAfter != null ||
         engine.book.state.rebalance?.pending?.conflict)) result.conflictUid = root().binding!.uid;
     result.portfolio = risk.view();
+    // 仅在同组同版沿用本轮分仓后的身份或时效反证，不把这组的核对结论套给同户其他组。
+    const selectedRow = result.activePair && result.portfolio.pairs.find(row => row.key === pairKey(result.activePair!));
+    if (selectedRow && selectedRow.revision === result.revision && selectedRow.job?.id === result.job?.id &&
+        engineForKey(selectedRow.key) === engine) selectedRow.notice = result.notice;
     // 实收与本轮收益只复用已核验的实仓和近期入账缓存。
     const raw = risk.latest(), recent = store.recent;
     if (raw && raw.uid === root().binding?.uid && raw.uid === scopedAccount?.uid &&

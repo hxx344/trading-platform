@@ -1,19 +1,22 @@
 import { D } from './guards.ts';
 import type { EvidenceSlot, PendingEvidence } from './ledger.ts';
-import { isGenericBatchOrder } from './order-identity.ts';
+import { isAdlRebalanceOrderText, isGenericBatchOrder } from './order-identity.ts';
 import type { Intent, Observation } from './types.ts';
 import {
-  averageEvidence, conflictingAverages, Exact, finerAverage, fullPepePrice, inconsistentTerminal, MAX_ALIASES,
-  samePepeAverage, sumObservedTrades, terminalAmountConflict, timedReport, type PartialReport,
+  averageEvidence, conflictingAverages, Exact, finerAverage, independentPrice, inconsistentTerminal, MAX_ALIASES,
+  sameFillAverage, sumObservedTrades, terminalAmountConflict, timedReport, truncation, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
-function mergePartialReport(reports: Record<string, PartialReport>, row: Observation) {
+function mergePartialReport(reports: Record<string, PartialReport>, row: Observation, intent: Intent, own: boolean) {
   const { filled, at, orderAvg, orderAmount } = row;
   if (filled === undefined && !row.positive && !at) return;
   if (!filled || !at || !Number.isSafeInteger(at) || (filled === '0' ? row.positive : !orderAvg)) return 'unsafe';
-  const amount = new Exact(filled).times(orderAvg ?? 0).toFixed();
-  if (orderAmount && amount !== orderAmount) return 'unsafe';
+  let amount = new Exact(filled).times(orderAvg ?? 0).toFixed();
+  if (orderAmount && amount !== orderAmount) {
+    if (!own || truncation({ ...intent, filled, average: orderAvg, executedAmount: orderAmount }) === undefined) return 'unsafe';
+    amount = orderAmount;
+  }
   if (!Object.hasOwn(reports, filled)) {
     if (Object.keys(reports).length >= MAX_ALIASES) return 'unsafe';
     reports[filled] = { amount, firstAt: at, lastAt: at };
@@ -86,9 +89,10 @@ export function mergeObservations(
   let latest = old.pendingUpdate, floor = new D(old.pendingFill);
   let nonTrade = old.pendingNonTradeUpdate ?? old.pendingUpdate, partialUnsafe = !!old.pendingPartialUnsafe;
   const partialAmounts = { ...old.pendingPartialAmounts };
-  let pepeAmounts = old.pendingPepeAmounts;
+  let progressAmounts = old.pendingPepeAmounts, proofs = old.pendingProgressProofs;
   const trackPartial = slot === 'pending' && isGenericBatchOrder(intent.text);
-  const checkAverage = trackPartial || intent.text.startsWith('koru-');
+  const checkAverage = trackPartial || intent.text.startsWith('koru-') ||
+    (!!intent.fillTick && !isAdlRebalanceOrderText(intent.text));
   let partialChanged = false;
   if (trackPartial && ((old.pendingNonTradeUpdate === undefined && old.orderEvidence) ||
       (old.pendingOrderUpdate && !Object.hasOwn(partialAmounts, old.pendingOrderFill ?? '0')))) partialUnsafe = true;
@@ -127,17 +131,31 @@ export function mergeObservations(
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
     const own = pendingId && row.orderId === pendingId && !row.vetoId && !row.conflict && !row.identityConflict;
-    if (trackPartial && row.pepeProgressAmount) {
-      const { filled, amount } = row.pepeProgressAmount;
-      const prior = pepeAmounts?.[filled];
-      if (prior === undefined && pepeAmounts && Object.keys(pepeAmounts).length >= MAX_ALIASES) dispute();
+    const segment = row.progressAmount ?? row.pepeProgressAmount;
+    if (checkAverage && segment) {
+      const { filled, amount } = segment;
+      const prior = progressAmounts?.[filled];
+      // 只有同号单行的量、价、额可证明两个不同精度都来自该累计量。旧表和跨组行只能否决。
+      if (own && pendingId && intent.fillTick && row.progressAmount?.partial && !row.partialUnsafe && amount && row.orderAvg && row.filled === filled && !row.hedgeTerminal) {
+        const proof = proofs?.[filled];
+        const status = 'PARTIALLY_FILLED';
+        if (proof && proof.id === pendingId && proof.amount === amount && sameFillAverage(intent,
+          { status, filled, average: proof.average, executedAmount: amount },
+          { status, filled, average: row.orderAvg, executedAmount: amount })) {
+          row = { ...row, orderAvg: proof.average };
+        } else if (!proof && prior === undefined && (!proofs || Object.keys(proofs).length < MAX_ALIASES)) {
+          proofs = { ...proofs, [filled]: { id: pendingId, average: row.orderAvg, amount } };
+        }
+      }
+      if (intent.fillTick && (amount === null || (prior !== undefined && prior !== amount))) dispute();
+      if (prior === undefined && progressAmounts && Object.keys(progressAmounts).length >= MAX_ALIASES) dispute();
       else if (prior !== null && prior !== amount) {
-        if (pepeAmounts === old.pendingPepeAmounts) pepeAmounts = { ...pepeAmounts };
-        pepeAmounts![filled] = prior === undefined ? amount : null;
+        if (progressAmounts === old.pendingPepeAmounts) progressAmounts = { ...progressAmounts };
+        progressAmounts![filled] = prior === undefined ? amount : null;
       }
     }
     if (own && terminal?.pepeOrderId === pendingId && terminal?.average &&
-        samePepeAverage(intent, terminal, row.hedgeTerminal)) {
+        sameFillAverage(intent, terminal, row.hedgeTerminal)) {
       if (!terminal.strictAmount) terminal = { ...terminal, strictAmount: true };
       row = { ...row, orderAvg: row.orderAvg ? terminal.average : undefined, hedgeTerminal: terminal };
     }
@@ -148,7 +166,7 @@ export function mergeObservations(
           (terminal.executedAmount === undefined && row.hedgeTerminal.executedAmount !== undefined)) {
         terminal = { ...terminal, ...row.hedgeTerminal };
         // 证据来源只在首次收到一条完整、明确同号的终态时标记。后续拼接、旧库和跨组反证不补标。
-        if (own && row.hedgeTerminal.average === terminal.average && fullPepePrice({ ...intent, ...row.hedgeTerminal })) {
+        if (own && row.hedgeTerminal.average === terminal.average && independentPrice({ ...intent, ...row.hedgeTerminal })) {
           terminal.pepeOrderId = pendingId;
         }
       }
@@ -172,7 +190,7 @@ export function mergeObservations(
       }
       // 并行读取的临时占位没有回报字段，收齐原始行后再逐行核实。
       if (trackPartial && !partialUnsafe && !provisional) {
-        const result = mergePartialReport(partialAmounts, row);
+        const result = mergePartialReport(partialAmounts, row, intent, !!own);
         partialUnsafe = result === 'unsafe';
         partialChanged ||= result === 'updated';
       }
@@ -220,7 +238,7 @@ export function mergeObservations(
   // 旧记录可能在发现矛盾前中断，即使本次只是同一终态的回声也要补记争议。
   const { pendingAverages: averages, pendingAverageChecks: checks } = saved?.prices ?? {};
   if (terminal && (changed || averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
-    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades)) dispute();
+    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades, progressAmounts)) dispute();
   }
   const next: PendingEvidence = {
     pendingHedgeTerminal: terminal,
@@ -231,7 +249,7 @@ export function mergeObservations(
     pendingPartialAmounts: Object.keys(partialAmounts).length ? partialAmounts : undefined,
     pendingOrderUpdate: latestOrder, pendingOrderFill: latestOrderFill, pendingOrderAvg: latestOrderAvg,
     pendingAverages: averages, pendingAverageChecks: checks,
-    pendingPepeAmounts: pepeAmounts,
+    pendingPepeAmounts: progressAmounts, pendingProgressProofs: proofs,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
     pendingConflict: disputed, pendingMakerRecheck: recheck, pendingIdentityConflict: identityConflict, pendingTrades: trades,
@@ -240,7 +258,7 @@ export function mergeObservations(
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
   if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged ||
-      averages !== old.pendingAverages || checks !== old.pendingAverageChecks || pepeAmounts !== old.pendingPepeAmounts ||
+      averages !== old.pendingAverages || checks !== old.pendingAverageChecks || progressAmounts !== old.pendingPepeAmounts || proofs !== old.pendingProgressProofs ||
       routerOutcome !== old.pendingRouterOutcome || terminal !== old.pendingHedgeTerminal ||
       next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||
       pendingId !== old.pendingId || latest !== old.pendingUpdate ||

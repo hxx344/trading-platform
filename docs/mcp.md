@@ -2,21 +2,21 @@
 
 ## CrossEx 带仓停止诊断（2027-01-02，R3）
 
-在原有 portfolio 范围的 `module_state({"module":"crossex","view":"state","pair":"BINANCE_FUTURE_1000PEPE_USDT:LONG|OKX_FUTURE_PEPE_USDT:SHORT|qty:1000"})` 查看当前组的 `job.genericRepair.stopReview`。只有明确指定组合、仍在原绑定及批次且有对应两腿执行记录的 PEPE 待核任务才提供此诊断。未指定组合的全户汇总不拼接诊断。沿用现有接口与授权，MCP 读取不向交易所发请求，不建表、不写库、不触发复核。
+在原有 portfolio 范围的 `module_state({"module":"crossex","view":"state","pair":"BINANCE_FUTURE_1000PEPE_USDT:LONG|OKX_FUTURE_PEPE_USDT:SHORT|qty:1000"})` 查看当前组的 `job.genericRepair.stopReview`。只有明确指定组合、仍在原绑定及批次且有对应两腿执行记录的通用待核任务才提供此诊断。MAGMA 示例的组合键为 `BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1`。未指定组合的全户汇总不拼接诊断。沿用现有接口与授权，MCP 读取不向交易所发请求，不建表、不写库、不触发复核。
 
 - 旧任务升级后即可查看本批两腿留存的逐笔片段、累计量价和争议标记。片段可能不完整或由多次读取补齐，只能用于诊断，不能证明交易所已完整返回。旧的通用拒绝没有批次关联，不推断失败环节。
 - 本地执行记录和任务留存的同一原单都缺累计额时，`executedAmount` 显示为 `null`，不从早到回报或成交片段推算。若两份原单身份、归属或累计额不一致，则不展示本批诊断。
 - 新版在用户主动核验被拒后，按本组、绑定、任务和批次记录最近一次的轮次、腿和固定失败类别。只在原拒绝记录已落盘后写独立诊断。记录失败不影响拒绝、重放、争议落盘或交易账本版本。缺证、存储不可用、换批或换绑时不将旧结果解释为当前失败。
 - 影响 src/crossex 的人工复核、客户端读取分类、命令拒绝、账本和按组只读投影，src/read-projections.ts、tools/mcp/readonly.ts 与对应回归。只导出固定枚举、计数和业务数值。禁止输出客户号、订单号、成交号、仓号、请求号、账户身份、绑定摘要、凭据和原始报文。
-- 本次先补只读诊断，不调整下单、停止、继续、查无规则、历史过滤或持仓归属门槛。回滚至已签名的 v0.437.4，保留配置、账本和可忽略的附表。停止派发并核对所有在途原号后再回滚。
+- 本次扩展实际场所与旧冲突诊断，保留原有过滤、权限和数量上限。人工核验与回滚 v0.438.3 见[合约成交精度与争议批次保仓停止](crossex.md#合约成交精度与争议批次保仓停止2027-01-02r3)。
 
 ### 读懂 stopReview
 
 | 字段 | 含义 |
 | --- | --- |
-| `localCandidate` / `confirmedConflict` | 前者表示本地记录满足进入人工复核的条件，不保证能停止。后者表示已记下明确反证。 |
+| `localCandidate` / `confirmedConflict` | 前者表示本地记录满足进入人工复核的条件，不保证能停止。后者表示曾记录冲突，旧记录可能缺少来源。只有双读复算通过的精度争议可人工保仓停止。 |
 | `progressCount` / `progress` | 每条腿的本地中间回报条数与最多 8 条样本。`filled` 为该时点的累计量，不能把多条进度相加。`average` 是该累计量的原均价，`executedAmount` 是独立回报的分段累计额，缺失为 null。`amountConflict` 为 true 表示这一段已记下坏值或异额，整批已确认冲突但未定位到这一段时为 null，其余为 false。保留的原金额不能证明已核实。只读查看不会启动复核。 |
-| `maker` / `hedge` | 分别为 OKX PEPE 与 Binance 1000PEPE。数量用各腿自身单位，价格与累计额按 USDT 计，时间用 Unix 毫秒。`truncatedPlaces` 是能从满成金额复现的截短位数。 |
+| `maker` / `hedge` | 分别为首腿及对冲腿，`venue` 为本腿实际场所。数量用各腿自身单位，价格与累计额按本腿计价币计算，时间用 Unix 毫秒。`truncatedPlaces` 是能从满成金额复现的截短位数。 |
 | `retained` | 留存的成交片段总数为 `count`，最多展示 8 条。`knownQty` 只加有数量的片段，`knownAmount` 只加同时有数量和价格的片段。凑齐满成量且每笔都有价格时才给出金额比较 `fullAmountMatches`，缺证为 `null`。 |
 | `lastFailure` | 同批最近**成功记录**的失败，旧版无记录为 `null`。核对 `at` 与实际操作时间，若附表写入失败，可能仍是更早的操作。先看 `round`、`leg`、`check` 和 `detail`，`both` 表示整批检查。 |
 | `lastFailure.rows` / `reportedTotal` / `matched` | 分别为返回页行数、分页头声明的总数和失败前已匹配的原单逐笔数。逐笔汇总完成才有 `matchedQty` 与 `matchedAmount`。原单更新时间差 `timeDeltaMs` 为本次查单时间戳减去本地记录值。缺失值不作零处理。 |

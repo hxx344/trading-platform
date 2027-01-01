@@ -12,7 +12,34 @@ import { formatDecimal } from './crossex-format.ts';
 export const TASK_STATUS = { running: '执行中', paused: '已暂停', review: '待核对', completed: '已完成', stopped: '已停止' };
 
 // 账本保存上次核仓结果。只匹配完整回执，带“（存在残腿）”等后缀的通知仍须告警。
-export const RECONCILED_NOTICE = '实仓与账本一致';
+export function reconciledNotice(notice: string | null) {
+  return notice === '实仓与账本一致' || notice === '上次核对时实仓与账本一致';
+}
+
+export function canVerifyBatchStop(state: Pick<State, 'reviewBatch' | 'reviewBlock'>) {
+  return !state.reviewBlock && (state.reviewBatch === 'pepe' || state.reviewBatch === 'precision');
+}
+
+const reviewBlocks: Record<NonNullable<State['reviewBlock']>, string> = {
+  identity: '原仓身份待核。请对照两腿持仓编号、创建和更新时间，同量换仓也须人工复核。',
+  amount: '成交金额或均价待核。请导出原单累计额和完整逐笔，按各腿合约单位核算。',
+  progress: '分段成交待核。请按原号核对各段累计量、均价、金额及同毫秒内的逐笔记录。',
+  conflict: '本批已有明确反证。请导出两腿原单与逐笔明细，保留成交编号和时间，交人工复核。',
+  residual: '本组账本存在残腿。请先核对各腿实仓和部分成交，交人工处理差额。',
+  orders: '原单证据不全。请核对两腿原号、终态和所有成交明细，补齐记录后重新核对。',
+  scope: '任务或账户条件尚未核清。请刷新并检查本批授权、在途委托和其他组合。',
+};
+
+export function reviewBatchHint(state: Pick<State, 'reviewBatch' | 'reviewBlock'>) {
+  if (canVerifyBatchStop(state)) {
+    const reason = state.reviewBatch === 'pepe' ? '本批两腿已记为满成，对冲均价可能被截短。'
+      : '本批原单有争议，旧记录可能缺少冲突来源。';
+    return reason + '请核对两腿原单、逐笔成交和实仓后选择「核实归属并停止」。通过后保留仓位，不再续批。';
+  }
+  const detail = state.reviewBlock && Object.hasOwn(reviewBlocks, state.reviewBlock) ? reviewBlocks[state.reviewBlock]
+    : '请先核对两腿原单、逐笔成交和实仓。';
+  return detail + '未核清前无法停止并保留归属。仍有仓位时请勿确认外部平仓。';
+}
 
 const ProgressDecimal = Decimal.clone({ precision: 64 });
 

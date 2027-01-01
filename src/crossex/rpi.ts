@@ -1165,7 +1165,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
   ): Promise<{ final: Order; withdrawing: boolean; withdrawReason: WithdrawKind; placedAt: number; hadFill: boolean }> {
     const batch = randomUUID();
     const maker: Intent = {
-      venue: 'GATE', tif, text: prefix + batch, qty: orderPricing.next, price: orderPricing.gateLimit!,
+      venue: 'GATE', fillTick: orderBasis.gate.rule?.tick, tif, text: prefix + batch, qty: orderPricing.next, price: orderPricing.gateLimit!,
       reduceOnly: closing, side: closing ? 'SELL' : 'BUY',
     };
     const limit = orderPricing.shortLimit;
@@ -1949,6 +1949,7 @@ export async function executeMaker(rt: Runtime, initialPrice: Pricing, initialGu
               text: 'koru-i-' + batch + '-' + randomBytes(8).toString('hex'),
               price: bound!, qty, side: closing ? 'BUY' : 'SELL', reduceOnly: closing,
             };
+          hedgeIntent.fillTick = q.rule?.tick;
           const hedgeSentAt = now();
           const ack = await send(rt, 'ioc', hedgeIntent, guardHedge, false, undefined, latest.basis, fast?.verifiedGateIdentity);
           if (!ack) recoveryVeto ||= '对冲写入回执不明';

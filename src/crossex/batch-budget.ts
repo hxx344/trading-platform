@@ -99,6 +99,7 @@ export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
     if (amount !== undefined) (veto.amounts ??= {})[order.text] = amount;
     if (preciseAverage) (veto.preciseAverages ??= {})[order.text] = preciseAverage;
     if (progress.length) (veto.progressAverages ??= {})[order.text] = Object.fromEntries(progress);
+    if (s.pendingProgressProofs) (veto.progressProofs ??= {})[order.text] = { ...s.pendingProgressProofs };
     if (s.pendingPepeAmounts) (veto.progressAmounts ??= {})[order.text] = { ...s.pendingPepeAmounts };
     if (prices.pendingAverageChecks || averageChecks) {
       const checks = { ...prices.pendingAverageChecks };

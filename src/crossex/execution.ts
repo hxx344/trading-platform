@@ -1203,6 +1203,7 @@ export async function executeHedgeTick(
     try {
       const dispatch = hedgeDispatch(runtime, guardHedge);
       hedge = await submit(runtime, dispatch.api, {
+        fillTick: ('short' in fresh ? fresh.short : fresh).rule?.tick,
         venue: plan.short,
         tif: 'FOK',
         side: closing ? 'BUY' : 'SELL',
@@ -1702,7 +1703,7 @@ export async function executeBatch(runtime: Runtime): Promise<HedgeTickOutcome> 
       marketMoved = now() >= price.expiresAt;
       if (!sameJob() || marketMoved || market.isBookCurrent?.(snapshot.gate) === false
         || market.isBookCurrent?.(snapshot.short) === false) throw conflict('首腿发送条件失效');
-    }), { venue: 'GATE', side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId }, account);
+    }), { venue: 'GATE', fillTick: snapshot.gate.rule?.tick, side: closing ? 'SELL' : 'BUY', qty, price: price.gateLimit, reduceOnly: closing, text: 'koru-f-' + batchId }, account);
     firstFok = false;
     if (new D(gate.filled).isZero()) {
       if (!book.state.job?.stopRequested && runtime.killFence?.() === fence && !runtime.stopping() &&

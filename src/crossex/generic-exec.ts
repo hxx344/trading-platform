@@ -153,6 +153,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     if (!ready.ready) return ready.retry ?? {};
     releaseQuota = ready.releaseQuota;
     const first = planFirstOrder(job, control, plan, ownedMap, pricing, ready);
+    first.intentFirst.fillTick = (first.makerLeg === 'A' ? freshMarket.gate : freshMarket.short).rule?.tick;
     const monitor = observeFirstOrder(runtime, job, control, reads, first, api, account, freshMarket);
     const submission = firstSubmission(runtime, job, control, first, reads, monitor, account, freshMarket, positionsChanged);
     let orderFirst: Order;
@@ -203,6 +204,7 @@ export async function executePairBatch(runtime: Runtime): Promise<{ retryAfterMs
     const hedge = priceHedge(runtime, job, control, first, orderFirst, filledFirst, account, snapshot.account, snapshot.market, hedgeGuardCtx);
     if (!hedge) return {};
     const { intentSecond, qSecondAfter, qtySecond } = hedge;
+    intentSecond.fillTick = qSecondAfter.rule?.tick;
     const dispatch = hedgeSubmission(runtime, control, first, monitor, account, orderFirst, snapshot, hedge);
     if (opening && dispatch.needsRecheck()) {
       for (let retry = 0; retry < 2 && dispatch.needsRecheck(); retry++) {

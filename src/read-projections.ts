@@ -183,7 +183,9 @@ const FragmentDecimal = Decimal.clone({ precision: 144 });
 function stopNumber(s: unknown) {
   return typeof s === 'string' && /^(?:0|[1-9]\d{0,29})(?:\.\d{1,36})?$/.test(s) && /[1-9]/.test(s) ? s : null;
 }
-function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE', disputedBatch: boolean) {
+function stopLegView(leg: StopReview['maker'], fallback: 'OKX' | 'BINANCE', disputedBatch: boolean) {
+  const venue = ['GATE', 'BINANCE', 'OKX', 'BYBIT', 'HYPERLIQUID', 'LIGHTER', 'ASTER'].includes(leg.venue) ? leg.venue :
+    leg.venue === undefined ? fallback : null;
   const filled = stopNumber(leg.filled), executedAmount = stopNumber(leg.executedAmount);
   let qty = new FragmentDecimal(0), amount = new FragmentDecimal(0), quantified = 0, priced = 0;
   const fragments = leg.fragments.map(t => {
@@ -201,7 +203,7 @@ function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE', dispute
   const completeQty = quantified > 0 && quantified === fragments.length && !!filled && qty.eq(filled);
   return {
     venue, filled, average: stopNumber(leg.average), executedAmount, at: stopCount(leg.at),
-    truncatedPlaces: leg.truncatedPlaces === 6 || leg.truncatedPlaces === 7 ? leg.truncatedPlaces : null,
+    truncatedPlaces: leg.truncatedPlaces !== undefined && leg.truncatedPlaces <= 36 ? stopCount(leg.truncatedPlaces) : null,
     disputed: leg.disputed === true, strictAmount: leg.strictAmount === true, preciseAverage: stopNumber(leg.preciseAverage),
     progressCount: stopCount(leg.progressCount), averageCheckCount: stopCount(leg.averageCheckCount),
     progress: leg.progress.slice(0, 8).map(p => ({ filled: stopNumber(p.filled), average: stopNumber(p.average),

@@ -25,7 +25,7 @@ export const venues = ['GATE', 'BINANCE', 'OKX'] as const;
 export const flat = (): Record<LegacyVenue, string> => ({ GATE: '0', BINANCE: '0', OKX: '0' });
 export const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 
-export type FillSample = { first: number; last: number; average: string | null };
+export type FillSample = { first: number; last: number; average: string | null; executedAmount?: string; id?: string; status?: string };
 
 export interface PendingEvidence {
   /** 合并终态不能证明均价与成交额来自同一行。另记提供完整回报的本单受理号。 */
@@ -46,7 +46,9 @@ export interface PendingEvidence {
   /** 按明确的正累计量核对均价。包含无时标回报，只能否决，不补写最新委托进度。 */
   pendingAverages?: Record<string, string>;
   /** 只保留原行明示的金额，与按均价计算的 pendingPartialAmounts 分开。 */
+  // 保留旧账本字段名，读取和写入均按本合约单位。
   pendingPepeAmounts?: Record<string, string | null>;
+  pendingProgressProofs?: Record<string, { id: string; average: string; amount: string }>;
   /** 同量回报中其余精度的均价。舍入相容不具传递性，每个精度只保留一个数值。 */
   pendingAverageChecks?: Record<string, string[]>;
   pendingOrderRegressed?: boolean;
@@ -69,7 +71,7 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingHedgeTerminal: undefined,
   pendingVetoId: undefined,
   pendingId: null, pendingFill: '0', pendingUpdate: 0, pendingNonTradeUpdate: 0, pendingPartialUnsafe: false,
-  pendingPartialAmounts: undefined, pendingPepeAmounts: undefined,
+  pendingPartialAmounts: undefined, pendingPepeAmounts: undefined, pendingProgressProofs: undefined,
   pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null, pendingAverages: undefined, pendingAverageChecks: undefined,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
   pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
@@ -78,8 +80,10 @@ export interface Ledger extends PendingEvidence {
   /** 只用于本批反证。同步拒绝无交易所号，已结成交按逐笔号保留已知量价和时间。 */
   hedgeVeto?: {
     batch: string; refused?: string[];
-    /** 新版已明确判为反证的回报，不能进入旧六位均价的人工交接。 */
+    /** 历史争议标记。旧版没有保存触发争议的全部原始行。 */
     confirmedConflict?: true;
+    /** 新版确认的原号反证。旧 confirmedConflict 未保存触发行，禁止自动推断原因。 */
+    hardConflict?: true;
     /** 已见同号同额的截短回声，结清后仍须精确核对逐笔金额。 */
     strictAmounts?: Record<string, true>;
     /** 本批等价差期间核对 Gate 原号的快照，不作为补单授权。 */
@@ -91,6 +95,7 @@ export interface Ledger extends PendingEvidence {
     /** 本批内已结清原号的中间进度反证，键为客户号、累计量。 */
     progressAverages?: Record<string, Record<string, string>>;
     progressAmounts?: Record<string, Record<string, string | null>>;
+    progressProofs?: Record<string, NonNullable<PendingEvidence['pendingProgressProofs']>>;
     /** 各进度及结清量的其他精度约束，不能改变原单的结算价。 */
     averageChecks?: Record<string, Record<string, string[]>>;
     trades?: Record<string, Record<string, Pick<Observation,
@@ -197,12 +202,13 @@ function applyKoruDispute(s: Ledger, before: Ledger, settled?: Order) {
   if (job.pending?.text === held.intent.text) s.pendingConflict = s.orderEvidence = true;
 }
 export interface Command { requestId: string; operation: string; subject: string; hash: string }
-type StoredExecution = Order & { _performanceBinding?: string; _scope?: string; _hedgeConflict?: 1; _koruZero?: Order };
+type StoredExecution = Order & { _performanceBinding?: string; _scope?: string; _hedgeConflict?: 1; _koruZero?: Order; _stopReview?: unknown };
 function readExecution(payload: string) {
   const parsed = JSON.parse(payload) as StoredExecution;
   const binding = parsed._performanceBinding;
   const scope = parsed._scope ?? 'primary';
   const hedgeConflict = parsed._hedgeConflict === 1;
+  delete parsed._stopReview;
   delete parsed._koruZero;
   delete parsed._hedgeConflict;
   delete parsed._scope;
@@ -211,6 +217,21 @@ function readExecution(payload: string) {
 }
 export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order; binding?: string; hedgeConflict?: true }
 // 只在撤权的同一笔事务中追加统计标记，不改原委托字段、成交或账本进度。
+const stopAudits = new WeakMap<Ledger, Array<{ order: Order; audit: string }>>();
+export function recordReviewStop(draft: Ledger, at: number, orders: Order[], verified: PendingEvidence['pendingTrades'][]) {
+  const veto = draft.hedgeVeto;
+  if (!veto || veto.hardConflict || veto.batch !== draft.job?.genericRepair?.batch ||
+      orders.length !== 2 || verified.length !== 2) throw conflict('账户或任务状态已变化，请刷新后重新确认');
+  stopAudits.set(draft, orders.map((order, i) => ({
+    order,
+    audit: JSON.stringify({
+      at, batch: veto.batch, confirmedConflict: veto.confirmedConflict === true, fillTick: order.fillTick,
+      rounds: 2, count: Object.keys(verified[i]).length,
+      trades: digest(JSON.stringify(Object.entries(verified[i]).sort(([a], [b]) => a.localeCompare(b)))),
+      prior: digest(JSON.stringify(veto)), retained: Object.keys(veto.trades?.[order.text] ?? {}).length,
+    }),
+  })));
+}
 const disputedHedges = new WeakMap<Ledger, Pick<Order, 'text' | 'id'>>();
 // 仅人工逐笔复核通过的草稿可以更正同一条核零记录。普通结算仍只能 INSERT。
 const koruCorrections = new WeakMap<Ledger, Order>();
@@ -688,6 +709,16 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
           }
         }
       }
+      // 与停止回执、撤权和关闭本批同一事务。禁止覆盖历史争议或已有审计。
+      for (const entry of stopAudits.get(draft) ?? []) {
+        const { order: original, audit } = entry;
+        const stored = handle.prepare(`UPDATE executions SET payload = json_set(payload, '$._stopReview', json(?))
+          WHERE text=? AND jobId=? AND json_extract(payload, '$.id')=?
+          AND json_extract(payload, '$._performanceBinding')=? AND coalesce(json_extract(payload, '$._scope'), 'primary')=?
+          AND json_type(payload, '$._stopReview') IS NULL`)
+          .run(audit, original.text, draft.job!.id, original.id, draft.bindingVersion, id);
+        if (stored.changes !== 1) throw conflict('账户或任务状态已变化，请刷新后重新确认');
+      }
       const dispute = disputedHedges.get(draft);
       if (dispute && draft.job) {
         handle.prepare(`UPDATE executions SET payload = json_set(payload, '$._hedgeConflict', 1)
@@ -779,6 +810,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     const p = state.rebalance?.pending;
     if (!p) return;
     return {
+      ...p.fillEvidence,
       pendingId: p.orderId, pendingFill: p.filled, pendingUpdate: p.orderUpdateAt ?? 0,
       pendingOrderUpdate: p.orderRowAt ?? 0, pendingOrderFill: p.orderFill ?? '0',
       pendingOrderAvg: p.orderAvg ?? null, pendingOrderRegressed: Boolean(p.orderRegressed),
@@ -799,6 +831,10 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     p.orderRowAt = next.pendingOrderUpdate ?? 0;
     p.orderFill = next.pendingOrderFill ?? '0';
     p.orderAvg = next.pendingOrderAvg ?? null;
+    if (next.pendingHedgeTerminal || next.pendingAverages || next.pendingPepeAmounts) {
+      const { pendingHedgeTerminal, pendingAverages, pendingAverageChecks, pendingPepeAmounts, pendingProgressProofs } = next;
+      p.fillEvidence = { pendingHedgeTerminal, pendingAverages, pendingAverageChecks, pendingPepeAmounts, pendingProgressProofs };
+    }
     p.orderRegressed = Boolean(next.pendingOrderRegressed);
     p.positive = next.pendingPositive;
     p.conflict = next.pendingConflict;

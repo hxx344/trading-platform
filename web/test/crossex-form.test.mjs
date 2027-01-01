@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { magmaFeed, magma, aster } from '../../test/crossex-aster-fixture.ts';
 import { parsePlan } from '../../src/crossex/guards.ts';
 import { DEFAULT_REBALANCE_CONFIG, pairKey, PAIR_PRESETS } from '../../src/crossex/pair.ts';
-import { canDismissReceipt, routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
+import { canDismissReceipt, canVerifyBatchStop, reviewBatchHint, routineMaker, taskMessage, taskPercent, taskQuantity, verifiedLeverageNotice } from '../src/crossex/crossex-display.ts';
 import { compareDepth, evaluatePricing } from '../../src/crossex/pricing.ts';
+import { taskCommands } from '../src/crossex/task-commands.ts';
 import { displayBook, newestChange, rememberWithdrawals } from '../src/crossex/use-crossex-books.ts';
 import {
   activePairOfDraft, additionDraft, matchesAddition, adlPhaseLabel, adlRankView, adlStopReasonLabel, koruQuote, allUnsettledConflicted, availableToClose, balanceBarrier, canArchiveMissing, canHandoffConflict, canSettleLeverage,
@@ -390,6 +391,79 @@ test('仅同一原号已核实拒绝才使用白名单提示，不回显拼接�
   }
   assert.equal(confirmedRefusal('different-id', hint, rejected), null);
   assert.equal(confirmedRefusal('this-id', hint, new Error('仍在核对原请求 this-id')), null);
+});
+
+test('CrossEx 争议保仓停止仅显示服务端确认的入口及对应原请求的拒绝原因', () => {
+  for (const reviewBatch of ['pepe', 'precision']) {
+    assert.equal(canVerifyBatchStop({ reviewBatch }), true);
+    assert.match(reviewBatchHint({ reviewBatch }), /核实归属并停止.*不再续批/);
+  }
+  for (const reviewBatch of ['unsettled', undefined, 'unexpected']) {
+    assert.equal(canVerifyBatchStop({ reviewBatch }), false);
+  }
+  for (const [reviewBlock, reason] of Object.entries({
+    identity: /同量换仓/, amount: /合约单位/, progress: /分段成交/, conflict: /已有明确反证/,
+    residual: /残腿/, orders: /原号、终态/, scope: /在途委托/,
+  })) {
+    assert.equal(canVerifyBatchStop({ reviewBatch: 'precision', reviewBlock }), false);
+    assert.match(reviewBatchHint({ reviewBatch: 'unsettled', reviewBlock }), reason);
+  }
+  for (const leg of ['首腿', '对冲']) {
+    const text = leg + '原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓';
+    const hint = refusalHint(409, 'precondition_failed', text);
+    const rejected = new Error('原请求 control-id 已被拒绝，未派发。');
+    assert.ok(hint.startsWith(leg + '原号迟到回报与结算记录冲突'));
+    assert.match(confirmedRefusal('control-id', hint, rejected), /逐笔成交和实仓.*核实归属并停止/);
+    assert.equal(confirmedRefusal('other-id', hint, rejected), null);
+    assert.equal(refusalHint(409, 'precondition_failed', text + ' fixture-secret'), undefined);
+  }
+  for (const text of [
+    '本批已有明确反证，请导出两腿原单与逐笔明细核对后人工交接',
+    '两腿成交明细不完整，请核对原号、分页和查询时段后重试',
+    '中间成交进度未核清，请核对分段数量、均价和累计金额',
+    '两腿原单累计金额或成交均价不符，请逐笔核对后人工交接',
+    '合约价格步长缺失或已变化，请核对原单成交时的合约规格',
+  ]) {
+    const hint = refusalHint(409, 'precondition_failed', text);
+    const rejected = new Error('原请求 control-id 已被拒绝，未派发。');
+    assert.equal(confirmedRefusal('control-id', hint, rejected), rejected.message + text + '。');
+    assert.equal(confirmedRefusal('other-id', hint, rejected), null);
+    assert.equal(confirmedRefusal('control-id', hint, new Error('仍在核对原请求 control-id')), null);
+    assert.equal(refusalHint(409, 'precondition_failed', text + ' fixture-secret'), undefined);
+    assert.equal(refusalHint(409, 'request_reused', text), undefined);
+    assert.equal(refusalHint(500, 'precondition_failed', text), undefined);
+  }
+});
+
+test('CrossEx 带仓停止确认期间复验组合、任务、账户绑定、版本与争议类型', async () => {
+  const job = { id: 'stop-me', status: 'review', plan: { action: 'close', mode: 'maker', pair: magma } };
+  const state = { activePair: magma, job, reviewBatch: 'precision', portfolio: {}, revision: 72,
+    sessionScope: 'session', bindingVersion: 'original' };
+  const latest = { current: { state } };
+  let writes = 0;
+  const commands = taskCommands({
+    job, state, sessionScope: state.sessionScope, latest, activeKey: pairKey(magma),
+    perform: work => work(), dialog: { isAlive: () => true },
+    write: async (operation, body, stop) => {
+      writes++;
+      assert.equal(operation, 'control');
+      assert.deepEqual(body, { action: 'stop', jobId: job.id, bindingVersion: 'original', revision: 72 });
+      assert.equal(stop.confirmFirst, true);
+      assert.equal(stop.visible(), true);
+      for (const change of [
+        { activePair: PAIR_PRESETS[0] }, { job: { ...job, id: 'other' } }, { job: { ...job, status: 'stopped' } },
+        { bindingVersion: 'new' }, { sessionScope: 'other' }, { revision: 73 }, { reviewBatch: 'pepe' },
+        { reviewBatch: 'unsettled' }, { reviewBlock: 'conflict' },
+      ]) {
+        latest.current.state = { ...state, ...change };
+        assert.equal(stop.visible(), false);
+      }
+      latest.current = { state, unavailable: true };
+      assert.equal(stop.visible(), false);
+    },
+  });
+  await commands.control('stop');
+  assert.equal(writes, 1);
 });
 
 test('CrossEx 显示平台熔断的真实拒绝原因和解除指引', () => {

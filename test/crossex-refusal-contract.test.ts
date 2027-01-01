@@ -20,6 +20,7 @@ const conflictFiles = [
   'src/crossex/rebalance.ts',
   'src/crossex/execution.ts',
   'src/crossex/evidence.ts',
+  'src/crossex/pepe-review.ts',
   'src/crossex/ledger.ts',
   'src/crossex/koru-hedge-veto.ts',
   'src/crossex/koru-settlement.ts',

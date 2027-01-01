@@ -123,6 +123,7 @@ function genericBalance(options: BalanceOptions, s: Ledger, item: BalanceItem, j
     const intent: Intent = {
       orderType: 'LIMIT',
       tif: view.tif,
+      fillTick: targetQuote.rule?.tick,
       venue: view.venue,
       symbol: view.symbol,
       side: view.side,
@@ -220,6 +221,7 @@ function legacyBalance(options: BalanceOptions, s: Ledger, item: BalanceItem) {
     const at = now();
     const intent: Intent = {
       tif: 'FOK',
+      fillTick: targetQuote.rule?.tick,
       venue: view.venue,
       side: view.side,
       qty: view.qty,

@@ -1745,6 +1745,7 @@ export async function protectAdl(
     const { target, qty, side, price: limitPrice, tier } = plan;
     const batchIndex = batchesDone + 1;
     const intent: Intent = { venue: target.venue, symbol: target.symbol, side, qty, price: limitPrice, reduceOnly: true,
+      fillTick: (targetLegKey === 'legA' ? quotes?.gate : quotes?.short)?.rule?.tick,
       orderType: 'LIMIT', tif: 'IOC', text: 'cx-reb-adl-' + randomUUID() };
     let preSendStop: AdlStopError | undefined;
     let preSendRetry: AdlRetryError | undefined;

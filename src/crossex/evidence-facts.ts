@@ -1,5 +1,6 @@
 import type Decimal from '../vendor/decimal.mjs';
 import { D } from './guards.ts';
+import { Exact, forcedPrefix } from './fill-progress.ts';
 import type { Ledger, PendingEvidence } from './ledger.ts';
 import { sameOrderContract } from './order-contract.ts';
 import { iocBatch, isGenericBatchOrder, isGenericFirstText, isMarketOrder } from './order-identity.ts';
@@ -8,7 +9,7 @@ import type { Intent, Job, Observation, Order } from './types.ts';
 
 export const MAX_ALIASES = 2048; // Full open orders and two 100-row history pages, plus concurrent pushes.
 export const FULL_FILL_TIME_SKEW_MS = 10_000;
-export const Exact = D.clone({ precision: 144 });
+export { Exact };
 
 export type PartialReport = NonNullable<PendingEvidence['pendingPartialAmounts']>[string];
 export function timedReport(value: PartialReport): value is Exclude<PartialReport, string> {
@@ -131,10 +132,11 @@ export function reportAverages(order: FillReport, evidence: AverageEvidence) {
 }
 
 export function terminalAmountConflict(terminal: NonNullable<PendingEvidence['pendingHedgeTerminal']>, intent: Intent, prices: AverageEvidence,
-  trades: PendingEvidence['pendingTrades']) {
+  trades: PendingEvidence['pendingTrades'], amounts?: PendingEvidence['pendingPepeAmounts']) {
   const report = { ...intent, ...terminal, filled: terminalQuantity(terminal, intent.qty),
     independentAmount: !!terminal.pepeOrderId };
-  return tradeAmountConflict({ ...report, ...reportAverages(report, prices) }, trades);
+  return tradeAmountConflict({ ...report, ...reportAverages(report, prices) }, trades) ||
+    completeProgressConflict(report, trades, prices.pendingAverages, amounts, prices.pendingAverageChecks);
 }
 
 function contradictsAverage({ filled, average }: Order, prices: AverageEvidence) {
@@ -146,47 +148,70 @@ function contradictsAverage({ filled, average }: Order, prices: AverageEvidence)
 }
 
 type ExecutionReport = FillReport & { strictAmount?: boolean; independentAmount?: boolean } &
-  Partial<Pick<Order, 'text' | 'status' | 'venue' | 'symbol' | 'qty' | 'orderType' | 'tif'>>;
+  Partial<Pick<Order, 'text' | 'status' | 'venue' | 'symbol' | 'qty' | 'orderType' | 'tif' | 'fillTick' | 'side' | 'price'>>;
 
-// 仅这类满成原号有独立的精确累计金额可核截短均价。不能按回报的小数位数动态放宽其他合约。
-export function fullPepePrice(report: ExecutionReport) {
-  if (report.independentAmount === false || report.venue !== 'BINANCE' || report.symbol !== BN_PEPE_CONTRACT || report.orderType !== 'MARKET' ||
-      report.tif !== 'IOC' || !report.text?.startsWith('cx-i-') || !iocBatch(report.text) ||
-      report.status !== 'FILLED' || !report.filled || report.filled !== report.qty ||
-      !report.average || !report.executedAmount) return;
+// CrossEx 的 executed_qty 是本合约基础量，executed_amount 是本合约计价额。
+// 价格步长仅限定可验证的最低精度，不把均价当作委托价取整。旧 1000PEPE
+// 市价原号另保留已证实的六、七位协议边界，不外推到同名币或其他委托。
+function legacyScale(r: ExecutionReport) {
+  return r.venue === 'BINANCE' && r.symbol === BN_PEPE_CONTRACT && r.orderType === 'MARKET' &&
+    r.tif === 'IOC' && r.text?.startsWith('cx-i-') && !!iocBatch(r.text) &&
+    r.status === 'FILLED' && !!r.filled && r.filled === r.qty;
+}
+
+export function tickPlaces(tick?: string) {
+  if (!tick || !/^\d{1,30}(?:\.\d{1,36})?$/.test(tick)) return;
+  const n = new Exact(tick);
+  if (n.gt(0)) return n.dp();
+}
+
+export function independentPrice(report: ExecutionReport) {
+  if (report.independentAmount === false || !report.average || !report.executedAmount || !report.filled ||
+      !report.qty || !new Exact(report.filled).gt(0) || new Exact(report.filled).gt(report.qty) ||
+      (report.status === 'FILLED' && report.filled !== report.qty) ||
+      (!legacyScale(report) && tickPlaces(report.fillTick) === undefined)) return;
   return new Exact(report.executedAmount).div(report.filled);
 }
 
-export function pepeTruncation(report: ExecutionReport) {
-  const exact = fullPepePrice(report);
+// 解析器会去尾零。由原额直接计算各允许精度的截短值，不能从显示位数倒推精度。
+// 常规的高精度回报仍由 matchesReported 核对。
+export function truncation(report: ExecutionReport) {
+  const exact = independentPrice(report);
   if (!exact || !report.average || exact.eq(report.average)) return;
-  // 七位截短的尾零被去掉时仍按原规则处理。六位仅用于第七位确实不同的回报。
-  if (exact.toDecimalPlaces(7, Exact.ROUND_DOWN).eq(report.average)) return 7;
-  if (exact.toDecimalPlaces(6, Exact.ROUND_DOWN).eq(report.average)) return 6;
+  if (legacyScale(report)) {
+    if (exact.toDecimalPlaces(7, Exact.ROUND_DOWN).eq(report.average)) return 7;
+    if (exact.toDecimalPlaces(6, Exact.ROUND_DOWN).eq(report.average)) return 6;
+    return;
+  }
+  const places = tickPlaces(report.fillTick);
+  if (places === undefined) return;
+  for (let p = Math.min(36, Math.max(places, 8, 7 - exact.e)); p >= places; p--) {
+    if (exact.toDecimalPlaces(p, Exact.ROUND_DOWN).eq(report.average)) return p;
+  }
 }
 
 // 两种精度各自带同一笔满成金额时，才可用其中一行的均价比较。绝不从一行给另一行补金额。
 type AverageReport = FillReport & { status: string };
-export function samePepeAverage(intent: Intent, a?: AverageReport, b?: AverageReport) {
-  if (!a?.average || !b?.average || a.average === b.average || a.status !== 'FILLED' || b.status !== 'FILLED' ||
-      a.filled !== intent.qty || b.filled !== intent.qty || !a.executedAmount || a.executedAmount !== b.executedAmount) return false;
-  const left = pepeTruncation({ ...intent, ...a }), right = pepeTruncation({ ...intent, ...b });
-  if (!left && !right) return false;
-  const exact = new Exact(a.executedAmount).div(intent.qty);
-  return !!(left || matchesReported(exact, a.average, false)) && !!(right || matchesReported(exact, b.average, false));
+export function sameFillAverage(intent: Intent, a?: AverageReport, b?: AverageReport) {
+  if (!a?.average || !b?.average || a.average === b.average || a.status !== b.status ||
+      !a.filled || a.filled !== b.filled || a.filled === '0' || !a.executedAmount || a.executedAmount !== b.executedAmount) return false;
+  const left = truncation({ ...intent, ...a }), right = truncation({ ...intent, ...b });
+  if (left === undefined && right === undefined) return false;
+  const exact = new Exact(a.executedAmount).div(a.filled);
+  return (left !== undefined || matchesReported(exact, a.average, false)) && (right !== undefined || matchesReported(exact, b.average, false));
 }
 
 export function comparisonReport(order: Order, current: PendingEvidence): Order & { strictAmount?: true } {
   const prior = current.pendingHedgeTerminal;
   if (!prior || current.pendingId !== order.id) return order;
-  if (prior.pepeOrderId === order.id && prior.average && samePepeAverage(order, prior, order)) {
+  if (prior.pepeOrderId === order.id && prior.average && sameFillAverage(order, prior, order)) {
     return { ...order, average: prior.average, strictAmount: true };
   }
   return prior.strictAmount ? { ...order, strictAmount: true } : order;
 }
 
-function truncatedPepeAverage(report: ExecutionReport, amount: Decimal, incomplete: boolean) {
-  if (!pepeTruncation(report) || !report.executedAmount) return false;
+function truncatedAverage(report: ExecutionReport, amount: Decimal, incomplete: boolean) {
+  if (truncation(report) === undefined || !report.executedAmount) return false;
   const total = new Exact(report.executedAmount);
   return incomplete ? amount.lt(total) : amount.eq(total);
 }
@@ -194,14 +219,18 @@ function truncatedPepeAverage(report: ExecutionReport, amount: Decimal, incomple
 // 已证实的金额只用于否决，无须让省略金额的查单也具备证明截短的资格。
 function requiresExactAmount(report: ExecutionReport) {
   if (report.strictAmount) return true;
-  const exact = fullPepePrice(report);
-  return !!(exact && report.average && ((exact.dp() > 7 && exact.eq(report.average)) || pepeTruncation(report)));
+  const exact = independentPrice(report);
+  if (exact && !legacyScale(report)) return true;
+  return !!(exact && report.average && ((exact.dp() > 7 && exact.eq(report.average)) || truncation(report)));
 }
 
 // 输入已经按原单、成交号隔离去重。数量和价格都用本合约的交易单位，
 // 不套配对乘数或计价币汇率。仅作否决，不从逐笔补写订单均价或新增成交。
 export function tradeAmountConflict(report: ExecutionReport, trades: PendingEvidence['pendingTrades']) {
   if (!report.filled) return false;
+  const proof = independentPrice(report);
+  const scaled = proof && !legacyScale(report) && report.average;
+  const checkGrid = scaled && truncation(report) !== undefined && !matchesReported(proof, scaled, false);
   const qty = sumObservedTrades(trades);
   if (qty.gt(report.filled)) return true;
   if (qty.isZero()) return false;
@@ -210,19 +239,89 @@ export function tradeAmountConflict(report: ExecutionReport, trades: PendingEvid
   for (const trade of Object.values(trades)) {
     if (!trade.filled || trade.filled === '0') continue;
     if (!trade.tradePrice) { incomplete = true; continue; }
+    if (checkGrid && report.fillTick) {
+      const px = new Exact(trade.tradePrice);
+      if (!px.gt(0) || !px.mod(report.fillTick).isZero() ||
+          (report.price && (report.side === 'BUY' ? px.gt(report.price) : px.lt(report.price)))) return true;
+    }
     amount = amount.plus(new Exact(trade.filled).times(trade.tradePrice));
   }
   // 缺量或缺价时，已知金额只是下限。即使余量按零价计仍超过回报的合法舍入区间才否决。
   const average = amount.div(report.filled);
+  if (!incomplete && scaled && !matchesReported(proof, scaled, false) && truncation(report) === undefined) return true;
   // 精确均价先到时也不放宽逐笔金额，避免按常规舍入吞掉与六、七位回声共享的金额差异。
   if (report.executedAmount && requiresExactAmount(report) &&
       (incomplete ? amount.gte(report.executedAmount) : !amount.eq(report.executedAmount))) return true;
   return (!incomplete && (report.average === null || report.executedAmount === null)) ||
     (report.average != null && !matchesReported(average, report.average, incomplete) &&
-      !truncatedPepeAverage(report, amount, incomplete)) ||
+      !truncatedAverage(report, amount, incomplete)) ||
     (report.preciseAverage !== undefined && !matchesReported(average, report.preciseAverage, incomplete)) ||
     !!report.averageChecks?.some(value => !matchesReported(average, value, incomplete)) ||
     (report.executedAmount != null && !matchesReported(amount, report.executedAmount, incomplete));
+}
+
+type Fragment = { qty: string; price: string; at: number };
+type Prices = Record<string, string>;
+type Amounts = Record<string, string | null>;
+type Checks = Record<string, string[]>;
+
+// 按原单时间和不可拆分的成交数量证明每个累计量。多个分段必须嵌套。
+// 歧义不是错价。继续检查其余可核段，防止一处缺证掩盖另一处反证。
+export function progressVerdict(report: ExecutionReport, rows: Fragment[],
+  prices: Prices = {}, amounts: Amounts = {}, checks: Checks = {}) {
+  const targets = [...new Set([...Object.keys(prices), ...Object.keys(amounts), ...Object.keys(checks)])];
+  if (!targets.length) return;
+  if (!report.filled || !report.executedAmount) return 'missing';
+  if (targets.some(q => !/^\d{1,30}(?:\.\d{1,36})?$/.test(q) || new Exact(q).toFixed() !== q ||
+      !new Exact(q).gt(0) || new Exact(q).gt(report.filled!))) return 'missing';
+  const sorted = [...rows].sort((a, b) => a.at - b.at);
+  const total = new Exact(report.executedAmount);
+  let missing = false, previous: Set<Fragment> | undefined;
+  for (const filled of targets.sort((a, b) => new Exact(a).cmp(b))) {
+    const explicit = amounts[filled];
+    if (explicit === null) return 'conflict';
+    if (filled === report.filled) {
+      if (explicit !== undefined && !total.eq(explicit)) return 'conflict';
+      continue;
+    }
+    const selected = forcedPrefix(sorted, filled);
+    if (!selected) { missing = true; continue; }
+    if (previous) for (const t of previous) if (!selected.has(t)) missing = true;
+    previous = selected;
+    let amount = new Exact(0), rest = new Exact(0);
+    for (const t of sorted) {
+      const value = new Exact(t.qty).mul(t.price);
+      if (selected.has(t)) amount = amount.plus(value);
+      else rest = rest.plus(value);
+    }
+    if (!total.minus(rest).eq(amount) || (explicit !== undefined && !amount.eq(explicit))) return 'conflict';
+    const average = prices[filled], unit = amount.div(filled);
+    if (checks[filled]?.some(value => !matchesReported(unit, value, false))) return 'conflict';
+    if (!average) {
+      if (checks[filled] || explicit === undefined) missing = true;
+      continue;
+    }
+    if (matchesReported(unit, average, false)) continue;
+    if (legacyScale(report) && truncation(report) === 6) {
+      if (!unit.toDecimalPlaces(7, Exact.ROUND_DOWN).eq(average) &&
+          !unit.toDecimalPlaces(6, Exact.ROUND_DOWN).eq(average)) return 'conflict';
+    } else if (truncation({ ...report, status: 'PARTIALLY_FILLED', filled, average,
+      executedAmount: amount.toFixed() }) === undefined) return 'conflict';
+  }
+  if (missing) return 'missing';
+}
+
+function completeProgressConflict(report: ExecutionReport, trades: PendingEvidence['pendingTrades'],
+  prices?: Prices, amounts?: Amounts, checks?: Checks) {
+  if (!report.fillTick || !report.filled || !report.executedAmount || report.independentAmount === false ||
+      ![prices, amounts, checks].some(map => map && Object.keys(map).some(q => q !== report.filled)) ||
+      !sumObservedTrades(trades).eq(report.filled)) return false;
+  const rows: Fragment[] = [];
+  for (const t of Object.values(trades)) {
+    if (!t.at || !t.filled || !t.tradePrice) return false;
+    rows.push({ qty: t.filled, price: t.tradePrice, at: t.at });
+  }
+  return progressVerdict(report, rows, prices, amounts, checks) !== undefined;
 }
 
 export function settledReport(order: Order, veto: Ledger['hedgeVeto']) {
@@ -247,7 +346,8 @@ export function hasSubmissionEvidence(current: PendingEvidence): boolean {
 
 export function retainProgress(veto: NonNullable<Ledger['hedgeVeto']>, order: Order,
   verdict: Exclude<ReturnType<typeof lateEvidence>, boolean>) {
-  const { progress, progressAmount } = verdict;
+  const { progress, progressAmount, progressProof } = verdict;
+  if (progressProof && progressAmount) ((veto.progressProofs ??= {})[order.text] ??= {})[progressAmount.filled] = progressProof;
   if (progress) ((veto.progressAverages ??= {})[order.text] ??= {})[progress.filled] = progress.average;
   if (progressAmount) ((veto.progressAmounts ??= {})[order.text] ??= {})[progressAmount.filled] = progressAmount.amount;
   const checks = progress?.checks ?? verdict.averageChecks;
@@ -258,19 +358,31 @@ export function retainProgress(veto: NonNullable<Ledger['hedgeVeto']>, order: Or
 // false 代表无需动作，新的逐笔事实交给账本在原批次内保存。
 export function lateEvidence(
   order: Order, fact: Observation, state: unknown, trade: boolean,
-  batch: Job['genericRepair'], hedgeVeto: Ledger['hedgeVeto'],
+  batch: Job['genericRepair'], hedgeVeto: Ledger['hedgeVeto'], deferLegacyPrice = false, manualReview = false,
 ) {
   const first = isGenericFirstText(order.text) || hedgeVeto?.koruGate?.text === order.text;
   const filled = new D(order.filled);
   const prior = hedgeVeto?.trades?.[order.text] ?? {};
   const batchId = batch?.batch ?? hedgeVeto?.batch;
   const report = settledReport(order, hedgeVeto);
+  // 已争议的旧单没有当时的价格步长。附加证据只保留，不能由此解锁。
+  function contradicts(rows: PendingEvidence['pendingTrades']) {
+    if (!deferLegacyPrice) return tradeAmountConflict(report, rows) ||
+      !manualReview && completeProgressConflict(report, rows, hedgeVeto?.progressAverages?.[order.text],
+        hedgeVeto?.progressAmounts?.[order.text], hedgeVeto?.averageChecks?.[order.text]);
+    return tradeAmountConflict({ ...report, average: undefined, strictAmount: true }, rows);
+  }
   if ((fact.positive && filled.isZero()) || (fact.filled && filled.lt(fact.filled))) return true;
   if (!trade) {
     if (fact.routerOutcome === 'other' && batch?.routerRejects?.some(r => r.text === order.text)) return true;
     // 同号终态带相同的独立金额时，可直接从原金额证实更精确的均价。不得用缺项回声改写结算。
     const echo = fact.hedgeTerminal;
-    if (fact.orderId === order.id && !fact.vetoId && echo && samePepeAverage(order, order, echo)) {
+    if (deferLegacyPrice && fact.orderId === order.id && !fact.vetoId && echo?.status === 'FILLED' &&
+        order.status === echo.status && echo.filled === order.filled && echo.average && echo.executedAmount &&
+        order.executedAmount === echo.executedAmount && new Exact(echo.average).mul(order.filled).eq(echo.executedAmount)) {
+      return tradeAmountConflict({ ...report, ...echo, strictAmount: true }, prior);
+    }
+    if (fact.orderId === order.id && !fact.vetoId && echo && sameFillAverage(order, order, echo)) {
       if (tradeAmountConflict(report, prior) || tradeAmountConflict({ ...report, ...echo }, prior)) return true;
       if (batchId && !requiresExactAmount(report) &&
           (!sumObservedTrades(prior).eq(order.filled) || Object.values(prior).some(t => !t.tradePrice))) {
@@ -290,25 +402,40 @@ export function lateEvidence(
     if (terminal === 'conflict') return true;
     if (avg || fact.hedgeTerminal) {
       const averageChecks = avg && avg !== order.average ? [...(report.averageChecks ?? []), avg] : report.averageChecks;
-      if (tradeAmountConflict({ ...report, ...fact.hedgeTerminal, filled: order.filled, average: order.average, averageChecks }, prior)) return true;
+      if (tradeAmountConflict({ ...report, ...fact.hedgeTerminal, filled: order.filled, average: deferLegacyPrice ? undefined : order.average,
+          averageChecks, strictAmount: deferLegacyPrice || report.strictAmount }, prior)) return true;
     }
     if ((!first || state) && fact.at && fact.at > order.at && state !== order.status) return true;
-    const progress = pair && filled.gt(pair.filled)
+    const segment = fact.progressAmount;
+    const existing = pair && hedgeVeto?.progressProofs?.[order.text]?.[pair.filled];
+    const ownSegment = pair && segment?.partial && !fact.partialUnsafe && !fact.vetoId && fact.orderId === order.id &&
+      segment.amount && segment.filled === pair.filled && filled.gt(pair.filled);
+    const sameSegment = ownSegment && existing && existing.id === order.id && sameFillAverage(order,
+      { status: 'PARTIALLY_FILLED', filled: pair!.filled, average: existing.average, executedAmount: existing.amount },
+      { status: 'PARTIALLY_FILLED', filled: pair!.filled, average: pair!.average, executedAmount: segment!.amount });
+    const progress = pair && filled.gt(pair.filled) && !sameSegment
       ? averageUpdate(hedgeVeto?.progressAverages?.[order.text], pair.filled, pair.average,
         hedgeVeto?.averageChecks?.[order.text]?.[pair.filled]) : undefined;
     if (progress === 'conflict') return true;
-    let progressAmount: Observation['pepeProgressAmount'];
-    if (batchId && fact.pepeProgressAmount && pepeTruncation(order) === 6) {
-      const p = fact.pepeProgressAmount, seen = hedgeVeto?.progressAmounts?.[order.text];
+    let progressAmount: Observation['progressAmount'];
+    if (batchId && fact.progressAmount) {
+      const p = fact.progressAmount, seen = hedgeVeto?.progressAmounts?.[order.text];
       const previous = seen?.[p.filled];
       if (p.amount === null || (previous !== undefined && previous !== p.amount) ||
           (previous === undefined && seen && Object.keys(seen).length >= MAX_ALIASES)) return true;
       if (previous === undefined) progressAmount = p;
     }
+    if ((progress || progressAmount) && !manualReview && !deferLegacyPrice &&
+        completeProgressConflict(report, prior,
+          { ...hedgeVeto?.progressAverages?.[order.text], ...(progress && { [progress.filled]: progress.average }) },
+          { ...hedgeVeto?.progressAmounts?.[order.text], ...(progressAmount && { [progressAmount.filled]: progressAmount.amount }) },
+          { ...hedgeVeto?.averageChecks?.[order.text], ...(progress?.checks && { [progress.filled]: progress.checks }) })) return true;
+    const progressProof = ownSegment && progress && progressAmount?.amount && order.fillTick
+      ? { id: order.id, average: progress.average, amount: progressAmount.amount } : undefined;
     const executedAmount = report.executedAmount === undefined ? fact.hedgeTerminal?.executedAmount : undefined;
     const preciseAverage = finerAverage(report.preciseAverage ?? order.average, avg);
     if (batchId && (executedAmount !== undefined || terminal || progress || progressAmount)) {
-      return { batchId, executedAmount, preciseAverage, progress, progressAmount, averageChecks: terminal?.checks };
+      return { batchId, executedAmount, preciseAverage, progress, progressAmount, progressProof, averageChecks: terminal?.checks };
     }
     return false;
   }
@@ -327,10 +454,10 @@ export function lateEvidence(
     if ((old.filled && fact.filled && !new D(old.filled).eq(fact.filled)) || (old.at && fact.at && old.at !== fact.at) ||
         (old.tradePrice && fact.tradePrice && !new D(old.tradePrice).eq(fact.tradePrice))) return true;
     if ((old.filled || !fact.filled) && (old.at || !fact.at) &&
-        (old.tradePrice || !fact.tradePrice)) return tradeAmountConflict(report, prior);
+        (old.tradePrice || !fact.tradePrice)) return contradicts(prior);
   } else if (Object.keys(prior).length >= MAX_ALIASES) return true;
   const next = { filled: old?.filled ?? fact.filled, at: old?.at ?? fact.at, tradePrice: old?.tradePrice ?? fact.tradePrice };
-  if (tradeAmountConflict(report, { ...prior, [key]: next })) return true;
+  if (contradicts({ ...prior, [key]: next })) return true;
   return { batchId, key, next };
 }
 
@@ -375,7 +502,8 @@ export function partialCancelMatchesTrades(order: Order, current: PendingEvidenc
     amount = amount.plus(size.times(price));
   }
   return latest === current.pendingUpdate && checkPrefix(latest) && checked === Object.keys(reports).length &&
-    qty.eq(order.filled) && amount.eq(qty.times(order.average)) &&
+    qty.eq(order.filled) && (amount.eq(qty.times(order.average)) ||
+      (truncation(order) !== undefined && !tradeAmountConflict(order, current.pendingTrades))) &&
     (order.executedAmount === undefined || amount.eq(order.executedAmount));
 }
 
@@ -391,7 +519,8 @@ const TRADE_AMOUNT_ERROR = '逐笔成交与委托数量、均价或累计金额�
 function reportAmountConflict(order: Order, current: PendingEvidence, prices = averageEvidence(current, order.qty).prices) {
   const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
   return tradeAmountConflict({ ...order, executedAmount, independentAmount: !!order.executedAmount,
-    ...reportAverages(order, prices) }, current.pendingTrades);
+    ...reportAverages(order, prices) }, current.pendingTrades) ||
+    completeProgressConflict(order, current.pendingTrades, prices.pendingAverages, current.pendingPepeAmounts, prices.pendingAverageChecks);
 }
 
 // 先独立验证原号、字段和已知下限。时间异常的部分撤单还需要调用方核实
@@ -400,6 +529,7 @@ export function reportVerdict(
   order: Order, intent: Intent | null | undefined, current: PendingEvidence | undefined,
   blocked: boolean, opts?: ReportOptions,
 ) {
+  if (intent?.fillTick) order = { ...order, fillTick: intent.fillTick };
   if (current) order = comparisonReport(order, current);
   const allowConflict = Boolean(opts?.allowConflict);
   const market = isMarketOrder(intent);
@@ -411,7 +541,7 @@ export function reportVerdict(
     order.at >= current!.pendingUpdate ||
     (fullFilled && (allowConflict || current!.pendingUpdate - order.at <= FULL_FILL_TIME_SKEW_MS))
   );
-  const checkAverage = intent && (isGenericBatchOrder(intent.text) || intent.text.startsWith('koru-'));
+  const checkAverage = intent && (isGenericBatchOrder(intent.text) || intent.text.startsWith('koru-') || !!intent.fillTick);
   const avgConflict = Boolean(current?.pendingOrderUpdate && new D(order.filled).eq(current.pendingOrderFill ?? '0') &&
     current.pendingOrderAvg != null && order.average !== null && (checkAverage
       ? order.filled !== '0' && conflictingAverages(order.average, current.pendingOrderAvg)
@@ -461,7 +591,7 @@ export function reportVerdict(
     return mismatch(REPORT_TIME_ERROR);
   }
   // KORU 快速路径可在终态落盘前先按增量对冲。落后于逐笔、仅供追赶或撤余的活单不记账。
-  if ((order.terminal && isGenericBatchOrder(intent.text)) ||
+  if ((order.terminal && (isGenericBatchOrder(intent.text) || intent.fillTick)) ||
       (intent.text.startsWith('koru-') && order.filled !== '0' && !lagging)) {
     if (reportAmountConflict(order, current, prices)) return { detail: TRADE_AMOUNT_ERROR, amountConflict: true };
   }

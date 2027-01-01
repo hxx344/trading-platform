@@ -1,4 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
+import { sameFillAverage } from './evidence-facts.ts';
 import {
   accountOrderVerified, AccountDataError, classify, cleanMakerFields, makerBase, portfolioReadOptions,
   positionVetoes, projectAccountEvidence, projectedTerminalError, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError,
@@ -289,10 +290,13 @@ function isPeerReport(row: Row, trade: boolean, uid: string, scope: Ownership) {
       const { credited, floor, sentAt } = active[0];
       return (!sentAt || parsed.at >= sentAt - 1000) && quantity(parsed.filled).gte(D.max(credited, floor));
     }
-    return parsed.at <= final.at && quantity(parsed.filled).lte(final.filled) &&
-      (!parsed.terminal || (parsed.status === final.status && quantity(parsed.filled).eq(final.filled))) &&
-      (!quantity(parsed.filled).eq(final.filled) || (parsed.average === null ? final.average === null :
-        final.average !== null && quantity(parsed.average).eq(final.average)));
+    const progress = quantity(parsed.filled).cmp(final.filled);
+    if (parsed.at > final.at || progress > 0 || (parsed.terminal && (parsed.status !== final.status || progress !== 0))) return false;
+    // 他组回声只可在原号、合约和同一累计额都核实后采用不同精度。错额仍交原通道否决。
+    if (parsed.executedAmount && final.executedAmount &&
+        quantity(parsed.executedAmount).cmp(final.executedAmount) !== progress) return false;
+    return progress < 0 || (parsed.average === null ? final.average === null :
+      final.average !== null && (quantity(parsed.average).eq(final.average) || sameFillAverage(final, final, parsed)));
   }
   const { seen, conflict, other } = classify(watch, [{ row, trade }]);
   const fact = seen[0];

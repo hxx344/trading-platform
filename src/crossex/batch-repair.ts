@@ -251,7 +251,7 @@ function repairIntent(repair: Repair, price: RepairQuote) {
   if (issue) throw conflict(issue);
   // 全场所残腿修复统一发限价 IOC：允许保护价内部分成交并按原批次剩余量续补（有独立分片上限 MAX_GENERIC_REPAIR_SLICES）。
   const intent: Intent = {
-    venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add,
+    venue: leg.venue, symbol: leg.symbol, side, qty: qty.toFixed(), price: limit.toFixed(), reduceOnly: !add, fillTick: rule.tick,
     orderType: 'LIMIT', tif: 'IOC',
     text: (rollback ? 'cx-br-' : 'cx-i-') + batch.batch + '-' + randomBytes(8).toString('hex'),
   };

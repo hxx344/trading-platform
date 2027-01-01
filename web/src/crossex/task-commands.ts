@@ -4,6 +4,7 @@ import { baseCoinOf, canAutoResume, formatLegShort, formatPairLabel, isLegacyExe
   resolveRoleSpecs, usesAnyMarketHedge } from '../../../src/crossex/pair.ts';
 import { api } from '../api.ts';
 import { scopedStopQuestion } from '../domain-trade-requests.ts';
+import { canVerifyBatchStop, reviewBatchHint } from './crossex-display.ts';
 import { canArchiveMissing, canHandoffConflict, conflictResolveBarrier, type ConflictSlot, resolveConflictTarget,
   editScope, pausedChanges, type PausedDraft, resumeHedgeScope, resumeScope, sizeLabel, summary, VENUE,
 } from './crossex-form.ts';
@@ -65,8 +66,11 @@ export function taskCommands(commands: CrossExCommands) {
     const groupHandoff = flatKoru || (action === 'handoff' && state?.portfolio && heldRows(state).length > 1);
     const reviewClose = job.status === 'review' && job.plan.action === 'close' && job.plan.mode === 'maker' &&
       !isLegacyExecution(job.plan) && (action === 'handoff' || action === 'stop');
-    const reviewPepe = action === 'stop' && job.status === 'review' && state?.reviewBatch === 'pepe';
-    const reviewStop = reviewClose || reviewPepe;
+    const batchStop = action === 'stop' && job.status === 'review' && state && canVerifyBatchStop(state);
+    if (action === 'stop' && job.status === 'review' && (state?.reviewBatch || state?.reviewBlock) && !batchStop) {
+      throw new Error(reviewBatchHint(state));
+    }
+    const reviewStop = reviewClose || batchStop;
     if (groupHandoff && !handoffReady(state!, activeKey)) throw new Error('请先停止全部任务，关闭自动保护并核清原单、杠杆和在途委托');
     const body = groupHandoff
       ? { action, jobId: job.id, version: handoffVersion(state!), bindingVersion: state!.bindingVersion, revision: state!.revision }
@@ -75,7 +79,7 @@ export function taskCommands(commands: CrossExCommands) {
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
         : { action, jobId: job.id, ...(reviewStop && { revision: state!.revision }),
-            ...(reviewPepe && { bindingVersion: state!.bindingVersion }) };
+            ...(batchStop && { bindingVersion: state!.bindingVersion }) };
     const label = {
       pause: '暂停', resume: '继续实盘', 'resume-hedge': '继续等价差补对冲',
       stop: reviewStop ? '核实归属并停止' : '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
@@ -85,7 +89,10 @@ export function taskCommands(commands: CrossExCommands) {
     const { makerSpec: jobMakerSpec } = resolveRoleSpecs(jobPair, resolveMakerLeg(job.plan));
     const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
     const what = job.autoResume && action === 'pause' && job.status !== 'running' ? '停止自动恢复。未决委托和单腿须人工核对，核清后可继续。'
-      : reviewPepe ? formatPairLabel(jobPair) + '\n请先核对两腿成交和持仓。系统将按原号复查逐笔成交，间隔 3 秒核对两次实仓和挂单。全部一致后永久停止本任务，保留现有仓位和争议记录。不会下单、撤单或平仓。'
+      : batchStop ? formatPairLabel(jobPair) +
+        (state.reviewBatch === 'precision' ? '\n旧记录可能缺少冲突来源，停止任务不会消除历史争议。' : '') +
+        '\n请先核对两腿成交和持仓。系统将按原号复查逐笔成交，间隔至少 3 秒核对两次实仓和挂单。全部一致后永久停止本任务，保留现有仓位和争议记录。不会下单、撤单或平仓。' +
+        '\n本组不再续批，ADL 自动只减和自动调仓将关闭。请自行管理剩余仓位。'
       : reviewClose && action === 'stop' ? job.message + '\n请先按原号核对成交和两腿实仓。确认后系统将核实本组持仓归属并停止任务，保留现有仓位。'
       : resume ? '账户 ' + resume.uid + (isLegacyExecution(job.plan) ? ' · 每腿剩余 ' : ' · 主腿剩余 ') + resume.remaining + ' ' + sizeLabel(baseCoinOf(jobPair.legA.symbol) ?? '标的单位') + '。继续执行原计划，有效期重新计为 24 小时，仍有单腿成交风险。\n' + summary(job.plan, job.exitTriggered, { portfolio: state?.portfolio })
       : resumeHedge ? '账户 ' + resumeHedge.uid + ' · 未对冲残腿 ' + resumeHedge.residualQty + ' 股（参考 Gate 成交均价 ' + resumeHedge.gateAvgPrice + ' USDT）。\n恢复后将按每 2 秒自动巡检 ' + VENUE[job.plan.short] + ' 盘口，待价差与深度达标后用 FOK 自动补对冲，有效期重新计为 24 小时。' + (canAutoResume(job.plan) ? '补齐并核清后自动继续剩余批次。' : maker ? maker + ' 任务补齐残腿后会自动暂停，不会自动挂出下一笔 ' + maker + ' 委托。' : '在残腿完全配平前不会开启新批次。')
@@ -109,7 +116,7 @@ export function taskCommands(commands: CrossExCommands) {
       : dialog.isAlive() && current?.job?.id === job.id &&
       current.bindingVersion === state?.bindingVersion && current.sessionScope === sessionScope && matchesPortfolio(current, activeKey) &&
       (!reviewStop || current.revision === state?.revision) &&
-      (!reviewPepe || current.reviewBatch === 'pepe') &&
+      (!batchStop || (!latest.current.unavailable && current.reviewBatch === state.reviewBatch && canVerifyBatchStop(current))) &&
       (current.job.status === job.status || (Boolean(job.autoResume) && (action === 'pause' || action === 'stop') &&
         ['running', 'paused', 'review'].includes(current.job.status)));
     if (action === 'stop' || action === 'pause') {

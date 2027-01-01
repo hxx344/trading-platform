@@ -1,5 +1,6 @@
 import { pepeHedge } from './pepe.ts';
-import { AdlPeerBusy, makerBase, truncatedPositionList } from './client.ts';
+import { AdlPeerBusy, completeAccountLists, makerBase, truncatedPositionList } from './client.ts';
+import { batchPositions } from './batch-positions.ts';
 import { batchBelongsTo, eligibleResumeJob, isPairCleanlyMatched, matchesBatchLead } from './batch-rules.ts';
 import { active, D, isFlat, requireJobWindow } from './guards.ts';
 import { conflict, digest, type Ledger, type LedgerStore, type RecentExecutions } from './ledger.ts';
@@ -23,6 +24,38 @@ export const occupied = (s: Ledger) => !!(active(s) || unsettled(s) || s.leverag
 export const legs = (p: PairConfig) => [p.legA, p.legB];
 const overlaps = (a: PairConfig, b: PairConfig) => legs(a).some(x => legs(b).some(y => x.symbol === y.symbol));
 const fresh = (at: number, now: number) => at <= now && at > now - 6000;
+
+// notice 保存的是上一次核仓回执。仅识别两种完整成功回执，其他警告和账本原文保持不变。
+// 此处的账户必须已经按组分仓。当前读数只能提示反证，不能据此认领实仓或解除争议。
+export function reconciliationNotice(s: Ledger, pair: PairConfig, account?: Account | null, disputedOrder = false) {
+  if (s.notice !== '实仓与账本一致' && s.notice !== '实仓与账本一致（存在残腿）') return s.notice;
+  const job = s.job, batch = job?.genericRepair;
+  const dispute = disputedOrder || s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict ||
+    s.iocEvidence?.pendingIdentityConflict || s.rebalance?.pending?.conflict ||
+    (s.inBatch && (s.hedgeVeto?.confirmedConflict || s.hedgeVeto?.hardConflict) && s.hedgeVeto.batch === batch?.batch);
+  const residual = !isPairCleanlyMatched(s, pair);
+  let issue: string | undefined;
+  if (account !== undefined) {
+    if (!account || account.uid !== s.binding?.uid || !completeAccountLists(account)) {
+      issue = '实仓读数不可用，请刷新核对';
+    } else if (legs(pair).some(l => !new D(accountPosFor(account, l.symbol)).eq(ownedQtyFor(s, l.symbol)))) {
+      issue = '实仓数量与账本不符，请核对原仓';
+    } else if (job && batch?.positions) {
+      const saved = batch.positions, live = batchPositions(account, job, batch.batch, s.bindingVersion);
+      if (live.scope !== saved.scope || (['a', 'b'] as const).some(k => saved[k] && saved[k] !== live[k])) {
+        issue = '持仓身份已变化或缺失，请核对原仓';
+      }
+    }
+  }
+  const pending = unsettled(s) || job?.status === 'review';
+  if (!issue && !residual && !dispute && !pending) return '上次核对时实仓与账本一致';
+  const ownership = residual ? '本组账本存在残腿' :
+    pair.ratioMode === 'qty' ? '本组账本两腿配比一致' : '本组账本未见未配对腿';
+  const progress = batch?.target && !new D(batch.hedged).eq(batch.target) ? '对冲进度未齐。' : '';
+  const order = dispute ? '原单成交有争议，请核对逐笔成交。' : pending ? '本批原单待核。' : '';
+  return ownership + '，' + (issue ?? '实仓归属待核') + '。' + progress + order;
+}
+
 type Amount = InstanceType<typeof D>;
 type Release = (() => void) & { renew?: () => boolean; reservationId?: string };
 interface Snapshot { at: number; margin: Amount; gross: Amount; available: Amount }
@@ -505,7 +538,7 @@ export function portfolioRisk(store: LedgerStore, now: () => number) {
         ...(s?.costs && { realizedByCoin: s.costs.incompleteRealized ? null : s.costs.realizedByCoin,
           feesByCoin: s.costs.incompleteFees || s.costs.maker ? null : s.costs.feesByCoin }),
         ...entry,
-        notice: s?.notice ?? null });
+        notice: s ? reconciliationNotice(s, pair) : null });
     }
     return { version: version(), handoffVersion: handoffVersion(), authorizationEpoch: primary().portfolioStopEpoch ?? 0,
       limits, pairs, full: store.rows.size >= 32 && !!currentPair(primary()),

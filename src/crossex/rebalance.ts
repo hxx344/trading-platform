@@ -6,6 +6,7 @@ import type Decimal from '../vendor/decimal.mjs';
 import { ContractError } from '../contracts.ts';
 import { nyseMarketCloseInfo } from '../market/nyse-calendar.ts';
 import { beforeRebalanceWindow, cleanMakerReport, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, pushedOrder } from './client.ts';
+import { sameFillAverage, tradeAmountConflict } from './evidence-facts.ts';
 import { FULL_FILL_TIME_SKEW_MS, rememberEvidence, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { currentMarks, fundingDeadline, koreaSession, koreaView } from './korea.ts';
@@ -717,7 +718,8 @@ function validateRebalanceReport(pending: RebalancePending, order: Order) {
     && new D(order.filled).lte(intent.qty)
     && !(pending.positive && !new D(order.filled).gt(0))
     && timeOk
-    && pending.orderId === order.id;
+    && pending.orderId === order.id
+    && (!order.terminal || !tradeAmountConflict({ ...order, fillTick: intent.fillTick }, pending.trades ?? {}));
   if (!ok) {
     throw conflict('调仓委托身份、数量或回执与本地记录不符，请人工核对');
   }
@@ -1171,8 +1173,10 @@ export async function resolvePendingRebalance(
             if (verifiedFull) {
               const sameFull = verifiedFull.id === parsed.id && verifiedFull.at === parsed.at &&
                 verifiedFull.price === parsed.price && new D(verifiedFull.filled).eq(parsed.filled) &&
+                !(verifiedFull.executedAmount && parsed.executedAmount && verifiedFull.executedAmount !== parsed.executedAmount) &&
                 ((verifiedFull.average === null && parsed.average === null) ||
-                  (verifiedFull.average !== null && parsed.average !== null && new D(verifiedFull.average).eq(parsed.average)));
+                  (verifiedFull.average !== null && parsed.average !== null && (new D(verifiedFull.average).eq(parsed.average) ||
+                    sameFillAverage(cur.intent, verifiedFull, parsed))));
               if (!sameFull) {
                 sawUnsafe = true;
                 break;
@@ -1466,6 +1470,7 @@ export async function executeRebalance(
     const intent: Intent = {
       venue: targetLegSpec.venue,
       symbol: metrics.targetSymbol,
+      fillTick: targetQuote.rule?.tick,
       side: metrics.orderSide,
       qty: orderQtyStr,
       price: limitPriceStr,

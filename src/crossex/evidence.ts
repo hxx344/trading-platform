@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
+import { Exact, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -146,7 +146,12 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   const { seen, conflict } = classify(watch, [{ row, trade }]);
   const fact = seen[0];
   if (conflict || !fact) return conflict;
-  const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto);
+  // 旧账若已停在争议状态，等待重新读规格期间也须保存末笔。只推迟主均价的
+  // 精度判定，原始金额、成交号和历史反证继续否决。该副本绝不能用于结算。
+  const held = !order.fillTick && batch && job!.status === 'review' && !job!.autoResume &&
+    book.hedgeDisputed(order.text) && order.executedAmount && order.average &&
+    new Exact(order.executedAmount).gt(new Exact(order.filled).mul(order.average));
+  const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto, !!held);
   if (typeof verdict === 'boolean') return verdict;
   const before = book.state, revision = book.revision;
   const trusted = !vetoOnly && trade && fact.verifiedTrade && fact.orderId === order.id && fact.tradeId
@@ -238,10 +243,13 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
     (matches(o.text) || (row.order_id === o.id && !otherOrderContract(row, o))) && contradictsHedge(book, o, row, trade, vetoOnly));
   if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text) &&
-      (!batch || hedgeVeto?.batch !== batch.batch || hedgeVeto.confirmedConflict))) return;
+      (!batch || hedgeVeto?.batch !== batch.batch || hedgeVeto.hardConflict))) return;
   book.update(s => {
     const j = s.job!;
-    if (batch && s.hedgeVeto?.batch === batch.batch) s.hedgeVeto.confirmedConflict = true;
+    if (batch) {
+      const veto = s.hedgeVeto ??= { batch: batch.batch };
+      if (veto.batch === batch.batch) veto.confirmedConflict = veto.hardConflict = true;
+    }
     markDisputedHedge(s, prior);
     if (!j.autoResume?.generic && !(firstConflict && (j.status === 'running' || j.status === 'review'))) return;
     delete j.autoResume;
@@ -620,6 +628,7 @@ export function privateReads(book: Book, now = Date.now, onRouterError?: () => v
 export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc' = 'pending', opts?: ReportOptions) {
   const current = evidence(book, slot), intent = book.state.job?.[slot];
   const verdict = reportVerdict(order, intent, current, book.blocked, opts);
+  if (verdict === 'check-cancel' && intent?.fillTick) order.fillTick = intent.fillTick;
   const mismatch = (detail: string): never => {
     throw conflict('委托身份、数量或回执与本地记录不符，请人工核对（' + detail + '）');
   };
@@ -634,6 +643,8 @@ export function validateReport(book: Book, order: Order, slot: 'pending' | 'ioc'
     if ('amountConflict' in verdict) merge(book, slot, [{ conflict: true }]);
     return mismatch(verdict.detail);
   }
+  // 只沿用本次原意图的合约规则，不读取回报自带或页面传来的步长。
+  if (intent?.fillTick) order.fillTick = intent.fillTick;
   if (!opts?.allowConflict && order.terminal && order.filled === '0' && order.rejectionReason === MISSING_REASON) {
     const hint = rejectHints.get(book)?.[slot];
     if (hint?.note && hint.binding === book.state.bindingVersion && hint.job === book.state.job?.id &&

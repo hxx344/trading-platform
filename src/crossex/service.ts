@@ -30,7 +30,7 @@ import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requi
 import { executionReason } from './open-retry.ts';
 import { requireExitOwnership } from './conditional-exit.ts';
 import { positionEpoch, positionSeen, positionSegment, positionStateEpoch } from './portfolio-risk.ts';
-import { conflict, digest, openLedger, type Command, type Ledger } from './ledger.ts';
+import { conflict, digest, openLedger, recordReviewStop, type Command, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
   accountLevFor, continuousRepriceScope, closeOrderSide, collectRequiredSymbols, defaultPair, intentSymbol,
@@ -864,9 +864,10 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             }
           };
           await acquireRecoveryLock();
-          const message = '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录';
+          const message = '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录。本组 ADL 自动只减和自动调仓已关闭，请自行管理剩余仓位';
           stopTrace = new StopTrace();
-          const receipt = await verifyPepeStop(runtime, body, checkScope, () => accept({ message, jobId: job.id }, (draft, at) => {
+          const receipt = await verifyPepeStop(runtime, body, checkScope, (orders, verified) => accept({ message, jobId: job.id }, (draft, at) => {
+            recordReviewStop(draft, at, orders, verified);
             disarmAdl(draft, '任务已停止，请人工核查 ADL');
             if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
             draft.inBatch = false;

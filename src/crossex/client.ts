@@ -1662,6 +1662,12 @@ export function paramConflict(row: Row, intent: Intent, trade: boolean) {
 const capturedLists = new WeakMap<readonly unknown[], ReadWatch>();
 export const alreadyCaptured = (watch: ReadWatch, rows: readonly unknown[]) => capturedLists.get(rows) === watch;
 export type EvidenceRow = { row: Row; trade: boolean };
+// 缺字段也须按原有规则拒绝执行。仅供人工核验在清洗后区分缺证与反证，不序列化、不授予成交资格。
+const reviewGaps = new WeakSet<Observation>();
+const reviewParts = new WeakSet<Observation>();
+export const settlementGap = (fact: Observation) => reviewGaps.has(fact);
+export const settlementPart = (fact: Observation) => reviewParts.has(fact);
+
 export function evidenceRows(data: unknown, trade: boolean): EvidenceRow[] {
   return (Array.isArray(data) ? data : [data]).filter(isRecord).map(row => ({ row, trade }));
 }
@@ -1732,7 +1738,12 @@ function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?
       if (first && confirmedOtherContract(row, intent)) continue;
     }
     if (owner === 'invalid' || paramConflict(row, intent, trade)) {
-      seen.push(strict ? { conflict: true, identityConflict: true } : {});
+      const invalid: Observation = strict ? { conflict: true, identityConflict: true } : {};
+      if (!trade && (kind === 'detail' || kind === 'history') && row.user_id == null &&
+          (!known || absent(row.order_id) || row.order_id === known) && !paramConflict(row, intent, false)) {
+        reviewGaps.add(invalid);
+      }
+      seen.push(invalid);
       conflict = true;
       continue;
     }
@@ -1761,6 +1772,9 @@ function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?
     if ((child || first) && (trade ? !fact.verifiedTrade :
         !absent(row.error) || !absent(row.label) || (!absent(row.update_time) && !fact.at))) fact.partialUnsafe = true;
     if (trade && child && (!fact.tradeId || !fact.filled || fact.filled === '0')) {
+      if ((absent(row.transaction_id) || fact.tradeId) && (absent(row.qty) || (fact.filled && fact.filled !== '0'))) {
+        reviewGaps.add(fact);
+      }
       fact.conflict = conflict = true;
     }
     if (!trade && (child || first)) {
@@ -1825,9 +1839,12 @@ function classifyRows(watch: EvidenceWatch, lines: readonly EvidenceRow[], kind?
       return price && (intent.side === 'BUY' ? cmp(price, intent.price) > 0 : cmp(price, intent.price) < 0);
     }))) {
       delete fact.filled;
+      reviewGaps.delete(fact);
       fact.conflict = fact.positive = true;
       conflict = true;
     }
+    if (trade && (child || first) && !fact.verifiedTrade && fact.tradeId && known && fact.orderId === known &&
+        row.user_id === uid && row.symbol === intentSymbol(intent) && row.side === intent.side) reviewParts.add(fact);
     seen.push(fact);
   }
   return { seen, conflict, other };
@@ -2080,7 +2097,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
-  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: EvidenceWatch, timeoutMs?: number) {
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number) {
     const reply = await request('GET', path, query, undefined, timeoutMs);
     observe(watch, reply.data, path === 'history_orders' ? 'history' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
@@ -2725,6 +2742,36 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
         throw new OrderEvidence();
       }
       auditCancel(watch, data);
+    },
+    async settledTrades(order, watch, peers) {
+      validIntent(order);
+      bound(watch, order, order.id);
+      const owner = id(uid), symbol = intentSymbol(order);
+      check(cleanReports.has(order) && order.terminal && order.status === 'FILLED' && order.filled === order.qty && id(order.id) &&
+        Number.isSafeInteger(order.at) && order.at > PROOF_GUARD_MS && order.at <= Date.now() + 1000);
+      const from = order.at - PROOF_GUARD_MS, to = Math.min(Date.now(), order.at + PROOF_GUARD_MS);
+      const query = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + from + '&to=' + to + '&symbol=' + encodeURIComponent(symbol);
+      // 完整原页在分页与解析之前送给同户其他组合，不能用它为别组绑定原号或确认成交。
+      const raw = rows(await historyRows('history_trades', query, {
+        uid: owner, record: watch.record, openOrdersDone() {},
+        capture(data, trade) {
+          try { peers(data, trade); } finally { observe(watch, data, 'trades'); }
+        },
+      }, 4000), HISTORY_LIMIT);
+      check(raw.length < HISTORY_LIMIT);
+      const seen = new Set<string>(), result: Trade[] = [];
+      for (const row of raw) {
+        check(row.user_id === owner && row.symbol === symbol && cleanMakerFields(row) &&
+          contractInfo(row, owner, new Set([symbol]))?.venue === order.venue);
+        const trade = parseTrade(row, order.venue, symbol);
+        check(trade.orderId && trade.at >= from && trade.at <= to && !seen.has(trade.id));
+        seen.add(trade.id);
+        if (trade.orderId !== order.id && !mentionsOrderText(row, order.text)) continue;
+        const { seen: facts, conflict } = classify(watch, [{ row, trade: true }]);
+        check(!conflict && facts.length === 1 && facts[0].verifiedTrade && trade.orderId === order.id);
+        result.push(trade);
+      }
+      return result;
     },
     async subscribe(owner, notify, lost) {
       check(id(uid) === owner, 'CrossEx 私有推送账户不符');

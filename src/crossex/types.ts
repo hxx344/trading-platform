@@ -567,6 +567,8 @@ export interface CrossExClient {
   place(intent: Intent, watch?: EvidenceWatch, ws?: PrivateSocket, dividendNative?: string): Promise<string>;
   cancel?(intent: Intent, orderId: string, watch?: EvidenceWatch, ws?: PrivateSocket): Promise<void>;
   openMaker?(notify: PrivatePush, lost: () => void): Promise<{ ws: PrivateSocket; prices: ExecutionPrices }>;
+  /** 仅供已结原单人工复核，按成交窗口读取同户同合约的完整逐笔。 */
+  settledTrades?(order: Order, watch: EvidenceWatch, peers: ReadBatch['capture']): Promise<Trade[]>;
   subscribe?(uid: string, notify: (data: unknown, trade: boolean) => void, lost: () => void): Promise<() => void>;
   lookup(intent: Intent, orderId?: string | null, watch?: EvidenceWatch): Promise<Order | null>;
   proveMissing(intent: Intent, sentAt: number, watch?: EvidenceWatch, purpose?: 'unknown-ioc-handoff'): Promise<void>;
@@ -873,6 +875,8 @@ export interface State {
   absentAfter: number | null;
   conflictHandoffAfter?: number | null;
   unknownIocHandoffAfter?: number | null;
+  /** 在途批次不能直接停。只有服务端识别的旧均价争议可申请带仓核验。 */
+  reviewBatch?: 'unsettled' | 'pepe';
   /** 本组可单独申请人工全平交接。服务端仍须检查原号与两次全户实仓。 */
   flatKoruHandoff?: true;
   /** 只减成交后原仓身份待核，区别于旧批次缺少拒单原号。仅供确认提示。 */

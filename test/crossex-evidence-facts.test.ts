@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { retainFillEvidence } from '../src/crossex/batch-budget.ts';
 import { classify } from '../src/crossex/client.ts';
 import { rememberEvidence } from '../src/crossex/evidence.ts';
-import { hasSubmissionEvidence, lateEvidence, MAX_ALIASES, partialCancelMatchesTrades, peerVeto, reportVerdict, tradeAmountConflict } from '../src/crossex/evidence-facts.ts';
+import { hasSubmissionEvidence, lateEvidence, MAX_ALIASES, partialCancelMatchesTrades, peerVeto, reportVerdict, settledReport, tradeAmountConflict } from '../src/crossex/evidence-facts.ts';
 import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
 import { emptyEvidence, flat, type Ledger, type PendingEvidence } from '../src/crossex/ledger.ts';
 import type { Intent, Observation, Order } from '../src/crossex/types.ts';
@@ -274,6 +274,124 @@ test('CX-PEPE-AVG 满成市价对冲只按独立累计金额兼容七位截短�
     assert.equal(tradeAmountConflict(order, { short }), true);
     assert.equal(tradeAmountConflict({ ...order, average: '0.0038296', executedAmount: '191.48' },
       { regular: { ...a, filled, tradePrice: '0.00382960000001' } }), false, '正常舍入保持原规则');
+  }
+});
+
+test('CX-PEPE-SIX 六位截短仅认满成市价原号、独立金额和精确逐笔，错价错额及缺证仍拦截', () => {
+  const hedge: Intent = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'BUY',
+    text: 'cx-i-' + batch + '-123456789abcdeff', orderType: 'MARKET', tif: 'IOC', price: '', qty: '50000', reduceOnly: false };
+  const average = '0.003895', executedAmount = '194.7962326', filled = hedge.qty;
+  const order: Order = { ...hedge, id: orderId, status: 'FILLED', terminal: true, at, filled, average, executedAmount };
+  const terminal = { orderId, at, filled, orderAvg: average, hedgeTerminal: { status: 'FILLED', filled, average, executedAmount } };
+  // 脱敏委托的均价与累计额，逐笔按两档模拟。两档都高于委托的六位均价。
+  const a = { orderId, tradeId: '1', filled: '37674', tradePrice: '0.0038959', at };
+  const b = { orderId, tradeId: '2', filled: '12326', tradePrice: '0.003896', at };
+  const trades = { 'trade-1': a, 'trade-2': b };
+  const precise = '0.003895924652';
+  const echo = { ...terminal, orderAvg: precise, hedgeTerminal: { ...terminal.hedgeTerminal, average: precise } };
+  const append = (e: PendingEvidence, row: Observation) => mergeObservations(e, hedge,
+    identifyObservations(e.pendingId, [row]), { ...context, genericRepair: true }) ?? e;
+  for (const [first, second] of [[terminal, echo], [echo, terminal]]) {
+    const initial = [first, a, b].reduce(append, emptyEvidence());
+    const settled = { ...order, average: first.orderAvg };
+    assert.equal(tradeAmountConflict(settled, { only: { filled, tradePrice: precise + '0001' } }), true);
+    assert.equal(reportVerdict({ ...order, average: second.orderAvg }, hedge, initial, false), undefined);
+    assert.equal(append(initial, second).pendingConflict, false);
+    assert.equal(lateEvidence(settled, second, 'FILLED', false, undefined, { batch, trades: { [order.text]: trades } }), false);
+    for (const incorrect of [{ ...second, orderId: '999' }, { ...second, hedgeTerminal: { ...second.hedgeTerminal,
+      executedAmount: undefined } }, { ...second, hedgeTerminal: { ...second.hedgeTerminal, executedAmount: '194.79623261' } }]) {
+      assert.equal(append(initial, incorrect).pendingConflict, true);
+      assert.equal(lateEvidence(settled, incorrect, 'FILLED', false, undefined, { batch }), true);
+    }
+  }
+  for (const rows of [[a, b, terminal], [terminal, b, a], [a, terminal, b, b]]) {
+    const current = rows.reduce((e, row) => mergeObservations(e, hedge, identifyObservations(e.pendingId, [row]),
+      { ...context, genericRepair: true }) ?? e, emptyEvidence());
+    assert.equal(current.pendingConflict, false);
+    assert.equal(reportVerdict(order, hedge, current, false), undefined);
+  }
+  const veto = { batch, trades: { [order.text]: { 'trade-1': a } } };
+  assert.deepEqual(lateEvidence(order, b, undefined, true, undefined, veto), {
+    batchId: batch, key: 'trade-2', next: { filled: b.filled, tradePrice: b.tradePrice, at },
+  });
+  for (const patch of [{ average: '0.003896' }, { average: '0.003894' }, { average: '0.0038958' },
+    { average: '0.00389' }, { executedAmount: undefined }, { executedAmount: '194.79623261' },
+    { preciseAverage: '0.003895924651' }, { averageChecks: ['0.0038958'] }, { qty: '50001' },
+    { orderType: 'LIMIT' }, { tif: 'FOK' }, { status: 'CANCELLED' }, { symbol: 'BINANCE_FUTURE_OTHER_USDT' }] as const) {
+    assert.equal(tradeAmountConflict({ ...order, ...patch }, trades), true, JSON.stringify(patch));
+  }
+  assert.equal(tradeAmountConflict(order, { a, b: { ...b, tradePrice: '0.0038959' } }), true);
+  assert.equal(tradeAmountConflict(order, { a: { ...a, filled: '49999', tradePrice: '0.0038961' } }), true);
+});
+
+test('CX-PEPE-SOURCE 双精度不能拼接缺项、跨组或无号回报，严格核额贯穿结清前后', () => {
+  const hedge: Intent = { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'BUY',
+    text: 'cx-i-' + batch + '-123456789abcdeff', orderType: 'MARKET', tif: 'IOC', price: '', qty: '50000', reduceOnly: false };
+  const filled = hedge.qty;
+  const terminal = (average?: string, executedAmount?: string): Observation => ({
+    orderId, at, filled, orderAvg: average, hedgeTerminal: { status: 'FILLED', filled, average, executedAmount },
+  });
+  const order = (average: string, executedAmount: string): Order =>
+    ({ ...hedge, id: orderId, status: 'FILLED', terminal: true, at, filled, average, executedAmount });
+  const append = (e: PendingEvidence, row: Observation) => mergeObservations(e, hedge,
+    identifyObservations(e.pendingId, [row]), { ...context, genericRepair: true }) ?? e;
+  const amount = '194.795', short = '0.003895', exact = '0.0038959';
+  const trade = { orderId, tradeId: '11', at, filled, tradePrice: exact };
+  const bad = { ...trade, tradePrice: exact + '0000001' };
+  const merged = [terminal(short), terminal(undefined, amount), trade].reduce(append, emptyEvidence());
+  assert.equal(merged.pendingConflict, true, '拼接的金额不能佐证同精度截短');
+  const noAmount = { ...order(short, amount), executedAmount: undefined };
+  assert.ok(reportVerdict(noAmount, hedge, [terminal(undefined, amount), trade].reduce(append, emptyEvidence()), false));
+  assert.equal(tradeAmountConflict(settledReport(noAmount, { batch, amounts: { [hedge.text]: amount } }), { trade }), true);
+  assert.deepEqual(lateEvidence(order(exact, amount), terminal(short, amount), 'FILLED', false, undefined, { batch }),
+    { batchId: batch, strictAmount: true });
+  // 已出现严格约束，查单后来缺额也不能放宽。该金额仍不能用于证明新的截短均价。
+  const checked = [terminal(exact, amount), terminal(short, amount)].reduce(append, emptyEvidence());
+  const omitted = { ...order(exact, amount), executedAmount: undefined };
+  assert.equal(reportVerdict(omitted, hedge, append(checked, trade), false), undefined);
+  assert.ok(reportVerdict(omitted, hedge, { ...checked, pendingTrades: { bad } }, false));
+  const retained: Ledger = { ...checked, owned: flat(), ownedBySymbol: {}, inBatch: true, pendingAt: at - 100,
+    binding: { uid: '42', fingerprint: 'fixture' }, bindingVersion: 'old', leverage: null, notice: null, job: null };
+  retainFillEvidence(retained, omitted, batch);
+  assert.equal(retained.hedgeVeto?.strictAmounts?.[hedge.text], true);
+  assert.equal(retained.hedgeVeto?.amounts?.[hedge.text], amount);
+  assert.equal(lateEvidence(omitted, bad, undefined, true, undefined, retained.hedgeVeto), true);
+  assert.equal(lateEvidence(omitted, { ...bad, filled: '25000', tradePrice: '0.0077918' },
+    undefined, true, undefined, retained.hedgeVeto), true);
+  assert.notEqual(lateEvidence(omitted, trade, undefined, true, undefined, retained.hedgeVeto), true);
+  assert.equal(lateEvidence(omitted, terminal(short, amount), 'FILLED', false, undefined, retained.hedgeVeto), true);
+  for (const [first, second] of [[short, exact], [exact, short]]) {
+    const one = terminal(first, amount), two = terminal(second, amount);
+    for (const invalid of [[terminal(first), terminal(undefined, amount)], [terminal(undefined, amount), terminal(first)],
+      [peerVeto(one)], [{ ...one, orderId: undefined }]]) {
+      const state = [...invalid, trade].reduce(append, emptyEvidence());
+      assert.ok(reportVerdict(order(second, amount), hedge, state, false));
+      assert.ok(append(state, two).pendingConflict);
+    }
+    const firstOnly = append(emptyEvidence(), one);
+    const both = append(firstOnly, two);
+    assert.equal(both.pendingConflict, false);
+    assert.equal(reportVerdict(order(second, amount), hedge, append(firstOnly, trade), false), undefined);
+    assert.ok(reportVerdict(order(second, amount), hedge, append(firstOnly, bad), false));
+    assert.equal(append(both, bad).pendingConflict, true);
+    for (const prior of [both, firstOnly]) {
+      const s: Ledger = { ...prior, owned: flat(), ownedBySymbol: {}, inBatch: true, pendingAt: at - 100,
+        binding: { uid: '42', fingerprint: 'fixture' }, bindingVersion: 'old', leverage: null, notice: null, job: null };
+      const final = order(second, amount);
+      retainFillEvidence(s, final, batch);
+      assert.equal(tradeAmountConflict(settledReport(final, s.hedgeVeto), { bad }), true);
+      assert.equal(lateEvidence(final, bad, undefined, true, undefined, s.hedgeVeto), true);
+    }
+  }
+  const precise = '0.003895924652', total = '194.7962326';
+  for (const a of [short, precise, '0.0038959247']) {
+    for (const b of [short, precise, '0.0038959247'].filter(n => n !== a)) {
+      const c = [short, precise, '0.0038959247'].find(n => n !== a && n !== b)!;
+      const s = [terminal(a, total), terminal(b, total), terminal(c, total), { ...trade, tradePrice: precise }]
+        .reduce(append, emptyEvidence());
+      assert.equal(s.pendingConflict, false, [a, b, c].join(','));
+      assert.equal(reportVerdict(order(c, total), hedge, s, false), undefined);
+    }
   }
 });
 

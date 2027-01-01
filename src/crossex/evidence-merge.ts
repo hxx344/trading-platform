@@ -3,8 +3,8 @@ import type { EvidenceSlot, PendingEvidence } from './ledger.ts';
 import { isGenericBatchOrder } from './order-identity.ts';
 import type { Intent, Observation } from './types.ts';
 import {
-  averageEvidence, conflictingAverages, Exact, finerAverage, inconsistentTerminal, MAX_ALIASES,
-  sumObservedTrades, terminalAmountConflict, timedReport, type PartialReport,
+  averageEvidence, conflictingAverages, Exact, finerAverage, fullPepePrice, inconsistentTerminal, MAX_ALIASES,
+  samePepeAverage, sumObservedTrades, terminalAmountConflict, timedReport, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -114,7 +114,8 @@ export function mergeObservations(
     (vetoId && ((pendingId && pendingId !== vetoId) || rows.some(o => o.vetoId && o.vetoId !== vetoId))) ||
     rows.some(row => row.identityConflict || (old.pendingId && row.orderId && row.orderId !== old.pendingId)));
   if (identityConflict) dispute();
-  for (const row of rows) {
+  for (const observation of rows) {
+    let row = observation;
     if (old.pendingId && row.orderId && row.orderId !== old.pendingId) {
       dispute();
       if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
@@ -124,12 +125,22 @@ export function mergeObservations(
     if (row.partialUnsafe) partialUnsafe = true;
     if (row.positive || (row.filled && new D(row.filled).gt(0))) positive = true;
     if (ambiguous) continue;
+    const own = pendingId && row.orderId === pendingId && !row.vetoId && !row.conflict && !row.identityConflict;
+    if (own && terminal?.pepeOrderId === pendingId && terminal?.average &&
+        samePepeAverage(intent, terminal, row.hedgeTerminal)) {
+      if (!terminal.strictAmount) terminal = { ...terminal, strictAmount: true };
+      row = { ...row, orderAvg: row.orderAvg ? terminal.average : undefined, hedgeTerminal: terminal };
+    }
     if (row.hedgeTerminal) {
       if (terminal && inconsistentTerminal(terminal, row.hedgeTerminal)) dispute();
       else if (!terminal || (!terminal.filled && row.hedgeTerminal.filled) ||
           (!terminal.average && row.hedgeTerminal.average) ||
           (terminal.executedAmount === undefined && row.hedgeTerminal.executedAmount !== undefined)) {
         terminal = { ...terminal, ...row.hedgeTerminal };
+        // 证据来源只在首次收到一条完整、明确同号的终态时标记。后续拼接、旧库和跨组反证不补标。
+        if (own && row.hedgeTerminal.average === terminal.average && fullPepePrice({ ...intent, ...row.hedgeTerminal })) {
+          terminal.pepeOrderId = pendingId;
+        }
       }
     }
     if (row.routerOutcome && genericRepair) {

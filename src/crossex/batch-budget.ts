@@ -2,7 +2,7 @@
 import { ContractError } from '../contracts.ts';
 import type Decimal from '../vendor/decimal.mjs';
 import { isPairCleanlyMatched, type GenericRepair } from './batch-rules.ts';
-import { averageEvidence, reportAverages } from './evidence-facts.ts';
+import { averageEvidence, comparisonReport, reportAverages } from './evidence-facts.ts';
 import { D } from './guards.ts';
 import type { Ledger } from './ledger.ts';
 import { canAutoResume, isLegacyExecution } from './pair.ts';
@@ -83,10 +83,12 @@ export function retainFillEvidence(s: Ledger, order: Order, batch: string) {
       ...(verifiedTrade && orderId === order.id && { verifiedTrade, orderId, tradeId }) }]] : []);
   const amount = order.executedAmount === undefined ? s.pendingHedgeTerminal?.executedAmount : undefined;
   const { prices } = averageEvidence(s, order.qty);
-  const { preciseAverage, averageChecks } = reportAverages(order, prices);
+  const comparison = comparisonReport(order, s);
+  const { preciseAverage, averageChecks } = reportAverages(comparison, prices);
   const progress = Object.entries(prices.pendingAverages ?? {}).filter(([qty]) => qty !== order.filled);
-  if (trades.length || amount !== undefined || preciseAverage || progress.length || averageChecks) {
+  if (trades.length || amount !== undefined || preciseAverage || progress.length || averageChecks || comparison.strictAmount) {
     const veto = s.hedgeVeto ??= { batch };
+    if (comparison.strictAmount) (veto.strictAmounts ??= {})[order.text] = true;
     if (amount !== undefined) (veto.amounts ??= {})[order.text] = amount;
     if (preciseAverage) (veto.preciseAverages ??= {})[order.text] = preciseAverage;
     if (progress.length) (veto.progressAverages ??= {})[order.text] = Object.fromEntries(progress);

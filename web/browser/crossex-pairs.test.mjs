@@ -141,6 +141,59 @@ test('CrossEx PEPE 加仓预览区分主腿和首批挂单，风险常显，展�
   assert.deepEqual(orders, []);
 });
 
+test('CrossEx PEPE 旧均价争议按已确认版本核实归属并停止，1280 / 390', async t => {
+  let binding, review = 'pepe';
+  const { page, orders, open } = await pepeMakerPage(t, async (route, body) => {
+    binding = body.bindingVersion;
+    body.reviewBatch = review;
+    body.revision = 42;
+    body.account.openOrders = [];
+    body.pendingId = null;
+    Object.assign(body.job.plan, { qty: '2000000', slice: '50000', hedgeOrderType: 'market' });
+    Object.assign(body.job, { status: 'review', done: '500000', startOwned: '8167000', batches: 10,
+      pending: null, autoResume: undefined, message: '对冲原号迟到回报与结算记录冲突，已停止自动恢复，请人工核对原单及持仓' });
+    const { legA, legB } = body.job.plan.pair;
+    body.ownedBySymbol = { [legA.symbol]: '8667000', [legB.symbol]: '-8667000000' };
+    body.account.positionsBySymbol = body.ownedBySymbol;
+    Object.assign(body.portfolio.pairs[0], { pending: false, revision: 42, ownedA: '8667000', ownedB: '-8667000000' });
+    await route.fulfill({ json: body });
+  });
+  const writes = [];
+  await page.route('**/api/trade-requests/v1/write/crossex/control', async route => {
+    writes.push(route.request().postDataJSON());
+    await route.fulfill({ json: { message: '已确认替身操作' } });
+  });
+  await open();
+  const task = page.locator('.cx-progress'), dialog = page.getByRole('dialog');
+  const stop = task.getByRole('button', { name: '核实归属并停止', exact: true });
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await cxTask(page);
+    await task.getByText(/对冲均价可能被截短/).waitFor();
+    assert.equal(await task.getByRole('progressbar').getAttribute('aria-valuetext'), '25%');
+    assert.ok(await task.evaluate(el => el.scrollWidth <= el.clientWidth));
+    await layout(page, size.width + '-pepe-stop');
+    await stop.click();
+    assert.match(await dialog.innerText(), /逐笔成交.*3 秒.*永久停止.*保留现有仓位.*不会下单、撤单或平仓/);
+    await layout(page, size.width + '-pepe-stop-confirm');
+    if (size === viewport) await dialog.getByRole('button', { name: '取消' }).click();
+  }
+  assert.equal(writes.length, 0);
+  await dialog.getByRole('button', { name: '确认核实归属并停止' }).click();
+  await page.getByText('已确认替身操作', { exact: true }).first().waitFor();
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].action, 'stop');
+  assert.equal(writes[0].jobId, 'pepe-task');
+  assert.equal(writes[0].revision, 42);
+  assert.equal(writes[0].bindingVersion, binding);
+  review = 'unsettled';
+  await page.reload();
+  await cxTask(page);
+  await task.getByText(/未核清前无法停止并保留归属/).waitFor();
+  assert.equal(await stop.count(), 0);
+  assert.equal(orders.length, 0);
+});
+
 test('CrossEx PEPE 分批挂单按当前回号显示，保留规则、原号及账实差异，1280 / 390', async t => {
   let mode = 'normal';
   const { page, orders, message, open } = await pepeMakerPage(t, async (route, body) => {

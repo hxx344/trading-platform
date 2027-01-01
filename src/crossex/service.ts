@@ -23,6 +23,7 @@ import {
 } from './execution.ts';
 import { accountWithKoruVeto, capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
+import { verifyPepeStop } from './pepe-review.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
 import { executionReason } from './open-retry.ts';
@@ -848,6 +849,31 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
         }
         if (action === 'pause' && job.autoResume && ['paused', 'review'].includes(job.status)) {
           return pauseRecovery(control);
+        }
+        if (action === 'stop' && body.bindingVersion !== undefined) {
+          const checkScope = () => {
+            connected();
+            hooks.validate(operation, body, false);
+            if (working || blocked() || killFence !== entryFence || hooks.store.sequence !== conflictVersion ||
+                hooks.routerPeers().some(peer => peer.blocked || peer.state.job?.pending || peer.state.job?.ioc ||
+                  peer.state.rebalance?.pending || peer.state.leverage)) {
+              throw conflict('账户或任务状态已变化，请刷新后重新确认');
+            }
+          };
+          await acquireRecoveryLock();
+          const message = '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录';
+          const receipt = await verifyPepeStop(runtime, body, checkScope, () => accept({ message, jobId: job.id }, (draft, at) => {
+            disarmAdl(draft, '任务已停止，请人工核查 ADL');
+            if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
+            draft.inBatch = false;
+            delete draft.job!.genericRepair;
+            draft.job!.stopRequested = true;
+            transition(draft, 'stopped', message, at);
+            revokeJobResume(draft);
+          }));
+          automaticCheck = false;
+          runtime.stopMaker?.();
+          return receipt;
         }
         const next = prepareJobTransition(control, action, requireCloseReview, allowAutoResume);
         if (next.genericReviewStop) {

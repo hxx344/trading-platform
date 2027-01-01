@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { OrderFillFloor, OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
+import { meetsCancelEvidence, OrderFillFloor, OrderOwnerConflict, VenueError, type OrderRequest } from '../src/connector.ts';
 import { ContractError, type AccountBinding } from '../src/contracts.ts';
 import { BITGET_REQUEST_VALIDITY_MS, BITGET_TIMESTAMP_WINDOW_MS, createBitgetConnector, createBitgetSignedGet, fromClientOid, toClientOid } from '../src/live/bitget.ts';
 import { BITGET_ACCOUNT_FILE, BitgetAccountDenied, createBitgetAccount, verifyBitgetAccount, type BitgetAccountTarget, type BitgetKey } from '../src/live/bitget-account.ts';
@@ -1321,6 +1321,27 @@ test('Bitget UTA 兼容平仓方向回显仍拒绝异主、非只减、错误仓
   for (const bad of [{ side: 'sell' }, { tradeSide: 'open' }, { execQty: '0.2' }]) {
     await assert.rejects(check(row, closing, { ...utaFill, ...bad }), OrderFillFloor);
   }
+  assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
+});
+
+test('Bitget 平仓详情报正量但开平冲突且逐笔暂空，保留成交下限挡住随后旧零撤', async () => {
+  const { venue, connector } = utaSetup();
+  const detail = '/api/v3/trade/order-info', fills = '/api/v3/trade/fills';
+  const lookup = { ...send(), remoteId: '1001' }, closing = order({ positionSide: 'short', reduceOnly: true });
+  const row = { ...utaDetail, reduceOnly: 'YES', posSide: 'short' };
+  venue.queue(detail, () => venue.ok({ ...row, tradeSide: 'open' }));
+  venue.queue(fills, () => venue.ok({ list: [] }));
+  venue.queue(fills, () => venue.ok({ list: [] }));
+  const conflict = await connector.query(binding(), closing, lookup).catch((error: unknown) => error);
+  assert.ok(conflict instanceof OrderFillFloor);
+  assert.deepEqual([conflict.remoteId, conflict.floor.filledQuantity, conflict.floor.updatedAt], ['1001', '0.5', START]);
+  venue.queue(detail, () => venue.ok({ ...row, tradeSide: 'close', orderStatus: 'cancelled',
+    cumExecQty: '0', avgPrice: '0', updatedTime: String(START - 1) }));
+  venue.queue(fills, () => venue.ok({ list: [] }));
+  const stale = await connector.query(binding(), closing, lookup);
+  assert.ok(stale?.terminal);
+  assert.equal(meetsCancelEvidence(conflict.floor, stale), false);
+  assert.equal(meetsCancelEvidence(conflict.floor, { ...stale, updatedAt: START + 1 }), false);
   assert.equal(venue.calls.filter(c => c.method === 'POST').length, 0);
 });
 

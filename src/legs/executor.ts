@@ -315,7 +315,7 @@ export interface Operation {
   ackReconcileChecks?: number;
   ackReconcileAt?: number | null;
   ackSettledAt?: number | null;
-  /** One extra read-only window for legacy Bitget closes. Persisted before the first lookup. */
+  /** Migrated to pre-counted read-only checks. Persisted before the first lookup. */
   bitgetCloseRecheck?: true;
   /** Strategy only: the id the create's answer named, written before it is checked so a takeover mid-check still shows it to a person. */
   ackStrategyId?: string | null;
@@ -645,19 +645,21 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   }
 
   // Locked attention jobs already reconcile every pass. Older writers also allowed
-  // handing off an unresolved close. Reopen only its exhausted read budget, once.
+  // handing off an unresolved close. Keep any remaining attempts, or renew an exhausted budget once.
   function recoverBitgetClose(op: Operation): void {
     if (op.venue !== 'bitget' || op.bitgetCloseRecheck || op.releasedAt != null || op.nativeManualAt != null
       || op.identityMismatchAt != null || isStrategy(op) || (op.state !== 'open' && op.state !== 'unknown')
-      || op.ackSettledAt == null || (op.ackReconcileChecks ?? 0) < ACK_RECONCILE_MAX_ATTEMPTS || op.request?.reduceOnly !== true) return;
+      || op.request?.reduceOnly !== true) return;
     const job = readJob(op.jobId);
     if (job.market !== 'native' || job.status !== 'attention' || job.acknowledgedAt == null || job.action !== 'close'
       || !originalOrder(job, op) || job.legs[op.leg]?.positionMode !== 'one-way'
       || op.request.side !== orderSideOf('close', op.request.positionSide)) return;
     op.bitgetCloseRecheck = true;
-    op.ackReconcileChecks = 0;
-    op.ackReconcileAt = null;
-    op.ackSettledAt = null;
+    if ((op.ackReconcileChecks ?? 0) >= ACK_RECONCILE_MAX_ATTEMPTS) {
+      op.ackReconcileChecks = 0;
+      op.ackReconcileAt = null;
+      op.ackSettledAt = null;
+    }
     saveOp(op);
     event(job.id, 'bitget-close-recheck', { op: op.id });
   }
@@ -2426,7 +2428,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   // Place, lookup and both cancellation receipts share a single transaction
   // boundary. A failed operation/event write must not erase an observed fill.
   // Retry only the evidence, never the transport, accounting or callbacks.
-  function writeOrderReceipt<T>(op: Operation, report: OrderReport | null, commit: () => T): T {
+  function writeOrderReceipt<T>(op: Operation, report: OrderReport | OrderFillFloor | null, commit: () => T, lookupJob?: Job): T {
     if (!report || (op.venue !== 'binance' && op.venue !== 'aster' && op.venue !== 'bitget')) return write(commit);
     try {
       return write(commit);
@@ -2435,10 +2437,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => {
         const current = readOp(op.id);
         if (current.jobId !== op.jobId || current.venue !== op.venue || current.request.type === 'chase'
-          || SETTLED.has(current.state) || current.releasedAt != null || current.identityMismatchAt != null
-          || readJob(current.jobId).acknowledgedAt != null) return;
-        const verified = parseOrderReport(report, current.request, current.remoteId);
-        retainCancelEvidence(current, verified);
+          || SETTLED.has(current.state) || current.releasedAt != null || current.identityMismatchAt != null || current.nativeManualAt != null) return;
+        const latest = readJob(current.jobId);
+        // A hand-off during I/O still vetoes the retry. A read started after that same
+        // hand-off may preserve only the original order's evidence, never its accounting.
+        if (latest.acknowledgedAt != null && (!lookupJob || latest.market !== 'native' || latest.status !== 'attention'
+          || latest.action !== 'close' || current.venue !== 'bitget' || latest.acknowledgedAt !== lookupJob.acknowledgedAt
+          || latest.id !== lookupJob.id || !originalOrder(latest, current))) return;
+        if (report instanceof OrderFillFloor) keepFillFloor(current, report);
+        else retainCancelEvidence(current, parseOrderReport(report, current.request, current.remoteId));
         saveOp(current);
       });
       throw error;
@@ -2530,7 +2537,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
     if (evidence.type === 'failed') {
       const { error } = evidence;
-      write(() => {
+      writeOrderReceipt(op, error instanceof OrderFillFloor ? error : null, () => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state)) return;
         if (error instanceof OrderFillFloor) keepFillFloor(current, error);
@@ -2545,7 +2552,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         // Misses must be consecutive answers; a failed read in between starts the count again.
         if (current.state === 'unknown') { current.absentChecks = 0; current.absentAt = null; }
         saveOp(current);
-      });
+      }, job);
       return;
     }
     if (evidence.type === 'found') {
@@ -2562,7 +2569,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         if (evidence.report.terminal) delete current.varDisputedFill;
         saveOp(current); event(job.id, 'operation-reconciled', { op: op.id, state: current.state });
         return working;
-      });
+      }, job);
     }
     if (op.state === 'open' || (!hasClientOrderId(op.venue) && op.remoteId !== null)) {
       write(() => {

@@ -408,7 +408,11 @@ export function createBitgetConnector(options: BitgetConnectorOptions): VenueCon
       observedAt = updatedAt;
       claimed = units(filled);
       const fills = await fillsOf(key, spec.venueSymbol, id, clientOid, request, signal, filled, getPage, first);
-      if (key.uta) beforeRead();
+      if (key.uta) {
+        beforeRead();
+        // Preserve the verified ID's timestamp and positive quantity even if tradeSide conflicts.
+        checkUtaCloseSide(row.tradeSide, request);
+      }
       if (cmp(fills.quantity, filled) !== 0) throw new ShapeError('委托的成交量与成交明细合计不一致，稍后重读');
       const listed = row.priceAvg === undefined || row.priceAvg === null || row.priceAvg === '' ? null : bitgetDecimal(row.priceAvg, '成交均价', 'nonnegative');
       const averagePrice = fills.averagePrice;

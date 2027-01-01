@@ -114,7 +114,6 @@ export function utaOrder(raw: unknown, context?: 'pending' | NativeIntent): Row 
     if (nativeClose) {
       if (reduceOnly !== 'YES' || row.side !== context.side || context.positionSide !== expectedSide
         || (row.side !== 'buy' && row.side !== 'sell')) throw new ShapeError('Bitget 统一账户只减仓方向与原委托不符');
-      checkUtaCloseSide(row.tradeSide, context);
     }
     const orderSide = row.side === 'buy' ? 'long' : 'short';
     if (row.posSide != null && row.posSide !== '' && row.posSide !== 'net' && row.posSide !== expectedSide

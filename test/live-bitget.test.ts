@@ -791,6 +791,22 @@ test('Bitget UTA 空仓复核拒绝两份同时过期的回报，也不能在校
   }
 });
 
+test('Bitget UTA 显式空列表须晚于同户实仓，时间不明拒绝，更新后无需补查资产', async () => {
+  const { venue, connector } = utaSetup();
+  const positions = () => connector.nativePositions!(binding(), send());
+  venue.queue(utaPositionPath, () => venue.ok({ list: [{ ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode',
+    marginMode: 'crossed', posSide: 'short', total: '0.2', markPrice: '3020' }] }));
+  assert.equal((await positions()).positions.length, 1);
+  for (const requestTime of [venue.clock, null, venue.clock + 86_400_000]) {
+    venue.queue(utaPositionPath, () => json({ code: '00000', requestTime, data: { list: [] } }));
+    await assert.rejects(positions(), kind('read-failed', /时间/));
+  }
+  venue.clock += 100;
+  venue.queue(utaPositionPath, () => venue.ok({ list: [] }));
+  assert.deepEqual((await positions()).positions, []);
+  assert.equal(venue.count(utaAssetPath), 0);
+});
+
 test('Bitget UTA 空仓复核须晚于已见实仓，异常时间重新校时后有界恢复', async () => {
   for (const ahead of [50, 86_400_000, null]) {
     const { venue, connector } = utaSetup();

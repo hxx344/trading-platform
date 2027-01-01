@@ -135,10 +135,11 @@ test('Bitget UTA 四腿开仓复核只认后读的同户零资产证据，非零
 });
 
 test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保留原归属', { timeout: 15000 }, async t => {
-  for (const reason of ['position', 'binding', 'multi', 'clean']) {
+  for (const reason of ['position', 'binding', 'multi', 'clean', 'list', 'list-multi', 'list-clean']) {
     const f = await fixture(t, 'bitget');
     const rec = f.store.listPoolAccounts('bitget')[0]!;
-    if (reason === 'multi') {
+    const multi = reason.endsWith('multi'), explicit = reason.startsWith('list');
+    if (multi) {
       // 先核对 Bitget 再核对对手户，在后一个账户的等待期间变更前一个账户。
       const list = f.store.listPoolAccounts.bind(f.store);
       t.mock.method(f.store, 'listPoolAccounts', (venue?: Parameters<typeof list>[0]) => list(venue).reverse());
@@ -146,11 +147,15 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
     const owned = defaultAccountPositionRecord('bitget', rec.uid, rec.accountId, rec.kind, f.h.now());
     owned.ownedQtyBySymbol[KORU_SYMBOL] = '2';
     owned.status = 'attention';
+    owned.attentionReason = '只减后实仓未收敛，请先按原号核对';
+    owned.reductionPending = true;
     f.store.saveAccountPosition(owned);
+    const before = f.store.listAccountPositions();
     let release!: () => void, started!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const sent = new Promise<void>(resolve => { started = resolve; });
-    let pendingIdle = reason === 'position', inHandoff = false, plans = 0, proofs = 0;
+    let pendingIdle = reason === 'position' || reason === 'list' || reason === 'list-multi';
+    let inHandoff = false, plans = 0, proofs = 0;
     let idle: Promise<unknown> | undefined;
     f.net.fetch = async (url, init) => {
       const path = new URL(url).pathname;
@@ -163,7 +168,7 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
           f.bg.positions = [{ symbol: KORU_SYMBOL, signedQty: '2' }];
           return f.h.fetch(url, init);
         }
-        return ok({});
+        return ok(explicit ? { list: [] } : {});
       }
       if (inHandoff && path === '/api/v3/account/assets') {
         proofs++;
@@ -171,14 +176,19 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
       }
       if (inHandoff && path === '/api/v3/trade/unfilled-strategy-orders' && ++plans === 2) {
         await new Promise(resolve => setImmediate(resolve));
-        if (reason === 'position') {
+        if (reason === 'position' || reason === 'list') {
           f.h.advance(10);
           release();
           await idle;
         } else if (reason === 'binding') f.store.upsertPoolAccount({ ...rec, uta: undefined });
       }
-      if (reason === 'multi' && plans === 2 && new URL(url).hostname.includes('binance')) {
-        f.store.upsertPoolAccount({ ...rec, uta: undefined });
+      if (multi && plans === 2 && new URL(url).hostname.includes('binance')) {
+        if (reason === 'multi') f.store.upsertPoolAccount({ ...rec, uta: undefined });
+        else {
+          f.h.advance(10);
+          release();
+          await idle;
+        }
       }
       return f.h.fetch(url, init);
     };
@@ -188,15 +198,16 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
       await new Promise(resolve => setImmediate(resolve));
     }
     inHandoff = true;
-    const handoff = f.engine.handoff({ mode: 'flat_confirm', accountId: reason === 'multi' ? undefined : rec.accountId }, { requestId: 'uta-handoff-' + reason });
-    if (reason === 'clean') {
+    const handoff = f.engine.handoff({ mode: 'flat_confirm', accountId: multi ? undefined : rec.accountId }, { requestId: 'uta-handoff-' + reason });
+    if (reason.endsWith('clean')) {
       assert.equal((await handoff).job.status, 'completed');
       assert.equal(f.store.getAccountPosition('bitget', rec.uid)?.status, 'flat');
     } else {
-      await assert.rejects(handoff, reason === 'multi' ? /交接核验失效，未变更归属/ : /未变更归属/);
-      assert.equal(proofs, 2);
+      await assert.rejects(handoff, multi ? /交接核验失效，未变更归属/ : /未变更归属/, reason);
+      assert.equal(proofs, explicit ? 0 : 2);
       assert.equal(plans, 2);
       assert.deepEqual(f.store.getAccountPosition('bitget', rec.uid), owned);
+      assert.deepEqual(f.store.listAccountPositions(), before);
     }
     assert.equal(f.h.placedRequests.length, 0);
   }
@@ -205,6 +216,11 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
 for (const maker of ['binance', 'bitget'] as const) {
   test(`Bitget UTA 由 ${maker} 挂单，三合约开平同股反向，V3 只减、逐笔和委托类型与预览一致`, async t => {
     const f = await fixture(t, maker);
+    // 让平仓后的空列表有严格晚于开仓实仓的交易所时间。相同毫秒的反例单独验证。
+    f.net.fetch = (url, init) => {
+      if (new URL(url).pathname === '/api/v3/position/current-position') f.h.advance(1);
+      return f.h.fetch(url, init);
+    };
     for (const close of [false, true]) {
       const { pre, execute } = await f.prepare(close);
       assert.equal(pre.legs.length, 6);

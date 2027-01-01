@@ -39,14 +39,24 @@ export function createUtaPositionReader(clock: Clock, monotonic: () => number, i
     const body = record(data, '统一账户持仓');
     const keys = Object.keys(body);
     const missing = keys.length === 0 || (keys.length === 1 && keys[0] === 'list' && body.list === null);
+    // 固定持仓回报到达时的校时窗口。交付时再看最新实仓，不能把等待挂单或其他账户的时间算进来。
+    const positionWindow = clock.serverWindow(positionStart);
+    const timed = positionWindow && requestTime !== null &&
+      requestTime >= positionWindow.earliest && requestTime <= positionWindow.latest;
+    const confirmEmpty = () => {
+      assertCurrent();
+      if (last?.binding === binding && (!timed || positionStart < last.holdUntilMono || requestTime <= last.serverThrough)) {
+        throw new ShapeError('空仓回报时间未晚于已见持仓，等待重新读取');
+      }
+    };
     if (!missing) {
       // 先记录非空结果，再逐行验证和筛选。别的合约有仓或部分行损坏时也不能放行迟到的空仓。
       if (Array.isArray(body.list) && body.list.length) observe(binding, positionStart, requestTime);
-      return { rows: utaPositions(body), confirm: assertCurrent };
+      const rows = utaPositions(body);
+      return { rows, confirm: rows.length ? assertCurrent : confirmEmpty };
     }
 
-    const positionWindow = clock.serverWindow(positionStart);
-    if (!positionWindow || requestTime === null || requestTime < positionWindow.earliest || requestTime > positionWindow.latest) {
+    if (!timed) {
       throw new ShapeError('持仓列表缺失，持仓回报时间无法确认');
     }
     const start = monotonic();
@@ -65,13 +75,6 @@ export function createUtaPositionReader(clock: Clock, monotonic: () => number, i
         throw new ShapeError(`持仓列表缺失，统一账户 ${field} 非零，无法确认空仓`);
       }
     }
-    // 在交付快照的最后一个等待点之后核对，包括并行读取合约目录期间到达的新实仓。
-    const confirm = () => {
-      assertCurrent();
-      if (last?.binding === binding && (positionStart < last.holdUntilMono || requestTime <= last.serverThrough)) {
-        throw new ShapeError('空仓回报时间未晚于已见持仓，等待重新读取');
-      }
-    };
-    return { rows: [], confirm };
+    return { rows: [], confirm: confirmEmpty };
   };
 }

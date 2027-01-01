@@ -9,6 +9,7 @@ import { executeSingleOrder, observeTaskPending, reconcileUncertainOrder, type O
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
 import { KORU_SYMBOL, type BitgetKoruJob, type BitgetKoruVenue } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { FetchLike } from '../src/live/http.ts';
+import { createBitgetUtaPositionLookup } from '../src/live/bitget.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
 
 function fixture(t: TestContext, venue: BitgetKoruVenue = 'bitget') {
@@ -571,6 +572,40 @@ test('L039 挂单先返回就保存经典同号反证和邻单成交下界，持
   }
   assert.equal(f.read().consecutiveMisses, 0);
   assert.equal(f.owned(), '0');
+  assert.equal(f.h.placedRequests.length, 1);
+});
+
+test('L039 Bitget UTA 显式空列表后策略单等待期间出现实仓，禁止归档原号', async t => {
+  const f = fixture(t);
+  const creds = f.account.credentials;
+  f.h.venues.bitget.uta = true;
+  f.h.venues.bitget.uid = creds.bitgetUtaUid = f.account.uid;
+  f.h.behavior.placeMode = () => 'timeout_5xx';
+  assert.equal((await f.execute()).status, 'uncertain');
+  f.h.advance(125_000);
+  await f.reconcile();
+  await f.reconcile();
+  const client = f.deps.getClient('bitget');
+  const read = createBitgetUtaPositionLookup({ fetchImpl: f.h.fetch, now: f.h.now, monotonic: f.h.now });
+  client.readUtaPositions = (account, signal) =>
+    read({ ...creds, passphrase: creds.passphrase! }, account.uid, signal, () => {});
+  let observed = false;
+  f.mock.fetch = async (url, init) => {
+    if (new URL(url).pathname === '/api/v3/trade/unfilled-strategy-orders') {
+      await new Promise(resolve => setImmediate(resolve));
+      f.h.advance(10);
+      f.h.venues.bitget.positions = [{ symbol: KORU_SYMBOL, signedQty: '2' }];
+      const result = await client.readUtaPositions!(f.account, AbortSignal.timeout(5000));
+      observed = result.rows.length === 1;
+    }
+    return f.h.fetch(url, init);
+  };
+  const result = await f.reconcile();
+  assert.ok(observed);
+  assert.equal(result.status, 'error');
+  assert.match(result.message, /空仓回报时间未晚于/);
+  assert.equal(f.read().consecutiveMisses, 0);
+  assert.equal(f.store.listUnresolvedOrders()[0]?.clOrdId, f.read().clOrdId);
   assert.equal(f.h.placedRequests.length, 1);
 });
 

@@ -9,7 +9,7 @@ import type { NativeSpreadDetails as DetailsView } from '../../../src/native-spr
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair, NativeUnmatchedPosition } from '../../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
-import { loginStorage } from '../shared/trade-session.ts';
+import { loginStorage, tradeSessionReady } from '../shared/trade-session.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Choice, JobsSection } from '../dual-leg/trading-shared.tsx';
 import '../dual-leg/trading.css';
@@ -811,9 +811,20 @@ function Ticket({
   onExpired: () => void;
 }) {
   const [store] = useState(() => nativeCommandStore(location.pathname, () => loginStorage(window.sessionStorage)));
-  const [record, setRecord] = useState(store.read);
+  // Draft fields stay editable while the shell is loading. The confirmation
+  // slot belongs to the authenticated login and must never be read unscoped.
+  const ready = tradeSessionReady();
+  const loaded = useRef(ready);
+  const [record, setRecord] = useState(() => ready ? store.read() : null);
   const pending = isNativeCommand(record) ? record : null;
   const [lookup, setLookup] = useState<NativeCommand | null>(() => pending);
+  useLayoutEffect(() => {
+    if (!ready || loaded.current) return;
+    loaded.current = true;
+    const saved = store.read();
+    setRecord(saved);
+    setLookup(isNativeCommand(saved) ? saved : null);
+  }, [ready, store]);
   const [plan, setPlan] = useState<NativePreview | null>(null), [busy, setBusy] = useState(false);
   const [previewNow, setPreviewNow] = useState(() => Date.now());
   useEffect(() => {
@@ -875,7 +886,7 @@ function Ticket({
   checkAmount.current = preview => nativeAmountIssue(form, stale || state.error ? null : details, marketNow + Math.max(0, Date.now() - sampledAt), preview);
   const canConfirm = useRef(false);
   const amountIssue = plan && amount ? checkAmount.current(plan) : '';
-  const unavailable = state.error || (portionChanged ? '配对量或合约规格已变化，请核对后重选比例或手动输入数量。' : '') || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
+  const unavailable = (!ready ? '正在核实交易登录' : '') || state.error || (portionChanged ? '配对量或合约规格已变化，请核对后重选比例或手动输入数量。' : '') || (unsupported ? 'Binance 1000PEPE 仅支持与 OKX PEPE 配对' : '') || (missingVenues.length > 0
     ? (missingVenues.length === 1
       ? `所选方向包含 ${VENUE_NAMES[missingVenues[0]!]}，尚未绑定可用的 ${VENUE_NAMES[missingVenues[0]!]} 账户。`
       : state.venues.length < 2 ? '需要绑定两家交易所的原生执行账户。' : '所选组合有交易所尚未绑定执行账户。')

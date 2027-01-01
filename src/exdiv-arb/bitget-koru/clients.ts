@@ -254,7 +254,7 @@ export interface VenuePrivateClient {
   readUtaPositions?(account: ResolvedAccountCredentials, signal: AbortSignal): Promise<{ rows: ReturnType<typeof utaPositions>; confirm(): void }>;
   readPendingOrders(creds: LiveCredentials, signal: AbortSignal, mode?: BinanceAccountMode,
     onUtaIdentity?: (row: UtaOrderIdentity) => void,
-    onEvidence?: (row: Partial<RemotePendingOrderInfo>) => void): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }>;
+    onEvidence?: PendingObserver): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[]; utaLeverage?: Record<string, number> }>;
   readTiers(creds: LiveCredentials | null, symbol: BitgetKoruSymbol, signal: AbortSignal, mode?: BinanceAccountMode): Promise<VenueTierResult>;
   placeOrder(
     creds: LiveCredentials,
@@ -381,6 +381,56 @@ function pendingOrder(venue: 'bitget' | 'binance', row: Record<string, unknown>,
     venue, symbol, ordId: checkedOrderId(row.orderId), clOrdId: typeof clientId === 'string' ? clientId : '',
     ...orderDirection(venue, row), ...orderTerms(venue, row), qty, filledQty, isAlgo: false,
   };
+}
+
+// 人工复核只用这些字段保存下界和反证。单个字段缺失不能遮住同行的方向、累计量或后续行。
+// 不捕获回调异常，写账失败必须中断复核。完整性与结清条件仍由原有严格解析器判定。
+type PendingObserver = (row: Partial<RemotePendingOrderInfo>) => void;
+function evidenceField<T>(read: () => T): T | undefined {
+  try { return read(); } catch (err) {
+    if (!(err instanceof ShapeError)) throw err;
+    return undefined;
+  }
+}
+
+function observePendingPage(source: 'bitget' | 'uta' | 'binance', rows: unknown, observe: PendingObserver): void {
+  if (!Array.isArray(rows)) return;
+  const binance = source === 'binance', uta = source === 'uta';
+  for (const row of rows) {
+    if (!isRecord(row)) continue;
+    const rawSymbol = binance ? row.symbol : evidenceField(() => bitgetSymbol(row.symbol));
+    const symbol = typeof rawSymbol === 'string' && TARGET_SYMBOLS.has(rawSymbol) ? rawSymbol as BitgetKoruSymbol : undefined;
+    const clientId = binance ? row.clientOrderId : row.clientOid;
+    const side = evidenceField(() => tradeSide(row.side));
+    const flag = evidenceField(() => reduceFlag(row.reduceOnly));
+    const rawPos = evidenceField(() => positionSide(binance ? row.positionSide : row.posSide));
+    let pos = rawPos, reduceOnly = flag;
+    if (uta && rawPos !== 'net') {
+      // 统一账户单向委托可以回显所持方向。方向一致时才按 net 比较，缺依据时留空。
+      const expected = side && flag != null ? (side === 'buy') !== flag ? 'long' : 'short' : undefined;
+      pos = !expected || !rawPos ? undefined : rawPos === expected ? 'net' : rawPos;
+    }
+    if (binance && rawPos !== 'net') {
+      // 双向平仓不发送 reduceOnly，不能把缺 positionSide 时的 false 当成开仓证明。
+      reduceOnly = flag === true ? true : side && rawPos ? (side === 'buy') === (rawPos === 'short') : undefined;
+    }
+    const type = binance ? row.type : row.orderType;
+    const force = source === 'bitget' ? row.force : row.timeInForce;
+    const orderType = typeof type === 'string' ? type.toLowerCase() : undefined;
+    const tif = typeof force === 'string' ? force.toLowerCase() : undefined;
+    const size = binance ? row.origQty : uta ? row.qty : row.size;
+    const total = binance ? row.executedQty : uta ? row.cumExecQty : row.baseVolume;
+    observe({
+      venue: binance ? 'binance' : 'bitget', symbol, isAlgo: false,
+      ordId: evidenceField(() => checkedOrderId(row.orderId)),
+      clOrdId: typeof clientId === 'string' ? clientId : undefined,
+      side, positionSide: pos, reduceOnly, orderType,
+      tif: orderType === 'market' ? 'market' : !binance && tif === 'post only' ? 'post_only' : tif,
+      qty: evidenceField(() => amount(size, '挂单量')),
+      filledQty: evidenceField(() => amount(total, '已成交量', 'nonnegative')),
+      price: orderType === 'market' ? '0' : evidenceField(() => amount(row.price, '委托限价')),
+    });
+  }
 }
 
 function cumulativeFill(raw: unknown, qty: string, status: RemoteOrderDetailInfo['status']): string {
@@ -687,6 +737,7 @@ export function createBitgetClient(options: VenueClientOptions & Pick<VenuePriva
         const get = async (path: string, params: Record<string, string>) => {
           const data = await signedGet(creds, path, params, signal);
           if (path === UTA.orders && isRecord(data) && Array.isArray(data.list)) {
+            if (onEvidence) observePendingPage('uta', data.list, onEvidence);
             // 逐页先交给本账户的执行器比对原号。后续字段、游标和策略单读取失败不能掩盖已知异主。
             if (onUtaIdentity) {
               for (const row of data.list) if (isRecord(row)) onUtaIdentity(utaIdentity(row));
@@ -709,12 +760,10 @@ export function createBitgetClient(options: VenueClientOptions & Pick<VenuePriva
           const seen = new Set<string>();
           return rows.filter(row => TARGET_SYMBOLS.has(String(row.symbol))).map(row => {
             const ordId = identifier(row.orderId, '委托编号');
-            const symbol = bitgetSymbol(row.symbol) as BitgetKoruSymbol;
-            const order = isAlgo ? null : pendingOrder('bitget', row, symbol);
-            if (order) onEvidence?.(order);
             if (seen.has(ordId)) throw new ShapeError('Bitget 统一账户挂单重复');
             seen.add(ordId);
-            if (order) return order;
+            const symbol = bitgetSymbol(row.symbol) as BitgetKoruSymbol;
+            if (!isAlgo) return pendingOrder('bitget', row, symbol);
             return {
               venue: 'bitget', symbol, ordId, isAlgo,
               clOrdId: typeof row.clientOid === 'string' ? row.clientOid : '', side: tradeSide(row.side),
@@ -736,6 +785,7 @@ export function createBitgetClient(options: VenueClientOptions & Pick<VenuePriva
           const data = record(await signedGet(creds, '/api/v2/mix/order/orders-pending', {
             productType: BITGET_PRODUCT_TYPE, status, limit: String(PAGE_SIZE), ...(cursor ? { idLessThan: cursor } : {}),
           }, signal), 'Bitget 挂单');
+          if (onEvidence) observePendingPage('bitget', data.entrustedList, onEvidence);
           const rows = data.entrustedList === null ? [] : list(data.entrustedList, 'Bitget 挂单列表', PAGE_SIZE);
           try {
             for (const item of rows) {
@@ -743,7 +793,6 @@ export function createBitgetClient(options: VenueClientOptions & Pick<VenuePriva
               const symbol = bitgetSymbol(row.symbol);
               if (!TARGET_SYMBOLS.has(symbol)) continue;
               const order = pendingOrder('bitget', row, symbol as BitgetKoruSymbol);
-              onEvidence?.(order);
               if (seen.has(order.ordId)) throw new ShapeError('Bitget 挂单重复');
               seen.add(order.ordId);
               const prev = byId.get(order.ordId);
@@ -1318,26 +1367,27 @@ export function createBinanceClient(options: VenueClientOptions = {}): VenuePriv
 
     async readPendingOrders(creds, signal, mode = 'standard', _onUtaIdentity, onEvidence): Promise<{ orders: RemotePendingOrderInfo[]; algos: RemotePendingOrderInfo[] }> {
       const urls = ep(mode);
-      const [ordRes, algoRes] = await Promise.all([
-        signedReq(creds, 'GET', urls.openOrders, {}, { signal }),
-        signedReq(creds, 'GET', urls.openAlgoOrders, {}, { signal }),
-      ]);
+      const ordinary = signedReq(creds, 'GET', urls.openOrders, {}, { signal });
+      const plans = () => signedReq(creds, 'GET', urls.openAlgoOrders, {}, { signal });
+      // 仅换版人工复核先落普通挂单反证，策略单请求失败不能使普通单结果丢失。
+      const [ordRes, parallelPlans] = onEvidence ? [await ordinary, null] : await Promise.all([ordinary, plans()]);
       const ordStatus = classifyBinanceCode(ordRes);
       if (!ordStatus.ok || !Array.isArray(ordRes.data)) {
         throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 挂单读取失败（HTTP ${ordRes.status}）`, creds));
       }
+      if (onEvidence) observePendingPage('binance', ordRes.data, onEvidence);
       const orders: RemotePendingOrderInfo[] = [];
       const seen = new Set<string>();
       for (const item of ordRes.data) {
         if (!isRecord(item) || typeof item.symbol !== 'string' || !item.symbol) throw new ShapeError('Binance 挂单缺少合约');
         if (!TARGET_SYMBOLS.has(item.symbol)) continue;
         const order = pendingOrder('binance', item, item.symbol as BitgetKoruSymbol);
-        onEvidence?.(order);
         const key = order.symbol + ':' + order.ordId;
         if (seen.has(key)) throw new VenueClientError('binance', 'read-failed', 'Binance 同合约挂单重复');
         seen.add(key);
         orders.push(order);
       }
+      const algoRes = parallelPlans ?? await plans();
       const algoStatus = classifyBinanceCode(algoRes);
       if (!algoStatus.ok || !Array.isArray(algoRes.data)) {
         throw new VenueClientError('binance', 'read-failed', redactSecrets(`Binance 条件单读取失败（HTTP ${algoRes.status} ${algoStatus.msg}）`, creds));
@@ -1692,6 +1742,36 @@ export function createOkxClient(options: VenueClientOptions & {
     return mul(contracts, mult);
   }
 
+  async function observeOkxPage(rows: unknown[], observe: PendingObserver, signal: AbortSignal) {
+    // 各合约独立折股。另一合约规格读取失败时仍先留住本单反证，禁止用默认乘数。
+    const groups = new Map<BitgetKoruSymbol, Record<string, unknown>[]>();
+    for (const row of rows) {
+      if (!isRecord(row) || typeof row.instId !== 'string' || !TARGET_OKX_INST_IDS.has(row.instId)) continue;
+      const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
+      const group = groups.get(symbol) ?? [];
+      if (!groups.has(symbol)) groups.set(symbol, group);
+      group.push(row);
+    }
+    const results = await Promise.allSettled([...groups].map(async ([symbol, group]) => {
+      const spec = await getOkxContractSpec(symbol, signal);
+      for (const row of group) {
+        const type = typeof row.ordType === 'string' ? row.ordType : undefined;
+        observe({
+          venue: 'okx', symbol, isAlgo: false, orderType: type, tif: type,
+          ordId: evidenceField(() => identifier(row.ordId, 'ordId')),
+          clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : undefined,
+          side: evidenceField(() => tradeSide(row.side)),
+          positionSide: evidenceField(() => positionSide(row.posSide)),
+          reduceOnly: evidenceField(() => reduceFlag(row.reduceOnly)),
+          qty: evidenceField(() => contractsToShares(amount(row.sz, 'sz'), spec.mult)),
+          filledQty: evidenceField(() => contractsToShares(amount(row.accFillSz, 'accFillSz', 'nonnegative'), spec.mult)),
+          price: type === 'market' ? '0' : evidenceField(() => amount(row.px, 'px')),
+        });
+      }
+    }));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+  }
+
   function parseOkxReply(reply: HttpReply): { code: string | null; msg: string; data: unknown[] } {
     const root = isRecord(reply.data) ? reply.data : null;
     const code = typeof root?.code === 'string' ? root.code : null;
@@ -1860,49 +1940,35 @@ export function createOkxClient(options: VenueClientOptions & {
         }
         const data = await signedGet(creds, '/api/v5/trade/orders-pending', { instType: 'SWAP', limit: String(PAGE_SIZE), ...(after ? { after } : {}) }, signal);
         const rows = data ?? [];
+        if (onEvidence) await observeOkxPage(rows, onEvidence, signal);
         let lastId = '';
-        // 人工复核逐字段读取反证，整页读完仍按原规则拒绝缺字段、重复单号等异常。
-        let pageError: unknown;
-        const field = <T>(parse: () => T) => {
-          try { return parse(); } catch (err) {
-            if (!onEvidence) throw err;
-            pageError ??= err;
-            return undefined;
-          }
-        };
         for (const item of rows) {
-          const row = field(() => record(item, 'OKX 挂单'));
-          if (!row) continue;
-          const ordId = field(() => identifier(row.ordId, 'ordId'));
-          if (ordId) {
-            lastId = ordId;
-            if (seenOrders.has(ordId)) pageError ??= new VenueClientError('okx', 'read-failed', 'OKX 挂单重复');
-            seenOrders.add(ordId);
-          }
-          if (typeof row.instId !== 'string' || !row.instId) {
-            pageError ??= new ShapeError('OKX 挂单缺少合约');
-            continue;
-          }
+          const row = record(item, 'OKX 挂单');
+          const ordId = identifier(row.ordId, 'ordId');
+          lastId = ordId;
+          if (seenOrders.has(ordId)) throw new VenueClientError('okx', 'read-failed', 'OKX 挂单重复');
+          seenOrders.add(ordId);
+          if (typeof row.instId !== 'string' || !row.instId) throw new ShapeError('OKX 挂单缺少合约');
           if (!TARGET_OKX_INST_IDS.has(row.instId)) continue;
           const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
           const spec = await getOkxContractSpec(symbol, signal);
-          const orderType = typeof row.ordType === 'string' ? row.ordType : '';
-          if (!orderType) pageError ??= new ShapeError('OKX 挂单缺少委托类型');
-          const clOrdId = typeof row.clOrdId === 'string' ? row.clOrdId : '';
-          const side = field(() => tradeSide(row.side));
-          const pos = row.posSide == null || row.posSide === '' ? undefined : field(() => positionSide(row.posSide));
-          const reduceOnly = field(() => reduceFlag(row.reduceOnly));
-          const qty = field(() => contractsToShares(amount(row.sz, 'sz', 'positive'), spec.mult));
-          const filledQty = field(() => contractsToShares(amount(row.accFillSz, 'accFillSz', 'nonnegative'), spec.mult));
-          const price = orderType === 'market' ? '0' : field(() => amount(row.px, 'px', 'positive'));
-          const terms = { venue: 'okx' as const, symbol, clOrdId, orderType, tif: orderType, isAlgo: false,
-            ...(pos ? { positionSide: pos } : {}) };
-          onEvidence?.({ ...terms, ordId, side, reduceOnly, qty, filledQty, price });
-          if (ordId && side && reduceOnly != null && qty && filledQty && price) {
-            orders.push({ ...terms, ordId, side, reduceOnly, qty, filledQty, price });
-          }
+          if (typeof row.ordType !== 'string' || !row.ordType) throw new ShapeError('OKX 挂单缺少委托类型');
+          orders.push({
+            venue: 'okx',
+            symbol,
+            ordId,
+            clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : '',
+            side: tradeSide(row.side),
+            ...(row.posSide == null || row.posSide === '' ? {} : { positionSide: positionSide(row.posSide) }),
+            reduceOnly: reduceFlag(row.reduceOnly),
+            orderType: row.ordType,
+            tif: row.ordType,
+            qty: contractsToShares(amount(row.sz, 'sz', 'positive'), spec.mult),
+            filledQty: contractsToShares(amount(row.accFillSz, 'accFillSz', 'nonnegative'), spec.mult),
+            price: row.ordType === 'market' ? '0' : amount(row.px, 'px', 'positive'),
+            isAlgo: false,
+          });
         }
-        if (pageError) throw pageError;
         if (rows.length < PAGE_SIZE) break;
         if (!lastId) {
           throw new VenueClientError('okx', 'read-failed', 'OKX 挂单分页缺少游标（L093）');

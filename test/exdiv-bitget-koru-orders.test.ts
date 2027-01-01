@@ -216,6 +216,126 @@ test('四腿换版核单先保留缺字段挂单的更高成交下界和异主�
   }
 });
 
+test('四腿换版复核先保存普通挂单整页反证，解析、翻页或策略单失败后重启仍拒绝低报', async t => {
+  for (const [source, fault] of [
+    ['binance', '缺价格'], ['binance', '缺持仓方向'], ['binance', '策略单断线'], ['binance', '多行反向'],
+    ['bitget', '缺数量'], ['bitget', '缺价格'], ['bitget', '超长页'], ['bitget', '多行反向'],
+    ['uta', '缺价格'], ['uta', '多行反向'], ['uta', '续页断线'], ['uta', '策略单断线'],
+  ] as const) {
+    await t.test(`${source} ${fault}`, async t => {
+      const bn = source === 'binance', uta = source === 'uta';
+      const venue = bn ? 'binance' : 'bitget';
+      const f = fixture(t, venue);
+      const cfg = f.h.venues[venue];
+      cfg.uid = f.account.uid = `75${process.pid}03`;
+      f.account.accountId = venue + '-dedicated';
+      if (uta) {
+        cfg.uta = true;
+        f.account.credentials.bitgetUtaUid = cfg.uid;
+      }
+      const create = () => createBitgetKoruEngine({ dataDir: f.dir, store: f.store, fetch: f.fetchImpl, now: f.h.now, handoffMinGapMs: 2 });
+      let engine = create();
+      const keep = setInterval(() => {}, 1000);
+      try {
+        const configure = bn ? engine.configureBinanceAccount : engine.configureBitgetAccount;
+        const input = { source: 'dedicated', ...f.account.credentials };
+        await configure(input, { requestId: 'create' });
+        f.h.behavior.placeMode = () => ({ fillQty: '2' });
+        f.h.behavior.fillsEmptyWhenFilled = { [venue]: true };
+        assert.equal((await f.execute()).status, 'uncertain');
+        f.store.upsertJob({ ...f.job, status: 'attention' });
+        f.h.behavior.fillsEmptyWhenFilled = {};
+        const pendingReviewId = engine.stateView().accounts[venue].pendingReviewId;
+        await configure({ ...input, apiSecret: 'rotated', pendingReviewId }, { requestId: 'rotate' });
+        const before = f.requests.length;
+        const { clOrdId, ordId, symbol, price, qty, side } = f.h.orders[0]!;
+        const total = bn ? 'executedQty' : uta ? 'cumExecQty' : 'baseVolume';
+        const row: Record<string, unknown> = { orderId: ordId, symbol, price, side, [total]: '3',
+          ...(bn ? { clientOrderId: clOrdId, type: 'LIMIT', timeInForce: 'GTX', origQty: qty, positionSide: 'BOTH', reduceOnly: false }
+            : { clientOid: clOrdId, orderType: 'limit', marginMode: 'crossed', ...(uta
+              ? { category: 'USDT-FUTURES', qty, timeInForce: 'post_only', reduceOnly: 'no', posSide: 'long',
+                  orderStatus: 'partially_filled', holdMode: 'one_way_mode' }
+              : { size: qty, force: 'post_only', reduceOnly: 'NO', posSide: 'net' }) }) };
+        if (fault === '缺价格') delete row.price;
+        if (fault === '缺持仓方向') delete row.positionSide;
+        if (fault === '缺数量') delete row.size;
+        const conflict = fault === '多行反向';
+        const rows = conflict ? [null, row, { ...row, [total]: '4', side: bn ? 'buy' : 'sell', price: undefined }]
+          : fault === '超长页' ? [...Array(100).fill(null), row] : [row];
+        let persistedBeforeFailure = false;
+        f.mock.fetch = async (url, init) => {
+          const { pathname, searchParams } = new URL(url);
+          if ((fault === '策略单断线' && pathname.endsWith(bn ? '/openAlgoOrders' : '/unfilled-strategy-orders'))
+            || (fault === '续页断线' && searchParams.get('cursor') === 'next')) {
+            persistedBeforeFailure = f.read().filledQty === '3';
+            throw new Error('offline');
+          }
+          if (bn && pathname.endsWith('/openOrders')) return Response.json(rows);
+          if (uta && pathname.endsWith('/unfilled-orders')) {
+            return Response.json({ code: '00000', data: { list: rows, cursor: fault === '续页断线' ? 'next' : '' } });
+          }
+          if (source === 'bitget' && pathname.endsWith('/orders-pending')) {
+            return Response.json({ code: '00000', data: { entrustedList: rows, endId: '' } });
+          }
+          return f.h.fetch(url, init);
+        };
+        const first = await engine.reconcile({}, { requestId: 'first' });
+        assert.equal(first.job.status, 'attention', first.job.message!);
+        if (fault.endsWith('断线')) assert.ok(persistedBeforeFailure, first.job.message!);
+        assert.equal(f.read().filledQty, conflict ? '4' : '3', first.job.message!);
+        assert.equal(!!f.read().ownerConflict, conflict, first.job.message!);
+        f.mock.fetch = f.h.fetch;
+        engine.close();
+        engine = create();
+        await engine.tickAuto();
+        const result = await engine.reconcile({}, { requestId: 'second' });
+        assert.match(result.job.message!, conflict ? /登记原单冲突/ : /低于已见成交量/);
+        assert.equal(f.read().filledQty, conflict ? '4' : '3');
+        assert.equal(f.read().bookedFilledQty, '0');
+        assert.equal(f.owned(), '0');
+        assert.equal(f.store.listUnresolvedOrders().length, 1);
+        assert.equal(f.h.placedRequests.length, 1);
+        assert.ok(f.requests.slice(before).every(p => p.startsWith('GET ')));
+      } finally { clearInterval(keep); engine.close(); }
+    });
+  }
+});
+
+test('四腿挂单留证写入异常原样上抛，未带留证回调的 Binance 仍并行查询', async t => {
+  for (const source of ['bitget', 'uta', 'okx', 'binance'] as const) {
+    const venue = source === 'uta' ? 'bitget' : source;
+    const f = fixture(t, venue);
+    const cfg = venue === 'okx' ? f.h.venues.okxByApiKey.get('okx-key-1')! : f.h.venues[venue];
+    if (source === 'uta') {
+      cfg.uta = true;
+      f.account.credentials.bitgetUtaUid = cfg.uid;
+    }
+    cfg.pendingOrders = [{ symbol: KORU_SYMBOL, ordId: '991', clOrdId: 'sample', price: '100', qty: '10',
+      side: 'sell', reduceOnly: false, orderType: venue === 'okx' ? 'post_only' : venue === 'bitget' ? 'limit' : 'LIMIT',
+      tif: venue === 'binance' ? 'GTX' : 'post_only' }];
+    const client = f.deps.getClient(venue);
+    const error = new Error('写入下界失败');
+    let identitySeen = false;
+    await assert.rejects(client.readPendingOrders(f.account.credentials, AbortSignal.timeout(5000), undefined,
+      () => { identitySeen = true; }, () => { throw error; }), err => err === error);
+    assert.equal(identitySeen, false);
+    assert.ok(!f.requests.some(p => /openAlgoOrders|unfilled-strategy-orders|orders-algo-pending|orders-plan-pending/.test(p)));
+    if (venue !== 'binance') continue;
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    f.mock.fetch = async (url, init) => {
+      if (new URL(url).pathname.endsWith('/openOrders')) await blocked;
+      return f.h.fetch(url, init);
+    };
+    const request = client.readPendingOrders(f.account.credentials, AbortSignal.timeout(5000));
+    await new Promise(resolve => setImmediate(resolve));
+    const parallel = f.requests.some(p => p.endsWith('/openAlgoOrders'));
+    release();
+    assert.equal((await request).orders.length, 1);
+    assert.ok(parallel);
+  }
+});
+
 for (const [venue, path, cumulative] of [
   ['bitget', '/api/v2/mix/order/detail', 'baseVolume'],
   ['binance', '/fapi/v1/order', 'executedQty'],

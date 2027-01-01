@@ -100,7 +100,15 @@ export async function nextRequest(page, pattern) {
   return { taken: promise };
 }
 
-export const json = (route, body, status = 200) => route.fulfill({ json: body, status });
+export const json = async (route, body, status = 200) => {
+  // Shell fixtures replace module flags, never the server-authenticated session.
+  if (status === 200 && new URL(route.request().url()).pathname === '/api/shell') {
+    const response = await route.fetch();
+    const scope = response.headers()['x-pa-trade-session'];
+    if (scope) return route.fulfill({ json: body, status, headers: { 'x-pa-trade-session': scope } });
+  }
+  return route.fulfill({ json: body, status });
+};
 
 // Chromium can finish cancelling an intercepted request before its simulated late response is released.
 export async function lateReply(route, body) {

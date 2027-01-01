@@ -1431,13 +1431,14 @@ test('P1-1 人工接管后禁止按平仓持仓将 unknown 篡改为 not-created
   await h.ex.reviewHandoff(again(), SESSION);
   assert.equal(h.ex.confirmedJobStops([]), null);
   assert.match(h.ex.handoffs().items[0]!.message, /成交下限 1/);
-  h.store.db.exec("CREATE TEMP TRIGGER abort_review_floor BEFORE UPDATE ON operations WHEN json_extract(OLD.json,'$.handoffReading')=1 BEGIN SELECT RAISE(ABORT, '独立留证中断'); END");
+  h.store.db.exec("CREATE TEMP TRIGGER abort_review_floor BEFORE UPDATE ON operations WHEN json_extract(OLD.json,'$.handoffReading') IS NOT NULL BEGIN SELECT RAISE(ABORT, '独立留证中断'); END");
   await assert.rejects(h.ex.reviewHandoff(again(), SESSION), /独立留证中断/);
   h.store.db.exec("DROP TRIGGER abort_review_floor");
   h.ex.close();
   assert.equal(h.restart().acquire(), true);
   await h.ex.reviewHandoff(again(), SESSION);
-  assert.match(h.ex.handoffs().items[0]!.message, /上次读取中断/);
+  assert.match(h.ex.handoffs().items[0]!.message, /成交下限 1/);
+  assert.ok(h.ex.jobView(jobId).events.some(item => item.type === 'handoff-evidence'));
   assert.equal(h.ex.confirmedJobStops([]), null);
   h.binance.query = query;
   const final = again();
@@ -1938,3 +1939,66 @@ test('人工接管后身份冲突独立于事件留存，重启不能以同号�
   assert.match(row.message, /身份或累计量冲突/);
   assert.equal(row.review, null);
 }, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, absentChecks: 2, unresolvedGraceMs: 1_000 } }));
+
+test('查单途中接管和重复确认固定同一次留证，独立通道中断后同号满成也不能抵销异主', async t => {
+  for (const scenario of ['事件失败', '独立冲突', '两路失败'] as const) await t.test(scenario, () => withHarness(async h => {
+    bindAccounts(h.ex);
+    const { jobId } = await previewAndConfirm(h);
+    h.binance.inject({ operation: 'place', mode: 'lost-response' });
+    h.binance.inject({ operation: 'query', mode: 'not-found', times: 100 });
+    for (let i = 0; i < 20 && h.ex.jobView(jobId).status !== 'attention'; i++) {
+      await h.ex.tickJobs();
+      h.advance(1_000);
+    }
+    assert.equal(h.ex.jobView(jobId).status, 'attention');
+    const sends = [h.binance.calls.place, h.binance.calls.cancel, h.bybit.calls.place];
+    h.binance.clearFaults();
+    const query = h.binance.query.bind(h.binance);
+    const op = () => JSON.parse(String(h.store.db.prepare('SELECT json FROM operations WHERE job_id=? AND leg=0').get(jobId)!.json)) as Operation;
+    h.binance.query = async (...args) => {
+      const found = await query(...args);
+      assert.ok(found);
+      const at = () => h.store.db.prepare("SELECT json_extract(json,'$.acknowledgedAt') AS at FROM jobs WHERE id=?").get(jobId)!.at;
+      h.ex.acknowledge(jobId, randomUUID(), SESSION);
+      const first = at();
+      h.advance(50);
+      h.ex.acknowledge(jobId, randomUUID(), SESSION);
+      assert.equal(at(), first);
+      assert.equal(typeof op().handoffReading, 'string');
+      if (scenario === '事件失败') return found;
+      throw new OrderOwnerConflict('read-failed', '原号异主');
+    };
+    if (scenario !== '事件失败') h.store.db.exec("CREATE TEMP TRIGGER fail_order BEFORE UPDATE ON operations WHEN json_extract(OLD.json,'$.handoffReading') IS NOT NULL BEGIN SELECT RAISE(ABORT, '委托无法留证'); END");
+    h.store.db.exec("CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON events WHEN NEW.type IN ('operation-reconciled','order-identity-mismatch'" + (scenario === '两路失败' ? ",'handoff-evidence'" : '') + ") BEGIN SELECT RAISE(ABORT, '事件无法留证'); END");
+    await h.ex.tickJobs();
+    assert.equal(h.ex.jobView(jobId).locked, false);
+    if (scenario === '事件失败') assert.equal(op().cancelEvidence?.filledQuantity, '1');
+    else assert.ok(op().handoffReading);
+    h.store.db.exec('DROP TRIGGER fail_receipt; DROP TRIGGER IF EXISTS fail_order');
+    h.ex.close();
+    assert.equal(h.restart().acquire(), true);
+    h.binance.query = scenario === '事件失败' ? async (...args) => {
+      const found = await query(...args);
+      assert.ok(found);
+      return { ...found, filledQuantity: '0', averagePrice: null, status: 'canceled', terminal: true };
+    } : query;
+    for (let i = 0; i < 5; i++) { h.advance(10_000); await h.ex.tickJobs(); }
+    assert.equal(h.ex.confirmedJobStops([]), null);
+    assert.equal(op().filledQuantity, '0');
+    h.binance.query = query;
+    const row = h.ex.handoffs().items[0]!;
+    if (scenario === '独立冲突') {
+      assert.ok(op().identityMismatchAt);
+      assert.equal(row.review, null);
+    } else {
+      assert.ok(row.review);
+      const result = await h.ex.reviewHandoff({ requestId: randomUUID(), jobId, review: row.review }, SESSION);
+      if (scenario === '两路失败') {
+        assert.match(result.message, /无法排除异主/);
+        assert.equal(op().handoffIncomplete, true);
+        assert.equal(h.ex.confirmedJobStops([]), null);
+      } else assert.equal(h.ex.confirmedJobStops([]), 0);
+    }
+    assert.deepEqual([h.binance.calls.place, h.binance.calls.cancel, h.bybit.calls.place], sends);
+  }, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, absentChecks: 2, unresolvedGraceMs: 1_000 } }));
+});

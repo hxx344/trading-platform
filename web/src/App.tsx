@@ -373,7 +373,7 @@ export function App() {
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
   // Never initialize the pending-command store of a deep link before shell identifies the login.
-  const awaitingLogin = !tradeSessionReady() && ['mev', 'apyx', 'options', 'varlighter', 'exdiv-arb', 'native-spread', 'oil', 'hynix', 'goldoil'].includes(route.page);
+  const awaitingLogin = !tradeSessionReady() && ['mev', 'apyx', 'options', 'varlighter', 'exdiv-arb', 'oil', 'hynix', 'goldoil'].includes(route.page);
   function pageContent() {
     switch (route.page) {
       case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} />;
@@ -416,7 +416,7 @@ export function App() {
           route.page === 'crossex' ? [state?.generation, state?.transport, cross] : native])} route={route} native={native} cross={cross}
           hasPerpetualMonitor={hasPerpetualMonitor} hasVarScreener={Boolean(state?.modules.varScreener)}
           onExpired={onExpired} retired={Boolean(state?.retired)}
-          nativeWritable={!!state?.modules.nativeSpread && !state.retired && !expired && !readAccessDenied(error)} />;
+          nativeWritable={tradeSessionReady() && !!state?.modules.nativeSpread && !state.retired && !expired && !readAccessDenied(error)} />;
       }
       case 'exdiv-arb': return state?.modules.exdivArb === false
         ? <DisabledModulePanel label="除息套利" />

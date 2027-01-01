@@ -6,6 +6,7 @@ import { ContractError } from '../contracts.ts';
 import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
+import type { StopFailure, StopTrace } from './stop-trace.ts';
 import { isGenericChildOrder, isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { koruBalanceKind } from './order-identity.ts';
@@ -467,12 +468,37 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
     if (row.rejection) throw conflict(row.rejection);
     return row.receipt;
   }
+  function stopScope() {
+    const { job, bindingVersion, binding, inBatch } = state, batch = job?.genericRepair;
+    if (!inBatch || !binding || !job || job.status !== 'review' || !batch || batch.binding !== bindingVersion) return;
+    return digest(JSON.stringify([id, binding.uid, bindingVersion, job.id, batch.batch, batch.pair]));
+  }
+
+  // 旧库无此附表。读取只使用已打开的连接，不建库、不建表、不持有写锁。
+  function latestStopFailure(): StopFailure | undefined {
+    const scope = stopScope();
+    if (!db || !scope || closed) return;
+    try {
+      const row = db.prepare('SELECT payload FROM stop_diagnostics WHERE groupKey=? AND scope=?').get(id, scope);
+      if (typeof row?.payload === 'string' && row.payload.length <= 512) return JSON.parse(row.payload);
+    } catch { /* 诊断不可用不影响读取执行账本 */ }
+  }
+
   // An explicit rejection never touches the active job, account revision or concurrent preview.
-  function refuse(cmd: Command, reason: string, at: number) {
+  function refuse(cmd: Command, reason: string, at: number, trace?: StopTrace) {
     assertOpen();
     assertWriter();
-    const { stmts: s } = ensureDb();
+    const { db: handle, stmts: s } = ensureDb();
     s.insertCmd.run(cmd.requestId, cmd.operation, cmd.subject, cmd.hash, at, null, reason);
+    // 先保证拒绝回执落盘。仅在用户主动发起的复核被拒后覆盖本组的上次诊断。
+    if (cmd.operation === 'control' && trace?.scope) {
+      try {
+        if (trace.scope !== stopScope()) return;
+        handle.exec('CREATE TABLE IF NOT EXISTS stop_diagnostics (groupKey TEXT PRIMARY KEY, scope TEXT NOT NULL, payload TEXT NOT NULL)');
+        handle.prepare('INSERT OR REPLACE INTO stop_diagnostics(groupKey,scope,payload) VALUES(?,?,?)')
+          .run(id, trace.scope, JSON.stringify(trace.failure(at)));
+      } catch { /* 诊断写入失败不能改写已经拒绝的请求 */ }
+    }
   }
   // No state escapes an unsuccessful commit. The revision also fences a replaced writer's stale snapshot.
   function commit(
@@ -1033,6 +1059,7 @@ export function openLedger(dir: string, assertWriter: () => void, onBlock?: () =
   }
   return {
     batchHedges,
+    stopScope, latestStopFailure,
     updateAll(change: ChangeAll, result?: Decision, forceRevisions = false) {
       if (blocked()) throw conflict('委托证据尚未落盘，暂停变更');
       commit(() => {}, result, undefined, undefined, change, forceRevisions);

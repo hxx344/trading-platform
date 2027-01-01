@@ -2333,7 +2333,8 @@ test('MCP module_state(crossex)：按组合查 state、local-history 参数校�
       };
     }
     return { selectedPairKey: 'BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1',
-      job: { pushChecks: [{ at: 123, reason: '自动修复保护价内深度不足', count: 7, resultMessage: '继续自动复查' }] } };
+      job: { genericRepair: { stopReview: { lastFailure: { check: 'trade-page', rows: 100 } } },
+        pushChecks: [{ at: 123, reason: '自动修复保护价内深度不足', count: 7, resultMessage: '继续自动复查' }] } };
   }) as Get;
 
   const pair = 'BYBIT_FUTURE_MAGMA_USDT:LONG|BINANCE_FUTURE_MAGMA_USDT:SHORT|qty:1';
@@ -2343,6 +2344,9 @@ test('MCP module_state(crossex)：按组合查 state、local-history 参数校�
   const stRes = await call(fakeGet, 'module_state', { module: 'crossex', view: 'state', pair }, async () => ['portfolio']);
   assert.equal(stRes.result?.isError, undefined);
   assert.equal(JSON.parse(stRes.result!.content[0]!.text).job.pushChecks[0].count, 7);
+  assert.deepEqual(JSON.parse(stRes.result!.content[0]!.text).job.genericRepair.stopReview.lastFailure, { check: 'trade-page', rows: 100 });
+  assert.equal((await call(fakeGet, 'module_state', { module: 'crossex', view: 'state', pair }, async () => ['public'])).result?.isError, true);
+  assert.equal(seen.length, 1);
   assert.match((await call(fakeGet, 'module_state', { module: 'crossex', view: 'state' }, async () => ['public'])).result!.content[0]!.text, /没有 portfolio 范围/);
   assert.ok(seen.some(p => p === `/api/crossex/state?pair=${encodeURIComponent(pair)}`));
   // invalid pair rejected

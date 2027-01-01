@@ -2,6 +2,7 @@ import { canonical } from './portfolio.ts';
 import { ContractError, exactSecretKeys } from '../contracts.ts';
 import { validTradeRequestId } from '../trade-request.ts';
 import type { Runtime } from './execution.ts';
+import type { StopTrace } from './stop-trace.ts';
 import { currentAsterQuote } from './aster-rules.ts';
 import { conflict, digest, type Command, type Ledger } from './ledger.ts';
 import type { Market } from './market.ts';
@@ -116,11 +117,11 @@ export function commandJournal(
     accepted = undefined;
     alreadyRecorded = true;
   }
-  function failed(error: unknown, release: () => void) {
+  function failed(error: unknown, release: () => void, trace?: StopTrace) {
     if (accepted) return accepted;
     if (!book.state.binding) release();
     const message = error instanceof ContractError ? error.message : reason(error);
-    if (!alreadyRecorded) book.refuse(cmd, message, now());
+    if (!alreadyRecorded) book.refuse(cmd, message, now(), trace);
     throw conflict(message);
   }
   return {

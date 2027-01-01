@@ -150,6 +150,76 @@ function projectMakerStats(stats?: MakerStats) {
     ...(Object.keys(assetChecks).length ? { assetChecks } : {}) } };
 }
 
+type StopReview = NonNullable<CrossExLocalSnapshot['stopReview']>;
+const stopChecks: Record<import('./crossex/stop-trace.ts').StopCheck, string> = {
+  'order-read': '原单详情读取未通过', 'order-history': '历史原单未能唯一确认', 'order-page': '原单历史分页不完整',
+  'order-fields': '原单字段缺失或不合规', 'order-missing': '未查到原单', 'order-time': '原单更新时间与本地记录不同',
+  'order-amount': '原单累计金额缺失或不符', 'order-average': '原单均价缺失或不符', 'order-mismatch': '原单与本批证据不符',
+  'trade-read': '逐笔读取未通过', 'trade-page': '逐笔分页不完整或达到页上限', 'trade-fields': '逐笔字段缺失或不合规',
+  'trade-identity': '逐笔身份或合约未核清', 'trade-duplicate': '页内成交号重复', 'trade-window': '成交时间超出查询区间',
+  'trade-missing': '未取得原单逐笔', 'trade-quantity': '逐笔合计与满成数量不同', 'trade-amount': '逐笔金额与均价或累计额不符',
+  'trade-conflict': '逐笔与已知回报冲突', progress: '中间累计量或均价未核清', 'two-reads': '两轮成交证据不同',
+  scope: '任务或账户状态变化', 'account-read': '账户读取未通过', 'account-positions': '持仓或委托列表未核清',
+  'account-identity': '原仓身份未核清', 'position-time': '持仓时间未核清', 'account-version': '账户快照时间或版本未核清',
+  'private-reads': '并发读取未结清', commit: '停止交接未完成',
+};
+function stopCount(n?: number) {
+  return n !== undefined && Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+function stopFailureView(f: StopReview['lastFailure']) {
+  if (!f || !stopCount(f.at) || (f.round !== 1 && f.round !== 2) || !['maker', 'hedge', 'both'].includes(f.leg) ||
+      typeof f.check !== 'string' || !Object.hasOwn(stopChecks, f.check)) return null;
+  return {
+    at: f.at, round: f.round, leg: f.leg, check: f.check, detail: stopChecks[f.check],
+    rows: stopCount(f.rows), reportedTotal: stopCount(f.reportedTotal), matched: stopCount(f.matched),
+    matchedQty: stopNumber(f.matchedQty), matchedAmount: stopNumber(f.matchedAmount),
+    timeDeltaMs: Number.isSafeInteger(f.timeDeltaMs) ? f.timeDeltaMs : null,
+    readFailure: f.readFailure && ['auth', 'network', 'http', 'invalid', 'pagination'].includes(f.readFailure) ? f.readFailure : null,
+  };
+}
+
+// 以本腿合约为单位。只累计实有字段，不从一腿推另一腿，不把缺失量价补成零。
+const FragmentDecimal = Decimal.clone({ precision: 144 });
+function stopNumber(s: unknown) {
+  return typeof s === 'string' && /^(?:0|[1-9]\d{0,29})(?:\.\d{1,36})?$/.test(s) && /[1-9]/.test(s) ? s : null;
+}
+function stopLegView(leg: StopReview['maker'], venue: 'OKX' | 'BINANCE') {
+  const filled = stopNumber(leg.filled), executedAmount = stopNumber(leg.executedAmount);
+  let qty = new FragmentDecimal(0), amount = new FragmentDecimal(0), quantified = 0, priced = 0;
+  const fragments = leg.fragments.map(t => {
+    const size = stopNumber(t.qty), price = stopNumber(t.price);
+    if (size) {
+      qty = qty.plus(size);
+      quantified++;
+      if (price) {
+        amount = amount.plus(new FragmentDecimal(size).mul(price));
+        priced++;
+      }
+    }
+    return { qty: size, price, at: stopCount(t.at), identityConflict: t.identityConflict === true };
+  });
+  const completeQty = quantified > 0 && quantified === fragments.length && !!filled && qty.eq(filled);
+  return {
+    venue, filled, average: stopNumber(leg.average), executedAmount, at: stopCount(leg.at),
+    truncatedPlaces: leg.truncatedPlaces === 6 || leg.truncatedPlaces === 7 ? leg.truncatedPlaces : null,
+    disputed: leg.disputed === true, strictAmount: leg.strictAmount === true, preciseAverage: stopNumber(leg.preciseAverage),
+    progressCount: stopCount(leg.progressCount), averageCheckCount: stopCount(leg.averageCheckCount),
+    retained: {
+      count: fragments.length, quantified, priced, knownQty: quantified ? qty.toFixed() : null,
+      knownAmount: priced ? amount.toFixed() : null,
+      fullAmountMatches: completeQty && priced === quantified && executedAmount ? amount.eq(executedAmount) : null,
+      identityConflict: fragments.some(t => t.identityConflict), samples: fragments.slice(0, 8), truncated: fragments.length > 8,
+    },
+  };
+}
+function stopReviewView(data: StopReview) {
+  return {
+    localCandidate: data.localCandidate === true, confirmedConflict: data.confirmedConflict === true,
+    hasPositionIdentity: data.hasPositionIdentity === true, lastFailure: stopFailureView(data.lastFailure),
+    maker: stopLegView(data.maker, 'OKX'), hedge: stopLegView(data.hedge, 'BINANCE'),
+  };
+}
+
 /**
  * Read-only local projection for GET /api/crossex/state (portfolio scope, 0 external HTTP calls).
  * Drops credential fingerprint & sessionScope; maps UID into `accountId` and order/trade refs into redacted order fields.
@@ -295,6 +365,7 @@ export function readTokenCrossExStateView(snap: CrossExLocalSnapshot): unknown {
       }),
       ...(job.genericRepair ? {
         genericRepair: {
+          ...(snap.stopReview ? { stopReview: stopReviewView(snap.stopReview) } : {}),
           hasFirst: Boolean(job.genericRepair.first),
           firstFilled: job.genericRepair.first?.filled ?? null,
           hedged: job.genericRepair.hedged,

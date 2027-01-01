@@ -3,7 +3,11 @@ import { createHmac } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { createRedactor } from '../src/read-redact.ts';
+import { readTokenCrossExStateView } from '../src/read-projections.ts';
+import { StopTrace } from '../src/crossex/stop-trace.ts';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { createSpecHistory } from '../src/crossex/book-spec.ts';
 import { createClient, OrderEvidence, ReadFailure } from '../src/crossex/client.ts';
@@ -174,6 +178,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     cancelCalls: 0,
     placeCalls: 0,
     accountCalls: 0,
+    httpCalls: 0,
     protectionCalls: 0,
     readBackoffMs: 0,
     hideOrders: false,
@@ -275,6 +280,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
   const fetchMock: typeof fetch = async (input, init) => {
+    state.httpCalls++;
     const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
     const path = url.pathname.replace(/^.*\/crossex\//, '');
     const method = (init?.method ?? 'GET').toUpperCase();
@@ -846,6 +852,7 @@ test('CX-PEPE-STOP 旧争议重启后仅明确确认并双读原单逐笔和实�
     assert.equal(state.job!.nextAt, null);
     assert.equal(state.job!.autoResume, undefined);
     assert.equal(state.job!.genericRepair, undefined);
+    assert.equal(service.readonlyStateForPair(pairKey(PEPE_PAIR))?.stopReview, undefined);
     assert.equal(state.inBatch, false);
     assert.equal(h.state.placeCalls, 2);
     assert.equal(h.state.cancelCalls, 0);
@@ -859,6 +866,111 @@ test('CX-PEPE-STOP 旧争议重启后仅明确确认并双读原单逐笔和实�
     assert.equal(reopened.state.ownedBySymbol![SYM_A], '8667000');
     assert.equal(reopened.state.ownedBySymbol![SYM_B], '-8667000000');
   } finally { reopened.close(); }
+});
+
+test('CX-PEPE-STOP-MCP 旧批只读诊断不触网，拒绝环节隔离留存且不改回执、版本或归属', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = await sixthPlaceBatch(t, true);
+  h.runtime.link?.close();
+  h.book.close();
+  saveCredentials(h.dir, CREDS);
+  const open = () => openCrossEx({ dir: h.dir, assertWriter() {}, now: Date.now, pause: h.runtime.pause,
+    holdLocks: async () => ({ release() {} }), market: h.runtime.market,
+    clientFactory: (_creds, _fetch, guard) => h.runtime.client(guard),
+  });
+  let service = open();
+  const db = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'));
+  const key = pairKey(PEPE_PAIR);
+  const redact = createRedactor(Buffer.alloc(32, 7));
+  function review(snap = service.readonlyStateForPair(key)!) {
+    const out = redact(readTokenCrossExStateView(snap), '/api/crossex/state') as Record<string, any>;
+    return out.job.genericRepair?.stopReview;
+  }
+  try {
+    await service.tick();
+    const view = await service.state('OKX', 'tester', { pair: PEPE_PAIR });
+    const before = h.state.httpCalls;
+    assert.equal(review(service.readonlyState()), undefined);
+    assert.equal(service.readonlyStateForPair(key + '0')?.stopReview, undefined);
+    const first = review();
+    assert.equal(first.localCandidate, true);
+    assert.equal(first.confirmedConflict, false);
+    assert.equal(first.lastFailure, null);
+    assert.equal(first.hedge.disputed, true);
+    assert.equal(first.hedge.truncatedPlaces, 6);
+    assert.equal(first.hedge.retained.knownQty, '50000');
+    assert.equal(first.hedge.retained.fullAmountMatches, true);
+    assert.equal(first.maker.filled, '50000000');
+    assert.equal(first.maker.retained.knownQty, '50000000');
+    const prefix = service.readonlyStateForPair(key)!;
+    prefix.stopReview!.hedge.fragments.pop();
+    prefix.stopReview!.maker.fragments.length = 0;
+    assert.equal(review(prefix).hedge.retained.knownQty, '37674');
+    assert.equal(review(prefix).hedge.retained.fullAmountMatches, null);
+    assert.equal(review(prefix).maker.retained.knownQty, null);
+    assert.equal(first.hedge.filled, '50000');
+    assert.equal(first.hedge.executedAmount, '194.7962326');
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='stop_diagnostics'").get(), undefined);
+    assert.equal(h.state.httpCalls, before);
+    assert.equal(service.readonlyStateForPair(key)!.revision, view.revision);
+    const send = (requestId: string, revision = view.revision) => service.command('control', {
+      confirm: true, requestId, action: 'stop', jobId: view.job!.id,
+      portfolioKey: key, revision, bindingVersion: view.bindingVersion,
+    }, 'tester');
+    const at = h.orders[0].update_time;
+    h.orders[0].update_time = String(Number(at) + 1);
+    await assert.rejects(send('test-mcp-order-time'), /两腿原单或逐笔成交未核清/);
+    const failed = review();
+    assert.equal(failed.lastFailure.check, 'order-time');
+    assert.equal(failed.lastFailure.timeDeltaMs, 1);
+    assert.equal(failed.lastFailure.leg, 'maker');
+    assert.equal(failed.lastFailure.round, 1);
+    assert.equal(service.readonlyStateForPair(key)!.revision, view.revision);
+    assert.doesNotMatch(JSON.stringify(failed), /cx-m-|cx-i-|trade-501|orderId|tradeId|user_id|test-mcp|scope|bindingVersion/);
+    const readCount = h.state.httpCalls;
+    h.orders[0].update_time = at;
+    t.mock.timers.tick(1000);
+    await assert.rejects(send('test-mcp-order-time'), /两腿原单或逐笔成交未核清/);
+    await assert.rejects(send('test-mcp-stale', view.revision - 1), /状态已变化/);
+    assert.deepEqual(review(), failed);
+    assert.equal(h.state.httpCalls, readCount);
+    service.close();
+    service = open();
+    await service.tick();
+    assert.deepEqual(review(), failed);
+    const { scope, payload } = db.prepare('SELECT scope,payload FROM stop_diagnostics').get()!;
+    db.prepare('UPDATE stop_diagnostics SET scope=?').run('other-batch');
+    assert.equal(review().lastFailure, null);
+    db.prepare('UPDATE stop_diagnostics SET scope=?,payload=?').run(scope, '{"at":1,"check":"__proto__","leg":"both","round":1}');
+    assert.equal(review().lastFailure, null);
+    db.prepare('UPDATE stop_diagnostics SET payload=?').run(payload);
+    const dirty = service.readonlyStateForPair(key)!;
+    Object.assign(dirty.stopReview!.lastFailure!, { raw: 'secret', rows: 'secret', readFailure: 'secret' });
+    const leg = dirty.stopReview!.hedge;
+    Object.assign(leg, { average: 'secret', orderId: 'secret' });
+    for (let i = 0; i < 10; i++) leg.fragments.push({ qty: 'secret', price: 'secret', at: 1, identityConflict: false });
+    assert.doesNotMatch(JSON.stringify(review(dirty)), /secret/);
+    assert.equal(review(dirty).hedge.retained.samples.length, 8);
+    assert.equal(review(dirty).hedge.retained.truncated, true);
+    assert.deepEqual(review(), failed);
+    // 原拒绝先落盘。附表写入失败时不得把拒绝变成受理或重复发起复核。
+    db.exec("CREATE TRIGGER fail_diag BEFORE INSERT ON stop_diagnostics BEGIN SELECT RAISE(ABORT, 'fail'); END");
+    const retry = await service.state('OKX', 'tester', { pair: PEPE_PAIR });
+    h.state.historyHeaders = { 'x-pagination-total': '5' };
+    await assert.rejects(send('test-mcp-fail-diag', retry.revision), /两腿原单或逐笔成交未核清/);
+    const calls = h.state.httpCalls;
+    await assert.rejects(send('test-mcp-fail-diag', retry.revision), /两腿原单或逐笔成交未核清/);
+    assert.equal(h.state.httpCalls, calls);
+    assert.deepEqual(review().lastFailure, failed.lastFailure);
+    db.exec('DROP TRIGGER fail_diag');
+    await assert.rejects(send('test-mcp-next-diag', service.readonlyStateForPair(key)!.revision), /两腿原单或逐笔成交未核清/);
+    const latest = review().lastFailure;
+    assert.deepEqual([latest.check, latest.rows, latest.reportedTotal, latest.timeDeltaMs], ['trade-page', 1, 5, null]);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM stop_diagnostics').get()!.n, 1);
+    assert.equal(service.readonlyStateForPair(key)!.job!.status, 'review');
+    assert.equal(h.state.placeCalls, 2);
+    assert.equal(h.state.cancelCalls, 0);
+  } finally { db.close(); service.close(); }
 });
 
 test('CX-PEPE-STOP-RACE 并行全户读取看见同仓号减仓或外部挂单，旧快照不得停止', async t => {
@@ -1056,7 +1168,13 @@ test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核�
       if (mode === '未决') book.update(s => { s.job!.pending = s.job!.lastOrders[0]; });
     };
     let committed = false;
-    await assert.rejects(verifyPepeStop(runtime, body, () => {}, () => { committed = true; }), mode);
+    const trace = new StopTrace();
+    await assert.rejects(verifyPepeStop(runtime, body, () => {}, () => { committed = true; }, trace), mode);
+    assert.equal(trace.round, 2, mode);
+    if (mode === '分页') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.reportedTotal], ['trade-page', 'maker', 1, 5]);
+    if (mode === '重复') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.matched], ['trade-duplicate', 'hedge', 3, 2]);
+    if (mode === '逐笔缺失') assert.deepEqual([trace.check, trace.leg, trace.matched, trace.matchedQty], ['trade-quantity', 'hedge', 1, '37674']);
+    if (mode === '账本变化') assert.equal(trace.check, 'scope');
     assert.equal(observed, true, mode);
     assert.equal(committed, false, mode);
     assert.equal(book.state.job!.genericRepair!.batch, batch, mode);

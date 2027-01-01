@@ -24,6 +24,7 @@ import {
 import { accountWithKoruVeto, capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
 import { verifyPepeStop } from './pepe-review.ts';
+import { StopTrace } from './stop-trace.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
 import { executionReason } from './open-retry.ts';
@@ -109,6 +110,7 @@ export interface ServiceOptions {
   autoResume?: boolean;
 }
 export interface CrossExLocalSnapshot {
+  readonly stopReview?: ReturnType<typeof import('./pepe-review.ts').stopReviewSnapshot>;
   readonly portfolio?: import('./types.ts').PortfolioView;
   readonly now: number;
   readonly revision: number;
@@ -723,6 +725,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (claim.prior) return claim.prior;
     const { body, maxPair, cmd, confirmation, adlConfig, assertNotPreempted, journal } = claim;
     const { accept } = journal;
+    let stopTrace: StopTrace | undefined;
     try {
       const { s, protectedNav, nextConfig, authorizesAutomation, isRiskWrite, confirmAsterRules } = claim.authorize();
       if (adlConfig) {
@@ -862,6 +865,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           };
           await acquireRecoveryLock();
           const message = '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录';
+          stopTrace = new StopTrace();
           const receipt = await verifyPepeStop(runtime, body, checkScope, () => accept({ message, jobId: job.id }, (draft, at) => {
             disarmAdl(draft, '任务已停止，请人工核查 ADL');
             if (draft.rebalance?.config.enabled) draft.rebalance.config.enabled = false;
@@ -870,7 +874,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             draft.job!.stopRequested = true;
             transition(draft, 'stopped', message, at);
             revokeJobResume(draft);
-          }));
+          }), stopTrace);
           automaticCheck = false;
           runtime.stopMaker?.();
           return receipt;
@@ -1020,7 +1024,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       await refreshLeverage();
       return leverage.result();
     } catch (error) {
-      return journal.failed(error, release);
+      return journal.failed(error, release, stopTrace);
     } finally { commanding = undefined; retireIdleLink(); commandDone?.(); wake(); }
   }
 

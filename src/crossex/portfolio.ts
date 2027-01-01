@@ -15,6 +15,7 @@ import { createMarket, type Market } from './market.ts';
 import { activeOwnedSymbols, isLegacyVenue, isTradingPair,
   legacyKoruSymbol, ownedSymbolMap, pairKey, parsePairConfig, resolvePair } from './pair.ts';
 import { registerPortfolioAdl } from './portfolio-adl.ts';
+import { stopReviewSnapshot } from './pepe-review.ts';
 import { portfolioClient } from './portfolio-account.ts';
 import { holdingIncome, recentFeeSamples } from './portfolio-income.ts';
 import { portfolioErrors as error } from './portfolio-policy.ts';
@@ -632,7 +633,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
   function readonlyStateForPair(pairKeyFilter: string): CrossExLocalSnapshot | null {
     const target = engineForKey(pairKeyFilter);
     if (!target) return null;
-    return { ...target.readonlyState(), portfolio: risk.view() };
+    return { ...target.readonlyState(), portfolio: risk.view(), stopReview: stopReviewSnapshot(target.book, pairKeyFilter) };
   }
   function readonlyLocalHistory(query: CrossExLocalHistoryQuery): CrossExLocalHistorySnapshot | null {
     if (query.pair !== undefined) {

@@ -373,6 +373,8 @@ export interface Observation {
   orderId?: string; at?: number; filled?: string; positive?: boolean; tradeId?: string; tradePrice?: string; conflict?: boolean;
 }
 export interface EvidenceWatch {
+  /** 手动核实已结原号时的本地观察点，不参与订单校验。 */
+  stopTrace?: import('./stop-trace.ts').StopTrace;
   uid: string;
   intent: Intent;
   orderId: string | null;

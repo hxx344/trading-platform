@@ -1,16 +1,17 @@
 import { isDeepStrictEqual } from 'node:util';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { isPairCleanlyMatched, repairExposure, sameBatchScope } from './batch-rules.ts';
-import { adlPositions, cleanMakerReport, completeAccountLists, settlementGap, settlementPart } from './client.ts';
+import { adlPositions, cleanMakerReport, completeAccountLists, ReadFailure, settlementGap, settlementPart } from './client.ts';
 import { Exact, FULL_FILL_TIME_SKEW_MS, lateEvidence, pepeTruncation, samePepeAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
 import { firstOrderDisputed, hasPrivateRead } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { requireOwned } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type Ledger, type PendingEvidence } from './ledger.ts';
-import { iocBatch } from './order-identity.ts';
-import { openOrderSide, resolvePair } from './pair.ts';
+import { iocBatch, isGenericFirstOfBatch } from './order-identity.ts';
+import { openOrderSide, pairKey, resolvePair } from './pair.ts';
 import { BN_PEPE_CONTRACT, OK_PEPE_CONTRACT, pepeHedge } from './pepe.ts';
 import { positionIdentityFor } from './portfolio-account.ts';
+import { StopTrace } from './stop-trace.ts';
 import type { Account, CrossExClient, EvidenceWatch, Observation, Order, Trade } from './types.ts';
 
 const changed = '账户或任务状态已变化，请刷新后重新确认';
@@ -59,6 +60,40 @@ export function reviewBatch(book: Book) {
   }
 }
 
+// 仅给选定组的本地只读视图。已出现明确反证时仍能说明现场，不借诊断恢复人工入口。
+export function stopReviewSnapshot(book: Book, pair: string) {
+  try {
+    const s = book.state, job = s.job, batch = job?.genericRepair, maker = batch?.first, veto = s.hedgeVeto;
+    if (book.blocked || !s.inBatch || !s.binding || job?.status !== 'review' || !batch || !maker || !veto ||
+        batch.pair !== pair || !sameBatchScope(s, job, batch) || batch.batch !== veto.batch ||
+        job.plan.mode !== 'maker' || job.plan.action !== 'open' || job.plan.hedgeOrderType !== 'market' ||
+        pairKey(resolvePair(job.plan)) !== pair || !pepeHedge(resolvePair(job.plan)) ||
+        maker.symbol !== OK_PEPE_CONTRACT || maker.venue !== 'OKX' ||
+        !isGenericFirstOfBatch(maker.text, batch.batch) ||
+        !sameFill(maker, book.currentMakerExecution('text', maker.text))) return;
+    const hedges = book.batchHedges(batch.batch), hedge = hedges[0];
+    if (hedges.length !== 1 || hedge.symbol !== BN_PEPE_CONTRACT || hedge.venue !== 'BINANCE' ||
+        iocBatch(hedge.text) !== batch.batch || !sameFill(hedge, job.lastOrders[0]) ||
+        !sameFill(maker, job.lastOrders[1])) return;
+    const leg = (order: Order) => ({
+      filled: order.filled, average: order.average, executedAmount: order.executedAmount, at: order.at,
+      truncatedPlaces: pepeTruncation(order), disputed: book.hedgeDisputed(order.text),
+      strictAmount: veto.strictAmounts?.[order.text] === true, preciseAverage: veto.preciseAverages?.[order.text],
+      progressCount: Object.keys(veto.progressAverages?.[order.text] ?? {}).length,
+      averageCheckCount: Object.values(veto.averageChecks?.[order.text] ?? {}).reduce((n, list) => n + list.length, 0),
+      fragments: Object.entries(veto.trades?.[order.text] ?? {}).map(([key, t]) => ({
+        qty: t.filled, price: t.tradePrice, at: t.at,
+        identityConflict: !!((t.orderId && t.orderId !== order.id) || (t.tradeId && key !== 'trade-' + t.tradeId)),
+      })),
+    });
+    return {
+      localCandidate: reviewBatch(book) === 'pepe', confirmedConflict: veto.confirmedConflict === true,
+      hasPositionIdentity: !!(batch.positions?.a && batch.positions.b),
+      maker: leg(maker), hedge: leg(hedge), lastFailure: book.latestStopFailure(),
+    };
+  } catch { return; } // 损坏的旧证据不影响读取其余本地状态。
+}
+
 function requireEvidence(value: unknown, message = ordersError): asserts value {
   if (!value) throw conflict(message);
 }
@@ -97,15 +132,19 @@ function verifyProgress(order: Order, rows: Trade[], veto: NonNullable<Ledger['h
 }
 
 // 核验中原始回报先于分页、解析和持仓检查。两轮共用逐笔下限，同页重复、换号和改量不能被另一个错误遮住。
-function stopEvidence(book: Book, start: Ledger) {
+function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
   const veto = structuredClone(start.hedgeVeto!);
   const additions: { order: Order; fact: Observation }[] = [];
   function watch(order: Order, trade: boolean): EvidenceWatch {
-    const reject = () => contradict(book, start, order);
+    function reject(): never {
+      trace.check = trade ? 'trade-conflict' : 'order-mismatch';
+      return contradict(book, start, order);
+    }
     return {
-      uid: start.binding!.uid, intent: order, orderId: order.id,
+      uid: start.binding!.uid, intent: order, orderId: order.id, stopTrace: trace,
       record(facts) {
         for (const fact of facts) {
+          if (settlementGap(fact)) trace.check = trade ? 'trade-fields' : 'order-fields';
           if ((fact.identityConflict || fact.conflict) && !settlementGap(fact)) reject();
           if (fact.identityConflict) continue;
           if (trade && ((fact.at && (fact.at < start.job!.createdAt - 1000 || fact.at > order.at + FULL_FILL_TIME_SKEW_MS)) ||
@@ -137,21 +176,42 @@ function stopEvidence(book: Book, start: Ledger) {
     }
     if (changed) book.update(draft => { draft.hedgeVeto = saved; });
   }
-  return { watch, retain };
+  return { watch, retain, trace };
 }
 
 async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: Ledger, orders: Order[],
   evidence: ReturnType<typeof stopEvidence>) {
+  const { trace } = evidence;
+  trace.step('trade-read');
   requireEvidence(api.settledTrades);
   const veto = start.hedgeVeto!;
   const verified = [];
   for (const order of orders) {
     const reject = () => contradict(book, start, order);
+    const leg = order.venue === 'OKX' ? 'maker' : 'hedge';
+    trace.step('order-read', leg);
     const current = await api.lookup(order, order.id, evidence.watch(order, false));
+    trace.check = current ? 'order-mismatch' : 'order-missing';
     if (current && (current.filled !== order.filled || current.status !== order.status ||
-        (current.executedAmount && current.executedAmount !== order.executedAmount))) reject();
-    requireEvidence(current && cleanMakerReport(current) && sameFill(order, current));
+        (current.executedAmount && current.executedAmount !== order.executedAmount))) {
+      if (current.executedAmount && current.executedAmount !== order.executedAmount) trace.check = 'order-amount';
+      reject();
+    }
+    if (!current || !cleanMakerReport(current) || !sameFill(order, current)) {
+      if (current) {
+        if (!cleanMakerReport(current)) trace.check = 'order-fields';
+        else if (current.at !== order.at) {
+          trace.check = 'order-time';
+          trace.timeDeltaMs = current.at - order.at;
+        } else if (!current.executedAmount) trace.check = 'order-amount';
+        else if (current.average !== order.average) trace.check = 'order-average';
+      }
+      throw conflict(ordersError);
+    }
+    trace.step('trade-read', leg);
     const rows: Trade[] = await api.settledTrades(current, evidence.watch(order, true), reads.routerVeto);
+    trace.matched = rows.length;
+    trace.check = 'trade-conflict';
     const trades: PendingEvidence['pendingTrades'] = {};
     let qty = new Exact(0), amount = new Exact(0), latest = order.at, earliest = order.at;
     for (const t of rows) {
@@ -167,6 +227,10 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
       latest = Math.max(latest, t.at);
       earliest = Math.min(earliest, t.at);
     }
+    if (rows.length) {
+      trace.matchedQty = qty.toFixed();
+      trace.matchedAmount = amount.toFixed();
+    }
     // 未升级前保留的片段只能否决。全量、价格及成交号全部来自这次同户原始读取。
     for (const [key, old] of Object.entries(veto.trades?.[order.text] ?? {})) {
       const t = trades[key];
@@ -174,9 +238,12 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
           (t && ((old.filled && t.filled !== old.filled) || (old.tradePrice && t.tradePrice !== old.tradePrice) ||
           (old.at && t.at !== old.at)))) reject();
     }
+    trace.check = 'trade-amount';
     if (tradeAmountConflict(settledReport(order, veto), trades) ||
         (qty.eq(order.filled) && order.executedAmount && !amount.eq(order.executedAmount))) reject();
+    trace.check = rows.length ? 'trade-quantity' : 'trade-missing';
     requireEvidence(qty.eq(order.filled) && order.executedAmount);
+    trace.check = 'progress';
     verifyProgress(order, rows, veto, reject);
     verified.push({ trades, latest, earliest });
   }
@@ -184,10 +251,12 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
 }
 
 // 只接受本次明确确认的旧争议。同一任务即使重启过或计划已过期，也没有恢复或发送权限。
-export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, unknown>, checkScope: () => void, commit: () => T) {
+export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, unknown>, checkScope: () => void, commit: () => T,
+  trace = new StopTrace()) {
   const { book, now, reads } = runtime, start = book.state, job = start.job;
   const failures = book.historyPages.failures;
   function unchanged() {
+    trace.step('scope');
     checkScope();
     requireEvidence(!book.blocked && !runtime.stopping() && book.state === start && body.revision === book.revision &&
       body.bindingVersion === start.bindingVersion && job && body.jobId === job.id, changed);
@@ -195,14 +264,18 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
   unchanged();
   const orders = reviewOrders(book);
   requireEvidence(orders && job && start.hedgeVeto);
+  trace.scope = book.stopScope();
   const api = runtime.client();
-  const evidence = stopEvidence(book, start);
+  const evidence = stopEvidence(book, start, trace);
   function positions(account: Account, verified: Awaited<ReturnType<typeof verifyFills>>) {
+    trace.step('account-positions');
     requireOwned(start, account, now());
     requireEvidence(completeAccountLists(account) && account.positionVersion, positionError);
+    trace.step('account-identity');
     verifyBatchPositions(runtime, account, 'review');
     const raw = adlPositions(account, start.binding?.uid, orders!.map(o => o.symbol!));
     for (const [i, o] of orders!.entries()) {
+      trace.step('position-time', o.venue === 'OKX' ? 'maker' : 'hedge');
       const updated = raw[o.symbol!]?.updated;
       const created = Number(positionIdentityFor(account, o.symbol!)?.[1]);
       if (created > verified[i].earliest) contradict(book, start, o);
@@ -211,30 +284,43 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
   }
   async function read(previous?: Awaited<ReturnType<typeof verifyFills>>) {
     unchanged();
-    const verified = await verifyFills(api, runtime, start, orders!, evidence).catch(() => { throw conflict(ordersError); });
+    const verified = await verifyFills(api, runtime, start, orders!, evidence).catch(error => {
+      if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
+      throw conflict(ordersError);
+    });
     if (previous) for (const [i, order] of orders!.entries()) {
+      trace.step('two-reads', order.venue === 'OKX' ? 'maker' : 'hedge');
       if (!isDeepStrictEqual(previous[i], verified[i])) contradict(book, start, order);
     }
     unchanged();
     const at = now();
+    trace.step('account-read');
     const account = await api.account(undefined, undefined, { requireComplete: true });
     unchanged();
+    trace.step('account-version');
     requireEvidence(account.at >= at, positionError);
     positions(account, verified);
     return { account, verified };
   }
   try {
     const first = await read();
+    trace.step('account-version');
     await runtime.pause(3000);
+    trace.round = 2;
     const last = await read(first.verified);
+    trace.step('account-version');
     requireEvidence(last.account.at - first.account.at >= 3000 && last.account.positionVersion === first.account.positionVersion, positionError);
+    trace.step('private-reads');
     return await reads.settleJob(job.id, () => {
       unchanged();
+      trace.step('private-reads');
       requireEvidence(!hasPrivateRead(book), changed);
       positions(last.account, last.verified);
+      trace.step('commit');
       return commit();
     }, failures);
   } catch (error) {
+    if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
     evidence.retain();
     throw error;
   }

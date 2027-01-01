@@ -2099,8 +2099,10 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     throw new Error('CrossEx 未能明确核实委托状态');
   }
 
-  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number) {
+  async function historyRows(path: 'history_orders' | 'history_trades', query: string, watch?: ReadWatch, timeoutMs?: number,
+    trace?: EvidenceWatch['stopTrace']) {
     const reply = await request('GET', path, query, undefined, timeoutMs);
+    if (trace && Array.isArray(reply.data)) trace.rows = reply.data.length;
     observe(watch, reply.data, path === 'history_orders' ? 'history' : 'trades');
     if (orderSignal(reply.data) || (reply.status !== 200 && Array.isArray(reply.data) && reply.data.length)) {
       throw new OrderEvidence();
@@ -2109,11 +2111,13 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
     // Some API v4 responses add pagination headers. A short body must not overrule contrary metadata.
     if (Array.isArray(data)) {
       const total = reply.headers.get('x-pagination-total');
+      if (trace && total && /^\d{1,15}$/.test(total)) trace.reportedTotal = Number(total);
       const limit = reply.headers.get('x-pagination-limit');
       const offset = reply.headers.get('x-pagination-offset');
       if ((total !== null && total !== String(data.length)) || (offset !== null && offset !== '0') ||
           (limit !== null && (!/^[1-9]\d*$/.test(limit) || Number(limit) <= data.length)) ||
           reply.headers.has('content-range')) {
+        if (trace) trace.check = path === 'history_orders' ? 'order-page' : 'trade-page';
         if (data.length || (path === 'history_orders' && Number(total) > 0)) throw new OrderEvidence();
         throw new Error('CrossEx 历史分页信息与返回结果不符');
       }
@@ -2746,6 +2750,7 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       auditCancel(watch, data);
     },
     async settledTrades(order, watch, peers) {
+      const trace = watch.stopTrace;
       validIntent(order);
       bound(watch, order, order.id);
       const owner = id(uid), symbol = intentSymbol(order);
@@ -2754,24 +2759,33 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       const from = order.at - PROOF_GUARD_MS, to = Math.min(Date.now(), order.at + PROOF_GUARD_MS);
       const query = 'page=1&limit=' + HISTORY_LIMIT + '&from=' + from + '&to=' + to + '&symbol=' + encodeURIComponent(symbol);
       // 完整原页在分页与解析之前送给同户其他组合，不能用它为别组绑定原号或确认成交。
-      const raw = rows(await historyRows('history_trades', query, {
+      const page = await historyRows('history_trades', query, {
         uid: owner, record: watch.record, openOrdersDone() {},
         capture(data, trade) {
           try { peers(data, trade); } finally { observe(watch, data, 'trades'); }
         },
-      }, 4000), HISTORY_LIMIT);
+      }, 4000, trace);
+      if (trace) trace.check = Array.isArray(page) && page.length >= HISTORY_LIMIT ? 'trade-page' : 'trade-fields';
+      const raw = rows(page, HISTORY_LIMIT);
+      if (trace) trace.check = 'trade-page';
       check(raw.length < HISTORY_LIMIT);
       const seen = new Set<string>(), result: Trade[] = [];
+      if (trace) trace.matched = 0;
       for (const row of raw) {
+        if (trace) trace.check = 'trade-identity';
         check(row.user_id === owner && row.symbol === symbol && cleanMakerFields(row) &&
           contractInfo(row, owner, new Set([symbol]))?.venue === order.venue);
+        if (trace) trace.check = 'trade-fields';
         const trade = parseTrade(row, order.venue, symbol);
+        if (trace && trade.orderId) trace.check = seen.has(trade.id) ? 'trade-duplicate' : 'trade-window';
         check(trade.orderId && trade.at >= from && trade.at <= to && !seen.has(trade.id));
         seen.add(trade.id);
         if (trade.orderId !== order.id && !mentionsOrderText(row, order.text)) continue;
+        if (trace) trace.check = 'trade-identity';
         const { seen: facts, conflict } = classify(watch, [{ row, trade: true }]);
         check(!conflict && facts.length === 1 && facts[0].verifiedTrade && trade.orderId === order.id);
         result.push(trade);
+        if (trace) trace.matched = result.length;
       }
       return result;
     },
@@ -2790,13 +2804,15 @@ export function createClient(credentials: Credentials, fetchImpl: typeof fetch =
       let data = reply?.data;
       if (!reply) {
         // Gate can stop resolving a completed order by text. Only positive, unique evidence counts.
+        if (watch?.stopTrace) watch.stopTrace.check = 'order-history';
         const query = 'text=' + intent.text + (orderId == null ? '' : '&order_id=' + orderId);
-        const history = await historyRows('history_orders', query, watch, timeout);
+        const history = await historyRows('history_orders', query, watch, timeout, watch?.stopTrace);
         check(Array.isArray(history));
         if (history.length === 0) return null;
         if (history.length !== 1) throw new OrderEvidence();
         data = history[0];
       }
+      if (watch?.stopTrace) watch.stopTrace.check = 'order-fields';
       try {
         if (isGenericBatchOrder(intent.text)) {
           check(isRecord(data) && orderUid(data, id(uid ?? watch?.uid), intent, reply ? 'detail' : 'history') === 'ok');

@@ -145,6 +145,77 @@ test('OKX 换版人工核单在单双向列表滞后下可重启核清，真实�
   }
 });
 
+test('四腿换版核单先保留缺字段挂单的更高成交下界和异主反证，重启不能按低报结清', async t => {
+  for (const [venue, scenario, conflict] of [
+    ['okx', '缺持仓方向', false], ['okx', '缺方向但买卖相反', true],
+    ['okx', '首条缺项后见同客户号异交易所号', true], ['okx', '重复行末条更高', false],
+    ['okx', '缺价格', false], ['okx', '后续策略单不可读', false], ['okx', '缺客户号', false],
+    ['binance', '缺客户号', false], ['binance', '缺客户号且买卖相反', true],
+  ] as const) {
+    await t.test(`${venue} ${scenario}`, async t => {
+      const f = fixture(t, venue);
+      const okx = venue === 'okx';
+      const cfg = okx ? f.h.venues.okxByApiKey.get('okx-key-1')! : f.h.venues.binance;
+      cfg.uid = f.account.uid = `74${process.pid}02`;
+      const accountId = f.account.accountId = okx ? 'okx-test' : 'binance-dedicated';
+      const create = () => createBitgetKoruEngine({ dataDir: f.dir, store: f.store, fetch: f.fetchImpl, now: f.h.now, handoffMinGapMs: 2 });
+      let engine = create();
+      const keep = setInterval(() => {}, 1000);
+      try {
+        const input = { source: 'dedicated', accountId, ...f.account.credentials };
+        if (okx) await engine.addOkxAccount(input, { requestId: 'create' });
+        else await engine.configureBinanceAccount(input, { requestId: 'create' });
+        f.h.behavior.placeMode = () => ({ fillQty: '2' });
+        f.h.behavior.fillsEmptyWhenFilled = { [venue]: true };
+        assert.equal((await f.execute()).status, 'uncertain');
+        f.store.upsertJob({ ...f.job, status: 'attention' });
+        f.h.behavior.fillsEmptyWhenFilled = {};
+        const { accounts } = engine.stateView();
+        const rotate = { ...input, apiSecret: 'rotated', pendingReviewId: (okx ? accounts.okx[0]! : accounts.binance).pendingReviewId };
+        if (okx) await engine.rotateOkxAccountCredentials(rotate, { requestId: 'rotate' });
+        else await engine.configureBinanceAccount(rotate, { requestId: 'rotate' });
+        const before = f.requests.length;
+        f.h.orders[0]!.lingerInPendingChecks = 1;
+        f.mock.fetch = async (url, init) => {
+          const res = await f.h.fetch(url, init);
+          const path = new URL(url).pathname;
+          if (scenario === '后续策略单不可读' && path.endsWith('/orders-algo-pending')) {
+            return Response.json({ code: '50001', msg: 'unavailable', data: [] }, { status: 500 });
+          }
+          if (!path.endsWith(okx ? '/orders-pending' : '/openOrders')) return res;
+          type Rows = Record<string, unknown>[];
+          const body = await res.json() as Rows | { data: Rows };
+          const rows = Array.isArray(body) ? body : body.data;
+          const row = rows[0]!;
+          row[okx ? 'accFillSz' : 'executedQty'] = '3';
+          if (scenario.includes('缺客户号')) delete row[okx ? 'clOrdId' : 'clientOrderId'];
+          if (scenario.includes('买卖相反')) row.side = 'buy';
+          if (scenario.includes('缺价格')) delete row.px;
+          if (scenario.includes('首条')) rows.push({ ...row, ordId: '999998' });
+          if (scenario.includes('重复行')) rows.unshift({ ...row, accFillSz: '2' });
+          return Response.json(body);
+        };
+        const first = await engine.reconcile({}, { requestId: 'first' });
+        assert.equal(first.job.status, 'attention', first.job.message!);
+        assert.equal(f.read().filledQty, '3', first.job.message!);
+        assert.equal(!!f.read().ownerConflict, conflict, first.job.message!);
+        f.mock.fetch = f.h.fetch;
+        engine.close();
+        engine = create();
+        await engine.tickAuto();
+        const result = await engine.reconcile({}, { requestId: 'second' });
+        assert.match(result.job.message!, conflict ? /登记原单冲突/ : /低于已见成交量/);
+        assert.equal(f.read().filledQty, '3');
+        assert.equal(f.read().bookedFilledQty, '0');
+        assert.equal(f.owned(), '0');
+        assert.equal(f.store.listUnresolvedOrders().length, 1);
+        assert.equal(f.h.placedRequests.length, 1);
+        assert.ok(f.requests.slice(before).every(p => p.startsWith('GET ')));
+      } finally { clearInterval(keep); engine.close(); }
+    });
+  }
+});
+
 for (const [venue, path, cumulative] of [
   ['bitget', '/api/v2/mix/order/detail', 'baseVolume'],
   ['binance', '/fapi/v1/order', 'executedQty'],

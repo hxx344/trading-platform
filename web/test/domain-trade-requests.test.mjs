@@ -383,3 +383,28 @@ test('STRC 人工再查限同登录同原号同证据，授权中断仍留号，
     assert.equal(f.pending('apyx').length, 0);
   }
 });
+
+test('STRC 首读留证后回执前重启，同登录可按新证据核对，旧复核号原样保留', async t => {
+  const f = fixture(t), sessionScope = 'a'.repeat(64);
+  const opts = (evidence, action) => ({
+    sessionScope, reviewEvidence: evidence,
+    targetKey: JSON.stringify(['position', 'client', action, evidence]),
+    accepts: answer => answer.ok === true,
+  });
+  for (const op of ['review-strc', 'fl-review-strc']) {
+    const old = opts('b'.repeat(64), 'review');
+    f.setReply(() => new Response(null, { status: 204 }));
+    await assert.rejects(submitDomainTrade('apyx', op, f.send, old), /仍在核对/);
+    const requestId = f.posts.at(-1).requestId;
+    const prior = sessionPending('apyx', sessionScope).find(row => row.requestId === requestId);
+    assert.equal(prior.reviewEvidence, old.reviewEvidence);
+    const reloaded = await import('../src/domain-trade-requests.ts?restart=' + op);
+    f.setReply(() => Response.json({ ok: true }));
+    for (const action of ['review', 'handoff']) {
+      const result = await reloaded.submitDomainTrade('apyx', op, f.send, opts('c'.repeat(64), action));
+      assert.equal(result.state, 'submitted');
+      assert.notEqual(f.posts.at(-1).requestId, requestId);
+      assert.deepEqual(reloaded.sessionPending('apyx', sessionScope).find(row => row.requestId === requestId), prior);
+    }
+  }
+});

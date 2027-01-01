@@ -84,12 +84,14 @@ function requireRequestId(raw: unknown): string {
 }
 
 async function reviewInput(request: ModuleRequest) {
-  const body = exactKeys(await request.readJson(), ['requestId', 'positionId', 'clientOrderId', 'expectedEvidence']);
+  const body = exactKeys(await request.readJson(), ['requestId', 'positionId', 'clientOrderId', 'expectedEvidence'], ['handoff']);
+  if (body.handoff !== undefined && body.handoff !== true) throw new ContractError(400, 'invalid_handoff', '登记人工接管须明确确认');
   return {
     requestId: requireRequestId(body.requestId),
     positionId: text(body.positionId, '原仓位', /^[\x21-\x7e]{1,256}$/),
     clientOrderId: text(body.clientOrderId, '原客户订单号'),
     expectedEvidence: text(body.expectedEvidence, '冻结证据版本', /^[a-f0-9]{64}$/),
+    ...(body.handoff === true ? { handoff: true as const } : {}),
   };
 }
 

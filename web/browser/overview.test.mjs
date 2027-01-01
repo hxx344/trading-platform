@@ -852,6 +852,7 @@ test('旧回执首项不可用时仍可选择其他项，错号登记不移除�
       return requestId;
     };
     save('apyx', 'start');
+    sessionStorage.setItem('trading-platform:dex-commands:v1', JSON.stringify([{ requestId: crypto.randomUUID(), operation: {} }]));
     sessionStorage.setItem('tp:pending-trade:v1:/:mev', '{');
     save('exdiv-arb', 'open');
     return save('options', 'task-start');

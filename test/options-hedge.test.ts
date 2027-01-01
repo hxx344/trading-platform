@@ -934,6 +934,62 @@ test('M50 指定时段分页：超过单轮预算后重启续查第 101 页，�
   } finally { await engine.close(); s.dispose(); }
 });
 
+test('M50 指定时段分页：尾页请求中连续两轮超时，重启只重试未核页并保留已验证逐笔', async t => {
+  let offset = 0;
+  const s = await setup({ missingSettleMs: 0, clockOffset: () => offset });
+  let engine = s.engine;
+  try {
+    const { task, order, fill } = await lostPerp(s);
+    offset = 8 * 86_400_000;
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.007';
+    const fetch = s.fake.fetch, before = s.fake.calls.length;
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    let elapsed = 0, budget = new AbortController();
+    t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+      if (ms !== 25_000) return timeout(ms);
+      elapsed = 0;
+      budget = new AbortController();
+      return budget.signal;
+    });
+    const reads: number[] = [], interrupted: number[] = [];
+    s.fake.fetch = async (input, init) => {
+      const { pathname, searchParams: p } = new URL(input);
+      if (pathname !== '/v5/execution/list' || p.get('category') !== 'linear') return fetch(input, init);
+      const page = Number(p.get('cursor')?.slice(1) ?? 0);
+      reads.push(page);
+      elapsed += 9_000;
+      if (elapsed >= 25_000) {
+        budget.abort();
+        if (init.signal?.aborted) interrupted.push(page);
+        throw budget.signal.reason;
+      }
+      const list = [{ ...fill, execId: 'fill-' + page, execQty: '0.001' }];
+      return ok({ category: 'linear', list, nextPageCursor: page < 6 ? 'p' + (page + 1) : '' });
+    };
+    for (const page of [3, 5]) {
+      await engine.reconcileOnce();
+      const pending = engine.state().tasks[task.id]!.hedge!;
+      assert.equal(pending.status, 'unknown');
+      assert.equal(interrupted.at(-1), page);
+      const scan = pending.reconciliation!.history!;
+      assert.deepEqual(scan.cursors, ['p' + page]);
+      assert.equal(scan.pages!.length, page - 1);
+      assert.ok(!scan.resume?.some(([cursor]) => cursor === 'p' + page));
+      await engine.close();
+      engine = s.reopen();
+    }
+    await engine.reconcileOnce();
+    assert.deepEqual(reads, [0, 1, 2, 3, 0, 3, 4, 5, 0, 5, 6]);
+    assert.deepEqual(interrupted, [3, 5]);
+    const current = engine.state().tasks[task.id]!.hedge!;
+    assert.deepEqual([current.status, current.filledQty, current.reconciliation!.rebuilt?.count], ['partial', '0.007', 7]);
+    assert.equal(current.reconciliation!.history, undefined);
+    assert.ok(!s.fake.calls.slice(before).some(call => call.method === 'POST'));
+  } finally { await engine.close(); s.dispose(); }
+});
+
 test('M50 历史满成：旧库摘要和匿名成交只允许完整满成重建，部分、零量与残缺逐笔继续拦截', async t => {
   for (const legacy of [true, false]) await t.test(legacy ? '过窗旧库无逐笔账' : '中断前出现匿名成交', async () => {
     let offset = 0;

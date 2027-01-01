@@ -17,25 +17,29 @@ export interface StrcReviewInput {
   clientOrderId: string;
   positionId: string;
   expectedEvidence: string;
+  handoff?: true;
 }
 export interface StrcReviewResult {
   clientOrderId: string;
   positionId: string;
   settled: boolean;
   message: string;
+  handoff?: true;
 }
-export interface FrozenStrcView extends Omit<StrcReviewInput, 'requestId'> {
+export interface FrozenStrcView extends Omit<StrcReviewInput, 'requestId' | 'handoff'> {
   role: 'hedge' | 'unwind';
   qty: string;
   filledQty: string;
   floor: string | null;
   remoteId: string | null;
   issue: string | null;
+  handedOffAt?: number;
 }
 
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const proofKey = (client: string) => 'strc_review_read:' + client;
 const guardKey = (client: string) => 'strc_review_guard:' + client;
+const handoffKey = (expectedEvidence: string) => 'strc_review_handoff:' + expectedEvidence;
 const fail = (message: string): never => { throw new StrcOrderFrozen(message); };
 interface ReadProof {
   original: string;
@@ -86,8 +90,15 @@ export function frozenStrcOrders(store: Store): FrozenStrcView[] {
   return store.listUnsettledHedges().flatMap<FrozenStrcView>(order => {
     if (order.mode !== 'live' || !strcFrozenReason(store, order)) return [];
     const { clientOrderId, positionId, role, qty, filledQty } = order;
-    const base = { clientOrderId, positionId, role, qty, filledQty, expectedEvidence: targetHash(store, order) };
+    const expectedEvidence = targetHash(store, order);
+    const base: Omit<FrozenStrcView, 'remoteId' | 'floor' | 'issue'> = { clientOrderId, positionId, role, qty, filledQty, expectedEvidence };
     try {
+      const saved = store.getMeta(handoffKey(expectedEvidence));
+      if (saved !== null) {
+        const audit = JSON.parse(saved);
+        if (audit.expectedEvidence === expectedEvidence && audit.order?.clientOrderId === clientOrderId
+          && audit.order?.positionId === positionId && Number.isSafeInteger(audit.at)) base.handedOffAt = audit.at;
+      }
       const { source, proof } = evidence(store, order);
       return [{ ...base, remoteId: source.remoteId, floor: proof.floor.filledQuantity,
         issue: proof.conflict ? '已记录归属或终态冲突，须核对原始成交与委托记录' : null }];
@@ -197,7 +208,8 @@ function holdPosition(store: Store, id: string, reason: string, at: number) {
 export function reviewFrozenStrc(eng: Host, engineId: ApyxL205EngineId, input: StrcReviewInput, subject: string): Promise<StrcReviewResult> {
   const { requestId, clientOrderId: client, positionId, expectedEvidence } = input;
   const operation = engineId === 'cow' ? 'review-strc' : 'fl-review-strc';
-  const payloadHash = digest([operation, client, positionId, expectedEvidence]);
+  const handoff = input.handoff === true;
+  const payloadHash = digest([operation, client, positionId, expectedEvidence, ...(handoff ? ['handoff'] : [])]);
   const { store, binance, binanceBinding: binding, l205Coordinator: coordinator, now } = eng;
   return eng.enqueueLifecycle(async () => {
     const existing = () => 'getCommandAnySubject' in store ? store.getCommandAnySubject(requestId) : store.getCommand(requestId, subject);
@@ -209,10 +221,10 @@ export function reviewFrozenStrc(eng: Host, engineId: ApyxL205EngineId, input: S
       return JSON.parse(saved.responseJson) as StrcReviewResult;
     }
     const finish = (settled: boolean, message: string): StrcReviewResult => {
-      const result = { clientOrderId: client, positionId, settled, message };
+      const result = { clientOrderId: client, positionId, settled, message, ...(handoff ? { handoff: true as const } : {}) };
       if (existing()) throw new ContractError(409, 'request_reused', '原编号已用于其他请求');
       store.saveCommand({ requestId, subject, operation, payloadHash, state: 'accepted', rejectionCode: null,
-        referenceKind: 'apyx-strc-review', referenceId: client, acceptedAt: now(), responseJson: JSON.stringify(result) });
+        referenceKind: handoff ? 'apyx-strc-handoff' : 'apyx-strc-review', referenceId: client, acceptedAt: now(), responseJson: JSON.stringify(result) });
       return result;
     };
     const key = hedgeAccountKey(binding);
@@ -241,6 +253,22 @@ export function reviewFrozenStrc(eng: Host, engineId: ApyxL205EngineId, input: S
         return snapshot;
       };
       try {
+        // 仅登记交接。读取中断或归属冲突时不能走普通留证，也不能调整任何委托、仓位或两库的占用。
+        if (handoff) return store.tx(() => {
+          const order = current(), pos = store.getPosition(positionId);
+          if (order.clientOrderId !== client || order.mode !== 'live' || order.symbol !== APYX_HEDGE_SYMBOL
+            || !['unknown', 'inflight'].includes(order.status) || !pos || pos.id !== positionId || pos.mode !== 'live'
+            || pos.binanceAccountKey !== key || !strcFrozenReason(store, order)) {
+            return fail('未找到同一原账户、原仓位的冻结 STRC 委托，不能登记接管');
+          }
+          const auditKey = handoffKey(expectedEvidence);
+          if (store.getMeta(auditKey) !== null) return finish(false, '本次证据已登记人工接管，原单仍冻结');
+          const audit = JSON.stringify({ requestId, subject, engineId, expectedEvidence, at: now(), order,
+            evidence: store.getMeta(strcEvidenceKey(client)), proof: store.getMeta(proofKey(client)), guard: store.getMeta(guardKey(client)) });
+          store.setMeta(auditKey, audit);
+          if (store.getMeta(auditKey) !== audit) return fail('人工接管记录未完整写入，原单仍冻结');
+          return finish(false, '已登记人工接管，原单仍冻结。请按原号核对交易所委托、逐笔成交与两份账本。');
+        });
         const order = current();
         const { source, proof } = evidence(store, order);
         const before = checkedPosition(store, order, key);

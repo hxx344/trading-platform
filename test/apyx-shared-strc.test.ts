@@ -332,6 +332,82 @@ test('STRC 连续留证失败后跨重启保留新下限和异主反证，净仓
   }
 });
 
+test('STRC 复核中断和异主跨重启可确认人工接管，同证据仅登记一次且两账本仍阻断', async () => {
+  await withTempDir('apyx-review-handoff-', async dir => {
+    const exchange = sharedBinance();
+    let engines = openEngines(dir, exchange);
+    try {
+      await openBoth(engines, exchange);
+      const cow = oldFrozenUnwind(engines, exchange, 'cow', '3');
+      const loop = oldFrozenUnwind(engines, exchange, 'loop', '2');
+      const row = (owner: 'cow' | 'loop') => engines[owner].stateView().frozenStrc![0]!;
+      const stale = row('cow');
+      const guardKey = 'strc_review_guard:' + cow.clientOrderId;
+      // 模拟查询前标记落盘、结果尚未写回就停机，另一引擎已记录明确异主。
+      const guard = JSON.stringify({ phase: 'reading', requestId: randomUUID() });
+      engines.cow.store.setMeta(guardKey, guard);
+      exchange.connector.query = async () => ({ ...loop, clientOrderId: 'foreign-client' });
+      const previous = { ...row('loop'), requestId: randomUUID() };
+      const rejected = await engines.loop.reviewStrc(previous, 'manual');
+      assert.match(rejected.message, /归属冲突/);
+      engines.close();
+      engines = openEngines(dir, exchange);
+      let network = 0;
+      const unexpected = async (): Promise<never> => { network++; throw new Error('接管不得调用交易所'); };
+      exchange.connector.query = exchange.connector.place = exchange.connector.cancel = exchange.connector.account = unexpected;
+      const mismatch = await engines.cow.reviewStrc({ ...stale, handoff: true, requestId: randomUUID() }, 'manual');
+      assert.match(mismatch.message, /已变化/);
+      assert.equal(row('cow').handedOffAt, undefined);
+      assert.deepEqual(await engines.loop.reviewStrc(previous, 'manual'), rejected);
+      await assert.rejects(engines.loop.reviewStrc({ ...previous, handoff: true }, 'manual'), { code: 'request_reused' });
+      for (const owner of ['cow', 'loop'] as const) {
+        const engine = () => engines[owner], frozen = row(owner);
+        assert.match(frozen.issue!, owner === 'cow' ? /中断/ : /冲突/);
+        const input = { ...frozen, handoff: true as const, requestId: randomUUID() };
+        const auditKey = 'strc_review_handoff:' + frozen.expectedEvidence;
+        const review = (requestId = input.requestId) => engine().reviewStrc({ ...input, requestId }, 'manual');
+        const before = engine().store.getHedge(input.clientOrderId);
+        const wrong = await engine().reviewStrc({ ...input, requestId: randomUUID(), positionId: 'other' }, 'manual');
+        assert.match(wrong.message, /已变化/);
+        assert.equal(engine().store.getMeta(auditKey), null);
+        const [first, repeat, concurrent] = await Promise.all([review(), review(), review(randomUUID())]);
+        assert.equal(first.settled, false);
+        assert.equal(first.handoff, true);
+        assert.match(first.message, /已登记人工接管/);
+        assert.deepEqual(repeat, first);
+        assert.match(concurrent.message, /本次证据已登记/);
+        const audit = engine().store.getMeta(auditKey)!;
+        const record = JSON.parse(audit);
+        assert.equal(record.requestId, input.requestId);
+        assert.equal(record.subject, 'manual');
+        assert.equal(record.expectedEvidence, frozen.expectedEvidence);
+        assert.deepEqual(record.order, before);
+        assert.equal(engine().command(input.requestId, 'manual')?.referenceKind, 'apyx-strc-handoff');
+        assert.equal(engine().command(input.requestId, 'different'), null);
+        engines.close();
+        engines = openEngines(dir, exchange);
+        assert.deepEqual(await review(), first);
+        assert.equal(row(owner).handedOffAt, record.at);
+        assert.equal(row(owner).issue, frozen.issue);
+        assert.equal(engine().store.getMeta(auditKey), audit);
+        assert.equal(engine().store.getMeta('strc_review_audit:' + input.clientOrderId), null);
+        assert.deepEqual(engine().store.getHedge(input.clientOrderId), before);
+        assert.equal(engines.cow.store.getMeta(guardKey), guard);
+      }
+      for (const engineId of ['cow', 'flash_loop'] as const) {
+        const check = engines.coordinator.evaluateAccountSnapshot({
+          engineId, accountKey, snapshot: { venue: 'binance', accountId: binding.accountId, positionModes: { STRCUSDT: 'one-way' },
+            openOrders: [], positions: [{ symbol: APYX_HEDGE_SYMBOL, side: 'short', quantity: '12' }], receivedAt: exchange.now() },
+        });
+        assert.equal(check.driftKind, 'peer_unsettled');
+      }
+      assert.equal(engines.cow.store.getPosition('cow')!.unwoundStrcQty, '0');
+      assert.equal(engines.loop.store.getPosition('loop')!.unwoundHedgeQty, '0');
+      assert.equal(network, 0);
+    } finally { engines.close(); }
+  });
+});
+
 for (const owner of ['cow', 'loop'] as const) {
   test(`${owner} 首个终态成交事务回滚，查无、旧正量和更低累计都不得清账`, async () => {
     await withTempDir('apyx-shared-rollback-', async dir => {

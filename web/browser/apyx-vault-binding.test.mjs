@@ -431,6 +431,58 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
     }
   });
 
+  test('STRC 两页中断或异主后可单独确认人工接管，刷新保留冻结且不重复登记', async t => {
+    for (const size of [viewport, mobile]) {
+      const now = Date.now();
+      const engine = (id, state, issue) => {
+        const row = { positionId: id, clientOrderId: 'client-' + id, remoteId: '12345', qty: '4', role: 'unwind',
+          floor: null, filledQty: '0', expectedEvidence: 'b'.repeat(64), issue };
+        const calls = [];
+        return {
+          row, calls,
+          stateView: () => ({ ...state, frozenStrc: [calls.length ? { ...row, handedOffAt: now } : row] }),
+          historyView: () => ({ items: [], txs: [], nextCursor: null }),
+          async reviewStrc(input, session) {
+            assert.ok(session);
+            calls.push(input);
+            return { ...input, settled: false, message: '接管已留存' };
+          },
+        };
+      };
+      const exec = engine('cow', makeExecState(PINNED_VAULT, PINNED_OWNER, now), '读取中断，不能按旧下限结清');
+      const flashLoop = engine('loop', makeFlashState(PINNED_VAULT, PINNED_OWNER, now), '已记录客户号归属冲突');
+      const site = await serve(t, () => ({
+        shell: () => ({ modules: { apyx: true }, monitor: null }),
+        moduleHttp: registerModuleHttp([apyxHttp({ view: () => makeMinimalSnapshot(now), exec, flashLoop })]),
+        tradeRequests: { apyx: apyxTradeRequests(exec, flashLoop) },
+      }));
+      const page = await openPage(t, browser, site, size);
+      for (const [tab, owner] of [['trade', exec], ['flash-loop', flashLoop]]) {
+        await page.goto(site.origin + '/#/apyx/' + tab);
+        const region = page.getByRole('region', { name: 'STRC 冻结原单' });
+        const handoff = region.getByRole('button', { name: '登记人工接管' });
+        const dialog = page.getByRole('dialog', { name: '登记 STRC 人工接管' });
+        await handoff.click();
+        await dialog.getByText(/不查询交易所/).waitFor();
+        assert.ok((await dialog.innerText()).includes(owner.row.clientOrderId));
+        await dialog.getByRole('button', { name: '取消', exact: true }).click();
+        assert.equal(owner.calls.length, 0);
+        await handoff.click();
+        await dialog.getByRole('button', { name: '确认接管' }).click();
+        await region.getByText(/已登记人工接管/).waitFor();
+        await page.reload();
+        await region.getByText(/原单仍冻结/).waitFor();
+        await region.getByText(owner.row.issue).waitFor();
+        await checkApyxLayout(page, tab + '-handoff-' + size.width);
+        assert.equal(await handoff.count(), 0);
+        assert.equal(owner.calls.length, 1);
+        const { clientOrderId, positionId, expectedEvidence } = owner.row;
+        assert.deepEqual(owner.calls[0], { clientOrderId, positionId, expectedEvidence, requestId: owner.calls[0].requestId, handoff: true });
+      }
+      await page.close();
+    }
+  });
+
   test('两类历史独立恢复，切换后首页失败不沿用旧记录和游标，重试从首页读取', async t => {
     const now = Date.now();
     const site = await serve(t, () => ({

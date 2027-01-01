@@ -29,7 +29,7 @@ export interface HedgeReconciliation extends HedgePageQueue {
   /** A cursor from the dated listing is valid only with its original pair of timestamps. */
   history?: HedgePageQueue & {
     window: PerpHistoryWindow;
-    /** Only for an unfinished, validated batch that exhausted the per-round page budget. */
+    /** Validated tails in the unfinished scan. The head must be read again every round. */
     resume?: [string, { rows: Row[]; next: string }][];
   };
   sawRows?: true;

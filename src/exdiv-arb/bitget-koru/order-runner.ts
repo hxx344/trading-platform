@@ -812,22 +812,41 @@ export async function reviewRotatedOrder(
       ...(b.uta ? { clOrdId } : {}) }, s, mode));
     verifyOriginalFills(order, detail, fills);
     verify();
+    let stillOpen = false, incomplete = false;
+    // 缺项只影响能否结清。逐行先留住累计下界和明确反证，不能因首行缺项或后页报错丢掉它们。
+    const observe = (row: Partial<RemotePendingOrderInfo>) => {
+      if (row.clOrdId !== clOrdId && row.ordId !== detail.ordId) return;
+      stillOpen = true;
+      const sameOrder = (!row.ordId || row.ordId === detail.ordId) && (!row.clOrdId || row.clOrdId === clOrdId);
+      const expectedSide = account.posMode === 'hedge' ? (order.side === 'buy') !== order.reduceOnly ? 'long' : 'short' : 'net';
+      const expectedType = venue === 'okx' || order.orderType === 'market' ? order.orderType : 'limit';
+      const tif = row.tif === 'gtx' ? 'post_only' : row.tif;
+      const previousQty = order.filledQty, previousConflict = order.ownerConflict;
+      if (sameOrder && !row.isAlgo && row.venue === venue && row.symbol === symbol
+        && row.filledQty && cmp(row.filledQty, previousQty) > 0) order.filledQty = row.filledQty;
+      if (!sameOrder || row.isAlgo || row.venue !== venue || (row.symbol && row.symbol !== symbol)
+        || (row.side && row.side !== order.side) || (row.positionSide && row.positionSide !== expectedSide)
+        || (row.reduceOnly != null && row.reduceOnly !== order.reduceOnly
+          && !(venue === 'okx' && account.posMode === 'hedge' && order.reduceOnly))
+        || (row.orderType && row.orderType !== expectedType) || (tif && tif !== order.orderType)
+        || (row.qty && cmp(row.qty, order.qty) !== 0) || (row.filledQty && cmp(row.filledQty, order.qty) > 0)
+        || (row.price && order.orderType !== 'market' && cmp(row.price, order.price) !== 0)) order.ownerConflict = true;
+      if (!row.clOrdId || !row.ordId || !row.positionSide || !row.symbol || !row.side || row.reduceOnly == null
+        || !row.orderType || !row.tif || !row.qty || !row.filledQty || !row.price) incomplete = true;
+      if (order.filledQty !== previousQty || order.ownerConflict !== previousConflict) {
+        deps.assertWriter?.();
+        order.lastError = order.ownerConflict ? '在簿委托与原号归属冲突' : '挂单列表已见更高累计成交，需重新核实原号和逐笔';
+        order.updatedAt = deps.now();
+        persistPostSend(deps, account, order, job, undefined, '换密钥挂单反证');
+      }
+    };
     const pending = await read(s => client.readPendingOrders(account.credentials, s, mode, p => {
       if (!s.aborted) observeUtaIdentity(deps, account, job, p, order);
-    }));
-    if (order.ownerConflict) throw new Error('原单归属已变化');
-    let stillOpen = false;
-    for (const row of [...pending.orders, ...pending.algos]) {
-      if (row.clOrdId !== clOrdId && row.ordId !== order.remoteOrdId) continue;
-      if (row.ordId === order.remoteOrdId && (!row.clOrdId || (venue === 'okx' && row.clOrdId === clOrdId
-        && !row.positionSide && !row.isAlgo))) {
-        throw new Error('同号挂单缺少客户号或持仓方向，请待列表更新后再次核单');
-      }
-      if (!matchesTaskOrder(row, order, account.posMode)) throw new OrderOwnerConflict('read-failed', '在簿委托与原号归属冲突');
-      if (cmp(row.filledQty, order.filledQty) > 0) order.filledQty = row.filledQty;
-      stillOpen = true;
-    }
+    }, row => { if (!s.aborted) observe(row); }));
+    for (const row of [...pending.orders, ...pending.algos]) observe(row);
+    if (order.ownerConflict) throw new OrderOwnerConflict('read-failed', '在簿委托与原号归属冲突');
     verify();
+    if (incomplete) throw new Error('同号挂单缺少客户号或持仓方向等字段，请待列表更新后再次核单');
     if (stillOpen) throw new Error('原号仍见挂单，请在原专户核实余单');
     validateOriginal(order, detail, account);
   } catch (err) {

@@ -28,9 +28,11 @@ function originals() {
     for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
       const domain = fallback ?? row?.domain;
       const operation = row?.operation ?? (row?.kind === 'auto' ? 'native-start' : 'confirm');
-      if (!Object.hasOwn(domains, domain) || typeof row?.requestId !== 'string' || row.sessionScope === login
+      if (typeof domain !== 'string' || !Object.hasOwn(domains, domain)
+        || typeof operation !== 'string' || !/^[a-z][a-z0-9-]{0,63}$/.test(operation)
+        || typeof row?.requestId !== 'string' || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(row.requestId) || row.sessionScope === login
         || legacyReviewed(sessionStorage, login, row.requestId)) continue;
-      pending.push({ domain, operation, requestId: row.requestId, previous: previous || !!row.sessionScope });
+      pending.push({ domain: domain as Original['domain'], operation, requestId: row.requestId, previous: previous || !!row.sessionScope });
     }
   };
   try {

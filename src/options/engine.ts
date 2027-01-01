@@ -13,7 +13,7 @@ import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarize
 import type { OptionsClient, PerpHistoryWindow, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeFixedHedge, sizeHedge, validHedgeRatio, type Hedge, type HedgeSizing, type PerpInstrument, type PlanHedge } from './hedge.ts';
-import { failedHedgePage, hedgeHistoryRow, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage, verifyHedgeHistory } from './hedge-evidence.ts';
+import { failedHedgePage, hedgeHistoryRow, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage, verifyHedgeHistory, type HedgeReconciliation } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, timeoutCancelMessage, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amount, amountText, buildPerformance, closureRowIdentity, dailyRealized, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
@@ -1724,7 +1724,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (history && isTerminal(history.status) && history.status !== 'Filled') throw new Error('已成交询价与历史终态冲突，请按原询价号核对');
       } else if (!isTerminal(rfq.status)) {
         seen = find(await client.rfqs(by, false, signal));
-        if (!seen || seen.status === 'PendingFill' || rfq.status === 'PendingFill'
+        if (!seen || seen.status === 'PendingFill' || seen.status === 'Filled' || rfq.status === 'PendingFill'
           || (seen.status === 'Active' && rfq.status !== 'Active' && rfq.status !== 'CreationUnknown')) {
           const history = find(await client.rfqs(by, true, signal));
           if (seen && history && ((isTerminal(seen.status) && isTerminal(history.status) && seen.status !== history.status)
@@ -2346,10 +2346,18 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const journal = hedge.reconciliation!;
       const pending = () => (history ? hedge.reconciliation!.history : hedge.reconciliation)!.cursors;
       const fresh = new Map(history ? journal.history?.resume : undefined);
+      const saveProgress = (updated: HedgeReconciliation) => {
+        if (history) {
+          // Persist a tail's rows and its validated edge together. A failed page can invalidate its raw
+          // successor too. Keep every other validated page even when the shared deadline fires mid-request.
+          const scan = updated.history!, pages = new Map(scan.pages);
+          scan.resume = [...fresh].filter(([cursor, page]) => pages.get(cursor) === page.next);
+        }
+        touchHedge(task, { reconciliation: updated });
+      };
       if (history) {
-        // Keep outstanding branches. An edge is not evidence unless its rows belong to this unfinished scan.
-        touchHedge(task, { reconciliation: { ...journal, history: { window: history.window,
-          cursors: journal.history?.cursors, pages: fresh.size ? journal.history?.pages : undefined } } });
+        const pages = journal.history?.pages?.filter(([cursor, next]) => fresh.get(cursor)?.next === next);
+        saveProgress({ ...journal, history: { window: history.window, cursors: journal.history?.cursors, pages } });
       } else if (journal.coverage !== 'incomplete') touchHedge(task, { reconciliation: { ...journal, coverage: 'incomplete' } });
       const oldWork = !!pending()?.length;
       const visit = async (cursor: string, signal: AbortSignal): Promise<boolean> => {
@@ -2361,15 +2369,15 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           if (patch) touchHedge(task, patch);
         };
         const advanced = (current: string, next: string) => {
-          touchHedge(task, { reconciliation: verifiedHedgePage(hedge.reconciliation!, current, next, !!history) });
           if (history && observed) fresh.set(current, { rows: observed.map(hedgeHistoryRow), next });
+          saveProgress(verifiedHedgePage(hedge.reconciliation!, current, next, !!history));
         };
         try {
           const rows = await client.perpExecutions(hedge.link, signal, page, { start: cursor, advanced }, history?.window);
           if (!observed) { page(rows); advanced(cursor, ''); }
           return true;
         } catch (error) {
-          touchHedge(task, { reconciliation: failedHedgePage(hedge.reconciliation!, cursor, rawNext, !!history) });
+          saveProgress(failedHedgePage(hedge.reconciliation!, cursor, rawNext, !!history));
           log(`BTC 永续订单 ${hedge.link} 成交页读取失败：${describe(error)}`);
           return false;
         }
@@ -2385,12 +2393,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         if (!await visit(next, signal)) valid = false;
       }
       const current = hedge.reconciliation!;
-      if (!valid || pending()?.length) {
-        if (history && valid && (tried.size >= MAX_PAGES - 1 || signal.aborted)) {
-          touchHedge(task, { reconciliation: { ...current, history: { ...current.history!, resume: [...fresh] } } });
-        }
-        throw new Error('永续成交仍有未核实的分页');
-      }
+      if (!valid || pending()?.length) throw new Error('永续成交仍有未核实的分页');
       if (history) {
         // Old branches constrain the journal, but only the refreshed head and its own chain can prove the total.
         let cursor = '';

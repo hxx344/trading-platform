@@ -112,7 +112,7 @@ function openedHere(order: Order, leg: LegSpec, batch: GenericRepair, held: stri
 }
 
 export function verifyBatchPositions(
-  runtime: Runtime, account: Account, phase: 'initial' | 'repair' | 'lag', settled?: Order,
+  runtime: Runtime, account: Account, phase: 'initial' | 'repair' | 'lag' | 'review', settled?: Order,
 ) {
   const { book } = runtime, now = runtime.now();
   const s = book.state, job = s.job, batch = job?.genericRepair;
@@ -125,9 +125,11 @@ export function verifyBatchPositions(
   const current = batchPositions(account, job, batch.batch, s.bindingVersion);
   const pair = resolvePair(job.plan);
   const stop = (): never => {
-    revokePositions(book, now, 'review');
+    // 人工停止不建立仓位身份，也不能用核验失败覆盖原争议和用户已确认的版本。
+    if (phase !== 'review') revokePositions(book, now, 'review');
     throw conflict(POSITION_REVIEW);
   };
+  if (phase === 'review' && (!saved?.a || !saved.b)) return stop();
   if (!saved || saved.scope !== current.scope || !sameBatchScope(s, job, batch) || batch.pair !== pairKey(pair) ||
       (job.autoResume && job.autoResume.until !== batch.until)) return stop();
   const previous = epochs.get(book);

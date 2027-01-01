@@ -7,11 +7,14 @@ import { test, type TestContext } from 'node:test';
 import { autoResumeAt, grantAutoResume, runAutoResume } from '../src/crossex/auto-resume.ts';
 import { createSpecHistory } from '../src/crossex/book-spec.ts';
 import { createClient, OrderEvidence, ReadFailure } from '../src/crossex/client.ts';
+import { saveCredentials } from '../src/crossex/credentials.ts';
 import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.ts';
 import { markRestart, unknownIocHandoffAfter, verifyHandoffConflict, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, reconcileGenericAccount } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
-import { flat, openLedger } from '../src/crossex/ledger.ts';
+import { flat, markDisputedHedge, openLedger } from '../src/crossex/ledger.ts';
+import { reviewBatch, verifyPepeStop } from '../src/crossex/pepe-review.ts';
+import { fingerprint } from '../src/crossex/service-access.ts';
 import { executionPrices } from '../src/crossex/maker-market.ts';
 import { connectMaker } from '../src/crossex/maker-state.ts';
 import type { Quote } from '../src/crossex/market.ts';
@@ -164,6 +167,8 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     extraAssets: [] as Row[],
     usdtAssetOverrides: {} as Row,
     openOrdersHeaders: {} as Record<string, string>,
+    historyTrades: [] as Row[],
+    historyHeaders: {} as Record<string, string>,
     protectionBookSpecB: undefined as Quote['bookSpec'] | undefined,
     checkL205Error: null as Error | null,
     cancelCalls: 0,
@@ -314,6 +319,10 @@ function makeRealPepeHarness(t: TestContext, opts?: {
       if (!found) return json({ label: 'ORDER_NOT_FOUND' }, 404);
       return json({ ...found });
     }
+    if (method === 'GET' && path === 'history_trades') {
+      const symbol = url.searchParams.get('symbol');
+      return json(state.historyTrades.filter(o => !symbol || o.symbol === symbol), 200, state.historyHeaders);
+    }
     if (method === 'GET' && path === 'history_orders') {
       if (state.hideOrders) return json([]);
       const text = url.searchParams.get('text');
@@ -434,7 +443,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   const plan = makePepePlan(opts?.planOverrides);
   const t0 = now();
   book.update(s => {
-    s.binding = { uid: UID, fingerprint: 'fp-pepe' };
+    s.binding = { uid: UID, fingerprint: fingerprint(CREDS) };
     s.activePair = PEPE_PAIR;
     setOwnedSymbol(s, SYM_A, ownedA);
     setOwnedSymbol(s, SYM_B, ownedB);
@@ -573,6 +582,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   });
 
   return {
+    dir,
     book,
     runtime,
     state,
@@ -701,6 +711,375 @@ test('CX-TRADE-SOURCE 早到缺身份、旧库无凭据和同户跨组反证均�
     assert.equal(h.state.placeCalls, 2, label);
     if (mode === 'peer-conflict') assert.match(job.message, /对冲原号迟到回报与结算记录冲突/, label);
     else if (mode !== 'trusted') assert.match(job.message, /账本已变化/, label);
+  }
+});
+
+async function sixthPlaceBatch(t: TestContext, legacy: boolean, early = false, shortEcho?: 'before' | 'during' | 'after') {
+  const h = makeRealPepeHarness(t, {
+    ownedA: '8617000', ownedB: '-8617000000', done: '450000', watchSettled: true,
+    planOverrides: { qty: '2000000', slice: '50000', makerLeg: 'B', hedgeOrderType: 'market', intervalSec: 2 },
+  });
+  h.book.update(s => { s.job!.startOwned = '8167000'; s.job!.batches = 9; });
+  h.state.quoteBidA = '0.003895';
+  h.state.quoteAskA = '0.003896';
+  h.state.quoteBidB = '0.000003895';
+  h.state.quoteAskB = '0.0000038951';
+  h.state.onPlaceOrder = order => {
+    const hedge = order.type === 'MARKET';
+    if (hedge) order.price = '';
+    h.fillOrder(order, order.qty);
+    if (hedge) order.executed_avg_price = shortEcho ? '0.003895924652' : '0.003895';
+    order.executed_amount = hedge ? '194.7962326' : new D(order.price).times(order.qty).toFixed();
+    const trade = (transaction_id: string, qty: string, price: string) => ({
+      user_id: UID, symbol: order.symbol, side: order.side, order_id: order.order_id,
+      text: order.text, transaction_id, qty, price, create_time: String(Date.now()),
+    });
+    if (!hedge) {
+      h.state.historyTrades.push(trade('500', order.qty, order.price));
+      return;
+    }
+    const a = trade('501', '37674', '0.0038959'), b = trade('502', '12326', '0.003896');
+    h.state.historyTrades.push(a, b);
+    if (early) {
+      h.pushPrivate('usertrades', a);
+      h.pushPrivate('usertrades', b);
+      h.pushPrivate('order', { ...order, executed_avg_price: '0.003895924652' });
+      return;
+    }
+    h.state.onAccountRead = () => {
+      if (h.book.state.job!.pending) return;
+      h.state.onAccountRead = () => {};
+      if (shortEcho) {
+        const echo = () => {
+          const revision = h.book.revision;
+          h.pushPrivate('order', { ...order, executed_avg_price: '0.003895' });
+          assert.equal(h.book.revision, revision, shortEcho);
+        };
+        if (shortEcho === 'before') echo();
+        h.pushPrivate('usertrades', a);
+        if (shortEcho === 'during') echo();
+        h.pushPrivate('usertrades', b);
+        if (shortEcho === 'after') echo();
+        return;
+      }
+      h.pushPrivate('usertrades', a);
+      if (!legacy) {
+        h.pushPrivate('usertrades', b);
+        h.pushPrivate('order', { ...order, executed_avg_price: '0.003895924652' });
+        return;
+      }
+      // 模拟旧版只留前缀和争议位，触发争议的最后一笔没有写入逐笔表。
+      h.book.update(s => {
+        markDisputedHedge(s, s.job!.lastOrders[0]);
+        delete s.job!.autoResume;
+        s.job!.status = 'review';
+        s.job!.nextAt = null;
+      });
+    };
+  };
+  await executePairBatch(h.runtime);
+  const j = h.book.state.job!;
+  assert.equal(j.done, '500000', j.message);
+  assert.equal(j.batches, 10);
+  assert.equal(h.book.state.ownedBySymbol![SYM_A], '8667000');
+  assert.equal(h.book.state.ownedBySymbol![SYM_B], '-8667000000');
+  assert.equal(h.state.placeCalls, 2);
+  return h;
+}
+
+test('CX-PEPE-TENTH 第十批六位均价与同额精确回声不误停，后续计划仍须重新核验', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const early of [true, false]) {
+    const h = await sixthPlaceBatch(t, false, early);
+    const j = h.book.state.job!;
+    assert.equal(j.status, 'running', j.message);
+    assert.ok(j.autoResume?.generic);
+    assert.equal(j.genericRepair, undefined);
+    assert.equal(h.book.hedgeDisputed(h.orders[1].text), false);
+  }
+});
+
+test('CX-PEPE-ECHO 精确均价先结清，核仓期间六位同额回声早于逐笔或穿插到达均不改版本', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const timing of ['before', 'during', 'after'] as const) {
+    const h = await sixthPlaceBatch(t, false, false, timing);
+    assert.equal(h.book.state.job!.status, 'running', h.book.state.job!.message);
+    assert.ok(h.book.state.job!.autoResume?.generic);
+    assert.equal(h.book.state.job!.genericRepair, undefined);
+    assert.equal(h.book.hedgeDisputed(h.orders[1].text), false);
+  }
+});
+
+test('CX-PEPE-STOP 旧争议重启后仅明确确认并双读原单逐笔和实仓才永久停止，不改仓不重发', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = await sixthPlaceBatch(t, true);
+  assert.equal(reviewBatch(h.book), 'pepe');
+  assert.ok(h.book.hedgeDisputed(h.orders[1].text));
+  const before = h.book.currentExecutions(10);
+  h.runtime.link?.close();
+  h.book.close();
+  saveCredentials(h.dir, CREDS);
+  t.mock.timers.tick(2 * 86_400_000);
+  const service = openCrossEx({ dir: h.dir, assertWriter() {}, now: Date.now, pause: h.runtime.pause,
+    holdLocks: async () => ({ release() {} }), market: h.runtime.market,
+    clientFactory: (_creds, _fetch, guard) => h.runtime.client(guard),
+  });
+  try {
+    await service.tick();
+    const view = await service.state('OKX', 'tester', { pair: PEPE_PAIR });
+    assert.equal(view.reviewBatch, 'pepe', view.job!.message);
+    const body = { confirm: true, requestId: 'pepe-reviewed-stop', action: 'stop', jobId: view.job!.id,
+      portfolioKey: pairKey(PEPE_PAIR), revision: view.revision, bindingVersion: view.bindingVersion };
+    const send = (extra = {}) => service.command('control', { ...body, ...extra }, 'tester');
+    await assert.rejects(send({ requestId: 'pepe-old-stop', bindingVersion: undefined }), /在途批次|参数/);
+    await assert.rejects(send({ requestId: 'pepe-stale-stop', revision: view.revision - 1 }), /状态已变化/);
+    await assert.rejects(send({ requestId: 'pepe-rotated-stop', bindingVersion: 'other' }), /状态已变化/);
+    const count = h.state.accountCalls;
+    const receipt = await send();
+    assert.match(receipt.message, /原单、逐笔成交与实仓已复核/);
+    assert.deepEqual(await send(), receipt);
+    assert.equal(h.state.accountCalls - count, 2);
+    await service.tick();
+    const state = service.readonlyState();
+    assert.equal(state.job!.status, 'stopped');
+    assert.equal(state.job!.done, '500000');
+    assert.equal(state.job!.nextAt, null);
+    assert.equal(state.job!.autoResume, undefined);
+    assert.equal(state.job!.genericRepair, undefined);
+    assert.equal(state.inBatch, false);
+    assert.equal(h.state.placeCalls, 2);
+    assert.equal(h.state.cancelCalls, 0);
+  } finally { service.close(); }
+  const reopened = openLedger(h.dir, () => {});
+  try {
+    markRestart(reopened, Date.now());
+    assert.equal(reopened.state.job!.status, 'stopped');
+    assert.ok(reopened.hedgeDisputed(h.orders[1].text));
+    assert.deepEqual(reopened.currentExecutions(10), before);
+    assert.equal(reopened.state.ownedBySymbol![SYM_A], '8667000');
+    assert.equal(reopened.state.ownedBySymbol![SYM_B], '-8667000000');
+  } finally { reopened.close(); }
+});
+
+test('CX-PEPE-STOP-RACE 并行全户读取看见同仓号减仓或外部挂单，旧快照不得停止', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['减仓', '挂单', '减仓且账户坏值', '挂单且账户坏值']) {
+    const h = await sixthPlaceBatch(t, true);
+    h.runtime.link?.close();
+    h.book.close();
+    saveCredentials(h.dir, CREDS);
+    let afterAccount: (() => Promise<void>) | undefined;
+    const service = openCrossEx({ dir: h.dir, assertWriter() {}, now: Date.now, pause: h.runtime.pause,
+      holdLocks: async () => ({ release() {} }), market: h.runtime.market,
+      clientFactory(_creds, _fetch, guard) {
+        const api = h.runtime.client(guard);
+        return { ...api, async account(...args) {
+          const snapshot = await api.account(...args);
+          await afterAccount?.();
+          return snapshot;
+        } };
+      },
+    });
+    try {
+      await service.tick();
+      const view = await service.state('OKX', 'tester', { pair: PEPE_PAIR });
+      let count = 0, observed = false;
+      afterAccount = async () => {
+        if (++count !== 2) return;
+        t.mock.timers.tick(1);
+        const calls = h.state.accountCalls;
+        if (mode.startsWith('减仓')) h.qtyBySym[SYM_A] = '8666999';
+        else h.state.extraOpenOrders.push({ ...h.orders[0], order_id: '777', text: 'external',
+          state: 'OPEN', executed_qty: '0', executed_avg_price: '0', executed_amount: '0' });
+        const equity = h.state.equity;
+        if (mode.endsWith('坏值')) h.state.equity = '';
+        await service.state('OKX', 'tester', { pair: PEPE_PAIR });
+        observed = h.state.accountCalls > calls && (mode.endsWith('坏值') ? count === 2 : count >= 3);
+        h.state.equity = equity;
+        h.qtyBySym[SYM_A] = '8667000';
+        h.state.extraOpenOrders.length = 0;
+      };
+      await assert.rejects(service.command('control', { confirm: true, requestId: 'pepe-review-race', action: 'stop',
+        jobId: view.job!.id, portfolioKey: pairKey(PEPE_PAIR), revision: view.revision,
+        bindingVersion: view.bindingVersion }, 'tester'), /组合、持仓或账户已变化/, mode);
+      assert.ok(observed, mode);
+      assert.equal(service.readonlyState().inBatch, true, mode);
+      assert.equal(service.readonlyState().job!.status, 'review', mode);
+      assert.equal(h.state.placeCalls, 2, mode);
+      assert.equal(h.state.cancelCalls, 0, mode);
+    } finally { service.close(); }
+  }
+});
+
+test('CX-PEPE-STOP-PREFIX 逐笔需核到保存的每个累计量及各精度均价，不能拆开同毫秒成交', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['一致', '低价', '高价', '另一精度', '同毫秒']) {
+    const { book, state, runtime, orders } = await sixthPlaceBatch(t, true);
+    const [, a, b] = state.historyTrades;
+    if (mode !== '同毫秒') b.create_time = String(Number(a.create_time) + 1);
+    t.mock.timers.tick(2);
+    const price = mode === '高价' ? '0.01' : mode === '低价' ? '0.003894' : '0.0038959';
+    checkLateRouterEvidence(book, { ...orders[1], state: 'PARTIALLY_FILLED', executed_qty: '37674',
+      executed_avg_price: price, executed_amount: new D(price).mul(37674).toFixed() }, false, Date.now());
+    assert.equal(book.state.hedgeVeto!.progressAverages?.[orders[1].text]?.['37674'], price);
+    if (mode === '另一精度') book.update(s => {
+      s.hedgeVeto!.averageChecks = { [orders[1].text]: { '37674': ['0.0038959001'] } };
+    });
+    const body = { revision: book.revision, jobId: book.state.job!.id, bindingVersion: book.state.bindingVersion };
+    let committed = false;
+    const action = verifyPepeStop(runtime, body, () => {}, () => { committed = true; });
+    if (mode === '一致') await action;
+    else await assert.rejects(action, mode);
+    assert.equal(committed, mode === '一致', mode);
+    assert.equal(state.placeCalls, 2);
+    assert.equal(state.cancelCalls, 0);
+  }
+});
+
+test('CX-PEPE-STOP-RAW 同页改量、跨轮换号和过早成交先于其他错误留存，缺项补齐可重试', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['同页改量', '换号且减仓', '过早且坏行', '缺成交号', '缺数量', '分页后换号', '单笔超量',
+    '超量缺价', '超量缺时', '改量缺价在前', '改量缺价在后', '重启后改量', '缺原单账户', '无账户且错号', '无账户且错方向']) {
+    const h = await sixthPlaceBatch(t, true);
+    const { runtime, state, book } = h;
+    const b = state.historyTrades[2], original = { ...b };
+    const pause = runtime.pause;
+    const hedge = h.orders[1], originalOrder = { ...hedge };
+    if (mode.includes('账户')) delete hedge.user_id;
+    if (mode === '无账户且错号') hedge.text = 'wrong-text';
+    if (mode === '无账户且错方向') hedge.side = 'SELL';
+    if (mode.startsWith('超量缺')) {
+      b.qty = '50001';
+      if (mode === '超量缺价') delete b.price;
+      else delete b.create_time;
+    }
+    if (mode.startsWith('改量缺价')) {
+      const partial: Row = { ...b, qty: '12325' };
+      delete partial.price;
+      state.historyTrades.splice(mode.endsWith('在前') ? 2 : 3, 0, partial);
+    }
+    if (mode === '重启后改量') {
+      b.qty = '12325';
+      delete b.price;
+    }
+    if (mode === '同页改量') state.historyTrades.push({ ...b, qty: '12325', price: '0.0038961' });
+    if (mode === '过早且坏行') {
+      b.create_time = String(Date.now() - 90_000);
+      state.historyTrades.unshift({ ...b, order_id: '999', text: 'other', price: 'broken' });
+    }
+    if (mode === '缺数量') delete b.qty;
+    if (mode === '单笔超量') b.qty = '50001';
+    if (mode === '缺成交号') delete b.transaction_id;
+    if (mode === '分页后换号') runtime.pause = async ms => {
+      await pause(ms);
+      state.historyHeaders = { 'x-pagination-total': '5' };
+    };
+    if (mode === '换号且减仓') runtime.pause = async ms => {
+      await pause(ms);
+      b.transaction_id = '507';
+      h.qtyBySym[SYM_A] = '8666999';
+    };
+    let committed = false;
+    const send = () => verifyPepeStop(runtime, { revision: book.revision, bindingVersion: book.state.bindingVersion,
+      jobId: book.state.job!.id }, () => {}, () => { committed = true; });
+    await assert.rejects(send(), mode);
+    if (mode.startsWith('改量缺价')) state.historyTrades.splice(mode.endsWith('在前') ? 2 : 3, 1);
+    Object.assign(hedge, originalOrder);
+    if (mode === '同页改量') state.historyTrades.pop();
+    if (mode === '过早且坏行') state.historyTrades.shift();
+    state.historyHeaders = {};
+    h.qtyBySym[SYM_A] = '8667000';
+    Object.assign(b, original);
+    runtime.pause = pause;
+    markRestart(book, Date.now());
+    if (mode === '分页后换号') b.transaction_id = '507';
+    if (mode.startsWith('缺')) await send();
+    else {
+      await assert.rejects(send(), mode);
+      assert.equal(reviewBatch(book), 'unsettled', mode);
+      assert.ok(book.state.hedgeVeto?.confirmedConflict, mode);
+    }
+    assert.equal(committed, mode.startsWith('缺'), mode);
+    assert.equal(state.placeCalls, 2);
+    assert.equal(state.cancelCalls, 0);
+  }
+});
+
+test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核期间变化都不能交接', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['换号', '错仓时间', '新挂单', '原单消失', '换原号', '首腿改额', '错成交号', '错方向', '换户',
+    '逐笔缺失', '重复', '少报', '分页', '改价', '两读之间改号', '账本变化', '再次争议', '缺身份', '持仓归属', '未决',
+    '早于原仓', '早于任务', '分页反证', '同户整页']) {
+    const h = await sixthPlaceBatch(t, true);
+    const { book, state, runtime, orders } = h;
+    const batch = book.state.job!.genericRepair!.batch;
+    const body = { revision: book.revision, jobId: book.state.job!.id, bindingVersion: book.state.bindingVersion };
+    const [, a, b] = state.historyTrades;
+    const pause = runtime.pause;
+    let observed = false;
+    let captured = false;
+    if (mode === '同户整页') runtime.reads.routerVeto = (data, trade) => {
+      if (trade && Array.isArray(data) && data.some(row => row.transaction_id === '509')) captured = true;
+    };
+    runtime.pause = async ms => {
+      await pause(ms);
+      observed = true;
+      if (mode === '换号') h.posIdBySym[SYM_B] = '7777';
+      if (mode === '错仓时间') h.posCreatedBySym[SYM_A] = String(Date.now());
+      if (mode === '新挂单') state.extraOpenOrders.push({ ...orders[0], state: 'OPEN', executed_qty: '0', executed_avg_price: '0', executed_amount: '0' });
+      if (mode === '原单消失') state.hideOrders = true;
+      if (mode === '换原号') orders[1].text = 'other';
+      if (mode === '首腿改额') orders[0].executed_amount = '1';
+      if (mode === '错成交号') a.transaction_id = '999';
+      if (mode === '错方向') b.side = 'SELL';
+      if (mode === '换户') b.user_id = '123';
+      if (mode === '逐笔缺失') state.historyTrades.pop();
+      if (mode === '重复') state.historyTrades.push(b);
+      if (mode === '少报') b.qty = '12325';
+      if (mode === '分页') state.historyHeaders = { 'x-pagination-total': '5' };
+      if (mode === '分页反证') {
+        state.historyHeaders = { 'x-pagination-total': '5' };
+        state.historyTrades[0].price = '0.001';
+      }
+      if (mode === '同户整页') {
+        state.historyHeaders = { 'x-pagination-total': '5' };
+        state.historyTrades.unshift({ ...state.historyTrades[0], order_id: '777', transaction_id: '509', text: 'other' });
+      }
+      if (mode === '改价') b.price = '0.0038961';
+      if (mode === '早于原仓') b.create_time = String(Date.now() - 45_000);
+      if (mode === '早于任务') b.create_time = String(Date.now() - 90_000);
+      if (mode === '两读之间改号') b.transaction_id = '507';
+      if (mode === '账本变化') book.update(() => {});
+      if (mode === '再次争议') checkLateRouterEvidence(book, { ...a, qty: '40000' }, true, Date.now());
+      if (mode === '缺身份') delete h.posIdBySym[SYM_B];
+      if (mode === '持仓归属') h.qtyBySym[SYM_A] = '8667001';
+      if (mode === '未决') book.update(s => { s.job!.pending = s.job!.lastOrders[0]; });
+    };
+    let committed = false;
+    await assert.rejects(verifyPepeStop(runtime, body, () => {}, () => { committed = true; }), mode);
+    assert.equal(observed, true, mode);
+    assert.equal(committed, false, mode);
+    assert.equal(book.state.job!.genericRepair!.batch, batch, mode);
+    assert.equal(book.state.inBatch, true, mode);
+    assert.equal(book.state.job!.status, 'review', mode);
+    assert.equal(book.state.job!.autoResume, undefined, mode);
+    assert.equal(state.placeCalls, 2, mode);
+    assert.equal(state.cancelCalls, 0, mode);
+    if (mode === '同户整页') assert.ok(captured);
+    if (['首腿改额', '改价', '两读之间改号', '再次争议', '早于原仓', '早于任务', '分页反证'].includes(mode)) {
+      state.historyHeaders = {};
+      state.historyTrades[0].price = orders[0].price;
+      orders[0].executed_amount = '194.755';
+      b.price = '0.003896';
+      b.transaction_id = '502';
+      b.create_time = a.create_time;
+      markRestart(book, Date.now());
+      assert.equal(reviewBatch(book), 'unsettled', mode);
+      assert.ok(book.state.hedgeVeto?.confirmedConflict, mode);
+      await assert.rejects(verifyPepeStop(runtime, { ...body, revision: book.revision }, () => {}, assert.fail), mode);
+    } else if (['逐笔缺失', '分页', '原单消失'].includes(mode)) {
+      assert.equal(reviewBatch(book), 'pepe', mode);
+    }
   }
 });
 

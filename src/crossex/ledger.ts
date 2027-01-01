@@ -27,7 +27,8 @@ export const digest = (text: string) => createHash('sha256').update(text).digest
 export type FillSample = { first: number; last: number; average: string | null };
 
 export interface PendingEvidence {
-  pendingHedgeTerminal?: Observation['hedgeTerminal'];
+  /** 合并终态不能证明均价与成交额来自同一行。另记提供完整回报的本单受理号。 */
+  pendingHedgeTerminal?: NonNullable<Observation['hedgeTerminal']> & { pepeOrderId?: string; strictAmount?: true };
   pendingVetoId?: string;
   pendingRouterOutcome?: Observation['routerOutcome'];
   pendingId: string | null;
@@ -74,6 +75,10 @@ export interface Ledger extends PendingEvidence {
   /** 只用于本批反证。同步拒绝无交易所号，已结成交按逐笔号保留已知量价和时间。 */
   hedgeVeto?: {
     batch: string; refused?: string[];
+    /** 新版已明确判为反证的回报，不能进入旧六位均价的人工交接。 */
+    confirmedConflict?: true;
+    /** 已见同号同额的截短回声，结清后仍须精确核对逐笔金额。 */
+    strictAmounts?: Record<string, true>;
     /** 本批等价差期间核对 Gate 原号的快照，不作为补单授权。 */
     koruGate?: Order;
     /** 同号终态先报而结算查单省略的累计金额，只作反证。 */

@@ -234,7 +234,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
           <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>
         </>}
         {showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
-        {review && !isLegacy && !unsettled && !state.rebalance?.pending &&
+        {review && !isLegacy && !unsettled && !state.rebalance?.pending && state.reviewBatch !== 'unsettled' &&
           <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('stop')}>核实归属并停止</button>}
         {(status === 'running' || status === 'paused') && <button type="button" className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}><Square size={12} aria-hidden="true" />停止任务</button>}
         {isLegacyPair && status !== 'running' && !recovering && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
@@ -295,8 +295,11 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
       </Callout>}
       {paused && !canResume && !canResumeHedge && <Callout tone="warning">请核对账户、委托和持仓，未核实前不能继续执行。</Callout>}
       {paused && canResumeHedge && <Callout tone="warning">自动补对冲已暂停，仍有未对冲残腿 {canResumeHedge.residualQty} 股。可继续等价差补对冲，或到「风险」使用「双腿一键平衡」。</Callout>}
-      {review && !unsettled && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在「设置 → 组合管理」交接整户。</Callout>}
-      {review && !unsettled && !multiHeld && !isLegacyPair && <Callout tone="error">请核对两腿配比。确认无未决委托后，选择「核实归属并停止」再修复持仓。若已在 CrossEx 平掉全部归属合约，选择「已在外部全平」。</Callout>}
+      {review && !unsettled && state.reviewBatch && <Callout tone="error">{state.reviewBatch === 'pepe'
+        ? '本批两腿已记为满成，对冲均价可能被截短。请核对原单后选择「核实归属并停止」。复核通过后保留仓位，不再续批。'
+        : '本批仍在核对中。请核对两腿原单、逐笔成交和实仓，未核清前无法停止并保留归属。'}</Callout>}
+      {review && !unsettled && !state.reviewBatch && multiHeld && <Callout tone="error">请先核清全部原单、停下任务并关闭自动保护。若已在外部平掉本组份额，请保留其他组持仓，选择「本组已在外部平仓」。整户已空仓时可在「设置 → 组合管理」交接整户。</Callout>}
+      {review && !unsettled && !state.reviewBatch && !multiHeld && !isLegacyPair && <Callout tone="error">请核对两腿配比。确认无未决委托后，选择「核实归属并停止」再修复持仓。若已在 CrossEx 平掉全部归属合约，选择「已在外部全平」。</Callout>}
       {review && !unsettled && !multiHeld && !residual.isZero() && <Callout tone="error">本模块有{residual.gt(0) ? '多' : '空'}头残腿 {residual.abs().toFixed()} 股。{showResumeHedge ? '可点击「继续等价差补对冲」等待价差恢复，或' : '可'}在「风险 → 当前持仓情况」中使用「双腿一键平衡」。如已在 CrossEx 人工全平{isLegacyPair ? '三腿' : '全部归属合约'}，确认后选择「已在外部全平」。</Callout>}
       {!routine && (maker && (isMakerTif(pending?.tif) || !!job.ioc) ? <Callout tone={(conflict && !recovering) || review ? 'error' : 'warning'}>
         {pending && !conflict && !review && !recovering && (job.stopRequested || status === 'paused' || status === 'stopped') && <strong>挂单撤销结果待核实</strong>}

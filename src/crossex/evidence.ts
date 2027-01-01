@@ -155,6 +155,7 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     const veto = s.hedgeVeto ??= { batch: verdict.batchId };
     if (verdict.key !== undefined) ((veto.trades ??= {})[order.text] ??= {})[verdict.key] = { ...verdict.next, ...trusted };
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
+    if (verdict.strictAmount) (veto.strictAmounts ??= {})[order.text] = true;
     if (verdict.preciseAverage) (veto.preciseAverages ??= {})[order.text] = verdict.preciseAverage;
     if (verdict.progress) ((veto.progressAverages ??= {})[order.text] ??= {})[verdict.progress.filled] = verdict.progress.average;
     const checks = verdict.progress?.checks ?? verdict.averageChecks;
@@ -238,9 +239,11 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
   const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o =>
     (matches(o.text) || (row.order_id === o.id && !otherOrderContract(row, o))) && contradictsHedge(book, o, row, trade, vetoOnly));
-  if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text))) return;
+  if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text) &&
+      (!batch || hedgeVeto?.batch !== batch.batch || hedgeVeto.confirmedConflict))) return;
   book.update(s => {
     const j = s.job!;
+    if (batch && s.hedgeVeto?.batch === batch.batch) s.hedgeVeto.confirmedConflict = true;
     markDisputedHedge(s, prior);
     if (!j.autoResume?.generic && !(firstConflict && (j.status === 'running' || j.status === 'review'))) return;
     delete j.autoResume;

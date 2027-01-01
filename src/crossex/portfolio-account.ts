@@ -16,6 +16,7 @@ export interface PortfolioAccountContext {
   peers: () => readonly Readonly<Ledger>[];
   availableDebit: () => string;
   observe: (account: Account) => void;
+  readFailed?: () => void;
   /** 在发起读账时捕获当时待核的意图，迟到的结果不得归到后来的任务。 */
   watchBalance?: () => ((account: Account | PositionVeto) => void) | undefined;
 }
@@ -222,6 +223,7 @@ function readContext(context: PortfolioAccountContext) {
   return { ...context, availableDebit: () => D.max(start, reservation(context.availableDebit())).toFixed(),
     observe(account: Account) { context.observe(account); watch?.(account); },
     rejected(error: unknown) {
+      context.readFailed?.();
       if (watch) for (const fact of positionVetoes(error) ?? []) watch(fact);
     } };
 }

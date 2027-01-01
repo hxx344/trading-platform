@@ -17,6 +17,7 @@ import {
 } from './pair.ts';
 import { calibratePositionPnl } from './pnl-calibration.ts';
 import { canHandoffFlatKoru } from './portfolio-handoff.ts';
+import { reviewBatch } from './pepe-review.ts';
 import { buildRebalanceView, computeRebalanceMetrics, emptyRebalanceState, observeClosePositions } from './rebalance.ts';
 import { isTradingVenue, type Account, type Job, type PairConfig, type ShortVenue, type State, type Venue } from './types.ts';
 import { sessionScope, repairs, fingerprint, reason, type ServiceReads, normL205Sym } from './service-access.ts';
@@ -247,6 +248,7 @@ export function createServiceViews(options: ViewOptions) {
       adl: adlView(account, quotes),
       rebalance: buildRebalanceView(rebState, rebMetrics),
       job: s.job, autoRecovering: !blocked() && Boolean(autoResumeJob(s)),
+      reviewBatch: reviewBatch(book),
       ...(!blocked() && canHandoffFlatKoru(book) && {
         flatKoruHandoff: true as const, ...(!s.koruHistoryMissing && { flatKoruBalance: true as const }),
       }),

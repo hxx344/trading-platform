@@ -31,7 +31,8 @@ export function normalizeCommand(operation: Operation, raw: unknown, subject: st
           : action === 'handoff-conflict' ? ['uid', 'revision'] : [];
   // Keep old, flat-only commands replayable with their original digest.
   const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion', 'symbol']
-    : action === 'handoff' || action === 'stop' ? ['revision']
+    : action === 'stop' ? ['revision', 'bindingVersion']
+    : action === 'handoff' ? ['revision']
     : operation === 'settle-leverage' ? ['revision', 'positionVersion']
       : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
         : action === 'resolve-conflict' ? ['positionVersion']

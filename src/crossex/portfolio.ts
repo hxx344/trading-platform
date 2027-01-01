@@ -7,7 +7,7 @@ import { makerBase, OrderRejected, type PositionVeto } from './client.ts';
 import { createAccountFeeCache } from './fees.ts';
 import { verifyPortfolioHandoff } from './portfolio-handoff.ts';
 import { transition } from './execution.ts';
-import { active, D, isFlat, parsePlan } from './guards.ts';
+import { active, D, isFlat, parsePlan, requireOwned } from './guards.ts';
 import { observeKoruShort, revokeJobResume, watchKoruVeto } from './koru-basis.ts';
 import { conflict, digest, ledgerStore, type Book, type Command, type Ledger, type LedgerStore } from './ledger.ts';
 import { conflictSummary, leverageConflictMessage, leverageConflicts, pendingPeerLeverage } from './leverage-conflicts.ts';
@@ -105,6 +105,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
   let context: RunContext | undefined;
   let stopping = false;
   let accountWrite: Operation | undefined;
+  // 独占核验期间，先返回的并行读数也能否决旧快照。不能只看最后一次读数或仓号。
+  let stopReview: { id: string; invalid: boolean } | undefined;
   let generation = 0;
   const all = () => [...engines.values()];
   const renew = () => risk.renew(id => engines.get(id)?.interruptQuota());
@@ -160,9 +162,19 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
         const client = portfolioClient(raw, {
           self: () => book.state,
           peers: () => risk.peers(id).map(([,row]) => row.state),
+          readFailed() {
+            if (stopReview && root().bindingVersion === binding) stopReview.invalid = true;
+          },
           observe(a) {
             if (root().bindingVersion !== binding) return;
             risk.observe(id, a);
+            if (stopReview && !stopReview.invalid) {
+              try {
+                const target = store.rows.get(stopReview.id);
+                if (!target || a.openOrders.length) stopReview.invalid = true;
+                else requireOwned(target.state, projectBalanceAccount(store, stopReview.id, a), now());
+              } catch { stopReview.invalid = true; }
+            }
             // 全户回报先于分仓和数量断言；同户其他组合的读取也可能先见到反证。
             const at = now();
             for (const owner of engines.values()) observeMakerConflict(owner.book, a, at);
@@ -217,6 +229,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       guardLeverageMargin: symbol => risk.guardLeverageMargin(id, symbol),
       settledMargin: amount => risk.settledMargin(id, amount),
       validate(op, body, authorizesAutomation) {
+        if (stopReview?.id === id && stopReview.invalid) throw conflict(error.changed);
         if (!store.rows.has(id) && store.rows.size >= MAX_PAIRS) throw conflict(error.full);
         if (authorizesAutomation && (body.authorizationEpoch ?? 0) !== (root().portfolioStopEpoch ?? 0)) {
           throw conflict('调仓账户或状态已变化，请重新确认组合与规则');
@@ -529,7 +542,8 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       (op === 'control' && body.action === 'handoff' && body.version !== undefined);
     if (op === 'portfolio' && !portfolioHandoff) return portfolio(raw, subject);
     const engine = op === 'setup' || op === 'portfolio' ? primary : route(raw);
-    const exclusive = portfolioHandoff || op === 'setup' || op === 'leverage' || op === 'settle-leverage' ||
+    const reviewStop = op === 'control' && body.action === 'stop' && body.bindingVersion !== undefined;
+    const exclusive = reviewStop || portfolioHandoff || op === 'setup' || op === 'leverage' || op === 'settle-leverage' ||
       (op === 'control' && (body.action === 'handoff' || body.action === 'handoff-conflict'));
     const dispatch = op === 'rebalance' || op === 'balance';
     const id = idOf(engine);
@@ -554,11 +568,12 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       if (p) primarySelection = p;
     }
     if (exclusive) accountWrite = op;
+    if (reviewStop) stopReview = { id, invalid: false };
     inflight.set(request, { op, subject, engine, hash });
     const before = root().bindingVersion;
     let locked = false;
     try {
-      if (op === 'control' && body.action === 'handoff-conflict' &&
+      if (op === 'control' && (body.action === 'handoff-conflict' || reviewStop) &&
           all().some(e => e !== engine && (e.readonlyState().working || e.dispatchBlocked()))) {
         return await engine.command(op, raw, subject, error.busy);
       }
@@ -578,6 +593,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
       return receipt;
     } finally {
       inflight.delete(request);
+      if (reviewStop) stopReview = undefined;
       if (exclusive) accountWrite = undefined;
       if (locked) risk.leave(id);
       else if (!unsettled(engine.book.state) && !engine.readonlyState().working) risk.release(id);

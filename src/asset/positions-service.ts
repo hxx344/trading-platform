@@ -61,6 +61,7 @@ type Entry = { revision: string; sessionRevision?: number; scope: PositionsScope
   capJob?: AbortController;
   capPromise?: Promise<void>;
   capResult?: { signature: string; at: number; generation: HistoryGeneration; value: CapCashRead };
+  cycleIds?: Set<string>;
   restoredUnder?: HistoryGeneration; positionGeneration?: HistoryGeneration; cycles?: Map<string, CycleSlot>; cycleGeneration?: HistoryGeneration; cycleJob?: Promise<void>; cycleAbort?: AbortController };
 // Variational reads start a Python process per refresh. Lighter RH shares a 60-requests-per-minute limit with other
 // modules; its reader also reuses one account read per address for 30 seconds.
@@ -264,12 +265,19 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     // A slot from the same side stays visible while a newer one loads; its updatedAt dates it.
     return slot && slot.side === item.side ? { ...slot.cycle } : cycleUnavailable(CYCLE_LOADING, null, 'loading');
   }
+  // A full snapshot can confirm a close even when this caller doesn't need fill history.
+  // A reopened position may have the same ID. Never re-add it to an older batch.
+  function discardClosedCycles(entry: Entry) {
+    if (!entry.cycles?.size && !entry.cycleIds?.size) return;
+    const held = new Set(entry.scope.positions.map(item => item.id));
+    for (const id of entry.cycles?.keys() ?? []) if (!held.has(id)) entry.cycles?.delete(id);
+    for (const id of entry.cycleIds ?? []) if (!held.has(id)) entry.cycleIds?.delete(id);
+  }
   function scheduleCycles(database: DatabaseSource, account: SourceAccount, entry: Entry, key: string, credentials: Credentials, snapshotAt: number, generation: HistoryGeneration) {
     if (!cycleRead) return;
     if (!entry.cycleGeneration?.current()) entry.cycles?.clear();
     entry.cycleGeneration = generation;
     const cycles = entry.cycles ??= new Map(), positions = entry.scope.positions, scope = entry.scope.id;
-    for (const id of cycles.keys()) if (!positions.some(item => item.id === id)) cycles.delete(id);
     if (entry.cycleJob) return;
     const due = positions.filter(item => {
       const slot = usableCycle(entry, item.id), age = slot ? now() - slot.at : Infinity;
@@ -279,12 +287,15 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     });
     if (!due.length) return;
     const file = database();
+    const active = entry.cycleIds = new Set(due.map(item => item.id));
     const abort = entry.cycleAbort = new AbortController();
     entry.cycleJob = cycleLimited(async () => {
       for (const item of due) {
         if (!generation.current() || entries.get(key) !== entry || abort.signal.aborted || !current(database, account, entry.revision)) return;
+        if (!active.has(item.id)) continue;
         // A position closed while its summary was read must not regain a slot.
         const store = (cycle: PositionCycle) => {
+          if (!active.has(item.id)) return;
           if (generation.current() && !abort.signal.aborted && snapshotAt <= now() && entries.get(key) === entry && current(database, account, entry.revision) && entry.scope.positions.some(held => held.id === item.id)) {
             cycles.set(item.id, { side: item.side, quantity: item.quantity, entryPrice: item.entryPrice, cycle, at: now() });
           }
@@ -305,7 +316,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         }
       }
     }).catch(() => {}).finally(() => {
-      if (entry.cycleAbort === abort) { entry.cycleJob = undefined; entry.cycleAbort = undefined; }
+      if (entry.cycleAbort === abort) { entry.cycleJob = undefined; entry.cycleAbort = undefined; entry.cycleIds = undefined; }
     });
   }
   const bnbPrices = createBnbPriceReader(fetcher);
@@ -437,6 +448,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         }
         entry.scope = { ...entry.scope, positions: observedAt === previousObservation ? entry.scope.positions : positions,
           status: 'live', refreshing: false, fetchedAt: observedAt, error: null };
+        discardClosedCycles(entry);
         // A restored snapshot passed the same permission check and is younger than the position TTL.
         // Always use its actual start as the upper bound, never the time of restoration.
         if (c.exchange === 'binance' && !options.read && now() - capRequestedAt <= 45_000) {
@@ -527,6 +539,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
             entry.cycleAbort?.abort();
             entry.cycleJob = undefined;
             entry.cycleAbort = undefined;
+            entry.cycleIds = undefined;
             entry.cycles?.clear();
           }
           // A regular caller joining a Cap refresh still needs cycle history. A later caller

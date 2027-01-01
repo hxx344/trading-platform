@@ -1022,6 +1022,52 @@ test('Cap YT 不让健康的币本位缓存遮挡组合保证金，普通持仓�
   assert.ok(cycles > 0);
 });
 
+test('Cap YT 单独采样发现平仓后，同价同量重开不复用旧周期或迟到的成交统计', async t => {
+  for (const delayed of [false, true]) {
+    const f = fixture(); await f.save();
+    const db = () => f.database;
+    const started = deferred<void>(), release = deferred<void>();
+    const btc = { ...position('BTCUSDT', 'long', '1', 'BTC'), entryPrice: '93000' };
+    const eth = { ...position('ETHUSDT', 'long', '2', 'ETH'), entryPrice: '3000' };
+    let clock = at, held = [btc, eth];
+    const calls: string[] = [];
+    const service = createPositionsService({
+      now: () => clock,
+      read: async (_c, id) => {
+        if (id === 'um') return held;
+        throw new Error('classic only');
+      },
+      cycle: async (_c, _scope, req) => {
+        calls.push(req.position.symbol);
+        if (delayed && req.snapshotAt === at && req.position.id === btc.id) { started.resolve(); await release.promise; }
+        const net = req.snapshotAt === at ? '8' : '3';
+        return { status: 'complete', since: null, closedQuantity: '0', closePrice: null, realizedPnl: '0',
+          fees: '0', funding: net, net, currency: 'USDT', note: null, updatedAt: new Date(req.snapshotAt).toISOString() };
+      },
+    });
+    t.after(() => { release.resolve(); service.close(); f.database.close(); });
+    const ordinary = () => service.read(db, f.unseal, { wait: true });
+    const cached = async () => scope(await service.readCached(db, f.unseal)).positions;
+    const daily = () => service.peek(f.database).find(item => item.scope === 'um')!.positions;
+    await ordinary();
+    if (delayed) await started.promise;
+    else { await service.idle(); assert.equal((await cached())[0].cycle?.net, '8'); }
+    clock += 30_000; held = [eth];
+    await service.readForCapYt(db, f.unseal);
+    clock += 30_000; held = [btc, eth];
+    await service.readForCapYt(db, f.unseal);
+    release.resolve(); await service.idle();
+    assert.deepEqual(calls, ['BTCUSDT', 'ETHUSDT']);
+    assert.equal((await cached())[0].cycle?.net, null, '重开的 BTC 不能显示旧周期');
+    assert.equal(daily()[0].cycle?.net, null);
+    assert.equal(daily()[1].cycle?.net, '8', '持续持仓的 ETH 保留本轮统计');
+    await ordinary(); await service.idle();
+    assert.deepEqual(calls, ['BTCUSDT', 'ETHUSDT', 'BTCUSDT']);
+    assert.equal((await cached())[0].cycle?.net, '3');
+    assert.equal(daily()[0].cycle?.net, '3');
+  }
+});
+
 test('Cap YT 同持 CAPUSDT 多空时只返回空单，净收支仍以多空两侧核对', async t => {
   const f = fixture(); await f.save();
   const start = Date.parse('2026-11-26T09:00:00Z');

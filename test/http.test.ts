@@ -767,6 +767,9 @@ test('交易会话切换拒绝迟到写入和跨会话查询，旧号人工交�
   assert.equal((await fetch(base + status, { headers: stale })).status, 403);
   assert.equal((await post(base, tradeRequestWritePath('/api/confirm'), { requestId }, stale)).status, 403);
   assert.equal((await post(base, path, review, stale)).status, 403);
+  const challenge = await post(base, '/api/security/step-up', { method: 'totp', tradingMode: true }, stale);
+  assert.equal(challenge.status, 403);
+  assert.equal((await challenge.json() as { code: string }).code, 'trade_session_changed');
   assert.equal((await post(base, path, review, {})).status, 401);
   assert.equal((await fetch(base + '/api/jobs/handoffs')).status, 401);
   assert.equal((await post(base, '/api/jobs/review-handoff', {}, {})).status, 401);

@@ -842,8 +842,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     else if (Number.isFinite(maxKoruCap) && totalKoru >= maxKoruCap) status = 'capped';
 
     const pendingReviewId = rotationScope(rec, resolved);
+    const conflictReview = pendingReviewId && conflictScope(rec, resolved);
     return {
       ...(pendingReviewId ? { pendingReviewId } : {}),
+      ...(conflictReview ? { conflictReview } : {}),
       accountId: rec.accountId,
       venue,
       source: rec.kind,
@@ -1655,6 +1657,19 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     return createHmac('sha256', importKey).update(JSON.stringify([
       rec.venue, rec.uid, rec.accountId, bindingStamp(account), orders.map(o => [o.clOrdId, o.binding]),
     ])).digest('base64url');
+  }
+
+  function conflictScope(rec: BitgetKoruPoolAccountRecord, account: ResolvedAccountCredentials | null) {
+    if (rec.kind !== 'dedicated' || !account || !Number.isSafeInteger(account.credentialVersion)) return;
+    const conflicts = store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid).filter(o =>
+      o.accountId === rec.accountId && o.binding?.source === 'dedicated' && Number.isSafeInteger(o.binding.version)
+      && o.binding.version! < account.credentialVersion! && (o.ownerConflict || o.receiptConflict) && !o.conflictHandoffId);
+    if (!conflicts.length) return;
+    const id = createHmac('sha256', importKey).update(JSON.stringify([
+      'record_conflict', bindingStamp(account), conflicts.map(o => [o.jobId, o.clOrdId, o.remoteOrdId, o.binding,
+        o.ownerConflict, o.receiptConflict, o.filledQty, o.bookedFilledQty]),
+    ])).digest('base64url');
+    return { id, orders: conflicts.map(o => o.clOrdId) };
   }
 
   // 有旧单时，只有明确核对过同一组原号的同户轮换才能写文件。即便旧文件已经移除，也不能复用旧版本。
@@ -3960,12 +3975,17 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       if (memoryLedgerBlocked) {
         throw new BitgetKoruError(409, 'ledger_blocked', `账本已锁停（${memoryLedgerBlockedReason ?? '写盘失败'}），禁止交接清态`);
       }
-      if (input.mode !== 'sync_remote' && input.mode !== 'flat_confirm') throw new BitgetKoruError(400, 'invalid_config', '请选择交接方式');
-      const mode: HandoffMode = input.mode === 'sync_remote' ? 'sync_remote' : 'flat_confirm';
+      if (input.mode !== 'sync_remote' && input.mode !== 'flat_confirm' && input.mode !== 'record_conflict') {
+        throw new BitgetKoruError(400, 'invalid_config', '请选择交接方式');
+      }
+      const mode: HandoffMode = input.mode;
       const venue = (input.venue === 'bitget' || input.venue === 'binance' || input.venue === 'okx' ? input.venue : null) as BitgetKoruVenue | null;
       const accountId = typeof input.accountId === 'string' && input.accountId.trim() ? input.accountId.trim() : null;
       if (mode === 'sync_remote' && (!accountId || input.confirmed !== true)) {
         throw new BitgetKoruError(400, 'invalid_config', '同步仅允许确认指定账户的现有归属');
+      }
+      if (mode === 'record_conflict' && (!accountId || input.confirmed !== true || !input.conflictReviewId)) {
+        throw new BitgetKoruError(400, 'invalid_config', '请选择专户并核对冲突原号后确认登记');
       }
       const targets = accountId
         ? [store.getPoolAccount(accountId)].filter((x): x is BitgetKoruPoolAccountRecord => x !== null)
@@ -4012,6 +4032,27 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         activeJobId = job.id;
         for (const rec of targets) activeJobUids.add(cacheKey(rec.venue, rec.uid));
         const signal = context?.signal ?? stopController.signal;
+        if (mode === 'record_conflict') {
+          // 只把指定原号交给人工核查。禁止进入下方清态、调仓、释放隔离的路径。
+          signal.throwIfAborted();
+          options.assertWriter?.();
+          const rec = store.getPoolAccount(accountId!);
+          const review = rec && rec.uid === targets[0]!.uid && rec.venue === targets[0]!.venue
+            ? conflictScope(rec, resolvePoolRecord(rec)) : null;
+          if (!review || review.id !== input.conflictReviewId) {
+            throw new BitgetKoruError(409, 'precondition_failed', '待接管的专户或冲突原号已变化，请刷新后核对');
+          }
+          job.status = 'completed';
+          job.message = `已登记人工接管，保留未决与隔离，未改变归属。原号 ${review.orders.join('、')}`;
+          job.updatedAt = now();
+          store.acceptJob(job, {
+            requestId, operation: 'bg-handoff', subject: context?.sessionId?.trim() ?? '',
+            payloadHash: hashPayload('bg-handoff', input), state: 'accepted', rejectionCode: null,
+            responseJson: JSON.stringify({ job }), referenceKind: 'job', referenceId: job.id, acceptedAt: job.updatedAt,
+          }, [], review.orders);
+          markDispatched();
+          return { job: maskJobForView(job), state: stateView() };
+        }
         const updates: BitgetKoruAccountPositionRecord[] = [];
         const confirmations: (() => void)[] = [];
         for (const rec of targets) {

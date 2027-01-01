@@ -288,7 +288,7 @@ test('L234 清理 KORU 屏障时保留同一账户并发入账的海力士仓位
   const store = openBitgetKoruStore(dir, h.now);
   t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
   const account: ResolvedAccountCredentials = {
-    accountId: 'paired-barrier', venue: 'binance', source: 'dedicated', label: 'offline',
+    accountId: 'paired-barrier', venue: 'binance', source: 'dedicated', credentialVersion: 1, label: 'offline',
     uid: `paired-barrier-${process.pid}`, mainUid: null, accountMode: 'standard', posMode: 'one-way',
     credentials: { apiKey: 'fake-barrier', apiSecret: 'fake-secret' }, apiKeyMasked: '***', uidMasked: '***',
   };

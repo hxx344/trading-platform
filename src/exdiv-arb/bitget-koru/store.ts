@@ -155,7 +155,7 @@ export interface BitgetKoruStore {
   saveAccountPosition(record: BitgetKoruAccountPositionRecord): BitgetKoruAccountPositionRecord;
   clearSettledBarrier(venue: BitgetKoruVenue, uid: string, clOrdId: string | null, nowMs: number, windowMs: number): void;
   confirmReductions(positions: BitgetKoruAccountPositionRecord[]): void;
-  acceptJob(job: BitgetKoruJob, receipt: BitgetKoruTradeRequestRecord, positions: BitgetKoruAccountPositionRecord[]): void;
+  acceptJob(job: BitgetKoruJob, receipt: BitgetKoruTradeRequestRecord, positions: BitgetKoruAccountPositionRecord[], conflictIds?: string[]): void;
   upsertJob(job: BitgetKoruJob): void;
   getJob(id: string): BitgetKoruJob | null;
   listJobs(limit?: number): BitgetKoruJob[];
@@ -753,7 +753,13 @@ export function openBitgetKoruStore(
           saveAccountPositionRow(pos);
         }
       }),
-      acceptJob: (job, receipt, positions) => tx(() => {
+      acceptJob: (job, receipt, positions, conflictIds = []) => tx(() => {
+        for (const id of conflictIds) {
+          const order = getOrder(id);
+          if (job.action !== 'handoff' || positions.length || !order || order.conflictHandoffId
+            || !(order.ownerConflict || order.receiptConflict)) throw new Error('待接管冲突原单已变化');
+          saveOrderRow({ ...order, conflictHandoffId: job.id });
+        }
         for (const pos of positions) saveAccountPositionRow(pos);
         saveJobRow(job);
         saveTradeRequestRow(receipt);

@@ -22,6 +22,7 @@ export function ApyxStrcReview(props: {
       `${loop ? '循环贷' : 'CoW'} 仓位 ${positionId}`, `客户号 ${clientOrderId}`, `交易所编号 ${remoteId ?? '待核'}`,
       '服务会向原账户查询两次委托，核对成交下限和两份账本。核实后只补记本单新增成交，保留持仓待人工处理。',
       '本次不下单、不撤单、不恢复自动执行。缺少证据时继续冻结并记录原因。',
+      '若上次复核结果未知，证据相同时沿用原编号核查。',
     ].join('\n'), { title: '复核冻结的 STRC 原单', confirmLabel: '确认复核', cancelLabel: '取消', tone: 'danger' });
     if (!confirmed || !dialog.isAlive() || props.isBusy()) return;
     await runApyxDomainTrade<StrcReviewResult, boolean>({
@@ -29,7 +30,7 @@ export function ApyxStrcReview(props: {
       onExpired: props.onExpired, onRefresh: props.onRefresh,
       op: loop ? 'fl-review-strc' : 'review-strc', path: `/api/apyx/${props.engine}/review-strc`,
       body: requestId => ({ requestId, clientOrderId, positionId, expectedEvidence }), timeoutMs: 22_000,
-      tradeOpts: { targetKey: positionId + ':' + clientOrderId,
+      tradeOpts: { targetKey: JSON.stringify([positionId, clientOrderId]), reviewEvidence: expectedEvidence,
         accepts: result => result?.clientOrderId === clientOrderId && result.positionId === positionId
           && typeof result.settled === 'boolean' && typeof result.message === 'string' },
       onSubmitted: result => ({ tone: result.settled ? 'info' : 'warning', text: result.message }),

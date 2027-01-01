@@ -356,3 +356,30 @@ test('期权、MEV、Apyx、除息的未知回执按登录和目标隔离，迟�
     assert.equal(f.posts.length - n, 3);
   }
 });
+
+test('STRC 人工再查限同登录同原号同证据，授权中断仍留号，其他请求不重发', async t => {
+  const f = fixture(t);
+  for (const operation of ['review-strc', 'fl-review-strc', 'start']) {
+    const opts = { sessionScope: '1'.repeat(64), targetKey: 'position/client', reviewEvidence: '2'.repeat(64), accepts: r => r?.ok };
+    f.setReply(() => new Response(null, { status: 204 }));
+    await assert.rejects(submitDomainTrade('apyx', operation, f.send, opts), /仍在核对/);
+    const original = f.posts.at(-1).requestId;
+    const count = f.posts.length;
+    await assert.rejects(submitDomainTrade('apyx', operation, f.send, { ...opts, reviewEvidence: '3'.repeat(64) }), /仍在核对/);
+    f.setStatusCode(503);
+    await assert.rejects(submitDomainTrade('apyx', operation, f.send, opts), /仍在核对/);
+    f.setStatusCode(200);
+    assert.equal(f.posts.length, count);
+    if (operation === 'start') {
+      await assert.rejects(submitDomainTrade('apyx', operation, f.send, opts), /仍在核对/);
+      assert.equal(f.posts.length, count);
+      continue;
+    }
+    await assert.rejects(submitDomainTrade('apyx', operation, () => { throw new StepUpCancelledError(); }, opts), StepUpCancelledError);
+    assert.equal(f.pending('apyx').at(-1).requestId, original);
+    f.setReply(() => Response.json({ ok: true }));
+    assert.equal((await submitDomainTrade('apyx', operation, f.send, opts)).state, 'submitted');
+    assert.equal(f.posts.at(-1).requestId, original);
+    assert.equal(f.pending('apyx').length, 0);
+  }
+});

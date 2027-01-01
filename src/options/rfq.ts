@@ -180,8 +180,8 @@ export function counterpartiesFrom(config: Row): string[] {
 
 /**
  * The filled trade's leg order ids, once the trade history shows every leg of the RFQ filled at its quantity. null
- * while the history has not caught up; a filled trade that does not match the RFQ throws. The leg's side is not compared:
- * whether the trade list reports it from our side or the quoter's is not confirmed live (the symbol and quantity are).
+ * while the history has not caught up; a filled trade that does not match the RFQ throws. An entire trade can be
+ * reported from either participant's perspective. Mixing perspectives changes the strategy.
  */
 export function filledOrders(rfq: RfqRecord, rows: readonly Row[]): Record<string, { orderId: string; price: number }> | null {
   const filled = rows.filter(row => row.status === 'Filled');
@@ -189,6 +189,7 @@ export function filledOrders(rfq: RfqRecord, rows: readonly Row[]): Record<strin
   if (!trade) return null;
   if (!Array.isArray(trade.legs)) throw new Error('询价成交记录缺少腿');
   const orderIds = new Set<string>();
+  let sameSide: boolean | undefined;
   const result: Record<string, { orderId: string; price: number }> = {};
   for (const leg of rfq.legs) {
     const match = (trade.legs as Row[]).filter(item => item?.symbol === leg.symbol);
@@ -201,6 +202,9 @@ export function filledOrders(rfq: RfqRecord, rows: readonly Row[]): Record<strin
     const price = Number(item.price);
     if (!Number.isFinite(price) || !(price > 0)) throw new Error(`询价成交价格无效（${leg.symbol}）`);
     if (price !== rfq.selectedPrices?.[leg.symbol]) throw new Error(`询价成交价格与报价不一致（${leg.symbol}）`);
+    if (item.side !== 'Buy' && item.side !== 'Sell') throw new Error(`询价成交方向缺失或无效（${leg.symbol}）`);
+    sameSide ??= item.side === leg.side;
+    if ((item.side === leg.side) !== sameSide) throw new Error(`询价成交各腿方向视角不一致（${leg.symbol}）`);
     result[leg.symbol] = { orderId: item.orderId, price };
   }
   if ((trade.legs as Row[]).length !== rfq.legs.length) throw new Error('询价成交记录的腿数与询价不一致');

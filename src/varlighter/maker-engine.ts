@@ -6148,6 +6148,9 @@ export function createMakerEngine(options: MakerEngineOptions) {
                 }));
                 if (reviewing) checkArchivedZero(ord);
                 if (statusOut.kind === 'unknown') {
+                  if (reviewing && 'conflict' in statusOut && statusOut.conflict) {
+                    holdArchivedOrder(ord, '核零后查单返回身份、数量或成交反证，请核实原号及历史逐笔');
+                  }
                   throw new VarLighterError(
                     409,
                     'order_still_active',

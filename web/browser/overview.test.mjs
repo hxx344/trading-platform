@@ -837,3 +837,80 @@ for (const size of [viewport, mobile]) test(`换登录后只登记旧请求交�
   assert.deepEqual(writes.filter(path => path.includes('/jobs/') || path.includes('/trade-requests/')), ['/api/jobs/review-login']);
   assert.deepEqual(await page.evaluate(k => JSON.parse(sessionStorage.getItem(k)), key), [record]);
 });
+
+test('旧回执首项不可用时仍可选择其他项，错号登记不移除原记录', async t => {
+  const site = await serve(t, () => ({
+    views: homeViews('nonempty', Date.now()),
+    tradeRequests: { options: { operations: ['task-start'], writePaths: [], read: () => ({ state: 'unknown' }) } },
+  }));
+  const page = await openPage(t, browser, site, mobile);
+  await page.goto(site.origin + '/#/status');
+  const original = await page.evaluate(() => {
+    const save = (domain, operation) => {
+      const requestId = crypto.randomUUID();
+      sessionStorage.setItem('tp:pending-trade:v1:/:' + domain, JSON.stringify([{ requestId, operation }]));
+      return requestId;
+    };
+    save('apyx', 'start');
+    sessionStorage.setItem('tp:pending-trade:v1:/:mev', '{');
+    save('exdiv-arb', 'open');
+    return save('options', 'task-start');
+  });
+  await page.reload();
+  const btn = page.getByRole('button', { name: '核对旧请求' });
+  await btn.click();
+  await page.getByText(/原回执暂不可读/).waitFor();
+  const chooser = page.getByRole('combobox', { name: '选择旧请求' });
+  assert.equal(await chooser.locator('option').count(), 3);
+  await chooser.selectOption('1');
+  const ids = [];
+  await page.route('**/api/jobs/review-login', route => {
+    const body = route.request().postDataJSON();
+    assert.equal(body.original, original);
+    ids.push(body.requestId);
+    return ids.length === 1 ? route.fulfill({ json: { recorded: true, requestId: 'wrong' } }) : route.continue();
+  });
+  for (const attempt of [1, 2]) {
+    await btn.click();
+    await page.getByText(new RegExp(original)).waitFor();
+    await page.getByRole('button', { name: '已核实，登记交接' }).click();
+    if (attempt === 1) await page.getByText(/交接登记未核实/).waitFor();
+  }
+  await page.getByText(/共 2 条/).waitFor();
+  assert.equal(ids.length, 2);
+  assert.equal(ids[1], ids[0]);
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('tp:pending-trade:v1:/:mev')), '{');
+  await assertCleanLayout(page, 'mobile:legacy-trade-selection');
+});
+
+test('二次验证弹窗开启后换登录，旧页面不能为新登录签发交易模式', async t => {
+  const site = await serve(t, () => ({ views: homeViews('nonempty', Date.now()) }));
+  const page = await openPage(t, browser, site, viewport);
+  await page.goto(site.origin + '/#/status');
+  const scope = await page.evaluate(async () => {
+    sessionStorage.setItem('tp:pending-trade:v1:/:options',
+      JSON.stringify([{ requestId: crypto.randomUUID(), operation: 'task-start', sessionScope: 'f'.repeat(64) }]));
+    return (await fetch('/api/shell')).headers.get('x-pa-trade-session');
+  });
+  let attempts = 0;
+  await page.route('**/api/jobs/review-login', route => {
+    attempts++;
+    return route.fulfill({ status: 403, json: { code: 'step_up_required', scope: 'trade', methods: ['totp'] } });
+  });
+  await page.reload();
+  await page.getByRole('button', { name: '核对旧请求' }).click();
+  await page.getByRole('button', { name: '已核实，登记交接' }).click();
+  const dialog = page.locator('[data-stepup-modal]');
+  await dialog.locator('[data-stepup-modal-input]').fill('123456');
+  assert.equal(await dialog.getByRole('checkbox').isChecked(), true);
+  const hold = route => route.abort();
+  await page.route('**/api/shell', hold);
+  await site.login(page.context());
+  const challenge = page.waitForResponse(r => r.url().endsWith('/api/security/step-up'));
+  await dialog.locator('[data-stepup-modal-submit]').click();
+  const reply = await challenge;
+  assert.equal(reply.request().headers()['x-pa-trade-session'], scope);
+  assert.equal(reply.status(), 403);
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(attempts, 1);
+});

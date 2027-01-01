@@ -127,7 +127,12 @@ test('MEV 以太坊主网远端 Worker 双平面页：五页签渲染、PBS 参�
 
   for (const [label, size] of [['desktop-1280', viewport], ['mobile-390', mobile]]) {
     const page = await openPage(t, browser, site, size);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    await page.route('**/api/shell', async route => { await gate; return route.continue(); }, { times: 1 });
     await page.goto(`${site.origin}/#/mev`);
+    await page.getByText('正在核实交易登录…').waitFor();
+    release();
     await page.getByText('远端 hetzner-reth-01 · 在线').first().waitFor();
     await page.getByText('今日 Builder 贿赂').first().waitFor();
     await page.getByText('PBS Builder 健康状态').first().waitFor();

@@ -1866,18 +1866,20 @@ export function createOkxClient(options: VenueClientOptions & {
           if (!TARGET_OKX_INST_IDS.has(row.instId)) continue;
           const symbol = SYMBOL_BY_OKX_INST_ID[row.instId]!;
           const spec = await getOkxContractSpec(symbol, signal);
+          if (typeof row.ordType !== 'string' || !row.ordType) throw new ShapeError('OKX 挂单缺少委托类型');
           orders.push({
             venue: 'okx',
             symbol,
             ordId,
             clOrdId: typeof row.clOrdId === 'string' ? row.clOrdId : '',
-            side: row.side === 'sell' ? 'sell' : 'buy',
-            reduceOnly: row.reduceOnly === true || row.reduceOnly === 'true',
-            orderType: String(row.ordType ?? 'post_only'),
-            tif: String(row.ordType ?? 'post_only'),
-            qty: contractsToShares(amount(String(row.sz ?? '0'), 'sz', 'nonnegative'), spec.mult),
-            filledQty: contractsToShares(amount(String(row.accFillSz ?? '0'), 'accFillSz', 'nonnegative'), spec.mult),
-            price: String(row.px ?? '0'),
+            side: tradeSide(row.side),
+            ...(row.posSide == null || row.posSide === '' ? {} : { positionSide: positionSide(row.posSide) }),
+            reduceOnly: reduceFlag(row.reduceOnly),
+            orderType: row.ordType,
+            tif: row.ordType,
+            qty: contractsToShares(amount(row.sz, 'sz', 'positive'), spec.mult),
+            filledQty: contractsToShares(amount(row.accFillSz, 'accFillSz', 'nonnegative'), spec.mult),
+            price: row.ordType === 'market' ? '0' : amount(row.px, 'px', 'positive'),
             isAlgo: false,
           });
         }

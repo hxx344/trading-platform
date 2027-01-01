@@ -1,5 +1,5 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
-import { observeTradeSession, tradeSession } from './shared/trade-session.ts';
+import { expireTradeSession, observeTradeSession, tradeSession } from './shared/trade-session.ts';
 import { stepUpScope } from '../../src/security/step-up-scope.ts';
 import type { StepUpIssueReply } from '../../src/security/types.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
@@ -62,7 +62,7 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const pathname = originalWritePath ?? requestPathname;
   const numberedWrite = verb !== 'GET' && originalWritePath !== undefined;
   // Capture before any asynchronous Step-Up. The server also checks the active cookie on replay.
-  const session = numberedWrite || pathname === '/api/trade-requests/v1/status'
+  const session = numberedWrite || pathname === '/api/security/step-up' || pathname === '/api/trade-requests/v1/status'
     || pathname.startsWith('/api/varlighter/commands/v1/') || pathname === '/api/jobs/review-handoff'
     || pathname.startsWith('/api/mev/transactions/') || pathname === '/api/options/review' || pathname === '/api/jobs/handoffs' || pathname === '/api/jobs/review-login'
     ? tradeSession() : undefined;
@@ -113,7 +113,13 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
     const errorCode = typeof data?.code === 'string' ? data.code : undefined;
     const errorMessage = typeof data?.message === 'string' && data.message ? data.message : `请求失败（HTTP ${response.status}）`;
     const apiError = new ApiError(errorMessage, response.status, errorCode, data);
-    if (response.status === 401) {
+    if (response.status === 403 && errorCode === 'trade_session_changed') {
+      tradingVerification = null;
+      notifyTradingModeCleared();
+      invalidateReadViews();
+      invalidateStepUpSession(apiError);
+      expireTradeSession();
+    } else if (response.status === 401) {
       // POST /api/security/step-up 验证码/密码输入错误返回 401 step_up_failed，会话仍有效，不得误判会话过期。
       if (!(isStepUpEndpoint && errorCode === 'step_up_failed')) {
         tradingVerification = null;

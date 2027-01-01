@@ -352,11 +352,16 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
     const now = Date.now();
     for (const size of [viewport, mobile]) {
       const engine = (name, state) => {
-        const calls = [];
+        const calls = [], lookups = [];
         const row = { clientOrderId: 'original-' + name, positionId: 'position-' + name, role: 'unwind', qty: '4',
           remoteId: '12345', filledQty: '0', floor: '2', expectedEvidence: 'a'.repeat(64), issue: null };
         return {
-          calls, row,
+          calls, lookups, row,
+          command(requestId, session) {
+            assert.ok(session);
+            lookups.push(requestId);
+            return null; // 首次写入在到达引擎前断开，真实状态接口应答 unknown。
+          },
           stateView: () => ({ ...state, frozenStrc: calls.length === 2 ? [] : [row] }),
           historyView: () => ({ items: [], txs: [], nextCursor: null }),
           async reviewStrc(input, session) {
@@ -385,6 +390,26 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
         assert.match(await dialog.innerText(), new RegExp(owner.row.clientOrderId));
         await dialog.getByRole('button', { name: '取消', exact: true }).click();
         assert.equal(owner.calls.length, 0);
+        const attempts = [];
+        const op = name === 'trade' ? 'review-strc' : 'fl-review-strc';
+        const app = name === 'trade' ? 'exec' : 'flash-loop';
+        await page.route(`**/api/trade-requests/v1/write/apyx/${app}/review-strc`, route => {
+          attempts.push(route.request().postDataJSON());
+          return attempts.length === 1 ? route.abort('connectionreset') : route.continue();
+        });
+        await review.click();
+        const status = page.waitForResponse(res => {
+          const url = new URL(res.url());
+          return url.pathname === '/api/trade-requests/v1/status' && url.searchParams.get('operation') === op;
+        });
+        await dialog.getByRole('button', { name: '确认复核' }).click();
+        const reply = await status;
+        assert.equal(reply.status(), 200);
+        const original = attempts[0].requestId;
+        assert.deepEqual(await reply.json(), { domain: 'apyx', operation: op, requestId: original, version: 1, state: 'unknown' });
+        await page.getByText('仍在核对原请求 ' + original).first().waitFor();
+        assert.equal(owner.calls.length, 0, '断网后没有自动重发');
+        assert.equal(attempts.length, 1);
         for (const message of ['原账户仍有挂单，继续冻结', '仅补记本仓三股']) {
           await review.click();
           await dialog.getByRole('button', { name: '确认复核' }).click();
@@ -392,6 +417,10 @@ describe('apyx-vault-binding', { concurrency: 2 }, () => {
         }
         await region.waitFor({ state: 'hidden' });
         assert.equal(owner.calls.length, 2);
+        assert.equal(attempts.length, 3);
+        assert.deepEqual(attempts[1], attempts[0], '明确再次确认后，按原号复核同一仓位、委托与冻结证据');
+        assert.deepEqual(owner.calls, attempts.slice(1));
+        assert.ok(owner.lookups.filter(id => id === original).length >= 2, '掉答及明确重试前均按原号查回执');
         assert.notEqual(owner.calls[0].requestId, owner.calls[1].requestId);
         for (const body of owner.calls) {
           const { clientOrderId, positionId, expectedEvidence } = owner.row;

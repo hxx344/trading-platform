@@ -18,11 +18,20 @@ interface ExecutionFact {
 /** A single trade proves at least its own size regardless of whether it has an execId. Never sum these maxima. */
 interface FillBound { orderId: string; linked: boolean; floor: string; needsBinding?: true; unidentified?: true }
 
-export interface HedgeReconciliation {
-  coverage: 'unread' | 'incomplete' | 'complete';
+interface HedgePageQueue {
   cursors?: string[];
   /** Validated cursor edges in this unfinished scan. Refresh the head, then resume any old or newly discovered tail. */
   pages?: [string, string][];
+}
+
+export interface HedgeReconciliation extends HedgePageQueue {
+  coverage: 'unread' | 'incomplete' | 'complete';
+  /** A cursor from the dated listing is valid only with its original pair of timestamps. */
+  history?: HedgePageQueue & {
+    window: PerpHistoryWindow;
+    /** Only for an unfinished, validated batch that exhausted the per-round page budget. */
+    resume?: [string, { rows: Row[]; next: string }][];
+  };
   sawRows?: true;
   /** A crash during a guarded read can lose evidence if the database stopped accepting writes. */
   readGuard?: 'reading' | 'interrupted';
@@ -43,7 +52,7 @@ export interface HedgeReconciliation {
 export function verifyHedgeHistory(hedge: Hedge, before: Row, after: Row, rows: Row[], window: PerpHistoryWindow) {
   const journal = hedge.reconciliation!;
   if (hedge.symbol !== HEDGE_SYMBOL || !hedge.link || journal.cursors?.length || journal.pages?.length
-    || hedge.evidence === 'unquantified' || hedge.evidence === 'conflict') {
+    || journal.history || hedge.evidence === 'conflict') {
     throw new Error('永续原单身份、已见成交或遗留分页尚未核清');
   }
   const checked = { ...hedge, reconciliation: { ...journal, readGuard: undefined } };
@@ -54,6 +63,14 @@ export function verifyHedgeHistory(hedge: Hedge, before: Row, after: Row, rows: 
   }
   if (last.status === 'unfilled' || !['Filled', 'Cancelled', 'PartiallyFilledCanceled'].includes(String(after.orderStatus))) {
     throw new Error('缺少永续原单满成或部分成交撤余的明确终态，不能按零结清');
+  }
+  // A legacy aggregate or anonymous fill has no identity to retire. Only a proven full fill leaves no
+  // possible remainder. Never apply this exception to a cancellation or to a conflicting lower bound.
+  if (hedge.evidence === 'unquantified' && (after.orderStatus !== 'Filled' || last.status !== 'filled'
+    || !(journal.unattributedFill || journal.bounds?.some(bound => bound.unidentified))
+    || journal.bounds?.some(bound => (bound.linked || !bound.orderId || bound.orderId === last.orderId)
+      && cmp(bound.floor, last.filledQty) > 0))) {
+    throw new Error('旧记录或匿名成交缺少可核对的满成终态，或超过原单成交量');
   }
   if (!hedge.price || [before, after].some(order => reportedQuantity(order.price, 'positive') !== reportedQuantity(hedge.price, 'positive')
     || (order.timeInForce !== undefined && order.timeInForce !== 'IOC')
@@ -76,10 +93,16 @@ export function verifyHedgeHistory(hedge: Hedge, before: Row, after: Row, rows: 
     total += units(qty);
   }
   if (total !== units(last.filledQty) || journal.executions.some(fill => fill.kind !== 'funding'
-    && (fill.linked || fill.orderId === last.orderId) && !ids.has(fill.id))) {
+    && (fill.linked || fill.orderId === last.orderId || (!fill.orderId && !journal.excluded?.execIds.includes(fill.id))) && !ids.has(fill.id))) {
     throw new Error('指定时段逐笔未覆盖已见成交，或合计与原单累计量不一致');
   }
   return last;
+}
+
+/** Keep only the fields consumed by verifyHedgeHistory, never the whole exchange response. */
+export function hedgeHistoryRow(row: Row): Row {
+  const fields = ['execId', 'execType', 'execQty', 'execPrice', 'execTime', 'symbol', 'side', 'orderLinkId', 'orderId'];
+  return Object.fromEntries(fields.filter(key => typeof row[key] === 'string' || typeof row[key] === 'number').map(key => [key, row[key]]));
 }
 
 export function restoreHedgeEvidence(hedge: Hedge): HedgeReconciliation {
@@ -130,19 +153,26 @@ function coverageQueue(pages: Map<string, string>, pending: Set<string>): string
   return [...pending].filter(cursor => !pages.has(cursor) || cyclic.has(cursor));
 }
 
-export function verifiedHedgePage(journal: HedgeReconciliation, cursor: string, next: string): HedgeReconciliation {
-  const pages = new Map(journal.pages), pending = new Set(journal.cursors);
+function setQueue(journal: HedgeReconciliation, dated: boolean, patch: HedgePageQueue): HedgeReconciliation {
+  if (dated) return { ...journal, history: { ...journal.history!, ...patch } };
+  return { ...journal, ...patch };
+}
+
+export function verifiedHedgePage(journal: HedgeReconciliation, cursor: string, next: string, dated = false): HedgeReconciliation {
+  const queue = dated ? journal.history! : journal;
+  const pages = new Map(queue.pages), pending = new Set(queue.cursors);
   if (cursor) {
     pages.set(cursor, next);
     pending.delete(cursor); // Only reading this very page retires its explicit obligation.
   }
   if (next && !pages.has(next)) pending.add(next);
   const cursors = coverageQueue(pages, pending);
-  return { ...journal, pages: [...pages], cursors };
+  return setQueue(journal, dated, { pages: [...pages], cursors });
 }
 
-export function failedHedgePage(journal: HedgeReconciliation, cursor: string, rawNext: string): HedgeReconciliation {
-  const pages = new Map(journal.pages), pending = new Set(journal.cursors);
+export function failedHedgePage(journal: HedgeReconciliation, cursor: string, rawNext: string, dated = false): HedgeReconciliation {
+  const queue = dated ? journal.history! : journal;
+  const pages = new Map(queue.pages), pending = new Set(queue.cursors);
   // An invalid envelope can reveal a real branch. Neither that branch nor the failed page has a reliable current edge.
   for (const key of [cursor, rawNext]) {
     if (!key) continue;
@@ -152,7 +182,7 @@ export function failedHedgePage(journal: HedgeReconciliation, cursor: string, ra
     if (key === cursor) pending.delete(key); // Move an attempted page behind other work.
     pending.add(key);
   }
-  return { ...journal, cursors: coverageQueue(pages, pending), pages: [...pages] };
+  return setQueue(journal, dated, { cursors: coverageQueue(pages, pending), pages: [...pages] });
 }
 
 function otherIdentity(hedge: Hedge, row: Row): boolean {
@@ -253,12 +283,13 @@ function mergeExecution(prior: ExecutionFact | undefined, next: ExecutionFact): 
 }
 
 /** Consume raw rows before the transport deduplicates them. A later copy can supply fields absent from the first. */
-export function observeHedgeExecutions(hedge: Hedge, rows: Row[], nextCursor?: string, unreadableRows = false): Partial<Hedge> | null {
+export function observeHedgeExecutions(hedge: Hedge, rows: Row[], nextCursor?: string, unreadableRows = false, dated = false): Partial<Hedge> | null {
   let journal = hedge.reconciliation!;
   if (hedge.evidence === 'conflict') return null;
   if (rows.length && !journal.sawRows) journal = { ...journal, sawRows: true };
-  if (nextCursor && !journal.cursors?.includes(nextCursor) && !journal.pages?.some(([cursor]) => cursor === nextCursor)) {
-    journal = { ...journal, cursors: [...journal.cursors ?? [], nextCursor] };
+  const queue = dated ? journal.history! : journal;
+  if (nextCursor && !queue.cursors?.includes(nextCursor) && !queue.pages?.some(([cursor]) => cursor === nextCursor)) {
+    journal = setQueue(journal, dated, { cursors: [...queue.cursors ?? [], nextCursor] });
   }
   if (unreadableRows && !journal.unattributedFill) journal = { ...journal, unattributedFill: true };
   if (!rows.length && journal === hedge.reconciliation) return null;

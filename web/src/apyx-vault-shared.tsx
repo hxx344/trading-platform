@@ -21,7 +21,7 @@ import { Callout } from './StateViews.tsx';
 
 export type ApyxNotice = { tone: 'info' | 'warning' | 'error'; text: string; suggestOffline?: boolean };
 export type PendingTxState = { txHash: string; label: string; status: 'pending' | 'confirmed' | 'reverted' };
-export interface ApyxDomainTradeOpts<T> { targetKey?: string; accepts: (reply: T) => boolean; stop?: ScopedTradeStop }
+export interface ApyxDomainTradeOpts<T> { targetKey?: string; reviewEvidence?: string; accepts: (reply: T) => boolean; stop?: ScopedTradeStop }
 
 export function useCopyTag(onCopy: (text: string) => Promise<boolean>) {
   const [copiedTag, setCopiedTag] = useState<string | null>(null);

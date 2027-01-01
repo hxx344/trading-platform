@@ -276,10 +276,13 @@ export function matchesTaskOrder(p: RemotePendingOrderInfo, o: BitgetKoruOrderRe
   if (!o.remoteOrdId || !o.uid || !p.ordId || !p.clOrdId) return false;
   const side = (o.side === 'buy') !== o.reduceOnly ? 'long' : 'short';
   if (mode === 'hedge' ? p.positionSide !== side : p.positionSide && p.positionSide !== 'net') return false;
-  if (p.orderType !== (o.orderType === 'market' ? 'market' : 'limit')) return false;
+  if (o.venue === 'okx' && !p.positionSide) return false;
+  if (p.orderType !== (o.venue === 'okx' || o.orderType === 'market' ? o.orderType : 'limit')) return false;
+  // OKX 双向以 side 和 posSide 区分开平，平仓请求不发送 reduceOnly。
+  const closingBySide = o.venue === 'okx' && mode === 'hedge' && o.reduceOnly;
   return matchesSettledBarrier(p, {
     venue: o.venue, uid: o.uid, symbol: o.symbol, clOrdId: o.clOrdId, remoteOrdId: o.remoteOrdId,
-    side: o.side, reduceOnly: o.reduceOnly, orderType: o.orderType, tif: o.orderType, qty: o.qty, price: o.price,
+    side: o.side, reduceOnly: closingBySide ? p.reduceOnly : o.reduceOnly, orderType: o.orderType, tif: o.orderType, qty: o.qty, price: o.price,
     filledQty: o.qty, settledAt: 0,
   }, 0, 0);
 }
@@ -763,7 +766,9 @@ export async function reviewRotatedOrder(
     || order.accountId !== account.accountId || job.id !== order.jobId || !job.orders.some(o => o.clOrdId === order.clOrdId)) {
     return { status: 'error', message: '原单账户类型或凭据版本已变化，须恢复原专户、模式及有效版本后人工核单' };
   }
-  if (order.ownerConflict || order.receiptConflict) return { status: 'error', message: '原号归属或受理回执冲突，禁止换密钥后结清' };
+  if (order.ownerConflict || order.receiptConflict) return { status: 'error', message: order.conflictHandoffId
+    ? `原号冲突已登记人工接管（${order.conflictHandoffId}），保留隔离`
+    : '原号归属或受理回执冲突，请在交接区选择“登记原单冲突，保留隔离”并核对该专户' };
   const { venue, symbol, clOrdId } = order;
   const client = deps.getClient(venue);
   const mode = account.accountMode === 'cross' ? undefined : account.accountMode;
@@ -814,6 +819,10 @@ export async function reviewRotatedOrder(
     let stillOpen = false;
     for (const row of [...pending.orders, ...pending.algos]) {
       if (row.clOrdId !== clOrdId && row.ordId !== order.remoteOrdId) continue;
+      if (row.ordId === order.remoteOrdId && (!row.clOrdId || (venue === 'okx' && row.clOrdId === clOrdId
+        && !row.positionSide && !row.isAlgo))) {
+        throw new Error('同号挂单缺少客户号或持仓方向，请待列表更新后再次核单');
+      }
       if (!matchesTaskOrder(row, order, account.posMode)) throw new OrderOwnerConflict('read-failed', '在簿委托与原号归属冲突');
       if (cmp(row.filledQty, order.filledQty) > 0) order.filledQty = row.filledQty;
       stillOpen = true;

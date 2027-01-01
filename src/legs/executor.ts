@@ -316,7 +316,10 @@ export interface Operation {
   ackReconcileAt?: number | null;
   ackSettledAt?: number | null;
   /** Survives event retention. A read may be interrupted after reservation and before its result. */
-  handoffReview?: { requestId: string; at: number; count: number; result: string };
+  handoffReview?: { requestId: string; at: number; count: number; result: string; reading?: true };
+  handoffStrategyFloor?: string;
+  /** An interrupted original-number read has no durable result. This is not a reported fill. */
+  handoffIncomplete?: true;
   /** Migrated to pre-counted read-only checks. Persisted before the first lookup. */
   bitgetCloseRecheck?: true;
   /** Strategy only: the id the create's answer named, written before it is checked so a takeover mid-check still shows it to a person. */
@@ -2526,6 +2529,39 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     });
   }
 
+  // Separate from accounting and the event transaction. Even a rollback after a
+  // terminal read must leave a durable floor for the next operator after restart.
+  function checkpointHandoff(job: Job, op: Operation, report: OrderReport | StrategyReport | OrderFillFloor) {
+    if (!op.handoffReview?.reading || job.acknowledgedAt == null || job.market === 'native') return true;
+    const save = () => write(() => {
+      const latest = readJob(job.id), current = readOp(op.id);
+      if (latest.status !== 'attention' || latest.acknowledgedAt !== job.acknowledgedAt
+        || current.handoffReview?.requestId !== op.handoffReview!.requestId || !current.handoffReview?.reading
+        || !originalOrder(latest, current) || digest(current) !== digest(op))
+        return reject('handoff_changed', '原委托已变化，请刷新复核', 409);
+      let covered = true;
+      if (report instanceof OrderFillFloor) keepFillFloor(current, report);
+      else if ('strategyId' in report) {
+        covered = !current.handoffStrategyFloor || cmp(report.filledQuantity, current.handoffStrategyFloor) >= 0;
+        if (covered) current.handoffStrategyFloor = report.filledQuantity;
+      } else {
+        current.cancelEvidence = mergeCancelEvidence(current.cancelEvidence, report);
+        current.remoteId = report.remoteId;
+      }
+      if (current.handoffIncomplete && !(report instanceof OrderFillFloor)
+        && cmp(report.filledQuantity, current.request.quantity) === 0) delete current.handoffIncomplete;
+      delete current.handoffReview.reading;
+      current.handoffReview.result = '已留存原单成交下限，请再核对终态及累计量';
+      saveOp(current);
+      return covered && !current.handoffIncomplete;
+    });
+    try { return save(); }
+    catch (error) {
+      if (error instanceof WriterLostError || error instanceof ContractError) throw error;
+      return save(); // Retry only the evidence write, never the remote read or accounting.
+    }
+  }
+
   /** Returns true only when this read verified the original order and found it still open. */
   async function reconcile(job: Job, op: Operation, verifyBinding?: () => void): Promise<boolean | void> {
     // A released create has nothing the venue can be asked about, and its release note must stay.
@@ -2548,6 +2584,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     if (evidence.type === 'conflict') return write(() => holdOrderOwnerConflict(job, readOp(op.id)));
     if (evidence.type === 'failed') {
       const { error } = evidence;
+      if (error instanceof OrderFillFloor) checkpointHandoff(job, op, error);
       writeOrderReceipt(op, error instanceof OrderFillFloor ? error : null, () => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state)) return;
@@ -2567,6 +2604,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return;
     }
     if (evidence.type === 'found') {
+      if (!checkpointHandoff(job, op, evidence.report)) return;
       return writeOrderReceipt(op, evidence.report, () => {
         const current = readOp(op.id);
         if (SETTLED.has(current.state) || current.varDisputedFill !== op.varDisputedFill) return;
@@ -2653,6 +2691,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       return;
     }
     const found = evidence.report;
+    if (!checkpointHandoff(job, op, found)) return;
     return write(() => {
       const current = readOp(op.id);
       if (SETTLED.has(current.state) || current.remoteId !== strategyId) return;
@@ -3674,7 +3713,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => {
         const at = now();
         recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: at });
-        op.handoffReview = { at, requestId, count: (op.handoffReview?.count ?? 0) + 1, result: '复核进行中或读取中断，可再次核对原号' };
+        if (op.handoffReview?.reading) op.handoffIncomplete = true;
+        op.handoffReview = { at, requestId, reading: true, count: (op.handoffReview?.count ?? 0) + 1, result: '上次复核未完成，须核对原号全量成交和终态，较低成交继续待核' };
         saveOp(op);
         event(jobId, 'handoff-review', { requestId, op: op.id });
       });
@@ -3683,9 +3723,15 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         const latest = readOp(op.id);
         const message = SETTLED.has(latest.state) ? `原委托已结清，累计成交 ${latest.filledQuantity}。请另行核实实际仓位`
           : latest.identityMismatchAt != null ? '原号身份冲突，请核实交易所编号和客户号'
+          : latest.handoffIncomplete ? '上次读取中断且缺少留证，须按原号核对全量成交，部分或零成交继续待核'
+          : latest.handoffStrategyFloor && cmp(latest.handoffStrategyFloor, latest.filledQuantity) > 0
+            ? '策略累计量须覆盖已核成交下限 ' + latest.handoffStrategyFloor
+          : latest.cancelEvidence && cmp(latest.cancelEvidence.filledQuantity, latest.filledQuantity) > 0
+            ? '原号终态须覆盖已保留的累计成交下限 ' + latest.cancelEvidence.filledQuantity
           : latest.note && latest.note !== op.note ? latest.note
           : latest.state === 'open' ? '原委托仍未结束，请在交易所核对余单、终态和逐笔成交'
           : '缺少原号终态或完整成交，仍保留待核，请核对交易所委托历史后再查';
+        delete latest.handoffReview!.reading;
         latest.handoffReview!.result = message;
         saveOp(latest);
         event(jobId, 'handoff-reviewed', { requestId, op: op.id, state: latest.state, filled: latest.filledQuantity });

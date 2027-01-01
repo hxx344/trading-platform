@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ResolvedAccountCredentials } from '../src/exdiv-arb/bitget-koru/accounts.ts';
 import { createBinanceClient, createBitgetClient, createOkxClient } from '../src/exdiv-arb/bitget-koru/clients.ts';
+import { createBitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/engine.ts';
 import { executeSingleOrder, observeTaskPending, reconcileUncertainOrder, type OrderRunnerDeps } from '../src/exdiv-arb/bitget-koru/order-runner.ts';
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
 import { KORU_SYMBOL, type BitgetKoruJob, type BitgetKoruVenue } from '../src/exdiv-arb/bitget-koru/types.ts';
@@ -30,7 +31,7 @@ function fixture(t: TestContext, venue: BitgetKoruVenue = 'bitget') {
   const client = { bitget: createBitgetClient, binance: createBinanceClient, okx: createOkxClient }[venue]({ fetchImpl, now: h.now });
   const account: ResolvedAccountCredentials = {
     venue, uid: '100001', uidMasked: '***001', accountId: 'a', mainUid: null, label: 'test',
-    source: 'dedicated', posMode: 'one-way', accountMode: venue === 'binance' ? 'standard' : 'cross',
+    source: 'dedicated', credentialVersion: 1, posMode: 'one-way', accountMode: venue === 'binance' ? 'standard' : 'cross',
     credentials: { apiKey: 'okx-key-1', apiSecret: 'fake-api-secret', passphrase: 'fake-passphrase' },
     apiKeyMasked: '***',
   };
@@ -43,17 +44,106 @@ function fixture(t: TestContext, venue: BitgetKoruVenue = 'bitget') {
     targetKoruShares: '10', targetKoruUsd: 1000, counterVenue: venue === 'okx' ? 'okx' : 'binance',
     l084Exempt: false, orders: [], createdAt: h.now(), updatedAt: h.now(),
   };
-  const execute = (onMakerUpdate?: Parameters<typeof executeSingleOrder>[1]['onMakerUpdate']) => executeSingleOrder(deps, {
+  const execute = (onMakerUpdate?: Parameters<typeof executeSingleOrder>[1]['onMakerUpdate'], orderType: 'post_only' | 'ioc' = 'post_only') => executeSingleOrder(deps, {
     onMakerUpdate,
     job, jobHex12: '123456789abc', role: venue === 'bitget' ? 'bk' : 'ok', account, seq: 1, attempt: 0,
-    symbol: KORU_SYMBOL, side: venue === 'bitget' ? 'buy' : 'sell', orderType: 'post_only', reduceOnly: false,
+    symbol: KORU_SYMBOL, side: venue === 'bitget' ? 'buy' : 'sell', orderType, reduceOnly: false,
     price: '100', qty: '10', signal: stop.signal, checkLedgerBlocked: () => false,
   });
   const read = () => store.getOrder(job.orders[0]!.clOrdId)!;
   const reconcile = () => reconcileUncertainOrder(deps, store.getJob(job.id)!, read(), account, AbortSignal.timeout(5000));
   const owned = () => store.getAccountPosition(venue, account.uid)?.ownedQtyBySymbol[KORU_SYMBOL] ?? '0';
-  return { h, store, mock, stop, requests, execute, read, reconcile, owned, job, deps, account };
+  return { h, store, mock, stop, requests, execute, read, reconcile, owned, job, deps, account, dir, fetchImpl };
 }
+
+test('OKX 换版人工核单在单双向列表滞后下可重启核清，真实冲突仅登记交接', async t => {
+  for (const [posMode, orderType, scenario] of [
+    ['one-way', 'post_only', '列表滞后'], ['hedge', 'ioc', '列表滞后'],
+    ['hedge', 'post_only', '方向冲突'], ['one-way', 'ioc', '旧回执冲突'],
+  ] as const) {
+    await t.test(`${posMode} ${orderType} ${scenario}`, async t => {
+      const f = fixture(t, 'okx');
+      const cfg = f.h.venues.okxByApiKey.get('okx-key-1')!;
+      cfg.uid = f.account.uid = `73${process.pid}02`;
+      cfg.posMode = f.account.posMode = posMode;
+      const accountId = f.account.accountId = 'okx-test';
+      const create = () => createBitgetKoruEngine({
+        dataDir: f.dir, store: f.store, fetch: f.fetchImpl, now: f.h.now, handoffMinGapMs: 2,
+      });
+      let engine = create();
+      const restart = () => { engine.close(); engine = create(); };
+      const account = () => engine.stateView().accounts.okx[0]!;
+      const reconcile = (requestId: string) => engine.reconcile({}, { requestId });
+      const keep = setInterval(() => {}, 1000);
+      try {
+        await engine.addOkxAccount({ source: 'dedicated', accountId, ...f.account.credentials }, { requestId: 'create' });
+        f.h.behavior.fillsEmptyWhenFilled = { okx: true };
+        assert.equal((await f.execute(undefined, orderType)).status, 'uncertain');
+        f.store.upsertJob({ ...f.job, status: 'attention' });
+        f.h.behavior.fillsEmptyWhenFilled = {};
+        const order = f.read();
+        if (scenario === '旧回执冲突') f.store.recordOrderProgress({ ...order, receiptConflict: '受理回执与原号冲突' });
+        await engine.rotateOkxAccountCredentials({
+          accountId, ...f.account.credentials, apiSecret: 'rotated', pendingReviewId: account().pendingReviewId,
+        }, { requestId: 'rotate' });
+        const before = f.requests.length;
+        const remote = f.h.orders[0]!;
+        if (scenario !== '旧回执冲突') {
+          remote.lingerInPendingChecks = 1;
+          assert.match((await reconcile('incomplete')).job.message!, /缺少客户号或持仓方向/);
+          assert.ok(!f.read().ownerConflict);
+          f.mock.fetch = async (url, init) => {
+            const res = await f.h.fetch(url, init);
+            if (new URL(url).pathname !== '/api/v5/trade/orders-pending') return res;
+            const body = await res.json() as { data: Record<string, unknown>[] };
+            for (const row of body.data) row.posSide = scenario === '方向冲突' ? 'long' : remote.positionSide;
+            return Response.json(body);
+          };
+          remote.lingerInPendingChecks = 1;
+          const lag = await reconcile('pending');
+          assert.match(lag.job.message!, scenario === '方向冲突' ? /归属冲突/ : /仍见挂单/);
+          assert.equal(!!f.read().ownerConflict, scenario === '方向冲突');
+          assert.equal(f.owned(), '0');
+        }
+        restart();
+        await engine.tickAuto();
+        if (scenario === '列表滞后') {
+          const [a, b] = await Promise.all([reconcile('settle'), reconcile('settle')]);
+          assert.equal(a.job.id, b.job.id);
+          assert.equal(a.job.status, 'completed', a.job.message!);
+          restart();
+          await reconcile('again');
+          assert.equal(f.owned(), '10');
+          assert.equal(f.read().bookedFilledQty, '10');
+          assert.equal(f.store.listUnresolvedOrders().length, 0);
+        } else {
+          assert.match((await reconcile('conflict')).job.message!, /登记原单冲突/);
+          const scope = account().conflictReview!;
+          assert.deepEqual(scope.orders, [order.clOrdId]);
+          const input = { mode: 'record_conflict', accountId, confirmed: true, conflictReviewId: scope.id };
+          await assert.rejects(engine.handoff({ ...input, confirmed: false }, { requestId: 'no-confirm' }), /核对冲突/);
+          restart();
+          await assert.rejects(engine.handoff(input, { requestId: 'expired' }), /原号已变化/);
+          input.conflictReviewId = account().conflictReview!.id;
+          const record = () => engine.handoff(input, { requestId: 'takeover' });
+          const [a, b] = await Promise.all([record(), record()]);
+          assert.equal(a.job.id, b.job.id);
+          assert.match(a.job.message!, /保留未决与隔离/);
+          restart();
+          assert.equal((await record()).job.id, a.job.id);
+          assert.equal(f.read().conflictHandoffId, a.job.id);
+          assert.equal(account().conflictReview, undefined);
+          assert.match((await reconcile('blocked')).job.message!, /已登记人工接管/);
+          await assert.rejects(engine.handoff({ mode: 'flat_confirm', accountId }, { requestId: 'flat' }), /未决委托/);
+          assert.equal(f.owned(), '0');
+          assert.equal(f.store.listUnresolvedOrders().length, 1);
+        }
+        assert.equal(f.h.placedRequests.length, 1);
+        assert.ok(f.requests.slice(before).every(p => p.startsWith('GET ')));
+      } finally { clearInterval(keep); engine.close(); }
+    });
+  }
+});
 
 for (const [venue, path, cumulative] of [
   ['bitget', '/api/v2/mix/order/detail', 'baseVolume'],

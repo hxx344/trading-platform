@@ -79,9 +79,10 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
   const accountOptions = vm.configuredAccounts.map(a => (
     <option key={a.accountId} value={a.accountId}>{a.venue.toUpperCase()} · {a.label} · {a.uidMasked ?? a.accountId}</option>
   ));
-  const handoffAccountMissing = vm.handoffAccountId
-    ? !vm.configuredAccounts.some(a => a.accountId === vm.handoffAccountId)
-    : vm.handoffMode === 'sync_remote';
+  const recording = vm.handoffMode === 'record_conflict';
+  const handoffAccount = vm.configuredAccounts.find(a => a.accountId === vm.handoffAccountId);
+  const handoffAccountMissing = recording ? !handoffAccount?.conflictReview
+    : vm.handoffAccountId ? !handoffAccount : vm.handoffMode === 'sync_remote';
   const gateClass = vm.termsGate.tone === 'ok'
     ? 'is-confirmed'
     : vm.termsGate.tone === 'danger'
@@ -601,33 +602,40 @@ export function ExDivBitgetKoruTab({ onExpired }: { onExpired: () => void }) {
                   <select value={vm.handoffMode} onChange={e => vm.setHandoffMode(e.target.value as HandoffMode)}>
                     <option value="flat_confirm">{HANDOFF_MODE_LABELS.flat_confirm}</option>
                     <option value="sync_remote">{HANDOFF_MODE_LABELS.sync_remote}</option>
+                    <option value="record_conflict">{HANDOFF_MODE_LABELS.record_conflict}</option>
                   </select>
                 </label>
                 <label className="exdiv-field">
                   <span>交接账户</span>
                   <select value={vm.handoffAccountId} onChange={e => vm.setHandoffAccountId(e.target.value)}>
-                    <option value="">{vm.handoffMode === 'sync_remote' ? '请选择单个账户' : '全部账户'}</option>
+                    <option value="">{vm.handoffMode === 'flat_confirm' ? '全部账户' : '请选择单个账户'}</option>
                     {accountOptions}
                   </select>
                 </label>
-                <label className="exdiv-field">
+                {recording ? null : <label className="exdiv-field">
                   <span>交接备注</span>
                   <input value={vm.handoffNote} onChange={e => vm.setHandoffNote(e.target.value)} placeholder="记录核对结果" />
-                </label>
+                </label>}
               </div>
               {vm.handoffMode === 'sync_remote' ? (
                 <p className="muted">仅下修所选账户在本模块的账本数量。保留已有外仓，不认领新增外仓。其他账户不受影响。</p>
               ) : null}
+              {recording && <p className="exdiv-bg-muted-code">
+                {handoffAccount?.conflictReview
+                  ? `请对照原委托、回执和逐笔成交核对冲突原号 ${handoffAccount.conflictReview.orders.join('、')}`
+                  : '请选择有未登记冲突的换密钥专户。已登记的原单可通过原号核单查看交接任务。'}
+              </p>}
               <label className="exdiv-bg-check-row">
                 <input type="checkbox" disabled={handoffAccountMissing || vm.busy} checked={vm.handoffConfirmed} onChange={e => vm.setHandoffConfirmed(e.target.checked)} />
-                <span>我已核对远端成交与持仓，理解交接须通过间隔 ≥3s 双读零挂单验证</span>
+                <span>{recording ? '我已核对冲突原号并接管排查，保留未决和隔离，不变更持仓归属'
+                  : '我已核对远端成交与持仓，理解交接须通过间隔 ≥3s 双读零挂单验证'}</span>
               </label>
               <div className="exdiv-form-actions">
                 <button type="button" className="button secondary" disabled={vm.busy || pollBlocked} onClick={() => void vm.onPreviewAction('repair')}>
                   生成修复预览
                 </button>
                 <button type="button" className="button danger" disabled={vm.busy || pollBlocked || handoffAccountMissing || !vm.handoffConfirmed} onClick={() => void vm.onHandoff()}>
-                  提交 L233 人工交接
+                  {recording ? '登记冲突接管' : '提交 L233 人工交接'}
                 </button>
               </div>
               {vm.repairAccountId ? (

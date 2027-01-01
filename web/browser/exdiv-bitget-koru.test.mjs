@@ -612,7 +612,12 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
       await json(route, { job, state: currentState });
     });
     await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/handoff'), async route => {
-      handoffPosts.push(route.request().postDataJSON());
+      const body = route.request().postDataJSON();
+      handoffPosts.push(body);
+      if (body.mode === 'record_conflict') {
+        delete currentState.accounts.okx[0].conflictReview;
+        return json(route, { job: { status: 'completed', message: '已接管冲突，保留隔离' }, state: currentState });
+      }
       await json(route, { job: { status: 'completed', message: '单户下修完成' }, state: currentState });
     });
     await page.route('**/api/exdiv-arb/bitget-koru/preview/rebalance', async route => {
@@ -914,6 +919,24 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(handoffPosts[0].mode, 'sync_remote');
   assert.equal(handoffPosts[0].confirmed, true);
 
+  currentState.accounts.okx[0].conflictReview = { id: 'scope-of-conflict', orders: ['bk1-sample-conflict'] };
+  await desktop.getByTestId('bg-refresh-btn').click();
+  await desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])').waitFor();
+  await desktop.getByLabel('交接模式（L233）').selectOption('record_conflict');
+  const recordConflict = desktop.getByRole('button', { name: '登记冲突接管' });
+  await desktop.getByLabel('交接账户').selectOption('binance-dedicated');
+  assert.equal(await recordConflict.isDisabled(), true);
+  await desktop.getByLabel('交接账户').selectOption('okx-sub-1');
+  await desktop.getByLabel(/我已核对冲突原号/).check();
+  await recordConflict.click();
+  assert.match(await desktop.getByRole('dialog').textContent(), /继续隔离.*bk1-sample-conflict/);
+  await desktop.getByRole('dialog').getByRole('button', { name: '执行交接' }).click();
+  await desktop.getByText('已接管冲突，保留隔离').waitFor();
+  assert.equal(handoffPosts[1].accountId, 'okx-sub-1');
+  assert.equal(handoffPosts[1].mode, 'record_conflict');
+  assert.equal(handoffPosts[1].conflictReviewId, 'scope-of-conflict');
+  assert.equal(await recordConflict.isDisabled(), true);
+
   // 5) 凭据保存后清零
   currentState.accounts.bitget.pendingReviewId = 'review-original';
   await desktop.getByTestId('bg-refresh-btn').click();
@@ -1100,6 +1123,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   currentState = makeBitgetKoruState(Date.now());
   currentState.accounts.trading = [];
   currentState.accounts.bitget.pendingReviewId = 'review-mobile';
+  currentState.accounts.okx[0].conflictReview = { id: 'scope-mobile', orders: ['bk1-mobile-conflict'] };
   const phone = await openPage(t, browser, site, mobile);
   await setupCommonRoutes(phone);
   await phone.goto(site.origin + '/#/exdiv-arb/bitget-koru');
@@ -1122,6 +1146,14 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await phone.getByText(/本地密钥已清零/).waitFor();
   assert.deepEqual(pendingReviews, ['review-original', 'review-mobile']);
   delete currentState.accounts.bitget.pendingReviewId;
+  await phone.getByLabel('交接模式（L233）').selectOption('record_conflict');
+  await phone.getByLabel('交接账户').selectOption('okx-sub-1');
+  await phone.getByLabel(/我已核对冲突原号/).check();
+  await phone.getByRole('button', { name: '登记冲突接管' }).click();
+  assert.match(await phone.getByRole('dialog').textContent(), /继续隔离.*bk1-mobile-conflict/);
+  await phone.getByRole('dialog').getByRole('button', { name: '执行交接' }).click();
+  await phone.getByText('已接管冲突，保留隔离').waitFor();
+  assert.equal(handoffPosts.at(-1).conflictReviewId, 'scope-mobile');
   if (process.env.TP_KORU_SCREEN) await phone.screenshot({ path: process.env.TP_KORU_SCREEN + '-390.png' });
 
   const mobileSettings = phone.getByTestId('bg-execution-settings');

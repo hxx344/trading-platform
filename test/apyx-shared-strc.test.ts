@@ -263,6 +263,75 @@ test('STRC 人工复核留存首读的新下限，遇到新旧异主反证时重
   });
 });
 
+test('STRC 连续留证失败后跨重启保留新下限和异主反证，净仓吻合仍不能核销', async t => {
+  for (const scenario of ['新下限', '异主', '备用也失败'] as const) {
+    await t.test(scenario, () => withTempDir('apyx-review-guard-', async dir => {
+      const owner = scenario === '异主' ? 'loop' : 'cow';
+      const exchange = sharedBinance();
+      let engines = openEngines(dir, exchange);
+      try {
+        await openBoth(engines, exchange);
+        const remote = oldFrozenUnwind(engines, exchange, owner, '3');
+        const engine = () => engines[owner];
+        const row = () => engine().stateView().frozenStrc![0]!;
+        const input = () => ({ ...row(), requestId: randomUUID() });
+        const review = (body = input()) => engine().reviewStrc(body, 'review-session');
+        const guard = 'strc_review_guard:' + remote.clientOrderId;
+        const proof = 'strc_review_read:' + remote.clientOrderId;
+        const store = engine().store, set = store.setMeta.bind(store);
+        let reads = 0, failures = 0, guardBlocked = true;
+        exchange.connector.query = async () => {
+          reads++;
+          assert.equal(JSON.parse(store.getMeta(guard)!).phase, 'reading');
+          if (scenario === '异主') throw new OrderOwnerConflict('read-failed', '客户号冲突');
+          return remote;
+        };
+        store.setMeta = (key, value) => {
+          if (key === guard && guardBlocked) throw new Error('读取标记写入失败');
+          if (key === proof) { failures++; throw new Error('连续留证失败'); }
+          if (key === guard && scenario === '备用也失败' && reads > 0) throw new Error('备用写入失败');
+          set(key, value);
+        };
+        assert.equal(row().floor, '1');
+        assert.equal((await review()).settled, false);
+        assert.equal(reads, 0, '未落盘读取标记不得查原单');
+        guardBlocked = false;
+        const original = input(), result = await review(original);
+        assert.equal(result.settled, false);
+        assert.equal(reads, 1);
+        assert.equal(failures, 2, '首读后常规保存和独立重试均失败');
+        assert.equal(store.getMeta(proof), null);
+        assert.equal(JSON.parse(store.getMeta(guard)!).phase, scenario === '备用也失败' ? 'reading' : 'retained');
+        engines.close();
+        engines = openEngines(dir, exchange);
+        exchange.state.shortQty = '10'; // 外部增了一股，恰好吻合错误的两股平空回报。
+        exchange.connector.query = async () => { reads++; return { ...remote, filledQuantity: '2' }; };
+        assert.deepEqual(await review(original), result);
+        assert.equal(reads, 1);
+        const lower = await review();
+        assert.equal(lower.settled, false);
+        assert.match(lower.message, scenario === '新下限' ? /低于已见下限/ : scenario === '异主' ? /冲突/ : /中断/);
+        assert.equal(engine().store.getHedge(remote.clientOrderId)?.status, 'unknown');
+        assert.equal(engine().store.getHedge(remote.clientOrderId)?.filledQty, '0');
+        assert.equal(engines.cow.store.getPosition('cow')!.unwoundStrcQty, '0');
+        assert.equal(engines.loop.store.getPosition('loop')!.unwoundHedgeQty, '0');
+        if (scenario === '新下限') {
+          assert.equal(row().floor, '3');
+          exchange.state.shortQty = '9';
+          exchange.connector.query = async () => remote;
+          assert.equal((await review()).settled, true);
+          assert.equal(engines.cow.store.getPosition('cow')!.unwoundStrcQty, '3');
+          assert.equal(engine().store.getMeta(guard), null);
+        } else {
+          assert.equal(reads, 1, '冲突或读取中断不得再按旧证据查单解冻');
+          assert.match(row().issue!, /冲突|中断/);
+        }
+        assert.equal(exchange.placed.length, 3);
+      } finally { engines.close(); }
+    }));
+  }
+});
+
 for (const owner of ['cow', 'loop'] as const) {
   test(`${owner} 首个终态成交事务回滚，查无、旧正量和更低累计都不得清账`, async () => {
     await withTempDir('apyx-shared-rollback-', async dir => {

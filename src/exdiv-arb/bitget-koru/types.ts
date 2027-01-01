@@ -61,7 +61,7 @@ export type CounterVenue = 'binance' | 'okx';
 export type HynixSplitMode = 'split_50_50' | 'skhynix_only' | 'skhy_only';
 export type PoolFaultPolicy = 'pause_all' | 'isolate_faulty';
 export type DividendBasis = 'estimated' | 'announced';
-export type HandoffMode = 'flat_confirm' | 'sync_remote';
+export type HandoffMode = 'flat_confirm' | 'sync_remote' | 'record_conflict';
 export type RepairMode = 'reduce_residual' | 'hedge_missing';
 export type BinanceAccountMode = 'standard' | 'portfolio-margin';
 export type BitgetKoruAccountSource = 'dedicated' | 'native' | 'oil';
@@ -402,6 +402,7 @@ export interface ExternalPositionInfo {
 export interface BitgetKoruAccountView {
   /** 此专户仍有旧单时，绑定换密钥前需要确认的原单范围。 */
   pendingReviewId?: string;
+  conflictReview?: { id: string; orders: string[] };
   accountId: string;
   venue: BitgetKoruVenue;
   source: BitgetKoruAccountSource;
@@ -558,6 +559,8 @@ export interface BitgetKoruOrderRecord {
     version?: number;
   };
   receiptConflict?: string;
+  /** 只标记人工接管，保留原委托、冲突证据和未决状态。 */
+  conflictHandoffId?: string;
   lastPossibleSendAt: number | null;
   consecutiveMisses: number;
   lastError: string | null;

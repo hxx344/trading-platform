@@ -19,9 +19,12 @@ function originals() {
   const login = tradeSession();
   if (!login) return pending;
   const collect = (key: string, fallback?: keyof typeof domains, previous = false) => {
-    const raw = sessionStorage.getItem(key);
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
+    let parsed;
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (!raw) return;
+      parsed = JSON.parse(raw);
+    } catch { return; } // A damaged key must not hide another module's handoff.
     for (const row of Array.isArray(parsed) ? parsed : [parsed]) {
       const domain = fallback ?? row?.domain;
       const operation = row?.operation ?? (row?.kind === 'auto' ? 'native-start' : 'confirm');
@@ -51,29 +54,36 @@ export function LegacyTradeReview() {
   const [message, setMessage] = useState('');
   const ids = useRef(new RequestIds());
   const dialog = useDialogGuard();
-  const row = rows[0];
+  const [index, setIndex] = useState(0);
+  const row = rows[index];
   if (!row) return null;
   async function review(entry: Original) {
     setBusy(true);
+    setMessage('');
     try {
       const { domain, operation, requestId: original, previous } = entry;
       const scope = tradeSession();
       if (!scope) return;
       let result = '另一登录的回执只能由原会话查看。';
       if (!previous) {
-        const status = await readTradeRequest(domain, operation, original);
+        const status = await readTradeRequest(domain, operation, original).catch(() => ({ state: 'unavailable' as const }));
         if (status.state === 'unavailable') throw new Error('原回执暂不可读，请恢复连接后再次核对');
         result = status.state === 'accepted' ? '当前登录已核实受理，业务编号 ' + status.receipt.reference.id
           : status.state === 'rejected' ? '当前登录已核实原请求被拒绝。' : '无法确认原请求是否受理。';
       }
-      if (!dialog.isAlive() || !await dialog.confirm([result, ...DOMAIN_VERIFY_GUIDES[domain],
+      if (!dialog.isAlive() || !await dialog.confirm([result,
+        previous ? '请由原登录核实原始编号及执行进度，本页不能代查。' : '原号 ' + original,
+        ...(previous ? [] : [DOMAIN_VERIFY_GUIDES[domain][0]]),
         '请核实当前账户的在途委托、完整成交和实际仓位。确认后仅登记本次人工交接，当前登录将独立操作。原号保留，不解除业务冻结，不重发。'].join('\n'),
         { title: domains[domain] + '旧请求交接', confirmLabel: '已核实，登记交接', tone: 'danger' })) return;
-      const reply = await ids.current.run(original, operation, requestId =>
-        api<{ requestId: string; recorded: boolean }>('/api/jobs/review-login', {
+      const reply = await ids.current.run(original, operation, async requestId => {
+        const answer = await api<{ requestId: string; recorded: boolean }>('/api/jobs/review-login', {
           body: { requestId, operation, original, domain, confirm: true },
-        }), () => false);
-      if (!reply.recorded || !reply.requestId || scope !== tradeSession()) throw new Error('交接登记未核实');
+        });
+        if (answer.recorded !== true || answer.requestId !== requestId || scope !== tradeSession())
+          throw new Error('交接登记未核实，请按原号重试');
+        return answer;
+      }, () => false);
       sessionStorage.setItem(loginReviewKey(scope, original), reply.requestId);
       location.reload();
     } catch (e) { setMessage(e instanceof Error ? e.message : '无法登记交接，保留原号'); }
@@ -81,6 +91,10 @@ export function LegacyTradeReview() {
   }
   return <Callout tone="warning">
     {domains[row.domain]} 有旧登录或升级前的待核记录（共 {rows.length} 条）。请先核对业务状态，避免重复操作。
+    {rows.length > 1 && <select aria-label="选择旧请求" disabled={busy} value={index}
+      onChange={e => { setIndex(Number(e.target.value)); setMessage(''); }}>
+      {rows.map((item, i) => <option key={i} value={i}>{i + 1} · {domains[item.domain]} · {item.operation}</option>)}
+    </select>}
     <button className="button secondary" type="button" disabled={busy} onClick={() => void review(row)}>核对旧请求</button>
     {message && <span role="status">{message}</span>}
   </Callout>;

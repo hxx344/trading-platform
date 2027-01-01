@@ -871,6 +871,7 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     const checked = validateHandoffInput({
       mode: handoffMode,
       targetAccountId: handoffAccountId,
+      conflictReviewId: account?.conflictReview?.id,
       note: handoffNote,
       confirmed: handoffConfirmed,
     });
@@ -881,9 +882,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     setBusySync('handoff');
     setBanner(null);
     try {
+      const recording = handoffMode === 'record_conflict';
+      const action = recording ? `仅登记以下原号由人工接管，继续隔离，不改动持仓归属。原号 ${account?.conflictReview?.orders.join('、')}`
+        : '间隔至少 3 秒两次核对实仓和挂单，保留已有外仓，不认领新增仓位。';
       const ok = await confirm(
-        `交接范围为${account ? `${account.venue.toUpperCase()} ${account.label}（${account.uidMasked ?? account.accountId}）` : '全部账户'}。方式为「${HANDOFF_MODE_LABELS[handoffMode]}」。间隔至少 3 秒两次核对实仓和挂单，保留已有外仓，不认领新增仓位。确认继续？`,
-        { title: '确认 L233 双读人工交接', confirmLabel: '执行交接', tone: 'danger' },
+        `交接范围为${account ? `${account.venue.toUpperCase()} ${account.label}（${account.uidMasked ?? account.accountId}）` : '全部账户'}。方式为「${HANDOFF_MODE_LABELS[handoffMode]}」。${action}确认继续？`,
+        { title: recording ? '确认登记冲突接管' : '确认 L233 双读人工交接', confirmLabel: '执行交接', tone: 'danger' },
       );
       if (!ok || !isAlive()) return;
       if (contextKey !== previewContextKey(stateRef.current) || pollBlockedRef.current) {

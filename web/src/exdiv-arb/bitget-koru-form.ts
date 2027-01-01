@@ -30,7 +30,7 @@ export type CounterVenue = 'binance' | 'okx';
 export type HynixSplitMode = 'split_50_50' | 'skhynix_only' | 'skhy_only';
 export type PoolFaultPolicy = 'pause_all' | 'isolate_faulty';
 export type DividendBasis = 'estimated' | 'announced';
-export type HandoffMode = 'flat_confirm' | 'sync_remote';
+export type HandoffMode = 'flat_confirm' | 'sync_remote' | 'record_conflict';
 export type RepairMode = 'reduce_residual' | 'hedge_missing';
 export type BinanceAccountMode = 'standard' | 'portfolio-margin';
 export type BitgetKoruAccountSource = 'dedicated' | 'native' | 'oil';
@@ -225,6 +225,7 @@ export interface BitgetKoruExternalPosition {
 
 export interface BitgetKoruAccountView {
   pendingReviewId?: string;
+  conflictReview?: { id: string; orders: string[] };
   accountId: string;
   venue: BitgetKoruVenue;
   source: BitgetKoruAccountSource;
@@ -497,6 +498,7 @@ export const REPAIR_MODE_LABELS: Record<RepairMode, string> = {
 export const HANDOFF_MODE_LABELS: Record<HandoffMode, string> = {
   flat_confirm: '确认零仓零挂单后解除锁定',
   sync_remote: '按实仓下修单户归属',
+  record_conflict: '登记原单冲突，保留隔离',
 };
 
 export const DIRECTION_GUARD_BANNER =
@@ -1326,7 +1328,7 @@ export function previewContextKey(state: BitgetKoruStateView | null): string {
     config.revision, config.dividendTerms.termsRevision, state.ledgerBlocked,
     config.counterVenue, config.makerVenue, config.maxDeviationUsd, config.resumeDeviationUsd,
     activeJob?.id, recentJobs[0]?.id, recentJobs[0]?.status,
-    rows.map(a => [a.accountId, a.uidMasked, a.source, a.enabled, a.configured, a.status,
+    rows.map(a => [a.accountId, a.uidMasked, a.source, a.enabled, a.configured, a.status, a.conflictReview?.id,
       a.maxKoruSharesOverride, a.maxHynixUsdOverride, a.ownedQtyBySymbol, a.externalQtyBySymbol]),
   ]);
 }
@@ -1507,10 +1509,15 @@ export function validateRepairInput(mode: RepairMode, targetAccountId: string): 
 export function validateHandoffInput(input: {
   mode: HandoffMode;
   targetAccountId: string;
+  conflictReviewId?: string;
   note: string;
   confirmed: boolean;
 }): { payload: Record<string, unknown> } | { error: string } {
   const accountId = input.targetAccountId.trim();
+  if (input.mode === 'record_conflict') {
+    if (!accountId || !input.conflictReviewId || !input.confirmed) return { error: '请选择专户并核对冲突原号后确认登记' };
+    return { payload: { mode: input.mode, accountId, confirmed: true, conflictReviewId: input.conflictReviewId } };
+  }
   if (input.mode === 'sync_remote' && !accountId) {
     return { error: '按实仓下修归属时必须选择一个交接账户' };
   }

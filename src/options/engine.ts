@@ -13,7 +13,7 @@ import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarize
 import type { OptionsClient, PerpHistoryWindow, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeFixedHedge, sizeHedge, validHedgeRatio, type Hedge, type HedgeSizing, type PerpInstrument, type PlanHedge } from './hedge.ts';
-import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage, verifyHedgeHistory } from './hedge-evidence.ts';
+import { failedHedgePage, hedgeHistoryRow, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage, verifyHedgeHistory } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, timeoutCancelMessage, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amount, amountText, buildPerformance, closureRowIdentity, dailyRealized, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
@@ -1704,6 +1704,10 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         const row = rows[0]!;
         if (rows.length !== 1 || row.rfqLinkId !== rfq.linkId || (rfq.rfqId && rfq.rfqId !== row.rfqId)
           || (rfq.selectedQuoteId && row.quoteId && row.quoteId !== rfq.selectedQuoteId)) throw new Error('询价记录重复或与原询价号、关联号、报价号不符');
+        if (Array.isArray(row.legs) && row.legs.some(other => other?.side !== undefined
+          && rfq.legs.some(leg => leg.symbol === other.symbol && leg.side !== other.side))) {
+          throw new Error('询价记录与原询价的腿方向不符');
+        }
         if (row.status === 'Filled' && row.legs !== undefined) {
           const legs = row.legs;
           if (!Array.isArray(legs) || legs.length !== rfq.legs.length || rfq.legs.some(leg => !legs.some(other =>
@@ -1713,9 +1717,12 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         }
         return parseRfqRow(row);
       };
-      // A filled RFQ not yet tracked only needs its trade. After a write, a live row still Active may lag the history.
+      // A lagging trade can arrive after restart. An explicit contradiction in the RFQ history still blocks adoption.
       let seen: RfqObservation | null = null;
-      if (!isTerminal(rfq.status)) {
+      if (rfq.status === 'Filled' && !rfq.trackingApplied) {
+        const history = find(await client.rfqs(by, true, signal));
+        if (history && isTerminal(history.status) && history.status !== 'Filled') throw new Error('已成交询价与历史终态冲突，请按原询价号核对');
+      } else if (!isTerminal(rfq.status)) {
         seen = find(await client.rfqs(by, false, signal));
         if (!seen || seen.status === 'PendingFill' || rfq.status === 'PendingFill'
           || (seen.status === 'Active' && rfq.status !== 'Active' && rfq.status !== 'CreationUnknown')) {
@@ -2335,26 +2342,34 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       if (order) seenOrder('', order);
       return order;
     });
-    const scanFills = () => guardedRead(async (): Promise<boolean> => {
-      const journal = hedge.reconciliation!, oldWork = !!journal.cursors?.length;
-      if (journal.coverage !== 'incomplete') touchHedge(task, { reconciliation: { ...journal, coverage: 'incomplete' } });
+    const scanFills = (history?: { window: PerpHistoryWindow; rows: Row[] }) => guardedRead(async (): Promise<boolean> => {
+      const journal = hedge.reconciliation!;
+      const pending = () => (history ? hedge.reconciliation!.history : hedge.reconciliation)!.cursors;
+      const fresh = new Map(history ? journal.history?.resume : undefined);
+      if (history) {
+        // Keep outstanding branches. An edge is not evidence unless its rows belong to this unfinished scan.
+        touchHedge(task, { reconciliation: { ...journal, history: { window: history.window,
+          cursors: journal.history?.cursors, pages: fresh.size ? journal.history?.pages : undefined } } });
+      } else if (journal.coverage !== 'incomplete') touchHedge(task, { reconciliation: { ...journal, coverage: 'incomplete' } });
+      const oldWork = !!pending()?.length;
       const visit = async (cursor: string, signal: AbortSignal): Promise<boolean> => {
-        let rawNext = '', observed = false;
+        let rawNext = '', observed: Row[] | undefined;
         const page = (rows: Row[], next = '', unreadable = false) => {
           rawNext = next;
-          observed = true;
-          const patch = observeHedgeExecutions(hedge, rows, next, unreadable);
+          observed = rows;
+          const patch = observeHedgeExecutions(hedge, rows, next, unreadable, !!history);
           if (patch) touchHedge(task, patch);
         };
         const advanced = (current: string, next: string) => {
-          touchHedge(task, { reconciliation: verifiedHedgePage(hedge.reconciliation!, current, next) });
+          touchHedge(task, { reconciliation: verifiedHedgePage(hedge.reconciliation!, current, next, !!history) });
+          if (history && observed) fresh.set(current, { rows: observed.map(hedgeHistoryRow), next });
         };
         try {
-          const rows = await client.perpExecutions(hedge.link, signal, page, { start: cursor, advanced });
+          const rows = await client.perpExecutions(hedge.link, signal, page, { start: cursor, advanced }, history?.window);
           if (!observed) { page(rows); advanced(cursor, ''); }
           return true;
         } catch (error) {
-          touchHedge(task, { reconciliation: failedHedgePage(hedge.reconciliation!, cursor, rawNext) });
+          touchHedge(task, { reconciliation: failedHedgePage(hedge.reconciliation!, cursor, rawNext, !!history) });
           log(`BTC 永续订单 ${hedge.link} 成交页读取失败：${describe(error)}`);
           return false;
         }
@@ -2362,14 +2377,33 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       // Always verify the current head. A bad head cannot take away the tail's own deadline or move its FIFO position.
       const headRead = await visit('', AbortSignal.timeout(READ_MS));
       const tried = new Set<string>(), signal = AbortSignal.timeout(READ_MS);
+      let valid = headRead;
       while ((headRead || oldWork) && tried.size < MAX_PAGES - 1 && !signal.aborted) {
-        const next = hedge.reconciliation!.cursors?.find(cursor => !tried.has(cursor));
+        const next = pending()?.find(cursor => !tried.has(cursor));
         if (!next) break;
         tried.add(next);
-        await visit(next, signal);
+        if (!await visit(next, signal)) valid = false;
       }
       const current = hedge.reconciliation!;
-      if (!headRead || current.cursors?.length) throw new Error('永续成交仍有未核实的分页');
+      if (!valid || pending()?.length) {
+        if (history && valid && (tried.size >= MAX_PAGES - 1 || signal.aborted)) {
+          touchHedge(task, { reconciliation: { ...current, history: { ...current.history!, resume: [...fresh] } } });
+        }
+        throw new Error('永续成交仍有未核实的分页');
+      }
+      if (history) {
+        // Old branches constrain the journal, but only the refreshed head and its own chain can prove the total.
+        let cursor = '';
+        do {
+          const page = fresh.get(cursor);
+          if (!page) throw new Error('指定时段的逐笔分页缺失或重复');
+          fresh.delete(cursor);
+          history.rows.push(...page.rows);
+          cursor = page.next;
+        } while (cursor);
+        touchHedge(task, { reconciliation: { ...current, history: undefined } });
+        return !history.rows.length;
+      }
       touchHedge(task, { reconciliation: { ...current, coverage: 'complete', cursors: undefined, pages: undefined, sawRows: undefined } });
       return !current.sawRows;
     });
@@ -2377,7 +2411,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     // A restart during a read can have lost an observation. Past the normal history horizon the default listing
     // can no longer prove coverage either. Neither condition is an absence proof, even on repeated empty reads.
     const interrupted = hedge.reconciliation!.readGuard === 'interrupted';
-    if (interrupted || !withinHistory()) {
+    if (interrupted || !withinHistory() || hedge.reconciliation!.history) {
       try {
         if (hedge.evidence === 'conflict') throw new Error('原单身份或历史成交已存在冲突');
         const created = hedge.createdAt, at = now();
@@ -2385,19 +2419,15 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         await verifyReviewAccount();
         // Old cursors belong to the original (unbounded) listing only. Never mix them into a dated scan.
         if (hedge.reconciliation!.cursors?.length || hedge.reconciliation!.pages?.length) await scanFills();
-        const from = created - 600_000, until = Math.min(at, created + 86_400_000);
-        const window = { startTime: String(from), endTime: String(until) };
+        const from = created - 600_000, latest = Math.min(at, created + 86_400_000);
+        const window = hedge.reconciliation!.history?.window ?? { startTime: String(from), endTime: String(latest) };
+        const until = Number(window.endTime);
+        if (window.startTime !== String(from) || !Number.isSafeInteger(until) || until < created || until > latest) {
+          throw new Error('待核分页的历史时间范围与原单不符');
+        }
         const before = await readOrder(window);
-        const rows = await guardedRead(async () => {
-          const raw: Row[] = [];
-          const page = (fills: Row[], _next?: string, unreadable?: boolean) => {
-            const patch = observeHedgeExecutions(hedge, fills, undefined, unreadable);
-            if (patch) touchHedge(task, patch);
-            raw.push(...fills);
-          };
-          await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page, undefined, window);
-          return raw;
-        });
+        const rows: Row[] = [];
+        await scanFills({ window, rows });
         if (!before) throw new Error('指定时段没有找到原关联号的历史委托');
         const after = await readOrder(window);
         if (!after) throw new Error('逐笔读取后未再找到原单的历史终态');

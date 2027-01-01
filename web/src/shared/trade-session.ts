@@ -7,16 +7,19 @@ export const validSessionScope = (raw: unknown): raw is string =>
   typeof raw === 'string' && /^[a-f0-9]{64}$/.test(raw);
 
 export function requireTradeSession(reload: () => void) { onChange = reload; }
+export const tradeSessionReady = () => !expired && (!onChange || !!scope);
+export function expireTradeSession() {
+  if (expired) return;
+  expired = true;
+  onChange?.();
+}
 export function observeTradeSession(value: string | null) {
   if (!validSessionScope(value) || expired) return;
   if (!scope) scope = value;
-  else if (value !== scope) {
-    expired = true;
-    onChange?.();
-  }
+  else if (value !== scope) expireTradeSession();
 }
 export function tradeSession() {
-  if (expired || (onChange && !scope)) throw new Error('尚未核实当前登录，请刷新页面后重新确认');
+  if (!tradeSessionReady()) throw new Error('尚未核实当前登录，请刷新页面后重新确认');
   return scope;
 }
 

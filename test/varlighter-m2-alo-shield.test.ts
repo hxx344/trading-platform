@@ -486,7 +486,7 @@ function createLiveTestRig(opts?: LiveRigOptions) {
 
 test('Maker 核零先归档：重启后沿原号、双户和分片解除关注，迟到反证和旧归档缺证仅可登记接管', async () => {
   const pairKey = 'lighter:NVDA|entropy:NVDA';
-  for (const scenario of ['原单', '旧活动单', '迟到成交', '旧无绑定'] as const) {
+  for (const scenario of ['原单', '旧活动单', '迟到成交', '原号反证', '旧无绑定'] as const) {
     let changed = '', indices = scenario === '原单' ? [101] : [101, 102], truncated = true;
     let opposed = false;
     const rig = createLiveTestRig({
@@ -553,14 +553,20 @@ test('Maker 核零先归档：重启后沿原号、双户和分片解除关注�
         engine = rig.buildEngine();
       } else restart();
       const clear = () => engine.clearLiveAttention(pairKey);
-      if (scenario === '迟到成交' || scenario === '旧无绑定') {
+      if (scenario === '迟到成交' || scenario === '原号反证' || scenario === '旧无绑定') {
+        if (scenario === '原号反证') {
+          rig.setQueryStatusImpl(async () => ({ kind: 'unknown', conflict: true, reason: '原标的或原数量冲突' }));
+          await assert.rejects(clear, { code: 'order_still_active' });
+          restart();
+          rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '查无' }));
+        }
         if (scenario === '迟到成交') {
           const placed = rig.placedAloCalls[0]!;
           await engine.onHlUserFill(parseHlUserFillItem({ tid: 8011, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA',
             px: String(placed.order.limit), sz: '0.1', side: 'B', time: rig.now() }, rig.now())!);
           restart();
         }
-        await assert.rejects(clear, { code: scenario === '迟到成交' ? 'archive_conflict' : 'account_changed' });
+        await assert.rejects(clear, { code: scenario === '旧无绑定' ? 'account_changed' : 'archive_conflict' });
         assert.equal(engine.recordArchiveHandoff(pairKey).isolated, true);
         restart();
         assert.equal(current().liveStatus?.archiveHandoffs?.[0]?.at, rig.now());
@@ -568,6 +574,12 @@ test('Maker 核零先归档：重启后沿原号、双户和分片解除关注�
         assert.equal(rig.store.events(20).filter(e => e.message.includes('已登记人工接管')).length, 1);
         assert.deepEqual(current().liveStatus?.attentionPairs, [pairKey]);
       } else {
+        if (scenario === '原单') {
+          rig.setQueryStatusImpl(async () => ({ kind: 'unknown', reason: '节点临时不可读' }));
+          await assert.rejects(clear, { code: 'order_still_active' });
+          restart();
+          rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '查无' }));
+        }
         for (changed of ['lighter', 'entropy']) await assert.rejects(clear, { code: 'account_changed' });
         changed = '';
         if (scenario === '原单') {

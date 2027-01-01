@@ -35,6 +35,7 @@ export interface FrozenStrcView extends Omit<StrcReviewInput, 'requestId'> {
 
 const digest = (data: unknown) => createHash('sha256').update(JSON.stringify(data)).digest('hex');
 const proofKey = (client: string) => 'strc_review_read:' + client;
+const guardKey = (client: string) => 'strc_review_guard:' + client;
 const fail = (message: string): never => { throw new StrcOrderFrozen(message); };
 interface ReadProof {
   original: string;
@@ -43,11 +44,28 @@ interface ReadProof {
   conflict?: boolean;
 }
 
+interface ReviewGuard {
+  phase: 'reading' | 'retained';
+  requestId: string;
+  priorHash: string;
+  proof: ReadProof;
+}
+
 function evidence(store: Store, order: ApyxHedgeRecord) {
   const source = frozenStrcEvidence(store, order);
   const original = digest([order, source]);
   const raw = store.getMeta(proofKey(order.clientOrderId));
-  const proof: ReadProof = raw ? JSON.parse(raw) : { original, floor: source.floor };
+  const guard = store.getMeta(guardKey(order.clientOrderId));
+  let proof: ReadProof;
+  if (guard !== null) {
+    const record = JSON.parse(guard) as ReviewGuard;
+    if (record.phase !== 'retained' || record.priorHash !== digest(raw)) {
+      return fail('上次原号复核中断或留证不完整，不能按旧下限结清，请核对交易所原始委托、逐笔及本地审计');
+    }
+    proof = record.proof;
+  } else {
+    proof = raw !== null ? JSON.parse(raw) : { original, floor: source.floor };
+  }
   if (proof.original !== original || !Number.isSafeInteger(proof.floor.updatedAt) || proof.floor.updatedAt < source.floor.updatedAt
     || cmp(proof.floor.filledQuantity, source.floor.filledQuantity) < 0 || cmp(proof.floor.filledQuantity, order.qty) > 0) {
     fail('原委托或成交证据已变化，请核对两份记录');
@@ -57,9 +75,11 @@ function evidence(store: Store, order: ApyxHedgeRecord) {
 
 function targetHash(store: Store, order: ApyxHedgeRecord) {
   const pos = store.getPosition(order.positionId);
+  const guard = store.getMeta(guardKey(order.clientOrderId));
   return digest([order, store.getMeta(strcEvidenceKey(order.clientOrderId)), store.getMeta(proofKey(order.clientOrderId)),
     pos && [pos.status, pos.binanceAccountKey, pos.vaultAddress,
-      'hedgeQty' in pos ? [pos.createdAt, pos.hedgeQty, pos.unwoundHedgeQty] : [pos.openedAt, pos.hedgedStrcQty, pos.unwoundStrcQty]]]);
+      'hedgeQty' in pos ? [pos.createdAt, pos.hedgeQty, pos.unwoundHedgeQty] : [pos.openedAt, pos.hedgedStrcQty, pos.unwoundStrcQty]],
+    ...(guard === null ? [] : [guard])]);
 }
 
 export function frozenStrcOrders(store: Store): FrozenStrcView[] {
@@ -143,7 +163,9 @@ export function reviewedPendingDelta(store: Store, key: string, client: string, 
   let delta = '0';
   for (const h of store.listUnsettledHedges()) {
     if (h.mode !== 'live' || h.binanceAccountKey !== key) continue;
-    if (!store.getMeta(proofKey(h.clientOrderId))) return fail('同账户另有未核清 STRC 原单，请先复核 ' + h.clientOrderId + ' 再返回本单');
+    if (!store.getMeta(proofKey(h.clientOrderId)) && store.getMeta(guardKey(h.clientOrderId)) === null) {
+      return fail('同账户另有未核清 STRC 原单，请先复核 ' + h.clientOrderId + ' 再返回本单');
+    }
     const { source, proof } = evidence(store, h);
     if (!proof.terminal) return fail('同账户另有未核清 STRC 原单，请先复核 ' + h.clientOrderId + ' 再返回本单');
     const pos = checkedPosition(store, h, key);
@@ -224,24 +246,47 @@ export function reviewFrozenStrc(eng: Host, engineId: ApyxL205EngineId, input: S
         const before = checkedPosition(store, order, key);
         if (proof.conflict) return fail('已有原号或终态冲突，须核对原始交易记录');
         const request = requestOf(order);
-        // 已经读到的更高下限即使随后停机也要保存。独立于最终的持仓事务，单次写失败换事务留证并终止本轮。
+        // 每次发起查询前先持久化标记。中途退出或连备用写入都失败时，旧证据不能再供任何引擎核销。
+        const writeGuard = (phase: ReviewGuard['phase']) => {
+          const record: ReviewGuard = { phase, requestId, priorHash: digest(store.getMeta(proofKey(client))), proof };
+          const encoded = JSON.stringify(record);
+          store.setMeta(guardKey(client), encoded);
+          if (store.getMeta(guardKey(client)) !== encoded) fail('复核标记未完整写入，保留冻结');
+        };
+        // 与最终记账事务分离。停机期间也须尽力留住本轮已见下限和异主反证。
         const keep = () => {
-          const save = () => store.tx(() => {
+          const save = (backup = false) => store.tx(() => {
             const currentOrder = store.getHedge(client);
             if (!currentOrder || targetHash(store, currentOrder) !== expected) return fail('复核期间原单记录发生变化，请刷新核对');
-            store.setMeta(proofKey(client), JSON.stringify(proof));
+            if (backup) writeGuard('retained');
+            else {
+              const encoded = JSON.stringify(proof);
+              store.setMeta(proofKey(client), encoded);
+              if (store.getMeta(proofKey(client)) !== encoded) throw new Error('STRC 复核证据未完整写入');
+              store.setMeta(guardKey(client), null);
+              if (store.getMeta(guardKey(client)) !== null) throw new Error('STRC 读取标记尚未结清');
+            }
             return targetHash(store, currentOrder);
           });
           try { expected = save(); }
           catch (error) {
             if (error instanceof StrcOrderFrozen) throw error;
-            save();
-            return fail('本轮证据写入异常，已另行保存下限，请检查账本后复核');
+            try { save(); }
+            catch {
+              try { save(true); }
+              catch { return fail('原号复核留证失败，须核对交易所原始委托、逐笔及本地审计'); }
+            }
+            return fail(proof.conflict ? '复核证据写入异常，已另行留存归属或终态冲突'
+              : '本轮证据写入异常，已另行保存下限，请检查账本后复核');
           }
         };
         const initial = await account();
         async function read(): Promise<OrderReport> {
-          current();
+          expected = store.tx(() => {
+            const unchanged = current();
+            writeGuard('reading');
+            return targetHash(store, unchanged);
+          });
           let report: OrderReport;
           try {
             const raw = await binance!.query(binding!, request, { signal, remoteId: source.remoteId, expectedAssetClass: 'equity',
@@ -249,11 +294,9 @@ export function reviewFrozenStrc(eng: Host, engineId: ApyxL205EngineId, input: S
             if (!raw) return fail('未查到原交易所编号的委托明细，请先核对原账户历史');
             report = parseOrderReport(raw, request, source.remoteId);
           } catch (error) {
-            if (error instanceof OrderOwnerConflict || error instanceof ContractError && error.code === 'report_identity') {
-              proof.conflict = true;
-              keep();
-              return fail('交易所返回另一笔委托，归属冲突已留存');
-            }
+            if (error instanceof OrderOwnerConflict || error instanceof ContractError && error.code === 'report_identity') proof.conflict = true;
+            keep();
+            if (proof.conflict) return fail('交易所返回另一笔委托，归属冲突已留存');
             throw error;
           }
           proof.floor = mergeCancelEvidence(proof.floor, report);

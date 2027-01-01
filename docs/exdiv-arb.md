@@ -3,7 +3,8 @@
 ## 四腿专户保存与原号交接（R3，回滚 v0.438.3）
 
 - 专户原样保存保留凭据版本。未决占用时先校验再写入，已发生版本变化的旧单通过人工核单同户只读复核，按原号与原任务核实成交后结算一次。新凭据不取得原单的撤余、重发或补差授权。
-- 影响 `src/exdiv-arb/bitget-koru/{accounts,engine,order-runner}.ts` 、`web/src/exdiv-arb/{bitget-koru-form,use-bitget-koru}.ts` 及 `test/exdiv-bitget-koru-*.test.ts`。UID、账户模式、持仓模式或原任务不符、成交低于下限、仍挂单、查无和读取失败均保留待核并说明缺项，保留核对记录。自动恢复继续执行原版本校验。
+- OKX 按 `post_only` / `ioc` 原生委托类型和单向、双向持仓方向核对挂单。终态后列表仍滞留同号、缺少方向或未读全时保持待核，列表更新后重新点击“全部账户原号核单”。换密钥的旧单已有归属或回执冲突时，在交接区选择“登记原单冲突，保留隔离”和对应专户，核对原号后确认。登记只关联任务、请求号和冲突原号，重复提交不重记。未决委托、持仓、隔离和新单限制全部保留。
+- 影响 `src/exdiv-arb/bitget-koru/{accounts,clients,engine,order-runner,store,types}.ts`、`web/src/exdiv-arb/{ExDivBitgetKoruTab.tsx,use-bitget-koru.ts,bitget-koru-form.ts}`、`test/exdiv-bitget-koru-*.test.ts` 和 `web/browser/exdiv-bitget-koru.test.mjs`。UID、账户模式、持仓模式或原任务不符、成交低于下限、仍挂单、查无和读取失败均保留待核并说明缺项，保留核对记录。自动恢复继续执行原版本校验。
 - 不调整开平策略、订单限额、资金划拨或同 UID 互斥。回退前停新增，备份账本与专户配置，核清原号、残腿及所有凭据换绑中的任务。
 
 ## 统一账户空列表交接（2027-01-01，R3）

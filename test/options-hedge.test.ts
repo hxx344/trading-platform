@@ -839,6 +839,167 @@ test('M50 过窗复核：只在原发送时段逐笔读尽后核清部分成交�
   } finally { await engine.close(); s.dispose(); }
 });
 
+test('M50 指定时段分页：重启后首页缩短仍读原窗口旧尾页，不串用默认列表的同名游标', async t => {
+  for (const extra of [true, false]) await t.test(extra ? '旧尾页提高成交下限' : '有效空尾页允许核清', async () => {
+    let offset = 0;
+    const s = await setup({ missingSettleMs: 0, clockOffset: () => offset });
+    let engine = s.engine;
+    try {
+      const { task, order, fill } = await lostPerp(s);
+      const saved = structuredClone(engine.state());
+      Object.assign(saved.tasks[task.id]!.hedge!.reconciliation!, { readGuard: 'reading', cursors: ['tail'] });
+      s.store.save(saved);
+      await engine.close();
+      engine = s.reopen();
+      s.fake.perpVisible = true;
+      order.status = 'Cancelled';
+      order.cumExecQty = fill.execQty = '0.2';
+      s.fake.perpSize = -0.2;
+      const other = { ...fill, execId: 'tail-fill', execQty: '0.1' };
+      const fetch = s.fake.fetch, before = s.fake.calls.length;
+      const reads: [string, string | null, string | null][] = [];
+      let phase = 0;
+      s.fake.fetch = async (input, init) => {
+        const { pathname, searchParams: p } = new URL(input);
+        if (pathname !== '/v5/execution/list' || p.get('category') !== 'linear') return fetch(input, init);
+        const cursor = p.get('cursor') ?? '';
+        reads.push([cursor, p.get('startTime'), p.get('endTime')]);
+        if (!p.has('startTime')) return ok({ category: 'linear', list: [], nextPageCursor: '' });
+        if (cursor === 'tail') return phase === 0 ? fail(10016, 503)
+          : ok({ category: 'linear', list: extra ? [other] : [], nextPageCursor: '' });
+        return ok({ category: 'linear', list: phase === 2 ? [fill, other] : [fill], nextPageCursor: phase === 0 ? 'tail' : '' });
+      };
+      await engine.reconcileOnce();
+      const pending = engine.state().tasks[task.id]!.hedge!;
+      assert.equal(pending.status, 'unknown');
+      assert.deepEqual(pending.reconciliation!.history?.cursors, ['tail']);
+      assert.equal(pending.reconciliation!.cursors, undefined);
+      const { startTime, endTime } = pending.reconciliation!.history!.window;
+      await engine.close();
+      offset = 10 * 86_400_000;
+      phase = 1;
+      engine = s.reopen();
+      await engine.reconcileOnce();
+      const current = engine.state().tasks[task.id]!.hedge!;
+      assert.deepEqual(reads, [['', null, null], ['tail', null, null], ['', startTime, endTime], ['tail', startTime, endTime],
+        ['', startTime, endTime], ['tail', startTime, endTime]]);
+      if (extra) {
+        assert.deepEqual([current.status, current.filledQty], ['unknown', '0.3']);
+        order.cumExecQty = '0.3';
+        s.fake.perpSize = -0.3;
+        await engine.reconcileOnce();
+        assert.equal(current.status, 'unknown', '新首页缺少旧分支的逐笔，仍不能核清');
+        phase = 2;
+        await engine.reconcileOnce();
+      }
+      assert.deepEqual([current.status, current.filledQty, current.reconciliation!.history], ['partial', extra ? '0.3' : '0.2', undefined]);
+      assert.equal(current.reconciliation!.rebuilt?.count, extra ? 2 : 1);
+      assert.ok(!s.fake.calls.slice(before).some(call => call.method === 'POST'));
+    } finally { await engine.close(); s.dispose(); }
+  });
+});
+
+test('M50 指定时段分页：超过单轮预算后重启续查第 101 页，仍刷新首页并复核全部成交', async () => {
+  let offset = 0;
+  const s = await setup({ missingSettleMs: 0, clockOffset: () => offset });
+  let engine = s.engine;
+  try {
+    const { task, order, fill } = await lostPerp(s);
+    offset = 8 * 86_400_000;
+    s.fake.perpVisible = true;
+    order.status = 'Cancelled';
+    order.cumExecQty = '0.101';
+    const fetch = s.fake.fetch, reads: number[] = [];
+    s.fake.fetch = async (input, init) => {
+      const { pathname, searchParams: p } = new URL(input);
+      if (pathname !== '/v5/execution/list' || p.get('category') !== 'linear') return fetch(input, init);
+      const page = Number(p.get('cursor')?.slice(1) ?? 0);
+      reads.push(page);
+      const list = [{ ...fill, execId: 'fill-' + page, execQty: '0.001', unrelated: 'omit' }];
+      return ok({ category: 'linear', list, nextPageCursor: page < 100 ? 'p' + (page + 1) : '' });
+    };
+    await engine.reconcileOnce();
+    const pending = engine.state().tasks[task.id]!.hedge!;
+    assert.deepEqual([pending.status, reads.length], ['unknown', 100]);
+    assert.deepEqual(pending.reconciliation!.history!.cursors, ['p100']);
+    assert.ok(!JSON.stringify(pending.reconciliation!.history).includes('unrelated'));
+    await engine.close();
+    engine = s.reopen();
+    await engine.reconcileOnce();
+    const current = engine.state().tasks[task.id]!.hedge!;
+    assert.deepEqual(reads.slice(100), [0, 100]);
+    assert.deepEqual([current.status, current.filledQty, current.reconciliation!.rebuilt?.count], ['partial', '0.101', 101]);
+    assert.equal(current.reconciliation!.history, undefined);
+    assert.equal(s.fake.perpCreates.length, 1);
+  } finally { await engine.close(); s.dispose(); }
+});
+
+test('M50 历史满成：旧库摘要和匿名成交只允许完整满成重建，部分、零量与残缺逐笔继续拦截', async t => {
+  for (const legacy of [true, false]) await t.test(legacy ? '过窗旧库无逐笔账' : '中断前出现匿名成交', async () => {
+    let offset = 0;
+    const s = await setup({ missingSettleMs: 0, clockOffset: () => offset });
+    let engine = s.engine;
+    try {
+      const { task, order, fill } = await lostPerp(s);
+      const before = s.fake.calls.length;
+      if (!legacy) {
+        s.fake.executions = [{ ...fill, execQty: '0.2', execId: undefined }];
+        await engine.reconcileOnce();
+      }
+      const saved = structuredClone(engine.state()), prior = saved.tasks[task.id]!.hedge!;
+      if (legacy) {
+        Object.assign(prior, { orderId: order.orderId, filledQty: '0.2', evidence: 'execution' });
+        delete prior.reconciliation;
+        offset = 9 * 86_400_000;
+      } else {
+        assert.ok(prior.reconciliation!.bounds?.some(bound => bound.unidentified));
+        prior.reconciliation!.readGuard = 'reading';
+      }
+      s.store.save(saved);
+      await engine.close();
+      engine = s.reopen();
+      const current = engine.state().tasks[task.id]!.hedge!;
+      s.fake.perpVisible = true;
+      order.status = 'Cancelled';
+      order.cumExecQty = '0';
+      s.fake.executions = [];
+      s.fake.perpSize = 0;
+      await engine.reconcileOnce();
+      assert.deepEqual([current.status, current.filledQty], ['unknown', '0.2']);
+      order.cumExecQty = fill.execQty = '0.2';
+      s.fake.executions = [fill];
+      s.fake.perpSize = -0.2;
+      await engine.reconcileOnce();
+      assert.deepEqual([current.status, current.evidence], ['unknown', 'unquantified']);
+      order.status = 'Filled';
+      order.cumExecQty = '0.5';
+      s.fake.perpSize = -0.5;
+      await engine.reconcileOnce();
+      assert.equal(current.status, 'unknown');
+      assert.match(current.message!, /逐笔/);
+      s.fake.executions.push({ ...fill, execId: 'complete', execQty: '0.3' });
+      if (!legacy) {
+        s.fake.perpSize = -0.4;
+        await engine.reconcileOnce();
+        assert.equal(current.status, 'unknown');
+        assert.match(current.message!, /持仓/);
+        s.fake.perpSize = -0.5;
+      }
+      await engine.close();
+      engine = s.reopen();
+      await Promise.all([engine.reconcileOnce(), engine.reconcileOnce()]);
+      await engine.close();
+      engine = s.reopen();
+      await engine.reconcileOnce();
+      const done = engine.state().tasks[task.id]!.hedge!;
+      assert.deepEqual([done.status, done.filledQty, done.orderId], ['filled', '0.5', order.orderId]);
+      assert.equal(done.reconciliation!.rebuilt?.count, 2);
+      assert.equal(done.reconciliation!.rebuilt?.position, legacy ? null : '-0.5');
+      assert.ok(!s.fake.calls.slice(before).some(call => call.method === 'POST'));
+    } finally { await engine.close(); s.dispose(); }
+  });
+});
+
 test('M50 逐笔证据：旧 order/0 可能来自缺成交类型，不能按零结清', () => replayRecovery(async ({ s, task, order, restart, check }) => {
   const saved = structuredClone(s.engine.state());
   const old = saved.tasks[task.id]!.hedge!;

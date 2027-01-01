@@ -35,7 +35,7 @@ export class DomainTradeRejectedError extends Error {
 type Domain = Extract<TradeRequestDomain, 'apyx' | 'options' | 'mev' | 'exdiv-arb' | 'crossex'>;
 export type PendingDomainRequest = {
   operation: string; requestId: string; stopTarget?: string; retained?: boolean; volatile?: boolean;
-  sessionScope?: string; targetKey?: string;
+  sessionScope?: string; targetKey?: string; reviewEvidence?: string;
 };
 export interface ScopedTradeStop {
   target: string;
@@ -51,6 +51,8 @@ type DomainWrite<T> = {
   beforeSend?: () => undefined;
   stop?: ScopedTradeStop;
   targetKey?: string;
+  /** Only the two explicitly confirmed STRC ledger reads can repeat, under their original id. */
+  reviewEvidence?: string;
   sessionScope?: string;
 };
 type DomainWriteResult<T> = { state: 'submitted'; value: T } | { state: 'recovered'; requestId: string } | { state: 'cancelled' };
@@ -118,6 +120,7 @@ export function parsePendingTradeRequests(raw: string): PendingDomainRequest[] {
       && typeof item.requestId === 'string' && /^[0-9a-f-]{36}$/i.test(item.requestId)
       ? [{ operation: item.operation, requestId: item.requestId,
         ...(validSessionScope(item.sessionScope) ? { sessionScope: item.sessionScope } : {}),
+        ...(validSessionScope(item.reviewEvidence) ? { reviewEvidence: item.reviewEvidence } : {}),
         ...(typeof item.targetKey === 'string' ? { targetKey: item.targetKey } : {}),
         ...(typeof item.stopTarget === 'string' ? { stopTarget: item.stopTarget } : {}),
         ...(item.retained === true ? { retained: true } : {}),
@@ -228,7 +231,13 @@ export async function submitDomainTrade<T>(
   if (domain !== 'crossex' && sessionScope !== undefined && !validSessionScope(sessionScope)) throw new Error('尚未核实登录，请刷新页面');
   if (domain === 'crossex' && !validSessionScope(sessionScope)) throw new Error('尚未核实 CrossEx 会话，请刷新页面');
   const read = () => {
-    try { return parsePendingTradeRequests(readPending(domain, stop !== undefined)); }
+    try {
+      const raw = readPending(domain, stop !== undefined);
+      const parsed = parsePendingTradeRequests(raw);
+      const stored: unknown = JSON.parse(raw);
+      if (!Array.isArray(stored) || stored.length !== parsed.length) throw new Error('请求记录损坏');
+      return parsed;
+    }
     catch { throw new Error('浏览器无法读取原请求编号，本次未提交'); }
   };
   const outstanding = (records: PendingDomainRequest[]) => records.find(item => item.operation === operation
@@ -237,11 +246,16 @@ export async function submitDomainTrade<T>(
     && (!targetKey || !item.targetKey || item.targetKey === targetKey));
   const records = read();
   const original = outstanding(records);
+  const reviewEvidence = domain === 'apyx' && (operation === 'review-strc' || operation === 'fl-review-strc')
+    && !stop && targetKey && validSessionScope(options.reviewEvidence) ? options.reviewEvidence : undefined;
+  let retryReview = false;
   if (original) {
     const state = await resolveOriginal(domain, original, sessionScope);
     if (state === 'accepted') return { state: 'recovered', requestId: original.requestId };
     const canRequestStop = stop && (state === 'unknown' || state === 'unavailable');
-    if (!canRequestStop) throw pendingError(original.requestId);
+    retryReview = state === 'unknown' && !!reviewEvidence && !!sessionScope && original.sessionScope === sessionScope
+      && original.targetKey === targetKey && original.reviewEvidence === reviewEvidence;
+    if (!canRequestStop && !retryReview) throw pendingError(original.requestId);
   }
   if (stop) {
     const current = () => (original || stop.checkFirst) ? stop.current() : stop.visible();
@@ -254,17 +268,17 @@ export async function submitDomainTrade<T>(
 
   const pending = read();
   if (outstanding(pending)?.requestId !== original?.requestId) throw new Error('原请求状态已变化，请核对交易回执');
-  const requestId = newRequestId();
+  const requestId = retryReview ? original!.requestId : newRequestId();
   const request: PendingDomainRequest = {
-    operation, requestId, ...(stop ? { stopTarget: stop.target } : {}),
+    operation, requestId, ...(reviewEvidence ? { reviewEvidence } : {}), ...(stop ? { stopTarget: stop.target } : {}),
     ...(sessionScope ? { sessionScope } : {}), ...(targetKey ? { targetKey } : {}),
   };
   const retained = pending.map(item => item.requestId === original?.requestId && matchesSession(domain, item, sessionScope) ? { ...item, retained: true } : item);
-  try { storePending(domain, [...retained, request], stop !== undefined); }
+  try { if (!retryReview) storePending(domain, [...retained, request], stop !== undefined); }
   catch { throw new Error('浏览器无法保存请求编号，本次未提交'); }
   try { options.beforeSend?.(); }
   catch (error) {
-    discardPreDispatch(domain, requestId, original, sessionScope);
+    if (!retryReview) discardPreDispatch(domain, requestId, original, sessionScope);
     throw error;
   }
   try {
@@ -274,7 +288,7 @@ export async function submitDomainTrade<T>(
     return { state: 'submitted', value: reply };
   } catch (error) {
     if (isPreDispatchAuthRejection(error)) {
-      discardPreDispatch(domain, requestId, original, sessionScope);
+      if (!retryReview) discardPreDispatch(domain, requestId, original, sessionScope);
       throw error;
     }
     // An intermediary can return a 4xx after the write reached the authoritative executor.

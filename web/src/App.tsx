@@ -25,6 +25,7 @@ import { ApiError } from './api.ts';
 import { attachStepUpHost, failStepUp, StepUpUnavailableError, type ActiveStepUpPrompt } from './shared/step-up-client.ts';
 import { StepUpModal } from './shared/StepUpModal.tsx';
 import { TradingModeTopbar } from './shared/TradingModeTopbar.tsx';
+import { tradeSessionReady } from './shared/trade-session.ts';
 import { LegacyTradeReview } from './shared/LegacyTradeReview.tsx';
 import { TradeRequestsPanel } from './shared/TradeRequestsPanel.tsx';
 import { breadcrumbOf, entryOf, type NavEntry } from './workspace-nav.ts';
@@ -371,6 +372,8 @@ export function App() {
   const serviceTone = failed || state?.retired ? 'danger' : stale ? 'amber' : state ? 'mint' : '';
   const serviceLabel = status === 'offline' ? '网络离线' : status === 'error' ? '连接异常' : state?.retired ? '已失去写入权' : stale ? (status === 'paused' ? '已暂停' : '数据陈旧') : state ? '服务正常' : '连接中';
 
+  // Never initialize the pending-command store of a deep link before shell identifies the login.
+  const awaitingLogin = !tradeSessionReady() && ['mev', 'apyx', 'options', 'varlighter', 'exdiv-arb', 'native-spread', 'oil', 'hynix', 'goldoil'].includes(route.page);
   function pageContent() {
     switch (route.page) {
       case 'overview': return <OverviewPage onExpired={onExpired} onOpenKillSwitch={openKillSwitch} />;
@@ -471,12 +474,14 @@ export function App() {
           {state?.retired ? <Callout tone="error">当前进程已失去写入权，请重启服务以恢复写入。</Callout> : null}
           {failed && !state ? <Callout tone="error" action={{ label: '重试', onClick: changed }}>无法连接服务：{error?.message ?? '网络离线'}</Callout> : null}
           {stale && !shell.resuming && status !== 'paused' ? <Callout tone="warning" action={{ label: '刷新', onClick: changed }}>{status === 'offline' ? `网络离线（停留在 ${clock(receivedAt)}）` : error ? `刷新失败：${error.message}（停留在 ${clock(receivedAt)}）` : `正在刷新，下方仍是 ${clock(receivedAt)} 的结果`}</Callout> : null}
-          {!expired && state && <><LegacyTradeReview /><TradeRequestsPanel /></>}
-          <LazyBoundary key={current} what={crumb.page}>
+          {!expired && state && tradeSessionReady() && <><LegacyTradeReview /><TradeRequestsPanel /></>}
+          {awaitingLogin ? expired || readAccessDenied(error) ? <StatePanel kind="empty" title="请重新登录" />
+            : <StatePanel kind="loading" title={state ? '未收到登录标识，请刷新核对服务版本' : '正在核实交易登录…'} />
+            : <LazyBoundary key={current} what={crumb.page}>
             <Suspense fallback={<StatePanel kind="loading" title="加载中…" />}>
               {aster ? <div className="aster-desk"><div className="aster-module">{pageContent()}</div></div> : pageContent()}
             </Suspense>
-          </LazyBoundary>
+          </LazyBoundary>}
         </div>
       </main>
       <AppDialogHost />

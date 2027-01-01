@@ -58,13 +58,17 @@ test('询价请求：做市商按 maxLP 截取且去重，没有时拒绝；铁�
   assert.equal(strategyTypeFor('short_strangle', { strategyTypes: [{ strategyName: 'Strangle' }] }), 'custom');
 });
 
-test('询价成交记录：每条腿数量、结果码与订单号都须对上（方向口径未实测，不比较），未到时为 null', () => {
+test('询价成交记录：方向须整组同向或整组反向，各腿数量、结果码和订单号都须对上，未到时为 null', () => {
   const rfq = record('Filled', { selectedQuoteId: 'q1', selectedPrices: { [LEGS[0]!.symbol]: 950, [LEGS[1]!.symbol]: 250 } });
   const identity = { rfqId: 'r1', rfqLinkId: rfq.linkId, quoteId: 'q1', status: 'Filled' };
   const legs = [{ symbol: LEGS[0]!.symbol, side: 'Sell', qty: '1', price: '950', orderId: 'b1', resultCode: 0 }, { symbol: LEGS[1]!.symbol, side: 'Buy', qty: '1.0', price: '250', orderId: 'b2', resultCode: 0 }];
   assert.equal(filledOrders(rfq, []), null);
   assert.deepEqual(filledOrders(rfq, [{ ...identity, legs }]), { [LEGS[0]!.symbol]: { orderId: 'b1', price: 950 }, [LEGS[1]!.symbol]: { orderId: 'b2', price: 250 } });
-  assert.ok(filledOrders(rfq, [{ ...identity, legs: [legs[0], { ...legs[1], side: 'Sell' }] }]), '报价方视角的方向不拦');
+  const reversed = legs.map(leg => ({ ...leg, side: leg.side === 'Buy' ? 'Sell' : 'Buy' })).reverse();
+  assert.deepEqual(filledOrders(rfq, [{ ...identity, legs: reversed }]), filledOrders(rfq, [{ ...identity, legs }]));
+  for (const side of ['Sell', 'Other', '', null, undefined]) {
+    assert.throws(() => filledOrders(rfq, [{ ...identity, legs: [legs[0], { ...legs[1], side }] }]), /方向/);
+  }
   for (const bad of [{ qty: '2' }, { orderId: '' }, { orderId: 'b1' }, { resultCode: 1 }, { resultCode: undefined }, { price: '251' }]) {
     assert.throws(() => filledOrders(rfq, [{ ...identity, legs: [legs[0], { ...legs[1], ...bad }] }]));
   }

@@ -2866,6 +2866,61 @@ test('询价：实时 PendingFill 一直滞后，重启后在原号下核对历�
   } finally { s.dispose(); }
 });
 
+test('询价：历史方向冲突和成交视角混用均拒绝接管，重启后整组反向按原请求只记一次', async () => {
+  const s = setup();
+  let engine = s.engine;
+  try {
+    const id = await activeRfq(s);
+    s.fake.addQuote({ quoteId: 'a' });
+    s.fake.executeOutcome = 'pending';
+    await engine.executeQuote({ rfqId: id, quoteId: 'a', confirmLive: true });
+    const stale = structuredClone(s.fake.rfq!);
+    s.fake.settleRfq('a');
+    const fetch = s.fake.fetch, before = s.fake.calls.length;
+    s.fake.fetch = async (input, init) => {
+      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return fetch(input, init);
+      const current = s.fake.rfq;
+      s.fake.rfq = stale;
+      try { return await fetch(input, init); } finally { s.fake.rfq = current; }
+    };
+    const invert = (side: unknown) => side === 'Sell' ? 'Buy' : 'Sell';
+    const request = s.fake.rfq!.legs[0]!, trade = s.fake.rfqTrades[0]!.legs as Row[];
+    const blocked = async () => {
+      await engine.rfqTick();
+      assert.match(engine.rfqView().readError!, /方向/);
+      assert.equal(engine.rfqView().finished, false);
+      assert.deepEqual(engine.state().tracked.sizes, {});
+      assert.equal(Object.keys(engine.state().tasks).length, 0);
+      assert.equal(Object.keys(engine.state().journal).length, 0);
+    };
+    request.side = invert(request.side);
+    await blocked();
+    request.side = invert(request.side);
+    trade[0]!.side = invert(trade[0]!.side);
+    await blocked();
+    assert.equal(engine.state().rfq!.status, 'Filled');
+    await engine.close();
+    engine = s.make(s.store);
+    for (const leg of trade.slice(1)) leg.side = invert(leg.side);
+    request.side = invert(request.side);
+    await blocked();
+    request.side = invert(request.side);
+    await Promise.all([engine.rfqTick(), engine.rfqTick()]);
+    await engine.close();
+    engine = s.make(s.store);
+    await engine.rfqTick();
+    const state = engine.state(), rfq = state.rfq!;
+    assert.equal(engine.rfqView().finished, true);
+    assert.deepEqual(Object.keys(state.tasks), [rfq.taskId]);
+    assert.equal(Object.keys(state.journal).length, rfq.legs.length);
+    for (const leg of rfq.legs) {
+      assert.equal(state.tracked.sizes[`${leg.symbol}|${leg.side}`], leg.qty);
+      assert.equal(Object.values(state.journal).find(entry => entry.symbol === leg.symbol)?.side, leg.side);
+    }
+    assert.ok(!s.fake.calls.slice(before).some(call => call.method === 'POST'));
+  } finally { await engine.close(); s.dispose(); }
+});
+
 test('询价：取消确认与拒绝沿用原状，成交明细不一致两分钟后只通知一次，保持锁定直至核齐', async () => {
   const s = setup();
   try {

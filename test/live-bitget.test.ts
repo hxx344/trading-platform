@@ -791,6 +791,24 @@ test('Bitget UTA 空仓复核拒绝两份同时过期的回报，也不能在校
   }
 });
 
+test('Bitget UTA 跨批超过两千个合约，折叠的旧合约仍能否决同毫秒空仓', async () => {
+  const { venue, connector } = utaSetup();
+  const positions = () => connector.nativePositions!(binding(), send());
+  const position = { ...utaContract, marginCoin: 'USDT', holdMode: 'one_way_mode',
+    marginMode: 'crossed', posSide: 'short', total: '0.2', markPrice: '3020' };
+  venue.queue(utaPositionPath, () => venue.ok({ list: [position] }));
+  assert.equal((await positions()).positions.length, 1);
+  const list = Array.from({ length: 2000 }, (_, i) => ({ ...position, symbol: 'TEST' + i + 'USDT' }));
+  venue.queue(utaPositionPath, () => venue.ok({ list }));
+  await assert.rejects(positions(), kind('read-failed', /空仓回报时间/));
+  venue.clock += 100;
+  venue.queue(utaPositionPath, () => venue.ok({ list }));
+  assert.equal((await positions()).positions.length, 2000);
+  venue.clock += 100;
+  venue.queue(utaPositionPath, () => venue.ok({ list: [] }));
+  assert.deepEqual((await positions()).positions, []);
+});
+
 test('Bitget UTA 显式空列表须晚于同户实仓，时间不明拒绝，更新后无需补查资产', async () => {
   const { venue, connector } = utaSetup();
   const positions = () => connector.nativePositions!(binding(), send());

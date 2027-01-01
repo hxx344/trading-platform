@@ -62,7 +62,12 @@ function inspectReview(book: Book): Candidate | Block {
   const orders = [maker, hedge], disputed = orders.filter(o => book.hedgeDisputed(o.text));
   // 少数旧库只有同批争议位。仅在恰好一腿可能重现旧误差时开放核验，禁止猜测归属。
   if (!disputed.length && veto.confirmedConflict) {
-    disputed.push(...orders.filter(o => !o.fillTick && new Exact(o.executedAmount!).gt(new Exact(o.filled).mul(o.average!))));
+    disputed.push(...orders.filter(o => {
+      if (o.fillTick) return false;
+      const witness = veto.legacyWitness?.[o.text];
+      return new Exact(o.executedAmount!).gt(new Exact(o.filled).mul(o.average!)) ||
+        (witness && veto.legacyAverages?.[o.text]?.includes(witness));
+    }));
   }
   if (disputed.length !== 1) return 'orders';
   if (pepeHedge(pair) && maker.symbol === OK_PEPE_CONTRACT && hedge.symbol === BN_PEPE_CONTRACT &&
@@ -299,14 +304,14 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
     for (const average of echoes) {
       if (average !== order.average && !sameFillAverage(order, order, { ...order, average })) reject();
     }
+    trace.check = 'progress';
+    verifyProgress(order, rows, evidence.veto, reject);
     if (order.text === disputed && !(order.symbol === BN_PEPE_CONTRACT && truncation(order) === 6)) {
       // 正序或反序都要用独立全量逐笔重现旧判据。只剩争议位和完全相符的均价不能证明误报。
       const witness = veto.legacyWitness?.[order.text];
       requireEvidence([order.average, current.average, witness && echoes.includes(witness) ? witness : undefined]
         .some(average => average && tradeAmountConflict({ ...order, average, fillTick: undefined }, trades)));
     }
-    trace.check = 'progress';
-    verifyProgress(order, rows, evidence.veto, reject);
     verified.push({ trades, latest, earliest });
   }
   return verified;

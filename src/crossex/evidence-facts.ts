@@ -252,7 +252,7 @@ export function tradeAmountConflict(report: ExecutionReport, trades: PendingEvid
   // 逐笔尚未到齐时，同一行内的量、价、额也不能互相否定。
   if (scaled && (!matchesReported(proof, scaled, false) && truncation(report) === undefined ||
       report.price && (report.side === 'BUY' ? proof.gt(report.price) : proof.lt(report.price)))) return true;
-  const checkGrid = !!scaled;
+  const checkGrid = !legacyScale(report) && tickPlaces(report.fillTick) !== undefined;
   const qty = sumObservedTrades(trades);
   if (qty.gt(report.filled)) return true;
   if (qty.isZero()) return false;
@@ -332,8 +332,19 @@ export function progressVerdict(report: ExecutionReport, rows: Fragment[],
   if (missing) return 'missing';
 }
 
+// 分段金额也是独立下限。正成交的后续部分总会增加计价额，无需等逐笔齐全才可否决。
+function progressExceeds(report: ExecutionReport, amounts?: Amounts) {
+  if (!report.fillTick || !report.filled || !report.executedAmount || !amounts) return false;
+  const size = new Exact(report.filled), total = new Exact(report.executedAmount);
+  return Object.entries(amounts).some(([key, value]) => {
+    if (value === null || size.lt(key)) return true;
+    return size.eq(key) ? !total.eq(value) : !total.gt(value);
+  });
+}
+
 function completeProgressConflict(report: ExecutionReport, trades: PendingEvidence['pendingTrades'],
   prices?: Prices, amounts?: Amounts, checks?: Checks, onMissing?: () => void) {
+  if (progressExceeds(report, amounts)) return true;
   if (!report.fillTick || !report.filled || !report.executedAmount || report.independentAmount === false ||
       ![prices, amounts, checks].some(map => map && Object.keys(map).some(q => q !== report.filled)) ||
       !sumObservedTrades(trades).eq(report.filled)) return false;
@@ -411,6 +422,10 @@ export function lateEvidence(
     // 同号终态带相同的独立金额时，可直接从原金额证实更精确的均价。不得用缺项回声改写结算。
     const echo = fact.hedgeTerminal;
     const segment = fact.progressAmount;
+    if (segment && order.fillTick && (progressExceeds(report, { [segment.filled]: segment.amount }) ||
+        (segment.amount && fact.orderAvg && segment.filled === fact.filled &&
+          tradeAmountConflict({ ...order, status: 'PARTIALLY_FILLED', filled: segment.filled,
+            average: fact.orderAvg, executedAmount: segment.amount }, {})))) return true;
     if (order.status === 'CANCELLED' && state === 'PARTIALLY_FILLED' && !echo && segment?.partial &&
         !fact.partialUnsafe && !fact.vetoId && fact.orderId === order.id && fact.at && fact.at <= order.at &&
         fact.filled === segment.filled && sameFillAverage(order, order, { status: state,
@@ -544,8 +559,8 @@ export function partialCancelMatchesTrades(order: Order, current: PendingEvidenc
     amount = amount.plus(size.times(price));
   }
   return latest === current.pendingUpdate && checkPrefix(latest) && checked === Object.keys(reports).length &&
-    qty.eq(order.filled) && (amount.eq(qty.times(order.average)) ||
-      (truncation(order) !== undefined && !tradeAmountConflict(order, current.pendingTrades))) &&
+    qty.eq(order.filled) && !tradeAmountConflict(order, current.pendingTrades) &&
+    (amount.eq(qty.times(order.average)) || truncation(order) !== undefined) &&
     (order.executedAmount === undefined || amount.eq(order.executedAmount));
 }
 

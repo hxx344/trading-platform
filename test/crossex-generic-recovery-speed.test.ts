@@ -839,7 +839,7 @@ const MAGMA_PAIR: PairConfig = {
 };
 
 // 从第六批完成后的仓量开始。逐笔为匹配脱敏累计额的模拟数据，未读取实盘。
-async function magmaBatch(t: TestContext, legacy = true, pair = MAGMA_PAIR, exact = false, markerOnly = false) {
+async function magmaBatch(t: TestContext, legacy = true, pair = MAGMA_PAIR, exact = false, markerOnly = false, ambiguous = false) {
   const h = makeRealPepeHarness(t, {
     ownedA: '142', ownedB: '-142', done: '30', watchSettled: true,
     planOverrides: { pair, action: 'close', short: 'BINANCE', qty: '172', slice: '5',
@@ -871,11 +871,18 @@ async function magmaBatch(t: TestContext, legacy = true, pair = MAGMA_PAIR, exac
       h.state.historyTrades.push(trade('500', order.qty, order.price));
       return;
     }
-    const a = trade('501', '4', '3.85495'), b = trade('502', '1', '3.85494');
-    h.state.historyTrades.push(a, b);
+    const a = trade('501', ambiguous ? '3' : '4', '3.85495'), b = trade('502', '1', '3.85494');
+    const c = trade('503', '1', '3.85495');
+    h.state.historyTrades.push(a, b, ...(ambiguous ? [c] : []));
     h.state.onAccountRead = () => {
       if (h.book.state.job!.pending) return;
       h.state.onAccountRead = () => {};
+      if (ambiguous) {
+        checkLateRouterEvidence(h.book, { ...order, state: 'PARTIALLY_FILLED', executed_qty: '1',
+          executed_avg_price: '3.85495', executed_amount: '3.85495' }, false, Date.now());
+        for (const row of [a, b, c]) checkLateRouterEvidence(h.book, row, true, Date.now());
+        return;
+      }
       h.pushPrivate('usertrades', a);
       if (!legacy) return h.pushPrivate('usertrades', b);
       // 旧版在最后一笔形成争议时未保留该笔，只留下前缀、执行表争议及无来源标记。
@@ -1080,6 +1087,52 @@ test('CX-MAGMA-REVERSE 旧精确均价先到，双读核验历史同额截短回
     if (echo === '3.85494' && !peer) assert.equal(await result, true);
     else await assert.rejects(result);
     assert.equal(book.state.inBatch, true);
+  }
+});
+
+test('CX-MAGMA-MISSING 已结后同毫秒分段缺证保留三笔，重启普通核对仍拒绝，人工复核指出进度缺项', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = await magmaBatch(t, false, MAGMA_PAIR, true, false, true);
+  h.runtime.link?.close();
+  h.book.close();
+  const book = openLedger(h.dir, () => {});
+  try {
+    markRestart(book, Date.now());
+    const runtime = { ...h.runtime, book, reads: privateReads(book) };
+    assert.equal(book.state.hedgeVeto?.missingProgress, true);
+    assert.equal(book.state.hedgeVeto?.hardConflict, undefined);
+    assert.equal(Object.keys(book.state.hedgeVeto!.trades![h.orders[1].text]).length, 3);
+    await assert.rejects(reconcileGenericAccount(runtime), /争议|冲突/);
+    assert.equal(reviewBatch(book), 'precision');
+    const body = { revision: book.revision, bindingVersion: book.state.bindingVersion, jobId: book.state.job!.id };
+    await assert.rejects(verifyPepeStop(runtime, body, () => {}, () => assert.fail()), /中间成交进度未核清/);
+    assert.equal(book.state.hedgeVeto?.hardConflict, undefined);
+    assert.equal(book.state.inBatch, true);
+    assert.equal(h.state.placeCalls, 2);
+  } finally { book.close(); }
+});
+
+test('CX-MAGMA-SOURCE 别组同价回声不能代替本组原号，后到的完整见证可独立补证且不重复写盘', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const markerOnly of [false, true]) {
+    const { book, runtime, orders } = await magmaBatch(t, true, MAGMA_PAIR, true, markerOnly);
+    const row = { ...orders[1], executed_avg_price: '3.85494' };
+    const verify = () => verifyPepeStop(runtime, {
+      revision: book.revision, bindingVersion: book.state.bindingVersion, jobId: book.state.job!.id,
+    }, () => {}, () => true);
+    checkLateRouterEvidence(book, row, false, Date.now(), true);
+    checkLateRouterEvidence(book, { ...row, attribute: undefined }, false, Date.now());
+    assert.equal(book.state.hedgeVeto?.legacyWitness, undefined);
+    await assert.rejects(verify());
+    const before = book.revision;
+    checkLateRouterEvidence(book, row, false, Date.now());
+    assert.equal(book.revision, before + 1);
+    checkLateRouterEvidence(book, row, false, Date.now());
+    assert.equal(book.revision, before + 1);
+    assert.equal(reviewBatch(book), 'precision');
+    assert.equal(await verify(), true);
+    assert.equal(book.state.inBatch, true);
+    assert.equal(book.hedgeDisputed(row.text), !markerOnly);
   }
 });
 

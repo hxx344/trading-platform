@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, cleanReviewReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { Exact, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
+import { Exact, conflictingAverages, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -155,7 +155,25 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     (book.hedgeDisputed(order.text) || (hedgeVeto?.batch === batch.batch && hedgeVeto.confirmedConflict)) &&
     order.executedAmount && order.average && new Exact(order.executedAmount).gte(new Exact(order.filled).mul(order.average));
   const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto, !!held);
-  if (typeof verdict === 'boolean') return verdict;
+  if (verdict === true) return true;
+  // 同值的别组记录可能先到。每次都独立核对本组原始行，完整见证只记一次。
+  let witness: string | undefined;
+  if (held && !trade && !vetoOnly && !hedgeVeto?.legacyWitness?.[order.text] &&
+      row.user_id === watch.uid && row.symbol === intentSymbol(order)) {
+    try {
+      const echo = pushedOrder(row, watch);
+      if (cleanReviewReport(echo) && echo.at === order.at && echo.status === 'FILLED' && echo.id === order.id &&
+          echo.filled === order.filled && echo.executedAmount === order.executedAmount && echo.average &&
+          conflictingAverages(order.average!, echo.average)) witness = echo.average;
+    } catch { /* 片段只能否决，不能证明旧冲突的来源。 */ }
+  }
+  if (!verdict) {
+    if (witness && hedgeVeto?.batch === batch?.batch && hedgeVeto?.legacyAverages?.[order.text]?.includes(witness)) {
+      const price = witness;
+      book.update(s => { (s.hedgeVeto!.legacyWitness ??= {})[order.text] = price; });
+    }
+    return false;
+  }
   const before = book.state, revision = book.revision;
   const trusted = !vetoOnly && trade && fact.verifiedTrade && fact.orderId === order.id && fact.tradeId
     ? { verifiedTrade: fact.verifiedTrade, orderId: fact.orderId, tradeId: fact.tradeId } : undefined;
@@ -165,15 +183,7 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
     if (verdict.legacyAverages) {
       (veto.legacyAverages ??= {})[order.text] = verdict.legacyAverages;
-      if (!vetoOnly && row.user_id === watch.uid && row.symbol === intentSymbol(order)) {
-        try {
-          const echo = pushedOrder(row, watch);
-          if (cleanReviewReport(echo) && echo.at === order.at && echo.average && echo.id === order.id &&
-              echo.filled === order.filled && echo.executedAmount === order.executedAmount) {
-            (veto.legacyWitness ??= {})[order.text] = echo.average;
-          }
-        } catch { /* 片段只能否决，不能证明旧冲突的来源。 */ }
-      }
+      if (witness && verdict.legacyAverages.includes(witness)) (veto.legacyWitness ??= {})[order.text] = witness;
     }
     if (verdict.missingProgress) veto.missingProgress = true;
     if (verdict.strictAmount) (veto.strictAmounts ??= {})[order.text] = true;

@@ -23,6 +23,8 @@ type Scenario = {
   mode?: 'maker' | 'fok';
   average: string;
   markA?: string;
+  // 舍入链回放使用十位的合法逐笔，与通常的四位盘口分开。
+  fineTrades?: boolean;
   executedAmount?: string;
   filled?: string;
   trades: Fill[];
@@ -69,7 +71,7 @@ async function replay(t: TestContext, scenario: Scenario) {
     venue, symbol, quoteCoin: 'USDT', at: clock, mark: symbol === a ? scenario.markA ?? '0.5' : '0.5', markAt: clock, bid: '0.5', ask: '0.5001',
     bids: [['0.5', '5000']], asks: [['0.5001', '5000']], funding: '0.0001', nextFunding: clock + 3600000,
     ruleAt: clock, capacity: null, capacityAt: clock, capacityError: null, error: null,
-    rule: { min: '1', step: '1', tick: '0.0001', minNotional: '5', maxLimit: '10000', maxMarket: '10000',
+    rule: { min: '1', step: '1', tick: scenario.fineTrades && symbol === a ? '0.0000000001' : '0.0001', minNotional: '5', maxLimit: '10000', maxMarket: '10000',
       defaultLeverage: '10', supportRpi: false, supportCross: true,
       tiers: [{ min: '0', max: '1000000', leverage: '20', maintenance: '0.01', deduction: '0' }] },
   });
@@ -326,7 +328,7 @@ test('CX-AMOUNT-ROUND-CHAIN 已结清的同量低精度均价仍约束迟到逐�
   for (const late of [false, true]) for (const price of ['0.4999999949', '0.4999999951']) {
     await t.test((late ? '结清后' : '核单前') + price, async t => {
       const echo: Progress = ['50', '0.5'];
-      const { sent, book } = await replay(t, { average: '0.499999995', filled: '50', trades: [],
+      const { sent, book } = await replay(t, { average: '0.499999995', fineTrades: true, filled: '50', trades: [],
         ...(late ? { lateProgress: [echo] } : { progress: [echo] }), late: [['81', '50', price]] });
       const disputed = price === '0.4999999949';
       assert.equal(sent.length, disputed ? 1 : 2, book.state.job!.message);
@@ -343,7 +345,7 @@ test('CX-AMOUNT-ROUND-CHAIN 结清后重启仍按旧库中间均价和本批结�
     await t.test(stage + ' ' + price, async t => {
       // 100 乘首腿均价后不到 50，步长向下取 99。补差现场的双腿标记也须给出 99。
       const f = await replay(t, { average: '0.499999995', markA: '0.499999995', trades: [], legacy: { stage: 'resume' },
-        ...(stage === 'progress'
+        fineTrades: true, ...(stage === 'progress'
           ? { legacyAverages: {}, progress: [['40', '0.5', -1], ['50', '0.49', 0]] }
           : { lateProgress: [['100', '0.5']] }) });
       const first = f.sent[0];
@@ -451,7 +453,7 @@ test('CX-AMOUNT-AVG 普通部分撤余同量均价冲突不对冲，正常增量
 test('CX-AMOUNT-AVG 同量均价可互相舍入时仍须按较高精度核对迟到逐笔', async t => {
   for (const at of ['pending', 'settled', 'last'] as const) await t.test(at, async t => {
     for (const price of ['0.49', '0.490000001']) {
-      const { sent, book } = await replay(t, { average: '0.49', trades: [], late: [['81', '100', price]],
+      const { sent, book } = await replay(t, { average: '0.49', fineTrades: true, trades: [], late: [['81', '100', price]],
         amountReport: { at, average: '0.490000001' } });
       const disputed = price === '0.49';
       assert.deepEqual(sent.map(o => o.qty), disputed ? ['100'] : ['100', '98'], book.state.job!.message);
@@ -464,7 +466,7 @@ test('CX-AMOUNT-AVG 同量均价可互相舍入时仍须按较高精度核对迟
 test('CX-AMOUNT-AVG 高精度均价跨重启只否决矛盾逐笔，补差数量仍按原号结算价计算', async t => {
   for (const price of ['0.5', '0.499999999']) {
     const f = await replay(t, { average: '0.5', trades: [], late: [], legacy: { stage: 'resume' },
-      amountReport: { at: 'settled', average: '0.499999999' } });
+      fineTrades: true, amountReport: { at: 'settled', average: '0.499999999' } });
     const first = f.sent[0];
     assert.equal(f.book.state.hedgeVeto?.preciseAverages?.[first.text], '0.499999999');
     assert.equal(f.book.state.job!.genericRepair!.first!.average, '0.5');

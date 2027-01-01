@@ -103,6 +103,29 @@ test('CX-FILL-PROGRESS 同毫秒分段先证明整笔数量，显式金额和其
     { batch, trades: { [base.text]: trades } }), true);
 });
 
+test('CX-FILL-GRID 无累计额的逐笔和跨毫秒撤余也必须逐笔验证价格步长与限价', () => {
+  const order = { ...base, qty: '7', average: '3.854948', executedAmount: undefined,
+    orderType: undefined, price: '3.86', status: 'CANCELLED' };
+  const a = { ...first, tradePrice: '3.854949' }, b = { ...last, tradePrice: '3.854944', at: at + 1 };
+  const state = push(order, emptyEvidence(), terminal(order), a, b);
+  assert.equal(state.pendingConflict, true);
+  assert.equal(partialCancelMatchesTrades(order, { ...state, pendingConflict: false }, at), false);
+  assert.equal(tradeAmountConflict(order, trades), false);
+  assert.equal(tradeAmountConflict({ ...order, price: '3.85494' }, trades), true);
+});
+
+test('CX-FILL-LATE 已结后无逐笔时迟到的部分进度也须核对同一行量价额与终额', () => {
+  const segment = (amount: string, average: string): Observation => ({
+    orderId: base.id, at: at - 1, filled: '4', orderAvg: average,
+    progressAmount: { partial: true, filled: '4', amount },
+  });
+  for (const row of [segment('10000', '3.85495'), segment('20', '5'), segment('19.27474', '4.818685')]) {
+    assert.equal(lateEvidence(base, row, 'PARTIALLY_FILLED', false, undefined, { batch }), true);
+    assert.equal(push(base, emptyEvidence(), row, terminal(base)).pendingConflict, true);
+  }
+  assert.notEqual(lateEvidence(base, segment('15.4198', '3.85495'), 'PARTIALLY_FILLED', false, undefined, { batch }), true);
+});
+
 test('CX-FILL-MISSING 同毫秒分段无法唯一归属时保留末笔与进度待核，金额实错仍作反证', () => {
   const a = { ...first, filled: '3' }, b = { ...last }, c = { ...first, tradeId: '13', filled: '1' };
   const partial = { orderId: base.id, at, filled: '1', orderAvg: '3.85495',

@@ -1,7 +1,7 @@
 // MEV 套利页（以太坊主网 V2 + 远端节点 Worker 双平面）真实无头 Chrome 浏览器验收（1280×800 与 390×844）。
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
@@ -83,6 +83,13 @@ test('MEV 以太坊主网远端 Worker 双平面页：五页签渲染、PBS 参�
     block: 22_000_001, blockHash: '0x' + '11'.repeat(32),
     feeWei: 120_000_000_000_000n, bribeWei: 4_000_000_000_000_000n, profit: 2_000_000_000_000_000n,
   });
+  const pendingHash = '0x' + randomBytes(32).toString('hex');
+  seedStore.recordTx({
+    hash: pendingHash, nonce: 1, raw: '0x02deadbeef', createdAt: now - 60_000, deadlineBlock: 1,
+    submitMode: 'bundle', maxFeePerGas: 1_000_000_000n, maxPriorityFeePerGas: 0n, worstCostWei: 400_000_000_000_000n,
+    opportunityId: null, start: WETH, path, expectedProfit: 6n * 10n ** 15n,
+  });
+  seedStore.expireTx(pendingHash, 'pending receipt');
   seedStore.close();
 
   const bound = await worker.start();
@@ -132,6 +139,26 @@ test('MEV 以太坊主网远端 Worker 双平面页：五页签渲染、PBS 参�
 
     await page.goto(`${site.origin}/#/mev/transactions`);
     await page.getByText('PBS 私有 Bundle').first().waitFor();
+    const review = page.getByRole('region', { name: '待核交易交接' });
+    await review.getByLabel('待核原交易').selectOption(pendingHash);
+    await review.getByText(pendingHash, { exact: true }).waitFor();
+    await page.screenshot({ animations: 'disabled' });
+    const [download, response] = await Promise.all([
+      page.waitForEvent('download'), page.waitForResponse(res => res.url().endsWith('/review')),
+      review.getByRole('button', { name: '下载待核交接记录' }).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    const raw = readFileSync(await download.path(), 'utf8'), report = JSON.parse(raw);
+    assert.ok(response.url().endsWith(`/api/mev/transactions/${report.reviewId}/review`));
+    assert.equal(report.hash, pendingHash);
+    assert.equal(report.status, 'unresolved');
+    assert.equal(report.operator, OPERATOR);
+    assert.equal(report.candidates[0].hash, pendingHash);
+    assert.equal(report.nonce, 1);
+    assert.match(report.candidates[0].missing, /回执/);
+    assert.doesNotMatch(raw, /deadbeef|privateKey|controlToken|rpcUrl/);
+    await review.getByText(/未释放费用预留/).waitFor();
+    assert.equal(chain.state.calls.includes('eth_sendRawTransaction'), false);
     await checkLayout(page, `${label}:transactions`);
 
     await page.goto(`${site.origin}/#/mev/pools`);

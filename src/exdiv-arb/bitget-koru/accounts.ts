@@ -43,7 +43,7 @@ export function maskUid(venue: BitgetKoruVenue, value: string | null | undefined
   return venue === 'okx' ? maskOkx(value) : maskBitget(value);
 }
 
-interface SavedDedicatedAccount {
+export interface SavedDedicatedAccount {
   accountId: string;
   venue: BitgetKoruVenue;
   label: string;
@@ -58,6 +58,14 @@ interface SavedDedicatedAccount {
   credentialVersion: number;
   savedAt: string;
   warnings: string[];
+}
+
+/** 保存时间、标签和提示变化不产生新的签名凭据版本。 */
+export function sameDedicatedBinding(old: SavedDedicatedAccount | null | undefined, next: SavedDedicatedAccount): boolean {
+  return !!old && old.accountId === next.accountId && old.venue === next.venue && old.uid === next.uid
+    && old.mainUid === next.mainUid && old.accountMode === next.accountMode && old.posMode === next.posMode
+    && !!old.uta === !!next.uta && old.apiKey === next.apiKey && old.apiSecret === next.apiSecret
+    && old.passphrase === next.passphrase;
 }
 
 interface SavedAccountsFile {
@@ -241,6 +249,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
   readFromDisk();
 
   async function writeAtomically(next: SavedAccountsFile): Promise<void> {
+    const initialIdentity = seenIdentity;
     const payload = `${JSON.stringify(next, null, 2)}\n`;
     const tmp = `${file}.${randomUUID()}.tmp`;
     let handle: Awaited<ReturnType<typeof open>> | null = null;
@@ -251,6 +260,7 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
       const st = await handle.stat({ bigint: true });
       await handle.close();
       handle = null;
+      if (identityOf(file) !== initialIdentity) throw new BitgetKoruError(409, 'trading_account_changed', '保存期间专户文件已变化，请刷新核实原账户');
       await rename(tmp, file);
       seenIdentity = identityOf(file) || statStamp(st);
       state = next;
@@ -408,7 +418,11 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
   ): Promise<void> {
     checkIdentity();
     const base = state ? { ...state, okx: [...state.okx] } : emptyFile(now());
-    base[venue] = entry && { ...entry, credentialVersion: (base[venue]?.credentialVersion ?? 0) + 1 };
+    const old = base[venue];
+    const unchanged = entry && sameDedicatedBinding(old, entry);
+    if (unchanged && entry.label === old?.label && JSON.stringify(entry.warnings) === JSON.stringify(old.warnings)) return;
+    base[venue] = entry && { ...entry, credentialVersion: unchanged ? old!.credentialVersion
+      : Math.max(entry.credentialVersion, (old?.credentialVersion ?? 0) + 1) };
     base.fileRevision += 1;
     base.updatedAt = new Date(now()).toISOString();
     await writeAtomically(base);
@@ -426,7 +440,10 @@ export function createBitgetKoruAccounts(options: AccountsManagerOptions) {
       if (existing.uid !== entry.uid) {
         throw new BitgetKoruError(409, 'uid_mismatch', '轮换凭据解析出的真实 UID 与原账户不一致');
       }
-      base.okx[idx] = { ...entry, credentialVersion: existing.credentialVersion + 1 };
+      const unchanged = sameDedicatedBinding(existing, entry);
+      if (unchanged && entry.label === existing.label && JSON.stringify(entry.warnings) === JSON.stringify(existing.warnings)) return;
+      base.okx[idx] = { ...entry, credentialVersion: unchanged ? existing.credentialVersion
+        : Math.max(entry.credentialVersion, existing.credentialVersion + 1) };
     } else {
       if (base.okx.length >= MAX_OKX_POOL_DEDICATED_ACCOUNTS) {
         throw new BitgetKoruError(400, 'okx_pool_limit_exceeded', `OKX 专户池上限为 ${MAX_OKX_POOL_DEDICATED_ACCOUNTS} 个`);

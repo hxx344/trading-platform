@@ -23,14 +23,15 @@ export function DomainTradeRecovery({ domain, sessionScope, onAcknowledged, onSe
   onSeal?: (operation: string, requestId: string) => void;
 }) {
   const [revision, setRevision] = useState(0);
-  const [checks, setChecks] = useState<Check[]>(() => sessionPending(domain, sessionScope));
+  const visible = () => sessionPending(domain, sessionScope).filter(item => domain === 'crossex' || item.sessionScope);
+  const [checks, setChecks] = useState<Check[]>(visible);
   useEffect(() => {
     if (domain === 'crossex' && sessionScope) scopeLegacyCrossEx(sessionScope);
   }, [domain, sessionScope]);
   useEffect(() => watchPendingTradeRequests(domain, () => setRevision(value => value + 1)), [domain]);
   useEffect(() => {
     const controller = new AbortController();
-    const pending = sessionPending(domain, sessionScope);
+    const pending = visible();
     setChecks(pending);
     void Promise.all(pending.map(async item => ({
       ...item,
@@ -44,7 +45,7 @@ export function DomainTradeRecovery({ domain, sessionScope, onAcknowledged, onSe
   const guide = DOMAIN_VERIFY_GUIDES[domain];
 
   return <div className="tp-receipt-stack" aria-label="交易回执" role="region">
-    {domain === 'crossex' && <p className="muted tp-receipt-note">待核原号保留在此标签页，按登录会话分别核对。</p>}
+    <p className="muted tp-receipt-note">待核原号保留在此标签页，按登录会话分别核对。</p>
     {checks.map(({ operation, requestId, resolution, volatile }) => {
       const status = receiptStatusOf(resolution);
       const statusText = resolution?.state === 'accepted'

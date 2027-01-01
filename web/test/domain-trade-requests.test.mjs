@@ -327,3 +327,32 @@ test('#85 P1-4 & #90 P0-2：exdiv-arb settings 遇 StepUpCancelledError / StepUp
   assert.equal(ok.state, 'submitted');
   assert.deepEqual(f.pending('exdiv-arb'), []);
 });
+
+test('期权、MEV、Apyx、除息的未知回执按登录和目标隔离，迟到确认不误删其他会话', async t => {
+  const f = fixture(t);
+  f.setReply(() => Response.json({}, { status: 502 }));
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  for (const [domain, operation] of [['options', 'task-start'], ['apyx', 'dismiss'], ['exdiv-arb', 'reconcile'], ['mev', 'deploy']]) {
+    const start = (sessionScope, targetKey) => submitDomainTrade(domain, operation, f.send, {
+      sessionScope, targetKey, accepts: () => false,
+    });
+    const n = f.posts.length;
+    await assert.rejects(start(a, 'first'), /仍在核对/);
+    const original = f.posts.at(-1).requestId;
+    assert.deepEqual(sessionPending(domain, b), []);
+    const reads = f.reads.length;
+    await assert.rejects(start(b, 'first'), /仍在核对/);
+    const other = f.posts.at(-1).requestId;
+    assert.notEqual(other, original);
+    await assert.rejects(start(b, 'first'), new RegExp(other));
+    assert.deepEqual(f.reads.slice(reads).map(x => x.requestId), [other, other]);
+    await assert.rejects(start(a, 'second'), /仍在核对/);
+    assert.equal(f.posts.length - n, 3);
+    acknowledgeTradeRequest(domain, original, b);
+    assert.deepEqual(sessionPending(domain, a).map(x => x.requestId), [original, f.posts.at(-1).requestId]);
+    await assert.rejects(start(a, 'first'), new RegExp(original));
+    acknowledgeTradeRequest(domain, original, a);
+    assert.deepEqual(sessionPending(domain, b).map(x => x.requestId), [other]);
+    assert.equal(f.posts.length - n, 3);
+  }
+});

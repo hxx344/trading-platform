@@ -194,6 +194,8 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
             </Callout>
           ) : null}
 
+          <HistoricalHandoffs />
+
           {result ? (
             <div
               className={`ks-result-box ${result.allConfirmedStopped ? 'confirmed' : 'unresolved'}`}
@@ -284,4 +286,49 @@ export function KillSwitchDialog({ open, onClose, onCompleted, onExpired }: Kill
     </dialog>,
     document.body,
   );
+}
+
+type Handoffs = ReturnType<import('../../../src/executor.ts').Executor['handoffs']>;
+
+function HistoricalHandoffs() {
+  const [page, setPage] = useState<Handoffs>();
+  const [notice, setNotice] = useState('');
+  const [busy, setBusy] = useState(false);
+  const pending = useRef(new RequestIds());
+  const inFlight = useRef(false);
+  async function load(after = 0, item?: Handoffs['items'][number]) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setNotice('');
+    try {
+      if (item?.review) {
+        const reply = await pending.current.run(item.clientOrderId, item.review, requestId =>
+          api<{ message: string }>('/api/jobs/review-handoff', {
+            body: { jobId: item.jobId, requestId, review: item.review },
+          }), () => false);
+        setNotice(reply.message);
+      }
+      setPage(await api<Handoffs>('/api/jobs/handoffs?after=' + after));
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : '复核未完成，请刷新历史待核');
+    } finally { setBusy(false); inFlight.current = false; }
+  }
+  return <div className="ks-handoffs">
+    <button type="button" className="button secondary" disabled={busy} onClick={() => void load()}>
+      {page ? '刷新历史待核' : '查看双腿历史待核'}
+    </button>
+    {notice && <p role="status">{notice}</p>}
+    {page && <p className="muted">{page.items.length ? '仅查询原单，不发单、不撤单。复核后请重新确认急停结果。' : '暂无人工接管后未结的委托。急停结果以本轮核验为准。'}</p>}
+    {page?.items.map(item => <div key={item.jobId + item.clientOrderId} className="ks-result-box unresolved">
+      <strong>{item.venue} · {item.symbol} · 已成交 {item.filled}</strong>
+      <div>{stamp(item.at)} · 客户号 {item.clientOrderId}{item.remoteId && ' · 原号 ' + item.remoteId}</div>
+      <p>{item.message}</p>
+      {item.lastReview && <p className="muted">上次复核 {stamp(item.lastReview.at)} · 共 {item.lastReview.count} 次</p>}
+      {item.review && <button type="button" className="button secondary" disabled={busy}
+        onClick={() => void load(0, item)}>只读复核原单</button>}
+    </div>)}
+    {page?.next != null && <button type="button" className="button secondary" disabled={busy}
+      onClick={() => void load(page.next!)}>下一页待核</button>}
+  </div>;
 }

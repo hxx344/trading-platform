@@ -21,7 +21,7 @@ import type { LegRuleReads, PairExecutionPolicies } from './pair-policy.ts';
 import type { RebalanceHeldLeg, RebalanceLegRead, RebalancePolicy } from './rebalance-policy.ts';
 import { createAcceptance, lockResources, REBALANCE_ACTION } from './acceptance.ts';
 import { binanceDemand, type BinanceAdjustment } from './binance-capacity.ts';
-import { applyStopCommand, commandResolution, commandDigest as digest, decidePreviewCommand, installCommandReceipts, readCommandReceipt, recordCommand, replayedCommand } from './command-receipts.ts';
+import { applyStopCommand, commandResolution, commandDigest as digest, decidePreviewCommand, installCommandReceipts, readCommandReceipt, recordCommand, recordCommandRefusal, replayedCommand } from './command-receipts.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import { commitPlacement, placePrepared, preparePlacement } from './order-placement.ts';
 import { ackHint, createOrderEvidenceReader, interruptedPlacement, isStrategy, strategyIdentity } from './order-reconciliation.ts';
@@ -315,6 +315,8 @@ export interface Operation {
   ackReconcileChecks?: number;
   ackReconcileAt?: number | null;
   ackSettledAt?: number | null;
+  /** Survives event retention. A read may be interrupted after reservation and before its result. */
+  handoffReview?: { requestId: string; at: number; count: number; result: string };
   /** Migrated to pre-counted read-only checks. Persisted before the first lookup. */
   bitgetCloseRecheck?: true;
   /** Strategy only: the id the create's answer named, written before it is checked so a takeover mid-check still shows it to a person. */
@@ -1731,8 +1733,17 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       assertWriter();
       if (replayedCommand(db, requestId, kind, payload, session)) return;
       const job = readJob(jobId), { op, binding } = manualTarget(job), leg = legAt(job, op.leg), name = `${VENUE_NAMES[leg.venue]} ${leg.symbol}`;
+      // Persist only a proven pre-dispatch decision. Throw outside write() so the refusal survives a lost reply.
+      const refuse = (code: string, message: string): never => {
+        const error = new ContractError(409, code, message);
+        write(() => {
+          if (replayedCommand(db, requestId, kind, payload, session)) reject('operation_changed', '原请求已受理，请刷新核对', 409);
+          recordCommandRefusal(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: now() }, error);
+        });
+        throw error;
+      };
       const settledAt = createSettledAt(op);
-      if (now() < settledAt) reject('create_window', `${name} 追价策略创建请求仍可能送达交易所，请约 ${Math.ceil((settledAt - now()) / 1000)} 秒后再确认`, 409);
+      if (now() < settledAt) refuse('create_window', `${name} 追价策略创建请求仍可能送达交易所，请约 ${Math.ceil((settledAt - now()) / 1000)} 秒后再确认`);
       const tolerance = budgets.venueClockToleranceMs, sentAt = op.sentAt ?? op.preparedAt;
       const near = { from: sentAt - tolerance, to: sentAt + budgets.callTimeoutMs + tolerance };
       // The listing runs through now plus the tolerance, as a strategy created near the send may have ended much later;
@@ -1744,8 +1755,8 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
         listed = Array.isArray(value) ? value.map(item => parseStrategyReport(item)) : reject('report_shape', '策略列表结构无效', 502);
       } catch (error) { return readFailure(error); }
       const claimed = claimedStrategies(), candidates = listed.filter(item => item.symbol === leg.symbol && !claimed.has(item.strategyId));
-      if (candidates.some(item => item.status !== 'terminal')) reject('strategy_running', `${name} 仍有运行中或暂停的追价策略，请填写其策略编号认领`, 409);
-      if (candidates.some(item => item.createdAt >= near.from && item.createdAt <= near.to)) reject('strategy_candidate', `${name} 存在下单时段前后创建的同合约追价策略，请填写其策略编号认领`, 409);
+      if (candidates.some(item => item.status !== 'terminal')) refuse('strategy_running', `${name} 仍有运行中或暂停的追价策略，请填写其策略编号认领`);
+      if (candidates.some(item => item.createdAt >= near.from && item.createdAt <= near.to)) refuse('strategy_candidate', `${name} 存在下单时段前后创建的同合约追价策略，请填写其策略编号认领`);
       // The account is read after the listing so the decision uses the latest evidence (L091).
       const afterLookup = now();
       const snapshot = await readPairAccount(binding, leg.symbol, undefined, true);
@@ -1753,7 +1764,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       if (cmp(positionOf(snapshot, leg.symbol, leg.side), expectedPosition(job, op.leg)) !== 0
         || (leg.positionMode === 'one-way' && !isZero(positionOf(snapshot, leg.symbol, leg.side === 'long' ? 'short' : 'long')))
         || snapshot.openOrders.some(order => order.symbol === leg.symbol)) {
-        reject('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`, 409);
+        refuse('position_mismatch', `${name} 当前持仓或挂单与本任务已知成交不一致，不能确认策略未创建`);
       }
       write(() => {
         if (replayedCommand(db, requestId, kind, payload, session)) return false;
@@ -2526,7 +2537,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
       write(() => { const current = readOp(op.id); current.note = '账户绑定已变化，暂停核对'; saveOp(current); });
       return;
     }
-    if (isStrategy(op)) return reconcileStrategy(job, op, bindingOf(row));
+    if (isStrategy(op)) return reconcileStrategy(job, op, bindingOf(row), verifyBinding);
     // Venues without client order ids (Variational) cannot prove absence when no remoteId came back (L039/L093/L212).
     if (!hasClientOrderId(op.venue) && op.remoteId === null) return;
     if (op.identityMismatchAt != null) return;
@@ -2621,10 +2632,11 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     });
   }
   /** Only by strategy id: without one there is nothing the venue can be asked, and a miss is never read as not created. */
-  async function reconcileStrategy(job: Job, op: Operation, binding: AccountBinding): Promise<boolean | void> {
+  async function reconcileStrategy(job: Job, op: Operation, binding: AccountBinding, verifyBinding?: () => void): Promise<boolean | void> {
     const strategyId = op.remoteId;
     if (strategyId === null) return;
     const evidence = await orderEvidence.strategy(op, strategyId, binding);
+    verifyBinding?.();
     if (evidence.type === 'conflict') return strategyMismatch(job, op, strategyId);
     if (evidence.type === 'failed') {
       const { error } = evidence;
@@ -3586,7 +3598,103 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
   };
   const tickJobs = singleFlight(() => runSerialized(runJobs));
 
-  // Only a manual portfolio refresh can recheck an exhausted hand-off. Pick at most one,
+  // Acknowledgement released the contract, so neither the current net position nor a
+  // client-id miss can settle these attempts. Keep the original job final throughout.
+  function handoffView(job: Job, op: Operation) {
+    const leg = legAt(job, op.leg);
+    const blocked = job.market === 'native' ? '请在原生跨所持仓页刷新并核对归属'
+      : op.releasedAt != null ? '追价策略已强制释放，请到原交易所核实策略及子单'
+      : op.identityMismatchAt != null || !originalOrder(job, op) || boundedFill(op) === null || job.fourLegQuantityIssue
+        ? '原委托身份或累计量冲突，请核对客户号、交易所编号和逐笔明细'
+      : op.ackSettledAt == null ? '后台仍在核对原单'
+      : !['open', 'unknown'].includes(op.state) || ((isStrategy(op) || !hasClientOrderId(op.venue)) && !op.remoteId)
+        ? '缺少可查询的原委托或策略编号，请在原交易所核对' : null;
+    return { jobId: job.id, market: job.market, venue: op.venue, symbol: leg.symbol, clientOrderId: op.clientOrderId,
+      remoteId: op.remoteId, filled: op.filledQuantity, state: op.state, at: op.preparedAt,
+      review: blocked ? null : digest([job.id, job.acknowledgedAt, leg.accountKey, leg.accountMode, op]),
+      message: blocked ?? op.handoffReview?.result ?? '后台复核已结束，请按原号查询终态和累计成交',
+      lastReview: op.handoffReview ?? null };
+  }
+  function handoffs(after = 0) {
+    if (!Number.isSafeInteger(after) || after < 0) reject('cursor', '页码无效');
+    const rows = db.prepare(`SELECT o.rowid AS cursor, o.json FROM operations o JOIN jobs j ON j.id=o.job_id
+      WHERE o.rowid > ? AND o.settled=0 AND j.status='attention' AND json_extract(j.json,'$.acknowledgedAt') IS NOT NULL
+      ORDER BY o.rowid LIMIT 21`).all(after);
+    return { items: rows.slice(0, 20).map(row => {
+      const op = JSON.parse(String(row.json)) as Operation;
+      return handoffView(readJob(op.jobId), op);
+    }), next: rows.length > 20 ? Number(rows[19]!.cursor) : null };
+  }
+  // This is an audit note, never a receipt, permission, or change to the original request.
+  function reviewLogin(input: unknown, session: string) {
+    const raw = exactKeys(input, ['requestId', 'domain', 'operation', 'original', 'confirm']);
+    const requestId = text(raw.requestId, '复核编号', UUID);
+    const domain = text(raw.domain, '所属域', /^(execution|oil-rules|dex|options|apyx|mev|exdiv-arb)$/);
+    const operation = text(raw.operation, '操作', /^[a-z][a-z0-9-]{0,63}$/);
+    const original = text(raw.original, '旧请求编号', /^[a-zA-Z0-9_.:-]{1,128}$/);
+    if (raw.confirm !== true) reject('review_required', '请先逐项核对原任务、成交与账户状态');
+    const key = digest([session, requestId, domain, operation, original]);
+    return write(() => {
+      const type = 'login-handoff';
+      const prior = db.prepare("SELECT json FROM events WHERE job_id IS NULL AND type=? AND json_extract(json,'$.requestId')=? LIMIT 1")
+        .get(type, requestId);
+      if (prior && JSON.parse(String(prior.json)).key !== key) reject('request_reused', '本复核编号已用于其他记录', 409);
+      if (!prior) event(null, type, { requestId, domain, operation, key, original: digest(original), operator: digest(session) });
+      return { requestId, recorded: true };
+    });
+  }
+  function reviewHandoff(input: unknown, session: string) {
+    const raw = exactKeys(input, ['jobId', 'requestId', 'review']);
+    const { jobId, requestId } = manualId(raw);
+    const review = text(raw.review, '原委托依据', /^[a-f0-9]{64}$/);
+    const kind = 'review-handoff', payload = digest({ kind, jobId, review });
+    return runSerialized(async () => {
+      assertWriter();
+      const job = readJob(jobId);
+      if (replayedCommand(db, requestId, kind, payload, session)) return { message: '本次复核已登记，请刷新查看最新结果' };
+      const op = opsOf(jobId).find(item => !SETTLED.has(item.state) && handoffView(job, item).review === review);
+      if (!op || job.acknowledgedAt == null || job.status !== 'attention' || lockOfJobStmt.get(jobId)) {
+        return reject('handoff_changed', '人工接管状态或原单证据已变化，请刷新', 409);
+      }
+      const leg = legAt(job, op.leg);
+      // A verified same-UID key rotation permits an original-number read only.
+      // Freeze that version for the entire read. Never update the original send binding.
+      const account = accountFor(leg.venue);
+      if (!account || account.account_key !== leg.accountKey || account.account_mode !== leg.accountMode)
+        return reject('binding_changed', '请恢复原账户和账户模式后复核', 409);
+      const currentLeg = { ...leg, credentialVersion: account.credential_version };
+      const binding = bindingStillValid(currentLeg);
+      const verify = () => {
+        assertWriter();
+        bindingStillValid(currentLeg);
+        if (!venueAvailable(leg.venue) || connectorFor(leg.venue).matchesBinding?.(binding) === false)
+          reject('binding_changed', '原账户连接不可用，请恢复原绑定再复核', 409);
+      };
+      verify();
+      write(() => {
+        const at = now();
+        recordCommand(db, { requestId, kind, digest: payload, session, target: jobId, acceptedAt: at });
+        op.handoffReview = { at, requestId, count: (op.handoffReview?.count ?? 0) + 1, result: '复核进行中或读取中断，可再次核对原号' };
+        saveOp(op);
+        event(jobId, 'handoff-review', { requestId, op: op.id });
+      });
+      await reconcile(job, op, verify);
+      return write(() => {
+        const latest = readOp(op.id);
+        const message = SETTLED.has(latest.state) ? `原委托已结清，累计成交 ${latest.filledQuantity}。请另行核实实际仓位`
+          : latest.identityMismatchAt != null ? '原号身份冲突，请核实交易所编号和客户号'
+          : latest.note && latest.note !== op.note ? latest.note
+          : latest.state === 'open' ? '原委托仍未结束，请在交易所核对余单、终态和逐笔成交'
+          : '缺少原号终态或完整成交，仍保留待核，请核对交易所委托历史后再查';
+        latest.handoffReview!.result = message;
+        saveOp(latest);
+        event(jobId, 'handoff-reviewed', { requestId, op: op.id, state: latest.state, filled: latest.filledQuantity });
+        return { message };
+      });
+    });
+  }
+
+  // Only a manual portfolio refresh can recheck an exhausted native hand-off. Pick at most one,
   // rotating through the oldest requests. No automatic cancellation or new order is possible here.
   const nativeRetry = db.prepare(`SELECT o.id FROM jobs j JOIN operations o ON o.job_id=j.id
     WHERE j.status='attention' AND json_extract(j.json, '$.market')='native'
@@ -3746,6 +3854,7 @@ export function createExecutorCore<Pruned extends Record<string, number>, Public
     confirmedJob,
     requestStop,
     jobRequestStatus,
+    handoffs, reviewHandoff, reviewLogin,
     acknowledge,
     adoptStrategy,
     confirmNotCreated,

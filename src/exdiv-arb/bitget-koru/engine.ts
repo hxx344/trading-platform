@@ -18,7 +18,7 @@ import { anySignal } from '../../any-signal.mjs';
 import { singleFlight } from '../../legs/single-flight.ts';
 import { createBitgetUtaPositionLookup } from '../../live/bitget.ts';
 import { sanitizeErrorText } from '../types.ts';
-import { createBitgetKoruAccounts, maskUid, type ResolvedAccountCredentials } from './accounts.ts';
+import { createBitgetKoruAccounts, maskUid, sameDedicatedBinding, type ResolvedAccountCredentials, type SavedDedicatedAccount } from './accounts.ts';
 import {
   createBinanceClient,
   createBitgetClient,
@@ -46,6 +46,7 @@ import {
   observeUtaIdentity,
   orderReduceBeforeAdd,
   reconcileUncertainOrder,
+  reviewRotatedOrder,
   selectNextOkxPoolCandidate,
   sleepAbortable,
   withPhaseSignal,
@@ -517,6 +518,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       withPhaseSignal(settleTimeoutMs, s => client.readPendingOrders(resolved.credentials, s, bm), [signal]),
     ]);
     signal.throwIfAborted();
+    assertOriginalAccount(resolved);
     p1.confirm?.();
     if (ord1.orders.length > 0 || ord1.algos.length > 0) {
       throw new BitgetKoruError(409, 'pending_orders_detected', `L233 首读发现 ${ord1.orders.length} 笔挂单 / ${ord1.algos.length} 笔条件单，拒绝放行`);
@@ -537,6 +539,8 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const confirm = () => {
       signal.throwIfAborted();
       stopController.signal.throwIfAborted();
+      options.assertWriter?.();
+      assertOriginalAccount(resolved);
       p1.confirm?.();
       p2.confirm?.();
     };
@@ -686,7 +690,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
   function bindingStamp(account: ResolvedAccountCredentials | null): string | null {
     if (!account) return null;
     return createHmac('sha256', importKey).update(JSON.stringify([
-      account.venue, account.accountId, account.uid, account.source, account.accountMode, account.posMode,
+      account.venue, account.accountId, account.uid, account.mainUid, account.source, account.accountMode, account.posMode,
       account.credentialVersion, account.credentials,
     ])).digest('base64url');
   }
@@ -740,6 +744,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     const resolved = rec.venue === 'bitget' ? accounts.resolveBitget(rec.kind)
       : rec.venue === 'binance' ? accounts.resolveBinance(rec.kind) : accounts.resolveOkxByAccountId(rec.accountId, rec.kind);
     if (!resolved || resolved.accountId !== rec.accountId || resolved.uid !== rec.uid || resolved.venue !== rec.venue) return null;
+    if (rec.kind === 'dedicated' && rec.mainUid !== resolved.mainUid) return null;
     if (rec.venue === 'bitget' && !!rec.uta !== !!resolved.credentials.bitgetUtaUid) return null;
     if (rec.accountMode !== resolved.accountMode || (rec.kind === 'dedicated' && rec.posMode && rec.posMode !== resolved.posMode)) return null;
     return { ...resolved, posMode: rec.posMode ?? resolved.posMode };
@@ -836,7 +841,9 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     else if (activeTokenUid === rec.uid && venue === 'okx') status = 'active_token';
     else if (Number.isFinite(maxKoruCap) && totalKoru >= maxKoruCap) status = 'capped';
 
+    const pendingReviewId = rotationScope(rec, resolved);
     return {
+      ...(pendingReviewId ? { pendingReviewId } : {}),
       accountId: rec.accountId,
       venue,
       source: rec.kind,
@@ -1641,6 +1648,46 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
     }
   }
 
+  function rotationScope(rec: BitgetKoruPoolAccountRecord, account: ResolvedAccountCredentials | null) {
+    if (rec.kind !== 'dedicated') return;
+    const orders = store.listUnresolvedOrdersByVenueUid(rec.venue, rec.uid);
+    if (!orders.length) return;
+    return createHmac('sha256', importKey).update(JSON.stringify([
+      rec.venue, rec.uid, rec.accountId, bindingStamp(account), orders.map(o => [o.clOrdId, o.binding]),
+    ])).digest('base64url');
+  }
+
+  // 有旧单时，只有明确核对过同一组原号的同户轮换才能写文件。即便旧文件已经移除，也不能复用旧版本。
+  function checkRotation(rec: BitgetKoruPoolAccountRecord | null, next: SavedDedicatedAccount, scope: unknown): void {
+    assertNoActiveJob();
+    options.assertWriter?.();
+    const pending = store.listUnresolvedOrders().filter(o => o.venue === next.venue
+      && (o.uid === next.uid || o.accountId === next.accountId));
+    if (!pending.length) return;
+    if (!rec || rec.accountId !== next.accountId || rec.kind !== 'dedicated' || rec.uid !== next.uid
+      || rec.mainUid !== next.mainUid || rec.accountMode !== next.accountMode || rec.posMode !== next.posMode
+      || !!rec.uta !== !!next.uta || pending.some(o => o.accountId !== next.accountId || o.uid !== next.uid)) {
+      throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '原单待核，须保留原专户 UID、账户类型和持仓模式');
+    }
+    const old = next.venue === 'okx' ? accounts.listDedicatedOkx().find(a => a.accountId === next.accountId)
+      : accounts.getDedicated(next.venue);
+    if (old && (old.accountId !== next.accountId || old.uid !== next.uid || old.mainUid !== next.mainUid)) {
+      throw new BitgetKoruError(409, 'trading_account_changed', '磁盘专户与待核原账户不一致，请先核实原账户');
+    }
+    if (sameDedicatedBinding(old, next)) return;
+    if (memoryLedgerBlocked || !scope || scope !== rotationScope(rec, resolvePoolRecord(rec))) {
+      throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '原单待核，请刷新后确认同户换密钥，原委托仅可人工只读核单');
+    }
+    for (const order of pending) {
+      const b = order.binding;
+      if (!b || b.source !== 'dedicated' || b.mode !== next.accountMode || b.posMode !== next.posMode
+        || b.uta !== !!next.uta || !Number.isSafeInteger(b.version) || b.version! < 1 || b.version! >= Number.MAX_SAFE_INTEGER) {
+        throw new BitgetKoruError(409, 'account_has_position_or_unresolved', '缺少原单专户版本或模式不一致，禁止换密钥');
+      }
+      next.credentialVersion = Math.max(next.credentialVersion, b.version! + 1);
+    }
+  }
+
   function assertAccountReplaceable(rec: BitgetKoruPoolAccountRecord | null, newUid: string, newId: string): void {
     const other = store.getPoolAccount(newId);
     if (other && (other.accountId !== rec?.accountId || other.venue !== rec.venue
@@ -1727,8 +1774,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         if (memoryLedgerBlocked) throw new BitgetKoruError(409, 'ledger_blocked', '账本已锁停，禁止切换 Bitget 账户类型');
         assertAccountFlat('bitget', existing.uid);
       }
-      if (existing && (existing.uid !== verified.uid || existing.accountId !== 'bitget-dedicated')) store.deletePoolAccount(existing.accountId);
-      await accounts.saveDedicatedSingle('bitget', {
+      const entry: SavedDedicatedAccount = {
         accountId: 'bitget-dedicated',
         venue: 'bitget',
         label,
@@ -1743,7 +1789,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         credentialVersion: 1,
         savedAt: new Date(t).toISOString(),
         warnings: verified.warnings,
-      });
+      };
+      checkRotation(existing, entry, input.pendingReviewId);
+      if (existing && (existing.uid !== verified.uid || existing.accountId !== 'bitget-dedicated')) store.deletePoolAccount(existing.accountId);
+      await accounts.saveDedicatedSingle('bitget', entry);
       store.upsertPoolAccount({
         accountId: 'bitget-dedicated',
         venue: 'bitget',
@@ -1786,8 +1835,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
       const verified = await binanceClient.verifyCredentials({ apiKey, apiSecret }, signal, accountMode);
       const t = now();
       assertAccountReplaceable(existing, verified.uid, 'binance-dedicated');
-      if (existing && (existing.uid !== verified.uid || existing.accountId !== 'binance-dedicated')) store.deletePoolAccount(existing.accountId);
-      await accounts.saveDedicatedSingle('binance', {
+      const entry: SavedDedicatedAccount = {
         accountId: 'binance-dedicated',
         venue: 'binance',
         label,
@@ -1800,7 +1848,11 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         credentialVersion: 1,
         savedAt: new Date(t).toISOString(),
         warnings: verified.warnings,
-      });
+      };
+      checkRotation(existing, entry, input.pendingReviewId);
+      if (existing && (existing.uid !== verified.uid || existing.accountId !== 'binance-dedicated')) store.deletePoolAccount(existing.accountId);
+      await accounts.saveDedicatedSingle('binance', entry);
+      remoteCache.delete(cacheKey('binance', verified.uid));
       store.upsertPoolAccount({
         accountId: 'binance-dedicated',
         venue: 'binance',
@@ -1944,7 +1996,7 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         throw new BitgetKoruError(409, 'uid_mismatch', '新凭据真实 UID 与原账户不一致，禁止轮换');
       }
       const t = now();
-      await accounts.upsertDedicatedOkx({
+      const entry: SavedDedicatedAccount = {
         accountId: rec.accountId,
         venue: 'okx',
         label: rec.label,
@@ -1958,7 +2010,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
         credentialVersion: 1,
         savedAt: new Date(t).toISOString(),
         warnings: verified.warnings,
-      }, true);
+      };
+      checkRotation(rec, entry, input.pendingReviewId);
+      await accounts.upsertDedicatedOkx(entry, true);
+      remoteCache.delete(cacheKey('okx', verified.uid));
       store.upsertPoolAccount({ ...rec, mainUid: verified.mainUid, posMode: verified.posMode, warnings: verified.warnings, updatedAt: t });
       return stateView();
     });
@@ -3825,7 +3880,10 @@ export function createBitgetKoruEngine(options: BitgetKoruEngineOptions): Bitget
           }
           const origJob = store.getJob(ord.jobId) ?? job;
           const peerQty = knownPeerOwned.get(cacheKey(rec.venue, rec.uid))?.[ord.symbol] ?? '0';
-          const res = await recoverOrder(origJob, ord, resolved, context?.signal ?? stopController.signal, peerQty);
+          const readSignal = context?.signal ?? stopController.signal;
+          const res = matchesBinding(ord, resolved)
+            ? await recoverOrder(origJob, ord, resolved, readSignal, peerQty)
+            : await reviewRotatedOrder(runnerDeps(), origJob, ord, resolved, readSignal, () => assertOriginalAccount(resolved));
           messages.push(`${ord.clOrdId}: ${res.message}`);
           if (res.status === 'still_working' || res.status === 'error') {
             stillPending += 1;

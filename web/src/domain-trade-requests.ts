@@ -1,4 +1,6 @@
 import type { TradeRequestDomain, TradeRequestRejectionCode, TradeRequestResolution } from '../../src/trade-request.ts';
+import { legacyReviewed, validSessionScope, tradeSession } from './shared/trade-session.ts';
+export { validSessionScope } from './shared/trade-session.ts';
 import { ApiError } from './api.ts';
 import { isPreDispatchAuthRejection } from './shared/pre-dispatch-rejection.ts';
 import { newRequestId } from './shared/request-ids.ts';
@@ -33,7 +35,7 @@ export class DomainTradeRejectedError extends Error {
 type Domain = Extract<TradeRequestDomain, 'apyx' | 'options' | 'mev' | 'exdiv-arb' | 'crossex'>;
 export type PendingDomainRequest = {
   operation: string; requestId: string; stopTarget?: string; retained?: boolean; volatile?: boolean;
-  sessionScope?: string;
+  sessionScope?: string; targetKey?: string;
 };
 export interface ScopedTradeStop {
   target: string;
@@ -48,6 +50,7 @@ type DomainWrite<T> = {
   /** 新号已保存，尚未调用 send。同步复查失败时抛错，不能把已发请求当成未发。 */
   beforeSend?: () => undefined;
   stop?: ScopedTradeStop;
+  targetKey?: string;
   sessionScope?: string;
 };
 type DomainWriteResult<T> = { state: 'submitted'; value: T } | { state: 'recovered'; requestId: string } | { state: 'cancelled' };
@@ -82,15 +85,17 @@ function readPending(domain: Domain, allowMemory: boolean): string {
 
 export const pendingTradeRequests = (domain: Domain): string => readPending(domain, true);
 
-export const validSessionScope = (raw: unknown): raw is string =>
-  typeof raw === 'string' && /^[a-f0-9]{64}$/.test(raw);
-
-// CrossEx receipts belong to the login that issued them. Keep other logins' originals
-// intact in this tab, but neither look them up nor let them block the active session.
+// Unscoped originals predate login isolation. They may be checked only against
+// the server's authenticated reader and never acquire another login's authority.
 const matchesSession = (domain: Domain, item: PendingDomainRequest, scope?: string) =>
-  domain !== 'crossex' || (validSessionScope(scope) && (!item.sessionScope || item.sessionScope === scope));
+  domain === 'crossex' ? validSessionScope(scope) && (!item.sessionScope || item.sessionScope === scope)
+    : item.sessionScope === scope || (!item.sessionScope && !!scope && !reviewedLegacy(scope, item.requestId));
+function reviewedLegacy(scope: string, id: string) {
+  try { return legacyReviewed(sessionStorage, scope, id); } catch { return false; }
+}
+const currentScope = (domain: Domain, scope?: string) => domain === 'crossex' ? scope : scope ?? tradeSession();
 
-export const sessionPending = (domain: Domain, scope?: string) =>
+export const sessionPending = (domain: Domain, scope = currentScope(domain)) =>
   parsePendingTradeRequests(pendingTradeRequests(domain)).filter(item => matchesSession(domain, item, scope));
 
 // Legacy originals have no ownership evidence. Conservatively block the first login
@@ -113,6 +118,7 @@ export function parsePendingTradeRequests(raw: string): PendingDomainRequest[] {
       && typeof item.requestId === 'string' && /^[0-9a-f-]{36}$/i.test(item.requestId)
       ? [{ operation: item.operation, requestId: item.requestId,
         ...(validSessionScope(item.sessionScope) ? { sessionScope: item.sessionScope } : {}),
+        ...(typeof item.targetKey === 'string' ? { targetKey: item.targetKey } : {}),
         ...(typeof item.stopTarget === 'string' ? { stopTarget: item.stopTarget } : {}),
         ...(item.retained === true ? { retained: true } : {}),
         ...(item.volatile === true ? { volatile: true } : {}) }] : []);
@@ -141,7 +147,7 @@ function storePending(domain: Domain, pending: PendingDomainRequest[], allowVola
   events.dispatchEvent(new Event(domain));
 }
 
-export function acknowledgeTradeRequest(domain: Domain, requestId: string, sessionScope?: string): boolean {
+export function acknowledgeTradeRequest(domain: Domain, requestId: string, sessionScope = currentScope(domain)): boolean {
   try {
     storePending(domain, parsePendingTradeRequests(pendingTradeRequests(domain)).filter(item =>
       item.requestId !== requestId || !matchesSession(domain, item, sessionScope)), volatileScopes.has(key(domain)));
@@ -153,8 +159,9 @@ export function readTradeRequest(domain: TradeRequestDomain, operation: string, 
   return readSharedTradeRequest(domain, operation, requestId, { signal, timeoutMs: 12_000 });
 }
 
-export function hasPendingDomainTrade(domain: Domain, operation: string): boolean {
-  return parsePendingTradeRequests(pendingTradeRequests(domain)).some(item => item.operation === operation);
+export function hasPendingDomainTrade(domain: Domain, operation: string, targetKey?: string): boolean {
+  return sessionPending(domain).some(item => !item.retained && item.operation === operation
+    && (!targetKey || !(item.targetKey ?? item.stopTarget) || (item.targetKey ?? item.stopTarget) === targetKey));
 }
 
 export const confirmedDomainTrade = (id: string): string => `已按原号 ${id} 核实受理，请查看当前业务状态。`;
@@ -174,7 +181,7 @@ function discardPreDispatch(
     const next = parsePendingTradeRequests(pendingTradeRequests(domain))
       .filter(item => item.requestId !== requestId || !matchesSession(domain, item, sessionScope))
       .map(item => {
-        if (original && !original.retained && item.requestId === original.requestId) {
+        if (original && !original.retained && item.requestId === original.requestId && matchesSession(domain, item, sessionScope)) {
           const { retained: _drop, ...rest } = item;
           return rest;
         }
@@ -216,7 +223,9 @@ function pendingError(id: string, cause?: unknown): Error {
 export async function submitDomainTrade<T>(
   domain: Domain, operation: string, send: (requestId: string) => Promise<T>, options: DomainWrite<T>,
 ): Promise<DomainWriteResult<T>> {
-  const { stop, sessionScope } = options;
+  const { stop, targetKey } = options;
+  const sessionScope = currentScope(domain, options.sessionScope);
+  if (domain !== 'crossex' && sessionScope !== undefined && !validSessionScope(sessionScope)) throw new Error('尚未核实登录，请刷新页面');
   if (domain === 'crossex' && !validSessionScope(sessionScope)) throw new Error('尚未核实 CrossEx 会话，请刷新页面');
   const read = () => {
     try { return parsePendingTradeRequests(readPending(domain, stop !== undefined)); }
@@ -224,7 +233,8 @@ export async function submitDomainTrade<T>(
   };
   const outstanding = (records: PendingDomainRequest[]) => records.find(item => item.operation === operation
     && matchesSession(domain, item, sessionScope)
-    && (!item.retained || !stop) && (!stop || item.stopTarget === stop.target));
+    && (!item.retained || !stop) && (!stop || item.stopTarget === stop.target)
+    && (!targetKey || !item.targetKey || item.targetKey === targetKey));
   const records = read();
   const original = outstanding(records);
   if (original) {
@@ -247,9 +257,9 @@ export async function submitDomainTrade<T>(
   const requestId = newRequestId();
   const request: PendingDomainRequest = {
     operation, requestId, ...(stop ? { stopTarget: stop.target } : {}),
-    ...(domain === 'crossex' ? { sessionScope } : {}),
+    ...(sessionScope ? { sessionScope } : {}), ...(targetKey ? { targetKey } : {}),
   };
-  const retained = pending.map(item => item.requestId === original?.requestId ? { ...item, retained: true } : item);
+  const retained = pending.map(item => item.requestId === original?.requestId && matchesSession(domain, item, sessionScope) ? { ...item, retained: true } : item);
   try { storePending(domain, [...retained, request], stop !== undefined); }
   catch { throw new Error('浏览器无法保存请求编号，本次未提交'); }
   try { options.beforeSend?.(); }

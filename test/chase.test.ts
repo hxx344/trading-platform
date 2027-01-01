@@ -227,9 +227,16 @@ test('追价请求丢失：观察窗前、有运行中或时段内已结束的�
   await h.ex.tick();
   assert.equal(h.ex.jobView(jobId).status, 'attention');
   assert.equal(h.bybit.strategies.size, 0);
-  const confirmNot = (requestId = randomUUID()) => h.ex.confirmNotCreated({ jobId, requestId }, SESSION);
-  await assert.rejects(confirmNot(), code('create_window'));
+  const confirmNot = (requestId: string = randomUUID()) => h.ex.confirmNotCreated({ jobId, requestId }, SESSION);
+  const rid = 'exec-v1-' + randomUUID();
+  const status = (who = SESSION) => h.ex.jobRequestStatus('confirm-not-created', rid, who);
+  await Promise.all([1, 2].map(() => assert.rejects(confirmNot(rid), code('create_window'))));
+  assert.deepEqual(status(), { state: 'rejected', code: 'precondition_failed' });
+  assert.deepEqual(status('another-session'), { state: 'unknown' });
+  takeover(h);
   h.advance(121_000);
+  assert.equal(status().state, 'rejected');
+  await assert.rejects(confirmNot(rid), code('create_window'));
 
   const foreign = h.bybit.addForeignStrategy('BY2002', same);
   await assert.rejects(confirmNot(), code('strategy_running'));
@@ -240,7 +247,9 @@ test('追价请求丢失：观察窗前、有运行中或时段内已结束的�
   h.bybit.strategies.get(foreign)!.createdAt = h.clock.now - 3_600_000;
 
   h.bybit.inject({ operation: 'strategy-list', mode: 'read-fail' });
-  await assert.rejects(confirmNot(), code('venue_read_failed'));
+  const unknown = 'exec-v1-' + randomUUID();
+  await assert.rejects(confirmNot(unknown), code('venue_read_failed'));
+  assert.equal(h.ex.jobRequestStatus('confirm-not-created', unknown, SESSION).state, 'unknown');
   h.bybit.setPosition('BY2002', 'CLUSDT', 'long', '0.5');
   await assert.rejects(confirmNot(), code('position_mismatch'));
   h.bybit.setPosition('BY2002', 'CLUSDT', 'long', '0');
@@ -249,7 +258,7 @@ test('追价请求丢失：观察窗前、有运行中或时段内已结束的�
   assert.deepEqual([lead(h, jobId).state, h.ex.jobView(jobId).strategyPending], ['unknown', true]);
   assert.throws(() => h.ex.acknowledge(jobId, randomUUID(), SESSION), code('strategy_unresolved'));
 
-  const requestId = randomUUID();
+  const requestId = unknown;
   const view = await confirmNot(requestId);
   assert.deepEqual([view.legs[0].operation?.state, view.strategyPending], ['not-created', false]);
   assert.ok(view.events.some(item => item.type === 'strategy-not-created'));

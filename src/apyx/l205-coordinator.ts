@@ -100,6 +100,8 @@ export interface ApyxL205Participant {
   accountKey(): string | null;
   /** 同步读取指定 accountKey 下的本地子账本状态（只读 SQLite/内存，严禁发起网络 IO）。 */
   readLedger(accountKey: string): ApyxL205ParticipantLedger;
+  /** 只在人工复核原单时读取。其他已双读的冻结单仅用于核对总仓，不代其记账。 */
+  reviewPending?(accountKey: string, client: string, remoteId: string, self: boolean): string;
   /** 仅为原账户中已登记的在途原单保存交易所编号。 */
   rememberHedgeRemoteId?(accountKey: string, clientOrderId: string, remoteId: string): void;
   /** 供对外（oil 开关、native-spread）判断本引擎是否占用 STRCUSDT。 */
@@ -646,6 +648,16 @@ export class ApyxL205Coordinator {
 
   accountVersion(accountKey: string): number {
     return this.versionByAccount.get(accountKey) ?? 0;
+  }
+
+  reviewPending(accountKey: string, engineId: ApyxL205EngineId, client: string, remoteId: string) {
+    let adjustment = '0';
+    for (const id of ['cow', 'flash_loop'] as const) {
+      const p = this.participants.get(id);
+      if (!p?.reviewPending) return null;
+      adjustment = add(adjustment, p.reviewPending(accountKey, client, remoteId, id === engineId));
+    }
+    return adjustment;
   }
 
   /** 统计同一 Binance 账户当前在途对冲任务数（聚合队列内 + 参与者本地自报）。 */

@@ -1,5 +1,6 @@
 // Apyx 闪电循环贷状态/历史视图装配、阻塞诊断与重启安全自动恢复子模块。
 import { anySignal } from '../../any-signal.mjs';
+import { frozenStrcOrders } from '../strc-review.ts';
 import { addressOf } from '../../aster/eip712.ts';
 import type { PageCursor } from '../../contracts.ts';
 import { isZero, sub } from '../../decimal.ts';
@@ -387,6 +388,7 @@ export function stateView(eng: FlashLoopEngineHost): FlashLoopStateView {
   const pendingFinalityTxCount = eng.store.listTipConfirmedTxs('live', vaultAddr, opAddr).length;
 
   return {
+    frozenStrc: frozenStrcOrders(eng.store),
     status: eng.status,
     mode: eng.mode,
     sessionId: eng.sessionId,

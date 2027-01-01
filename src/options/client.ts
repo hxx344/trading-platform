@@ -4,6 +4,7 @@
 // a timestamp refusal (10002), which proves the first one did not execute.
 import { bybitAuthHeaders } from '../vendor/bybit.mjs';
 import { VenueError } from '../connector.ts';
+import { decimal } from '../decimal.ts';
 import type { MarketClient } from '../market/ipc.ts';
 import type { OptionRead, OptionReply } from '../market/options-data.ts';
 import { bybitPages, MAX_PAGES, type PageProgress } from './listing.ts';
@@ -57,6 +58,7 @@ function failureText(reply: HttpReply, code: number | undefined): string {
 }
 
 export type Row = Record<string, unknown>;
+export interface PerpHistoryWindow { startTime: string; endTime: string }
 export interface OptionsClient {
   /** Current market connection and the original time of an actual price read. */
   marketEpoch?(): string | null;
@@ -102,8 +104,8 @@ export interface OptionsClient {
   /** One IOC limit in one-way mode; never reduce-only. */
   perpCreate(order: { side: 'Buy' | 'Sell'; qty: string; price: string; link: string }, signal: AbortSignal, beforeSend: () => void): Promise<Row>;
   /** As order(), for the perpetual: null only when the open list and the history were both read to the end and lack it. */
-  perpOrder(link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, afterPage?: () => void): Promise<Row | null>;
-  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[], next?: string, unreadableRows?: boolean) => void, progress?: PageProgress): Promise<Row[]>;
+  perpOrder(link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, afterPage?: () => void, window?: PerpHistoryWindow): Promise<Row | null>;
+  perpExecutions(link: string, signal: AbortSignal, onPage?: (rows: Row[], next?: string, unreadableRows?: boolean) => void, progress?: PageProgress, window?: PerpHistoryWindow): Promise<Row[]>;
 }
 
 export interface OptionsClientOptions { marketClient?: MarketClient; credentials: LiveCredentials; fetchImpl?: FetchLike; now?: () => number; timeoutMs?: number; host?: string }
@@ -204,12 +206,17 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     if (!Array.isArray(data.list) || data.list.some(item => !isRecord(item))) throw new VenueError('read-failed', `${name}格式无效`);
     return data.list as Row[];
   };
+  const singleRfqList = (data: Row, name: string) => {
+    if (data.nextPageCursor !== undefined && data.nextPageCursor !== '') throw new VenueError('read-failed', `${name}仍有未核实的分页`);
+    return listOf(data, name);
+  };
 
   // Closed records can leave the open list after a venue restart; absence from both is unknown, never a cancellation.
-  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, requireEnd?: boolean, afterPage?: () => void): Promise<Row | null> {
+  async function orderBy(category: 'option' | 'linear', symbol: string, link: string, signal: AbortSignal, seen?: (id: string, row: Row) => void, requireEnd?: boolean, afterPage?: () => void, window?: PerpHistoryWindow): Promise<Row | null> {
+    let live: Row | undefined;
     for (const path of ['/v5/order/realtime', '/v5/order/history']) {
       let count = 0;
-      const rows = await pages(path, { category, symbol, orderLinkId: link, limit: '50' }, ['orderId'], signal, page => {
+      const rows = await pages(path, { category, symbol, orderLinkId: link, limit: '50', ...(path === '/v5/order/history' && window) }, ['orderId'], signal, page => {
         // A linear hedge can also recognize its previously bound venue id on a malformed link lookup.
         for (const row of page) if (category === 'linear' || row.orderLinkId === link) {
           seen?.(row.symbol === symbol && typeof row.orderId === 'string' && row.orderId.trim() ? row.orderId : '', row);
@@ -220,6 +227,12 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
           throw new VenueError('read-failed', 'Bybit 按关联号查询的订单身份不一致、缺失或重复');
         }
       }, requireEnd);
+      if (window && path === '/v5/order/realtime') { live = rows[0]; continue; }
+      const history = rows[0];
+      if (live && (!history || live.orderId !== history.orderId || live.orderStatus !== history.orderStatus || live.side !== history.side
+        || decimal(live.qty, 'positive') !== decimal(history.qty, 'positive') || decimal(live.cumExecQty, 'nonnegative') !== decimal(history.cumExecQty, 'nonnegative'))) {
+        throw new VenueError('read-failed', '永续实时委托与指定时段的历史终态不一致');
+      }
       if (rows.length) return rows[0]!;
     }
     return null;
@@ -271,11 +284,11 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     rfqConfig: signal => signed('GET', '/v5/rfq/config', {}, signal),
     createRfq: ({ rfqLinkId, strategyType, counterparties, legs }, signal) => signed('POST', '/v5/rfq/create-rfq', { counterparties, rfqLinkId, strategyType, list: legs.map(leg => ({ category: 'option', symbol: leg.symbol, side: leg.side, qty: leg.qty })) }, signal),
     // One RFQ per query (by id or link): no paging.
-    rfqs: async (by, history, signal) => listOf(await signed('GET', history ? '/v5/rfq/rfq-list' : '/v5/rfq/rfq-realtime', { traderType: 'request', ...by }, signal), '询价'),
+    rfqs: async (by, history, signal) => singleRfqList(await signed('GET', history ? '/v5/rfq/rfq-list' : '/v5/rfq/rfq-realtime', { traderType: 'request', ...by }, signal), '询价'),
     quotes: async (rfqId, signal) => listOf(await signed('GET', '/v5/rfq/quote-realtime', { traderType: 'request', rfqId }, signal), '询价报价'),
     executeQuote: (rfqId, quoteId, signal, guard) => signed('POST', '/v5/rfq/execute-quote', { rfqId, quoteId, quoteSide: 'Sell' }, signal, guard),
     cancelRfq: (rfqId, signal) => signed('POST', '/v5/rfq/cancel-rfq', { rfqId }, signal),
-    rfqTrades: async (rfqId, signal) => listOf(await signed('GET', '/v5/rfq/trade-list', { traderType: 'request', rfqId }, signal), '询价成交'),
+    rfqTrades: async (rfqId, signal) => singleRfqList(await signed('GET', '/v5/rfq/trade-list', { traderType: 'request', rfqId }, signal), '询价成交'),
     perpInstrument: async signal => {
       const reply = await exchange(fetchImpl, timeoutMs, { url: `${host}/v5/market/instruments-info?${new URLSearchParams({ category: 'linear', symbol: PERP_SYMBOL })}`, method: 'GET' }, { signal });
       const code = codeOf(reply);
@@ -286,7 +299,7 @@ export function createOptionsClient({ credentials, marketClient, fetchImpl = (ur
     },
     perpPositions: signal => pages('/v5/position/list', { category: 'linear', symbol: PERP_SYMBOL, limit: '200' }, ['symbol', 'side'], signal, undefined, true),
     perpCreate: ({ side, qty, price, link }, signal, guard) => signed('POST', '/v5/order/create', { category: 'linear', symbol: PERP_SYMBOL, side, orderType: 'Limit', qty, price, timeInForce: 'IOC', orderLinkId: link, positionIdx: 0, reduceOnly: false }, signal, guard),
-    perpOrder: (link, signal, seen, afterPage) => orderBy('linear', PERP_SYMBOL, link, signal, seen, true, afterPage),
-    perpExecutions: (link, signal, onPage, progress) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50' }, ['execId'], signal, onPage, true, progress),
+    perpOrder: (link, signal, seen, afterPage, window) => orderBy('linear', PERP_SYMBOL, link, signal, seen, true, afterPage, window),
+    perpExecutions: (link, signal, onPage, progress, window) => pages('/v5/execution/list', { category: 'linear', symbol: PERP_SYMBOL, orderLinkId: link, limit: '50', ...window }, ['execId'], signal, onPage, true, progress),
   };
 }

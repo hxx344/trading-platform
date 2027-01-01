@@ -1,5 +1,6 @@
 // Apyx CoW Swap + Kyber DSLO 执行引擎编排门面（R3，Wave 4 结构拆分，零交易语义变更）。
 // 具体实现按职责拆分在 src/apyx/exec/{types,context,wallet-ops,vault-tx,recovery-risk,cow-reconcile,cow-orders,lifecycle,views-resume}.ts。
+import { reviewedPendingDelta, reviewFrozenStrc, type StrcReviewInput } from './strc-review.ts';
 import type { VenueConnector } from '../connector.ts';
 import type { AccountBinding, PageCursor } from '../contracts.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
@@ -243,6 +244,7 @@ export class ApyxExecEngine {
     if (this.l205Coordinator) {
       this.unregisterL205Participant = this.l205Coordinator.registerParticipant({
         engineId: 'cow',
+        reviewPending: (key, client, remote, self) => reviewedPendingDelta(this.store, key, client, remote, self),
         accountKey: () => (this.binanceBinding ? hedgeAccountKey(this.binanceBinding) : null),
         rememberHedgeRemoteId: (key, clientId, remoteId) => this.store.rememberHedgeRemoteId(clientId, key, remoteId),
         readLedger: accountKey => {
@@ -624,6 +626,7 @@ export class ApyxExecEngine {
   busy(): string[] { return fn_busy(this.eng); }
   busySymbols(): ReadonlySet<string> { return fn_busySymbols(this.eng); }
   command(requestId: string, subject: string): ApyxCommandRecord | null { return fn_command(this.eng, requestId, subject); }
+  reviewStrc(input: StrcReviewInput, subject: string) { return reviewFrozenStrc(this.eng, 'cow', input, subject); }
   private enqueueLifecycle<T>(fn: () => Promise<T>): Promise<T> { return fn_enqueueLifecycle(this.eng, fn); }
   private enqueueVaultTxWork<T>(fn: () => Promise<T>): Promise<T> { return fn_enqueueVaultTxWork(this.eng, fn); }
   private runIdempotent<T>(operation: string, requestId: string, subject: string, payload: unknown, referenceKind: string, execute: (markDispatched: () => void) => Promise<{ referenceId: string; value: T }>): Promise<T> { return fn_runIdempotent(this.eng, operation, requestId, subject, payload, referenceKind, execute); }

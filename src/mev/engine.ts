@@ -912,6 +912,22 @@ export function createMevEngine({
     return body as Record<string, unknown>;
   };
 
+  function receiptReview(at: number): MevStateView['receiptReview'] {
+    const open = store.openTxs();
+    // Bound the extra remote snapshot payload. In an exceptional backlog every page will still appear,
+    // including the oldest nonce and hashes outside recentTxs. The server rechecks the selected hash on export.
+    const limit = 512;
+    const offset = Math.floor(at / 60_000) % Math.max(1, Math.ceil(open.length / limit)) * limit;
+    return { offset, total: open.length, rows: open.slice(offset, offset + limit).map(tx => ({
+      hash: tx.hash, nonce: tx.nonce, createdAt: tx.createdAt, deadlineBlock: tx.deadlineBlock, status: tx.status,
+      block: tx.block, blockHash: tx.blockHash, receiptStatus: tx.receiptStatus, feeWei: tx.feeWei?.toString() ?? null,
+      missingChecks: tx.missingChecks, nextReceiptCheckAt: tx.nextReceiptCheckAt,
+      missing: !tx.receiptStatus ? '缺原哈希的规范链回执或同钱包同 nonce 的最终占号证明'
+        : tx.feeWei === null ? '回执费用尚未核齐，需复查原区块和最终性'
+        : '已见回执，待核原区块与最终锚的祖先关系、同号候选及前序交易',
+    })) };
+  }
+
   function workerView(at: number): MevWorkerView {
     const ns = nodeStream?.getStatus();
     const ms = mevShareStream?.getStatus();
@@ -1069,6 +1085,7 @@ export function createMevEngine({
         pools: sortedPoolViews.map(pool => ({ ...pool })),
         opportunities: cachedOppsView.rows.map(entry => ({ ...entry })),
         transactions: cachedTxsView.rows.map(tx => ({ ...tx })),
+        receiptReview: receiptReview(at),
       };
     },
     settings(body: unknown): unknown {

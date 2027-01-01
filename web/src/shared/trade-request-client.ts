@@ -5,6 +5,7 @@ import {
 } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
 import { isPreDispatchAuthRejection } from './pre-dispatch-rejection.ts';
+import { loginStorage } from './trade-session.ts';
 import { newRequestId } from './request-ids.ts';
 
 type StorageAccess = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -112,9 +113,11 @@ export class TradeRequestRejected extends Error {
 
 export class TradeRequestPending extends Error {
   readonly requestId: string;
+  readonly state: 'unknown' | 'unavailable';
   constructor(requestId: string, state: 'unknown' | 'unavailable', cause?: unknown) {
     super(`${state === 'unknown' ? '当前会话无法确认受理结果' : '交易请求状态暂不可读'}。已保留原请求编号 ${requestId}，请查询核对。`, { cause });
     this.requestId = requestId;
+    this.state = state;
   }
 }
 
@@ -287,6 +290,8 @@ export function createTradeRequestTracker({
       /** A user can explicitly authorize a different operation while this original number remains under review. */
       replacePending?: (original: TradeRequestForReplacement) => Promise<boolean>;
       allowUnstoredStop?: boolean;
+      /** Only for an explicit recheck of a lost, read-only chase verification. Never replace its number. */
+      recheckChase?: (originalId: string) => Promise<boolean>;
       /** Recovery opened without a new-request confirmation. A replacement still needs explicit approval. */
       recoverOnly?: boolean;
       /** Recheck the preview after any asynchronous recovery and before recording a fresh request number. */
@@ -312,6 +317,18 @@ export function createTradeRequestTracker({
       let acceptance: KnownAcceptance | undefined;
       try { acceptance = await recover(prior); }
       catch (error) {
+        if (error instanceof TradeRequestPending && error.state === 'unknown' && scope.domain === 'execution'
+          && scope.operation === 'confirm-not-created' && prior.domain === scope.domain && prior.operation === scope.operation
+          && opts.recheckChase && await opts.recheckChase(prior.requestId)) {
+          if (active(records().list, scope.slot)?.requestId !== prior.requestId) throw new Error('原号已变化，请刷新核对');
+          opts.beforeNewRequest?.();
+          // An authentication challenge on this read cannot discard the earlier unknown request.
+          let value: T;
+          try { value = await send(prior.requestId); }
+          catch (cause) { return { state: 'recovered', request: prior, acceptance: await recover(prior, cause) }; }
+          finish(prior, { state: 'acknowledged', requestId: prior.requestId });
+          return { state: 'submitted', value };
+        }
         if (!(error instanceof TradeRequestPending) || !opts.replacePending || !await opts.replacePending(prior)) throw error;
         current = records();
         if (active(current.list, scope.slot)?.requestId !== prior.requestId) {
@@ -370,4 +387,4 @@ export function createTradeRequestTracker({
 }
 
 
-export const tradeRequests = createTradeRequestTracker({ storage: () => sessionStorage });
+export const tradeRequests = createTradeRequestTracker({ storage: () => loginStorage(sessionStorage) });

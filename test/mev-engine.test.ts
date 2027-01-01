@@ -12,6 +12,7 @@ import { AbiReader, abiEncode, addressOf, signTransaction } from '../src/mev/cod
 import { cycleEdgeBps, tokenPricesUsd } from '../src/mev/cycles.ts';
 import { DEADLINE_BLOCKS, FEE_FLOOR_WINDOW_MS, MAX_HEAD_LAG_SEC, MevError, REVERIFY_MS, RPC_DOWN_HALT_MS, createMevEngine } from '../src/mev/engine.ts';
 import { createFakeChain, type FakeExecute, type FakePool } from '../src/mev/fake-chain.ts';
+import { receiptHandoff } from '../src/mev/http.ts';
 import { DEFAULT_SETTINGS, SettingsError, type Settings } from '../src/mev/risk.ts';
 import { createRpc, RpcError, type FetchLike } from '../src/mev/rpc.ts';
 import { EXPIRE_GRACE_BLOCKS, MISSING_LIMIT, RECEIPT_RECHECK_MS, sendRecorded, settleOpen } from '../src/mev/sender.ts';
@@ -2806,6 +2807,46 @@ test('P1-4 markSendOutcome 与 expireTx 条件守卫：慢 Builder/RPC 回调不
   assert.equal(s.store.openTxs().some(x => x.hash === tx4.hash), false);
 });
 
+test('MEV 观察模式待核交接：旧哈希不受最近 60 笔限制，重启与换户防串单，交接不签名、不广播、不释放预留', t => {
+  const s = setup(t);
+  const hashOf = (i: number) => `0x${(0x5100 + i).toString(16).padStart(64, '0')}`;
+  s.store.transaction(() => {
+    for (let i = 0; i < 70; i++) {
+      s.store.recordTx({ hash: hashOf(i), nonce: i < 65 ? 1 : 2, raw: '0x02deadbeef', createdAt: 1_799_000_000_000 + i,
+        deadlineBlock: s.chain.state.block - 1, submitMode: 'bundle', maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n,
+        worstCostWei: 10n ** 14n, opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n });
+      s.store.expireTx(hashOf(i), 'opaque error');
+    }
+  });
+  const seen = s.engine.views.state(), first = seen.receiptReview!.rows[0]!;
+  assert.equal(first.hash, hashOf(0));
+  assert.ok(!seen.transactions.some(tx => tx.hash === first.hash));
+  assert.equal(seen.receiptReview!.total, 70);
+  const request = { hash: first.hash, nonce: first.nonce, createdAt: first.createdAt, operator: seen.operator, instanceId: seen.worker.instanceId, executor: seen.executor };
+  const snapshot = s.store.openTxs();
+  const id = 'acef0f01-0000-4add-8888-ffffffffffff';
+  const proof = receiptHandoff(seen, request, id);
+  assert.equal(proof.reviewId, id);
+  assert.equal(proof.status, 'unresolved');
+  assert.equal(proof.candidates.length, 65);
+  assert.equal(proof.candidates[0]!.hash, first.hash);
+  assert.match(proof.candidates[0]!.missing, /回执/);
+  assert.doesNotMatch(JSON.stringify(proof), /deadbeef|opaque error|privateKey|raw|rpcUrl/);
+  assert.deepEqual(receiptHandoff(seen, request, id), proof);
+  assert.throws(() => receiptHandoff({ ...seen, mode: 'live' }, request, id), /观察模式/);
+  assert.throws(() => receiptHandoff({ ...seen, worker: { ...seen.worker, stale: true } }, request, id), /快照/);
+  for (const change of [{ nonce: 2 }, { operator: OWNER }, { createdAt: 1 }, { executor: OWNER }, { hash: hashOf(75) }]) {
+    assert.throws(() => receiptHandoff(seen, { ...request, ...change }, id), /变化/);
+  }
+  assert.deepEqual(s.store.openTxs(), snapshot);
+  s.closeFirst();
+  const reopened = s.open(), latest = reopened.engine.views.state();
+  assert.throws(() => receiptHandoff(latest, request, id), /变化/);
+  assert.equal(receiptHandoff(latest, { ...request, instanceId: latest.worker.instanceId }, id).reservedEthAllNonces, seen.today.reservedEth);
+  assert.deepEqual(reopened.store.openTxs(), snapshot);
+  assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+});
+
 test('P1-5 非归档节点防死锁：轮转探测 deferredExpired 找回旧块胜出单 + 近期窗口与向下指数回退定位外部占号', async t => {
   const wrapNonArchiveRpc = (baseFetch: FetchLike, getHead: () => number, stateWindow: number, seenCountHeights: number[]) => createRpc({
     url: 'https://non-archive.invalid',
@@ -2865,6 +2906,67 @@ test('P1-5 非归档节点防死锁：轮转探测 deferredExpired 找回旧块�
     }
     assert.equal(s.store.openTxs().length, 0, '非归档节点下早期 deferredExpired 胜出单必须经轮转探测结清');
     assert.deepEqual(s.store.txTotals(), { success: 1, replaced: 19 });
+    assert.ok(!countHeights.includes(0), '严禁向非归档节点盲查 low=0');
+  }
+
+  // 先隐藏回执验证全覆盖与保留预留，再重开账本并恢复回执。线索查询不可用。
+  for (const total of [11, 12, 13, 20]) {
+    const s = setup(t);
+    const baseAt = Date.UTC(2026, 11, 1);
+    const winnerHash = `0x${(0x5100 + 6).toString(16).padStart(64, '0')}`;
+    for (let i = 0; i < total; i++) {
+      const h = `0x${(0x5100 + i).toString(16).padStart(64, '0')}`;
+      s.store.recordTx({
+        hash: h, nonce: 0, raw: `0x02${(i + 1).toString(16).padStart(8, '0')}`,
+        createdAt: baseAt + i, deadlineBlock: s.chain.state.block - 1, submitMode: 'bundle',
+        maxFeePerGas: 10n ** 9n, maxPriorityFeePerGas: 0n, worstCostWei: 10n ** 14n,
+        opportunityId: null, start: WETH, path: 'WETH -> USDC -> WETH', expectedProfit: 10n ** 15n,
+      });
+      s.store.expireTx(h, 'missed auction');
+    }
+    s.chain.advance(1);
+    s.chain.mine(winnerHash, 'success', { profit: 3n * 10n ** 15n, bribeWei: 5n * 10n ** 14n });
+    s.chain.advance(250); // 超出 128 块非归档状态窗
+    const countHeights: number[] = [];
+    const queried = new Set<string>();
+    let visible = false;
+    const nonArchiveRpc = wrapNonArchiveRpc(async (url, init) => {
+      const parsed = JSON.parse(String(init?.body));
+      const reqs = Array.isArray(parsed) ? parsed : [parsed];
+      const res = await s.chain.fetchImpl(url, init);
+      const replies = await res.json();
+      for (const req of reqs) {
+        const reply = Array.isArray(replies) ? replies.find(item => item.id === req.id) : replies;
+        if (req.method === 'eth_getTransactionByHash') {
+          delete reply.result;
+          reply.error = { code: -32601, message: 'method not supported' };
+        }
+        if (req.method === 'eth_getTransactionReceipt') {
+          queried.add(req.params[0]);
+          if (!visible) reply.result = null;
+        }
+      }
+      return Response.json(replies);
+    }, () => s.chain.state.block, 128, countHeights);
+    let clock = baseAt + 10_000;
+    for (let round = 0; round < MISSING_LIMIT + 6; round++) {
+      await settleOpen(nonArchiveRpc, s.store, OPERATOR, clock);
+      clock += RECEIPT_RECHECK_MS + 1_000;
+    }
+    assert.equal(s.store.openTxs().length, total);
+    assert.deepEqual(queried, new Set(s.store.openTxs().map(tx => tx.hash)));
+    s.closeFirst();
+    const { store } = s.open();
+    visible = true;
+    for (let round = 0; round < MISSING_LIMIT + 10; round++) {
+      await settleOpen(nonArchiveRpc, store, OPERATOR, clock);
+      if (!store.openTxs().length) break;
+      clock += RECEIPT_RECHECK_MS + 1_000;
+    }
+    assert.equal(store.openTxs().length, 0, '非归档节点下早期 deferredExpired 胜出单必须经轮转探测结清');
+    await settleOpen(nonArchiveRpc, store, OPERATOR, clock + RECEIPT_RECHECK_MS);
+    assert.deepEqual(s.attempts, { signs: 0, broadcasts: 0 });
+    assert.deepEqual(store.txTotals(), { success: 1, replaced: total - 1 });
     assert.ok(!countHeights.includes(0), '严禁向非归档节点盲查 low=0');
   }
 

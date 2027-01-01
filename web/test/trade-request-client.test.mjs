@@ -166,3 +166,44 @@ test('#85 P2-2：TradeRequestRejected 在权威 rejected 回执时保留 4xx Api
       && error.message === '已核实原请求被拒绝，未派发。提交条件未满足。',
   );
 });
+
+test('旧追价确认只有人工同意才按同一原号重查，回执不可用时不发起复核', async () => {
+  const key = { slot: 'job:j:confirm-not-created', label: '任务', domain: 'execution', operation: 'confirm-not-created' };
+  const original = { ...key, requestId: 'exec-v1-' + crypto.randomUUID() };
+  const { storage } = store(JSON.stringify([original]));
+  const sent = [];
+  let state = 'unavailable';
+  const tracker = createTradeRequestTracker({ storage, read: async () => ({ state }) });
+  const run = allow => tracker.submit(key, async id => { sent.push(id); return { id: 'j' }; },
+    { recheckChase: async id => id === original.requestId && allow });
+  await assert.rejects(run(true), /暂不可读/);
+  state = 'unknown';
+  await assert.rejects(run(false), /无法确认/);
+  assert.deepEqual(sent, []);
+  await run(true);
+  assert.deepEqual(sent, [original.requestId]);
+  assert.equal(tracker.has(key.slot), false);
+});
+
+test('双腿、油价规则、DEX 与原生独立确认的会话存储隔离，保留旧格式和另一登录原号', async () => {
+  const { loginStorage, loginReviewKey } = await import('../src/shared/trade-session.ts');
+  const { storage } = store();
+  const a = loginStorage(storage(), 'a'.repeat(64)), b = loginStorage(storage(), 'b'.repeat(64));
+  for (const key of [KEY, 'trading-platform:dex-commands:v1', 'trading-platform:native-spread:confirm:v1:/']) {
+    a.setItem(key, '[{"requestId":"a"}]');
+    assert.equal(b.getItem(key), null);
+    b.setItem(key, '[{"requestId":"b"}]');
+    a.removeItem(key);
+    assert.equal(b.getItem(key), '[{"requestId":"b"}]');
+    b.removeItem(key);
+    const raw = '[{"requestId":"legacy"}]';
+    storage().setItem(key, raw);
+    assert.equal(a.getItem(key), raw);
+    storage().setItem(loginReviewKey('a'.repeat(64), 'legacy'), 'review');
+    assert.equal(a.getItem(key), null);
+    a.setItem(key, '[{"requestId":"other"}]');
+    a.removeItem(key);
+    assert.equal(b.getItem(key), raw);
+    storage().removeItem(loginReviewKey('a'.repeat(64), 'legacy'));
+  }
+});

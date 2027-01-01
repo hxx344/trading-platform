@@ -33,17 +33,20 @@ const WAITING_RECEIPT = '最终 nonce 已前进，保留费用并按原交易哈
 const RECEIPT_BATCH_SIZE = 20;
 const DEFERRED_PROBE_BATCH = 4;
 const RECENT_STATE_WINDOW = 120;
-const deferredProbeOffsets = new WeakMap<MevStore, Map<number, number>>();
+// 回执和占号线索是两个独立的轮询。节点不支持按哈希查交易时，线索查询仍不能跳过下一组回执。
+const deferredProbeOffsets = new WeakMap<MevStore, Map<number, { receipt: number; occupant: number }>>();
 
-function takeDeferredBatch(store: MevStore, nonce: number, list: readonly StoredTx[], limit: number): StoredTx[] {
+function takeDeferredBatch(store: MevStore, purpose: 'receipt' | 'occupant', nonce: number, list: readonly StoredTx[], limit: number): StoredTx[] {
   if (!list.length || limit <= 0) return [];
   let byNonce = deferredProbeOffsets.get(store);
   if (!byNonce) { byNonce = new Map(); deferredProbeOffsets.set(store, byNonce); }
-  const start = (byNonce.get(nonce) ?? 0) % list.length;
+  const offsets = byNonce.get(nonce) ?? { receipt: 0, occupant: DEFERRED_PROBE_BATCH };
+  const start = offsets[purpose] % list.length;
   const count = Math.min(limit, list.length);
   const picked: StoredTx[] = [];
   for (let i = 0; i < count; i++) picked.push(list[(start + i) % list.length]!);
-  byNonce.set(nonce, (start + count) % list.length);
+  offsets[purpose] = (start + count) % list.length;
+  byNonce.set(nonce, offsets);
   return picked;
 }
 
@@ -350,7 +353,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     ? pending.filter(tx => tx.nonce === due.nonce && deferredExpired.has(tx.hash))
     : [];
   if (deferredForDue.length && due) {
-    for (const tx of takeDeferredBatch(store, due.nonce, deferredForDue, DEFERRED_PROBE_BATCH)) {
+    for (const tx of takeDeferredBatch(store, 'receipt', due.nonce, deferredForDue, DEFERRED_PROBE_BATCH)) {
       deferred.delete(tx.hash);
       probedDeferred.add(tx.hash);
     }
@@ -415,7 +418,7 @@ export async function settleOpen(rpc: RpcClient, store: MevStore, operator: stri
     if (allMissing) {
       const unprobedCount = deferredForDue.length - probedDeferred.size;
       const occupantProbe = unprobedCount > 0
-        ? takeDeferredBatch(store, due.nonce, deferredForDue, Math.min(DEFERRED_PROBE_BATCH, unprobedCount))
+        ? takeDeferredBatch(store, 'occupant', due.nonce, deferredForDue, DEFERRED_PROBE_BATCH)
             .filter(tx => !probedDeferred.has(tx.hash))
         : [];
       try { occupant = await finalizedOccupant(rpc, operator, group, final, timeoutMs, occupantProbe); }

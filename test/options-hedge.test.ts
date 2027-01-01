@@ -726,6 +726,119 @@ test('M50 逐笔证据：已见成交写库持续失败后冷启动，查空不�
   await check('unknown', '0');
 }));
 
+test('M50 中断复核：旧库读取标记经重启，原号双读、完整历史和持仓齐备才核清，同号只读可审计', async () => {
+  const s = await setup({ missingSettleMs: 0 });
+  let engine = s.engine;
+  try {
+    const { task, hedge, order } = await lostPerp(s);
+    const saved = structuredClone(engine.state());
+    saved.tasks[task.id]!.hedge!.reconciliation!.readGuard = 'reading';
+    s.store.save(saved);
+    await engine.close();
+    engine = s.reopen();
+    const current = engine.state().tasks[task.id]!.hedge!;
+    const writes = () => s.fake.calls.filter(c => c.method === 'POST').length;
+    const before = writes();
+    s.fake.perpVisible = true;
+    const fills = s.fake.executions;
+    s.fake.executions = [];
+    await engine.reconcileOnce();
+    assert.deepEqual([current.status, current.reconciliation!.readGuard, current.filledQty], ['unknown', 'interrupted', '0.5']);
+    assert.match(current.message!, /逐笔/);
+    s.fake.executions = fills;
+    s.fake.perpSize = -0.3;
+    const review = { kind: 'hedge', link: hedge.link, id: task.id, requestId: 'recover_m50_01' };
+    const views = optionsViews(engine);
+    await assert.rejects(views.review(review), refused('read_only'));
+    await assert.rejects(views.review({ ...review, link: 'tph-0123456789abcdef', requestId: 'recover_m50_changed' }, 'session'), refused('review_changed'));
+    const blocked = await views.review(review, 'session');
+    assert.equal(blocked.settled, false);
+    assert.match(blocked.message, /持仓/);
+    assert.equal(current.reconciliation!.readGuard, 'interrupted');
+    assert.equal(views.tradeRequestStatus('evidence-review', review.requestId, 'another').state, 'unknown');
+    await engine.close();
+    engine = s.reopen();
+    s.fake.perpSize = -0.5;
+    const next = optionsViews(engine), retry = { ...review, requestId: 'recover_m50_02' };
+    assert.deepEqual(await next.review(review, 'session'), blocked);
+    const [settled] = await Promise.all([next.review(retry, 'session'), engine.reconcileOnce()]);
+    assert.equal(settled.settled, true);
+    assert.deepEqual(await next.review(retry, 'session'), settled);
+    await assert.rejects(next.review(retry, 'different'), refused('request_reused'));
+    await engine.close();
+    engine = s.reopen();
+    await engine.reconcileOnce();
+    const recovered = engine.state().tasks[task.id]!;
+    assert.deepEqual([recovered.status, recovered.hedge!.status, recovered.hedge!.orderId, recovered.hedge!.filledQty], ['completed', 'filled', order.orderId, '0.5']);
+    assert.equal(recovered.hedge!.reconciliation!.readGuard, undefined);
+    assert.equal(recovered.hedge!.reconciliation!.rebuilt?.position, '-0.5');
+    assert.equal(writes(), before);
+  } finally { await engine.close(); s.dispose(); }
+});
+
+test('M50 过窗复核：只在原发送时段逐笔读尽后核清部分成交撤余，查无、分页中断及累计回退保持待核', async () => {
+  let offset = 0;
+  const s = await setup({ missingSettleMs: 0, clockOffset: () => offset });
+  let engine = s.engine;
+  try {
+    const { task, order, fill, hedge } = await lostPerp(s);
+    const before = s.fake.calls.length;
+    offset = 6 * 86_400_000 + 60_000;
+    order.status = 'Cancelled';
+    order.cumExecQty = fill.execQty = '0.2';
+    s.fake.perpSize = -0.2;
+    const real = s.fake.fetch;
+    s.fake.executions = [];
+    await engine.reconcileOnce();
+    assert.equal(hedge.status, 'unknown');
+    s.fake.perpVisible = true;
+    s.fake.fetch = async (input, init) => {
+      const url = new URL(input);
+      if (url.pathname === '/v5/execution/list' && url.searchParams.get('category') === 'linear') {
+        return url.searchParams.has('cursor') ? fail(10016, 503) : ok({ category: 'linear', list: [fill], nextPageCursor: 'tail' });
+      }
+      return real(input, init);
+    };
+    await engine.reconcileOnce();
+    assert.deepEqual([hedge.status, hedge.filledQty], ['unknown', '0.2']);
+    await engine.close();
+    offset = 12 * 86_400_000;
+    engine = s.reopen();
+    const current = engine.state().tasks[task.id]!.hedge!;
+    s.fake.executions = [fill];
+    s.fake.fetch = real;
+    order.cumExecQty = '0.1';
+    await engine.reconcileOnce();
+    assert.deepEqual([current.status, current.filledQty], ['unknown', '0.2']);
+    order.cumExecQty = '0.2';
+    const save = s.store.save.bind(s.store);
+    s.store.save = (state, write) => {
+      if (current.status === 'partial') throw new Error('终态写入中断');
+      save(state, write);
+    };
+    await engine.reconcileOnce();
+    assert.deepEqual([current.status, current.reconciliation!.rebuilt], ['unknown', undefined]);
+    s.store.save = save;
+    await Promise.all([engine.reconcileOnce(), engine.reconcileOnce()]);
+    assert.deepEqual([current.status, current.filledQty, current.reconciliation!.rebuilt?.count], ['partial', '0.2', 1]);
+    await engine.close();
+    engine = s.reopen();
+    await engine.reconcileOnce();
+    assert.equal(engine.state().tasks[task.id]!.status, 'completed');
+    const calls = s.fake.calls.slice(before);
+    assert.ok(!calls.some(call => call.method === 'POST'));
+    for (const path of ['/v5/order/history', '/v5/execution/list']) {
+      const reads = calls.filter(call => call.path === path && call.params.get('category') === 'linear');
+      assert.ok(reads.length >= 3);
+      for (const { params } of reads) {
+        assert.equal(params.get('orderLinkId'), hedge.link);
+        assert.ok(Number(params.get('startTime')) <= hedge.createdAt! && Number(params.get('endTime')) >= Number(fill.execTime));
+        assert.ok(Number(params.get('endTime')) - Number(params.get('startTime')) < 7 * 86_400_000);
+      }
+    }
+  } finally { await engine.close(); s.dispose(); }
+});
+
 test('M50 逐笔证据：旧 order/0 可能来自缺成交类型，不能按零结清', () => replayRecovery(async ({ s, task, order, restart, check }) => {
   const saved = structuredClone(s.engine.state());
   const old = saved.tasks[task.id]!.hedge!;

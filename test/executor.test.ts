@@ -1386,6 +1386,42 @@ test('P1-1 人工接管后禁止按平仓持仓将 unknown 篡改为 not-created
   h.advance(h.ex.budgets.historyRetentionMs + 1_000);
   const pruned = h.ex.prune();
   assert.ok(pruned.events > 0 && pruned.commands > 0, '已收敛的人工接管任务应可被 prune 回收');
+  assert.equal(h.ex.confirmedJobStops([]), null);
+  const first = h.ex.handoffs().items[0]!;
+  assert.ok(first.review);
+  const input = { jobId, review: first.review, requestId: randomUUID() };
+  const sends = [h.binance.calls.place, h.binance.calls.cancel, h.bybit.calls.place];
+  await Promise.all([h.ex.reviewHandoff(input, SESSION), h.ex.reviewHandoff(input, SESSION)]);
+  assert.equal(h.binance.calls.query - queriesBefore, 4);
+  assert.equal(h.ex.handoffs().items[0]?.lastReview?.count, 1);
+  await assert.rejects(h.ex.reviewHandoff(input, 'other'), { code: 'request_reused' });
+  await assert.rejects(h.ex.reviewHandoff({ ...input, requestId: randomUUID() }, SESSION), { code: 'handoff_changed' });
+  assert.equal(h.ex.confirmedJobStops([]), null);
+  h.clock.now += 61_000;
+  assert.equal(h.restart().acquire(), true);
+  h.ex.prune();
+  h.binance.clearFaults();
+  await h.ex.tickJobs();
+  const retry = h.ex.handoffs().items[0]!;
+  assert.equal(retry.lastReview?.requestId, input.requestId);
+  assert.equal(h.binance.calls.query - queriesBefore, 4);
+  const second = { jobId, review: retry.review, requestId: randomUUID() };
+  const bind = (accountId: string) => h.ex.registerAccount({ venue: 'binance', environment: 'simulated',
+    accountId, accountMode: 'standard', credentialVersion: 2 });
+  bind('BN3003');
+  await assert.rejects(h.ex.reviewHandoff(second, SESSION), { code: 'binding_changed' });
+  assert.equal(h.ex.confirmedJobStops([]), null);
+  assert.equal(h.binance.calls.query - queriesBefore, 4);
+  bind('BN1001');
+  await Promise.all([h.ex.reviewHandoff(second, SESSION), h.ex.reviewHandoff(second, SESSION)]);
+  assert.equal(h.binance.calls.query - queriesBefore, 5);
+  assert.equal(opState(h, jobId, 0), 'filled');
+  assert.equal(h.ex.jobView(jobId).legs[0].filledQuantity, '1');
+  assert.equal(h.ex.handoffs().items.length, 0);
+  assert.equal(h.ex.confirmedJobStops([]), 0);
+  assert.deepEqual([h.binance.calls.place, h.binance.calls.cancel, h.bybit.calls.place], sends);
+  assert.equal(h.ex.jobView(jobId).locked, false);
+  assert.ok(h.ex.jobView(jobId).events.some(item => item.type === 'handoff-reviewed'));
 }, { budgets: { createObserveMs: 1_000, createArrivalMarginMs: 1_000, absentSpacingMs: 500, absentChecks: 2, unresolvedGraceMs: 1_000, historyRetentionMs: 60_000 } }));
 
 test('P2-1 attention 自动撤单遇间歇 not-sent 回退 manualStops，网络恢复后仍能撤单完成', () => withHarness(async h => {

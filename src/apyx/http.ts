@@ -2,7 +2,7 @@
 // - GET /api/apyx、GET /api/apyx/history 允许 public 只读令牌访问（touch: false，0 外网请求）；
 // - GET /api/apyx/exec/state、GET /api/apyx/flash-loop/state 允许 portfolio 只读令牌访问（经白名单投影与脱敏，0 外网请求）；
 // - 其余历史明细（exec/history、flash-loop/history）、告警与全部写操作仅限已登录页面会话（只读令牌返回 403）。
-import { ContractError, exactKeys, parsePage } from '../contracts.ts';
+import { ContractError, exactKeys, parsePage, text } from '../contracts.ts';
 import type { ModuleHttp, ModuleJsonReply, ModuleRequest, ModuleRoute } from '../module-routes.ts';
 import { readTokenApyxExecView, readTokenApyxFlashLoopView } from '../read-token.ts';
 import { validTradeRequestId, type TradeRequestStatusReader } from '../trade-request.ts';
@@ -83,6 +83,16 @@ function requireRequestId(raw: unknown): string {
   return raw;
 }
 
+async function reviewInput(request: ModuleRequest) {
+  const body = exactKeys(await request.readJson(), ['requestId', 'positionId', 'clientOrderId', 'expectedEvidence']);
+  return {
+    requestId: requireRequestId(body.requestId),
+    positionId: text(body.positionId, '原仓位', /^[\x21-\x7e]{1,256}$/),
+    clientOrderId: text(body.clientOrderId, '原客户订单号'),
+    expectedEvidence: text(body.expectedEvidence, '冻结证据版本', /^[a-f0-9]{64}$/),
+  };
+}
+
 function parseModeFilter(raw: string | null): ApyxExecMode | 'all' {
   if (raw === 'observe' || raw === 'live' || raw === 'all') return raw;
   return 'all';
@@ -97,9 +107,11 @@ export function apyxTradeRequests(
       'config', 'start', 'pause', 'stop', 'emergency-cancel', 'unwind', 'dismiss', 'approve',
       'vault-emergency-pause', 'vault-invalidate', 'kyber-cancel-orders', 'kyber-advance-nonce',
       'fl-config', 'fl-start', 'fl-pause', 'fl-stop', 'fl-trigger', 'fl-live-test-open', 'fl-deloop', 'fl-dismiss',
-      'fl-emergency-pause', 'fl-reset-reverts',
+      'fl-emergency-pause', 'fl-reset-reverts', 'review-strc', 'fl-review-strc',
     ],
     writePaths: [
+      `${EXEC_BASE}/review-strc`,
+      `${FL_BASE}/review-strc`,
       `${EXEC_BASE}/config`,
       `${EXEC_BASE}/start`,
       `${EXEC_BASE}/pause`,
@@ -339,6 +351,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
           mode: parseModeFilter(searchParams.get('mode')),
         }));
       }),
+      execRoute('POST', `${EXEC_BASE}/review-strc`, async (exec, request, sessionId) =>
+        ok(await exec.reviewStrc(await reviewInput(request), sessionId)), 20_000),
       execRoute('POST', `${EXEC_BASE}/config`, async (exec, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
         return ok(await exec.saveConfig({
@@ -551,6 +565,8 @@ export function apyxHttp(apyx: ApyxViews | undefined): ModuleHttp {
         );
         return ok(await fl.quotePreview(body, request.signal));
       }, 20_000),
+      flRoute('POST', `${FL_BASE}/review-strc`, async (fl, request, sessionId) =>
+        ok(await fl.reviewStrc(await reviewInput(request), sessionId)), 20_000),
       flRoute('POST', `${FL_BASE}/config`, async (fl, request, sessionId) => {
         const body = exactKeys(await request.readJson(), ['requestId', 'expectedRevision', 'config']);
         // HTTP 写入入口经 fl.saveConfig -> validateFlashLoopConfig（allowUnknown=false）严格拒绝未知字段

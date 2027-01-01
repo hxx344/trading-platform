@@ -10,6 +10,7 @@ export interface OptionsHttpViews {
   plan(body: unknown): Promise<unknown>;
   start(body: unknown, subject?: string): Promise<unknown>;
   stop(taskId: string, body: unknown, subject?: string): unknown;
+  review?(body: unknown, subject?: string): Promise<unknown>;
   autoOpen(body: unknown, subject?: string): unknown;
   rfq(): unknown;
   rfqCreate(body: unknown, subject?: string): Promise<unknown>;
@@ -35,7 +36,7 @@ const subject = (request: ModuleRequest): string | undefined => request.access =
 
 export function optionsTradeRequests(view: OptionsHttpViews | undefined): TradeRequestStatusReader {
   return {
-    operations: ['task-start', 'task-stop', 'auto-open', 'rfq-create', 'rfq-execute', 'rfq-cancel'],
+    operations: ['task-start', 'task-stop', 'auto-open', 'rfq-create', 'rfq-execute', 'rfq-cancel', 'evidence-review'],
     writePaths: [`${prefix}tasks`, stopTask, `${prefix}auto-open`, `${prefix}rfq`, `${prefix}rfq/execute`, `${prefix}rfq/cancel`],
     read({ operation, requestId }, context) {
       return view?.tradeRequestStatus?.(operation, requestId, context.subject) ?? { state: 'unavailable' };
@@ -57,6 +58,7 @@ const routes = [
   route('POST', `${prefix}plans`, async (view, request) => ok(await view.plan(await request.readJson()))),
   route('POST', `${prefix}tasks`, async (view, request) => ok(await view.start(await request.readJson(), subject(request)))),
   route('POST', stopTask, async (view, request) => ok(await view.stop(request.params[0]!, await request.readJson(), subject(request)))),
+  route('POST', `${prefix}review`, async (view, request) => view.review ? ok(await view.review(await request.readJson(), subject(request))) : unavailable),
   route('POST', `${prefix}auto-open`, async (view, request) => ok(await view.autoOpen(await request.readJson(), subject(request)))),
   route('GET', `${prefix}rfq`, view => ok(view.rfq())),
   route('POST', `${prefix}rfq`, async (view, request) => ok(await view.rfqCreate(await request.readJson(), subject(request)))),

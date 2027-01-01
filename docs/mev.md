@@ -228,3 +228,10 @@ sudo bash install-mev-worker.sh --uninstall # 节点机执行
 - **影响面与待改文件**：`src/eth/{mev-share,node-stream}.ts`、`src/mev/{backrun,store}.ts`（`src/mev/store.ts` 仅补 `PRAGMA journal_size_limit = 67108864`）、`src/service/{mev,mev-stop-receipts}.ts` 及测试 `test/chain-quant-audit-fixes.test.ts`、`test/mev-{backrun,stop-receipts}.test.ts`、文档 `docs/mev.md`。
 - **失败路径与回滚版本**：不确定 Relay 错误保持 `'unknown'` 继续按原哈希核对；订阅发送失败保持 `http_fallback` 并按退避重连；异 `subject` 查询暂存停止回执仍返回 `unknown`，补记库锁冲突时 fail-closed 返回 `unavailable`。零库表 schema 与配置契约改动，回滚基线为 **`v0.392.1`**（同时无损兼容 `v0.391.2`；回滚前先停实盘并核清在途交易，主平台与 Worker 配套回退）。
 - **范围外**：不修改 `contracts/MevExecutor.sol`、远端 HMAC 协议、前端 `web/src/mev/**` 或 `scripts/test.ts`。
+
+## 过期哈希的独立轮询（R3，回滚 v0.438.3）
+
+- 非归档节点即使不能按哈希获取交易线索，仍逐批核完整个同 nonce 队列的回执。src/mev/sender.ts 分开维护回执和占号查询进度，test/mev-engine.test.ts 覆盖多种队列长度、节点缺失及恢复。
+- 缺规范链、最终性或费用证据时保留原哈希和费用预留，停止新增后可在交易记录核查并恢复节点取证。不得因查无、过期或重启再广播。沿用原交易日、重组和费用处理，不改签名、策略和上链参数。回退前停实盘核清在途，主平台和 Worker 配套回退。
+- 人工交接覆盖 `src/mev/{engine,views,http}.ts`、交易页及替身。交易页从未结账本单独列出原号，不受最近 60 笔限制。登录后在观察模式选择目标，导出带审计编号的待核记录，供节点维护人员按钱包、nonce、候选哈希、区块和回执逐项核查。仅提取已有证据，不调用签名或广播，不切换模式，不改账、不释放费用。目标或账户变化时拒绝，远端无证据、快照过期均不得宣称安全。主平台和 Worker 同步升级后可查看完整交接信息，不增加远端控制命令。
+- 在「MEV 套利 → 交易 → 待核交易交接」下载 JSON。文件名中的交接编号对应安全审计中的 `POST /api/mev/transactions/<UUID>/review`。同号候选仅取本页快照，超过 512 笔每分钟轮换一页，并标出数量和范围。记录只表示待核。恢复历史节点读取后，保持观察模式等待原号自动核清。

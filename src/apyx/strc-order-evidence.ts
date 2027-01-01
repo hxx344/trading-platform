@@ -73,6 +73,38 @@ export function strcFrozenReason(store: Ledger, order: ApyxHedgeRecord): string 
   catch (error) { if (error instanceof StrcOrderFrozen) return error.message; throw error; }
 }
 
+/** 仅允许人工复核读写故障。编号、归属冲突或缺失的冻结依据不能被新的正常回报抹掉。 */
+export function frozenStrcEvidence(store: Ledger, order: ApyxHedgeRecord) {
+  const account = order.binanceAccountKey;
+  const raw = store.getMeta(strcEvidenceKey(order.clientOrderId));
+  const meta = raw === null ? null : JSON.parse(raw) as Evidence;
+  if (!account || order.mode !== 'live' || !['inflight', 'unknown'].includes(order.status)
+    || (meta && (meta.account !== account || meta.positionId !== order.positionId
+      || !meta.remoteId || (order.remoteId && meta.remoteId !== order.remoteId)))) {
+    throw new StrcOrderFrozen('原账户、仓位或交易所编号与冻结证据不符');
+  }
+  const remoteId = order.remoteId ?? meta?.remoteId;
+  const marks = [order.error?.startsWith(FROZEN) ? order.error : null, meta?.blocked, failedWrites.get(store)?.get(order.clientOrderId)]
+    .filter((m): m is string => Boolean(m));
+  if (!marks.length || !remoteId) throw new StrcOrderFrozen('缺少原交易所编号或冻结记录');
+  let floor = meta?.floor;
+  const valid = (f: CancelEvidence) => Number.isSafeInteger(f.updatedAt) && f.updatedAt >= 0
+    && typeof f.filledQuantity === 'string' && cmp(f.filledQuantity, '0') >= 0 && cmp(f.filledQuantity, order.qty) <= 0;
+  if (meta && (!floor || !valid(floor))) throw new StrcOrderFrozen('冻结时标或成交下限不完整');
+  // 旧库可能只写成原行或元数据之一。分别取两份下限的最大值，不能用较弱的新记录覆盖。
+  for (const mark of marks) {
+    const prefix = `${FROZEN}，${order.clientOrderId} `;
+    const match = mark.startsWith(prefix) && /^受理或成交证据读写失败(?:，保护性撤单后待核)?，已见累计下限 ([0-9.]+)，时标 (\d+)，禁止自动查撤和重发，须人工核对原单归属$/.exec(mark.slice(prefix.length));
+    if (!match) throw new StrcOrderFrozen('原号或归属存在冲突，须先核对交易所原始记录及两份账本');
+    const seen = { filledQuantity: match[1]!, updatedAt: Number(match[2]) };
+    if (!valid(seen)) throw new StrcOrderFrozen('原行缺少有效的成交下限或时标');
+    floor = !floor ? seen : { ...floor, updatedAt: Math.max(floor.updatedAt, seen.updatedAt),
+      filledQuantity: cmp(floor.filledQuantity, seen.filledQuantity) < 0 ? seen.filledQuantity : floor.filledQuantity };
+  }
+  if (!floor) throw new StrcOrderFrozen('缺少已见成交下限');
+  return { account, positionId: order.positionId, remoteId, floor, marks };
+}
+
 /** 在持仓事务内复核，不允许旧内存副本在回调写入较强证据后入账或删除冻结。 */
 export function checkStrcBooking(
   store: Ledger, order: ApyxHedgeRecord | null, next: ApyxHedgeRecord, report?: OrderReport,

@@ -8,7 +8,7 @@ import { openOptionsStore } from '../../src/options/store.ts';
 import { DEFAULT_ESTIMATES } from '../../src/options/strategy.ts';
 import { optionsViews } from '../../src/service/options.ts';
 import { TRADE_REQUEST_STATUS_PATH, tradeRequestWritePath } from '../../src/trade-request.ts';
-import { FakeOptions, UID } from '../../test/options-fake.ts';
+import { FakeOptions, FRIDAY, UID } from '../../test/options-fake.ts';
 import { freeze, json, launchBrowser, openPage, serve, visibleText } from './fixture.mjs';
 
 let browser;
@@ -16,6 +16,83 @@ before(async () => { browser = await launchBrowser(); });
 after(() => browser?.close());
 
 const WRITE = tradeRequestWritePath('/api/options/tasks');
+
+for (const kind of ['hedge', 'rfq']) test(`期权原号复核 ${kind}：组合页核对缺项和结清，1280/390 只查原号`, async t => {
+  const now = () => FRIDAY;
+  const fake = new FakeOptions(now);
+  let engine, id;
+  const site = await serve(t, async h => {
+    fake.permissions = { ContractTrade: ['Order', 'Position'], Derivatives: [], Wallet: [], Spot: [], Options: ['OptionsTrade'] };
+    const client = createOptionsClient({ credentials: { apiKey: 'fixture', apiSecret: 'fixture' }, fetchImpl: fake.fetch.bind(fake) });
+    const market = createOptionMarket(client, { now });
+    const store = openOptionsStore(join(h.dir, 'options.sqlite'));
+    const make = () => createOptionsEngine({ client, market, store, uid: UID, now, sleep: async () => {}, pollMs: 10, sampleMs: 10,
+      settings: { maxRiskUsd: 50_000, maxMarginUsd: 50_000, legQty: '1', strategyMode: kind === 'hedge' ? 'trend_m50' : 'iron_condor', estimates: DEFAULT_ESTIMATES, orderTimeoutMs: 600 },
+    });
+    engine = make();
+    t.after(async () => { await engine.close(); store.close(); });
+    await market.refresh();
+    if (kind === 'hedge') {
+      fake.perpMode = 'lost';
+      await engine.trendTick();
+      const plan = await engine.createPlan({ operation: 'open', hedgeRatioPct: 50 });
+      id = (await engine.startTask({ planId: plan.planId, confirmLive: true, requestId: 'browser_hedge' })).taskId;
+      for (let i = 0; i < 200 && engine.state().tasks[id].status !== 'recovery_needed'; i++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.equal(engine.state().tasks[id].status, 'recovery_needed');
+      const saved = structuredClone(engine.state());
+      saved.tasks[id].hedge.reconciliation.readGuard = 'reading';
+      store.save(saved);
+      await engine.close();
+      engine = make();
+      await engine.reconcileOnce();
+    } else {
+      id = (await engine.createRfq({ confirmLive: true, requestId: 'browser_rfq' })).rfqId;
+      fake.executeOutcome = 'pending';
+      await engine.executeQuote({ rfqId: id, quoteId: fake.addQuote({ quoteId: 'a' }), confirmLive: true });
+    }
+    return { views: { options: optionsViews(engine) } };
+  });
+  const before = fake.calls.length;
+  const page = await openPage(t, browser, site);
+  await page.goto(site.origin + (kind === 'hedge' ? '/#/options/orders' : '/#/options/rfq'));
+  const review = page.getByRole('button', { name: kind === 'hedge' ? '复核永续原单' : '复核询价成交' });
+  const requests = [];
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await review.waitFor();
+    const rect = await review.boundingBox();
+    assert.ok(rect && rect.x >= 0 && rect.x + rect.width <= width);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1));
+    await page.screenshot({ animations: 'disabled' });
+    if (width === 390) {
+      if (kind === 'hedge') fake.perpVisible = true;
+      else fake.settleRfq('a');
+    }
+    const response = page.waitForResponse(res => res.url().endsWith('/api/options/review'));
+    await review.click();
+    const result = await response;
+    const body = result.request().postDataJSON();
+    requests.push(body.requestId);
+    assert.equal(body.id, id);
+    assert.equal(body.kind, kind);
+    assert.equal(result.status(), 200);
+    const answer = await result.json();
+    assert.equal(answer.settled, width === 390);
+    if (width === 1280) {
+      assert.match(answer.message, /原关联号|尚未核齐/);
+      await page.getByText(answer.message, { exact: true }).first().waitFor();
+    }
+  }
+  assert.notEqual(requests[0], requests[1]);
+  assert.ok(!fake.calls.slice(before).some(call => call.method === 'POST'));
+  assert.equal(Object.keys(engine.state().tasks).length, 1);
+  await page.reload();
+  if (kind === 'hedge') {
+    await page.getByText(/最近结束的组合 · 1 笔/).click();
+    await visibleText(page.locator('.execution-hedge'), /已成交/);
+  } else await page.getByText(/上一笔询价已成交/).first().waitFor();
+  assert.equal(await review.count(), 0);
+});
 
 async function desk(t) {
   let at = Date.parse('2026-11-13T08:13:59Z');

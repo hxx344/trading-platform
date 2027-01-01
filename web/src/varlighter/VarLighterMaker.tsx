@@ -251,6 +251,22 @@ export function VarLighterMaker({
     done: () => `已解除 ${pairKey} 实盘人工确认锁定`,
   });
 
+  const recordArchiveHandoff = (pairKey: string) => opWrite.confirmAndRun({
+    key: `maker-handoff:${pairKey}`,
+    confirm: {
+      title: '登记人工接管并保留隔离',
+      message: `请在原账户逐户核对 ${pairKey} 的原单、成交和分片实仓。登记后该配对继续锁定，不会发单、撤单或改账。`,
+      confirmLabel: '登记接管',
+      tone: 'danger',
+    },
+    send: async () => {
+      const result = await dexCommand('maker-clear-attention', { handoffPairKey: pairKey, confirm: true });
+      await live.refresh();
+      return result;
+    },
+    done: () => `已记录 ${pairKey} 人工接管，保留隔离`,
+  });
+
   const filteredCandidates = data.candidates.filter(c => {
     if (venueFilter) {
       const ext = c as MakerView['candidates'][number] & MakerCandidateM2Ext;
@@ -312,6 +328,14 @@ export function VarLighterMaker({
         {liveStatus.pendingReconcilePairs.length > 0 ? `原号待核挂起（阻塞同对新单）：${liveStatus.pendingReconcilePairs.join('、')}；` : ''}
         {liveStatus.attentionPairs.length > 0 ? `残腿/对冲待人工确认：${liveStatus.attentionPairs.join('、')}；` : ''}
         {liveStatus.adlIncidents.filter(a => a.status !== 'done').map(a => `ADL 同步减仓 ${a.pairKey}（${a.status}，已减 ${a.reducedQty}/${a.adlQty}）`).join('；')}
+        {liveStatus.archiveHandoffs?.map(({ pairKey, reason, at }) => (
+          <div key={pairKey}>
+            {pairKey} · {reason}
+            {at !== null ? <strong> 已登记人工接管，继续隔离</strong>
+              : <button type="button" className="button secondary" disabled={opWrite.busy !== null}
+                onClick={() => void recordArchiveHandoff(pairKey)}>登记人工接管</button>}
+          </div>
+        ))}
         {[...new Set([
           ...liveStatus.attentionPairs,
           ...liveStatus.adlIncidents.filter(a => a.status === 'manual_review').map(a => a.pairKey),
@@ -320,7 +344,7 @@ export function VarLighterMaker({
             {[...new Set([
               ...liveStatus.attentionPairs,
               ...liveStatus.adlIncidents.filter(a => a.status === 'manual_review').map(a => a.pairKey),
-            ])].map(pk => (
+            ])].filter(pk => !liveStatus.archiveHandoffs?.some(row => row.pairKey === pk)).map(pk => (
               <button
                 key={pk}
                 type="button"

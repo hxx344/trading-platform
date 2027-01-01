@@ -30,6 +30,7 @@ export interface RfqRecord {
   /** The quote sent for execution, its prices, and the chain price of each leg at that moment (for 价差 in the ledger). */
   selectedQuoteId: string | null; selectedDesk: string | null; selectedPrices: Record<string, number> | null; executionChain: Record<string, number> | null;
   executionStartedAt: number | null; executionResolved: boolean;
+  filledSeenAt?: number; reviewAlerted?: boolean;
   /** Local identity of the current execution or cancellation, independent of the venue's RFQ and quote IDs. */
   tradeAttemptId?: string;
   /** Filled and turned into the tracked strategy (an RFQ opening task with its journal entries). */
@@ -183,9 +184,11 @@ export function counterpartiesFrom(config: Row): string[] {
  * whether the trade list reports it from our side or the quoter's is not confirmed live (the symbol and quantity are).
  */
 export function filledOrders(rfq: RfqRecord, rows: readonly Row[]): Record<string, { orderId: string; price: number }> | null {
-  const trade = rows.find(row => row.rfqId === rfq.rfqId && row.status === 'Filled');
+  const filled = rows.filter(row => row.status === 'Filled');
+  const trade = filled[0];
   if (!trade) return null;
   if (!Array.isArray(trade.legs)) throw new Error('询价成交记录缺少腿');
+  const orderIds = new Set<string>();
   const result: Record<string, { orderId: string; price: number }> = {};
   for (const leg of rfq.legs) {
     const match = (trade.legs as Row[]).filter(item => item?.symbol === leg.symbol);
@@ -193,11 +196,17 @@ export function filledOrders(rfq: RfqRecord, rows: readonly Row[]): Record<strin
     const item = match[0]!;
     let qty: string;
     try { qty = decimal(item.qty, 'positive'); } catch { throw new Error(`询价成交数量无效（${leg.symbol}）`); }
-    if (cmp(qty, leg.qty) !== 0 || Number(item.resultCode ?? 0) !== 0 || typeof item.orderId !== 'string' || !item.orderId) throw new Error(`询价成交的数量或结果与询价不一致（${leg.symbol}）`);
+    if (cmp(qty, leg.qty) !== 0 || (item.resultCode !== 0 && item.resultCode !== '0') || typeof item.orderId !== 'string' || !item.orderId.trim() || orderIds.has(item.orderId)) throw new Error(`询价成交的订单编号、数量或结果与询价不一致（${leg.symbol}）`);
+    orderIds.add(item.orderId);
     const price = Number(item.price);
     if (!Number.isFinite(price) || !(price > 0)) throw new Error(`询价成交价格无效（${leg.symbol}）`);
+    if (price !== rfq.selectedPrices?.[leg.symbol]) throw new Error(`询价成交价格与报价不一致（${leg.symbol}）`);
     result[leg.symbol] = { orderId: item.orderId, price };
   }
   if ((trade.legs as Row[]).length !== rfq.legs.length) throw new Error('询价成交记录的腿数与询价不一致');
+  if (filled.length !== 1 || !rfq.selectedQuoteId || trade.rfqId !== rfq.rfqId || trade.rfqLinkId !== rfq.linkId
+    || trade.quoteId !== rfq.selectedQuoteId || (trade.quoteSide !== undefined && trade.quoteSide !== 'Sell')) {
+    throw new Error('询价成交记录重复，或询价号、关联号、报价号与原请求不一致');
+  }
   return result;
 }

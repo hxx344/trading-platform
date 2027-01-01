@@ -1,5 +1,6 @@
 // Apyx CoW/Kyber 重启安全自动恢复、实盘阻塞检查与状态/历史视图装配子模块。
 import { anySignal } from '../../any-signal.mjs';
+import { frozenStrcOrders } from '../strc-review.ts';
 import type { PageCursor } from '../../contracts.ts';
 import { add, cmp, sub } from '../../decimal.ts';
 import { lower } from '../../mev/codec.ts';
@@ -967,6 +968,7 @@ export function stateView(eng: ExecEngineHost, options: { touch?: boolean } = {}
   const liveBlockers = eng.computeLiveBlockers();
 
   return {
+    frozenStrc: frozenStrcOrders(eng.store),
     available: !eng.closed,
     mode: eng.mode,
     status: eng.status,

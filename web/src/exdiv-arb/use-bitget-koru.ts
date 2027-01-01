@@ -957,6 +957,21 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
     }
   };
 
+  const confirmRotation = async (accountId: string | undefined, scope: string | undefined) => {
+    if (!scope) return true;
+    const ok = await confirm('该专户仍有未决委托。原样保存保留现有版本。若更换密钥，只能绑定原 UID 和原账户模式。请在交易所处理原单余量，再点“全部账户原号核单”只读复核旧单。', {
+      title: '确认未决专户凭据', confirmLabel: '确认同户保存', tone: 'danger',
+    });
+    if (!ok || !isAlive()) return false;
+    const current = stateRef.current?.accounts;
+    if (pollBlockedRef.current || !current || ![current.bitget, current.binance, ...current.okx]
+      .some(a => a.accountId === accountId && a.pendingReviewId === scope)) {
+      setBanner({ tone: 'warning', text: '专户或未决委托已变化，请刷新核对后重新保存。' });
+      return false;
+    }
+    return true;
+  };
+
   const onSaveBitgetAccount = async () => {
     if (busyRef.current) return;
     const errMsg = validateBitgetAccountInput({
@@ -975,10 +990,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       apiKey: bitgetApiKey.trim(),
       apiSecret: bitgetApiSecret.trim(),
       passphrase: bitgetPassphrase,
+      pendingReviewId: state?.accounts.bitget.pendingReviewId,
     };
     setBusySync('save-bitget');
     setBanner(null);
     try {
+      if (!await confirmRotation(state?.accounts.bitget.accountId, payload.pendingReviewId)) return;
       await credIdsRef.current.run('bg-account-bitget', `${payload.label}:${payload.apiKey.slice(-6)}`, requestId =>
         writeTradeRequest(`${BASE}/accounts/bitget`, { requestId, ...payload }, { timeoutMs: 25_000 }));
       clearBitgetSecrets();
@@ -1009,10 +1026,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       accountMode: binanceAccountMode,
       apiKey: binanceApiKey.trim(),
       apiSecret: binanceApiSecret.trim(),
+      pendingReviewId: state?.accounts.binance.pendingReviewId,
     };
     setBusySync('save-binance');
     setBanner(null);
     try {
+      if (!await confirmRotation(state?.accounts.binance.accountId, payload.pendingReviewId)) return;
       await credIdsRef.current.run('bg-account-binance', `${payload.label}:${payload.accountMode}:${payload.apiKey.slice(-6)}`, requestId =>
         writeTradeRequest(`${BASE}/accounts/binance`, { requestId, ...payload }, { timeoutMs: 25_000 }));
       clearBinanceSecrets();
@@ -1071,10 +1090,12 @@ export function useBitgetKoru(onExpired: () => void, enabled = true) {
       apiKey: okxRotateApiKey.trim(),
       apiSecret: okxRotateApiSecret.trim(),
       passphrase: okxRotatePassphrase,
+      pendingReviewId: state?.accounts.okx.find(a => a.accountId === accountId)?.pendingReviewId,
     };
     setBusySync(`okx-rotate-${accountId}`);
     setBanner(null);
     try {
+      if (!await confirmRotation(accountId, payload.pendingReviewId)) return false;
       await credIdsRef.current.run('bg-okx-cred', `${accountId}:${payload.apiKey.slice(-6)}`, requestId =>
         writeTradeRequest(`${BASE}/accounts/okx/credentials`, { requestId, ...payload }, { timeoutMs: 25_000 }));
       clearOkxRotateSecrets();

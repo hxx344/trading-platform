@@ -7,6 +7,7 @@ import { APYX_DECIMALS } from '../../src/apyx/contracts.ts';
 import { APYX_MAX_TIERS, buildCowOrderEvidenceView, type ApyxExecMode } from '../../src/apyx/exec-types.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { ApyxStrcReview } from './ApyxStrcReview.tsx';
 import {
   boundVaultFundingBlocker,
   readVaultBinding,
@@ -495,6 +496,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       }),
       timeoutMs: 30_000,
       tradeOpts: {
+        targetKey: posId,
         accepts: reply => {
           const after = reply.activePositions.find(p => p.id === posId);
           if (!after) return true;
@@ -534,6 +536,7 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
       body: requestId => ({ requestId, note: '页面人工核实归档' }),
       timeoutMs: 15_000,
       tradeOpts: {
+        targetKey: posId,
         accepts: reply => {
           const after = reply.activePositions.find(p => p.id === posId);
           return !after || after.status === 'closed';
@@ -734,6 +737,10 @@ export function ApyxTradeTab({ state, liveError, onRefresh, onCommit, onExpired 
 
   return <div className="apyx-body">
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
+    <ApyxStrcReview engine="exec" rows={state.frozenStrc}
+      stopped={(state.status === 'stopped' || state.status === 'halted') && state.autoResume?.state !== 'pending'}
+      busy={Boolean(busy)} isBusy={() => Boolean(busyRef.current)} setBusy={setBusySync}
+      setNotice={setNotice} onExpired={onExpired} onRefresh={onRefresh} />
     <AutoResumeCallout
       autoResume={state.autoResume}
       dismissedAt={dismissedAutoResumeAt}

@@ -9,6 +9,7 @@ import type { NativeSpreadDetails as DetailsView } from '../../../src/native-spr
 import type { NativeAccountPortfolioView, NativePortfolioView, NativeSpreadPositionPair, NativeUnmatchedPosition } from '../../../src/dual-leg/native-portfolio.ts';
 import { NATIVE_BASES, NATIVE_SYMBOLS, isNativeSymbol, nativeBaseOf, nativeVenueSymbol, normalizeNativeSymbol } from '../../../src/live/native-symbols.ts';
 import { api, ApiError, writeTradeRequest } from '../api.ts';
+import { loginStorage } from '../shared/trade-session.ts';
 import { useDialogGuard } from '../AppDialog.tsx';
 import { Choice, JobsSection } from '../dual-leg/trading-shared.tsx';
 import '../dual-leg/trading.css';
@@ -809,7 +810,7 @@ function Ticket({
   onAccepted: (job: string | null) => void;
   onExpired: () => void;
 }) {
-  const [store] = useState(() => nativeCommandStore(location.pathname, () => window.sessionStorage));
+  const [store] = useState(() => nativeCommandStore(location.pathname, () => loginStorage(window.sessionStorage)));
   const [record, setRecord] = useState(store.read);
   const pending = isNativeCommand(record) ? record : null;
   const [lookup, setLookup] = useState<NativeCommand | null>(() => pending);

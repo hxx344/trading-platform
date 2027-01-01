@@ -400,6 +400,8 @@ export interface ExternalPositionInfo {
 }
 
 export interface BitgetKoruAccountView {
+  /** 此专户仍有旧单时，绑定换密钥前需要确认的原单范围。 */
+  pendingReviewId?: string;
   accountId: string;
   venue: BitgetKoruVenue;
   source: BitgetKoruAccountSource;

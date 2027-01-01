@@ -494,6 +494,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   const rebalancePosts = [];
   const okxUpdatePosts = [];
   const imports = [];
+  const pendingReviews = [];
   const stopPosts = [];
   const stopPath = tradeRequestWritePath('/api/exdiv-arb/bitget-koru/stop');
   let dropNextStop = false;
@@ -577,6 +578,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
     for (const venue of ['bitget', 'binance']) {
       await page.route('**' + tradeRequestWritePath('/api/exdiv-arb/bitget-koru/accounts/' + venue), async route => {
         const body = route.request().postDataJSON();
+        if (body.source === 'dedicated' && body.pendingReviewId) pendingReviews.push(body.pendingReviewId);
         if (body.source !== 'dedicated') {
           imports.push(body);
           if (Object.values(currentState.accounts[venue].ownedQtyBySymbol).some(q => Number(q) !== 0)) {
@@ -913,12 +915,20 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   assert.equal(handoffPosts[0].confirmed, true);
 
   // 5) 凭据保存后清零
+  currentState.accounts.bitget.pendingReviewId = 'review-original';
+  await desktop.getByTestId('bg-refresh-btn').click();
+  await desktop.locator('[data-testid="bg-refresh-btn"]:not([disabled])').waitFor();
   await desktop.locator('[data-testid="bg-account-bitget"] summary').click();
   await desktop.locator('[data-testid="bg-cred-bitget-key"]').fill('bg_test_key_123456');
   await desktop.locator('[data-testid="bg-cred-bitget-secret"]').fill('bg_test_secret_123456');
   await desktop.locator('[data-testid="bg-cred-bitget-pass"]').fill('bg_test_pass_123456');
   await desktop.locator('[data-testid="bg-cred-bitget-save"]').click();
+  await desktop.getByRole('dialog').getByText(/原样保存保留现有版本/).waitFor();
+  assert.deepEqual(pendingReviews, []);
+  await desktop.getByRole('button', { name: '确认同户保存' }).click();
   await desktop.getByText(/本地密钥已清零/).waitFor();
+  assert.deepEqual(pendingReviews, ['review-original']);
+  delete currentState.accounts.bitget.pendingReviewId;
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-key"]').inputValue(), '');
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-secret"]').inputValue(), '');
   assert.equal(await desktop.locator('[data-testid="bg-cred-bitget-pass"]').inputValue(), '');
@@ -1089,6 +1099,7 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   // === 390×844 手机端验收 ===
   currentState = makeBitgetKoruState(Date.now());
   currentState.accounts.trading = [];
+  currentState.accounts.bitget.pendingReviewId = 'review-mobile';
   const phone = await openPage(t, browser, site, mobile);
   await setupCommonRoutes(phone);
   await phone.goto(site.origin + '/#/exdiv-arb/bitget-koru');
@@ -1101,6 +1112,16 @@ test('Bitget 50× 四腿专页：真实 types.ts 契约、双视口、两步确�
   await mobileCard.scrollIntoViewIfNeeded();
   if (process.env.TP_KORU_SCREEN) await mobileCard.screenshot({ path: process.env.TP_KORU_SCREEN + '-account-mobile.png' });
   await assertCleanLayout(phone, 'mobile-390');
+  await mobileCard.locator('summary').first().click();
+  await phone.getByTestId('bg-cred-bitget-key').fill('bg_test_key_123456');
+  await phone.getByTestId('bg-cred-bitget-secret').fill('bg_test_secret_123456');
+  await phone.getByTestId('bg-cred-bitget-pass').fill('bg_test_pass_123456');
+  await phone.getByTestId('bg-cred-bitget-save').click();
+  await phone.getByRole('dialog').getByText(/只读复核旧单/).waitFor();
+  await phone.getByRole('button', { name: '确认同户保存' }).click();
+  await phone.getByText(/本地密钥已清零/).waitFor();
+  assert.deepEqual(pendingReviews, ['review-original', 'review-mobile']);
+  delete currentState.accounts.bitget.pendingReviewId;
   if (process.env.TP_KORU_SCREEN) await phone.screenshot({ path: process.env.TP_KORU_SCREEN + '-390.png' });
 
   const mobileSettings = phone.getByTestId('bg-execution-settings');

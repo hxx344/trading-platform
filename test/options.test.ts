@@ -2329,6 +2329,10 @@ test('期权：接口未配置时 404；配置后可读状态、校验请求体�
     assert.equal((await post(wired!, '/api/options/rfq/execute', { rfqId: 'r1', quoteId: 'q 1', confirmLive: true })).status, 400);
     assert.equal((await post(wired!, '/api/options/rfq/execute', { rfqId: 'r1', quoteId: 'q1', confirmLive: true })).status, 409);
     assert.equal((await post(wired!, '/api/options/rfq/cancel', { rfqId: 'r1' })).status, 409);
+    const review = { kind: 'rfq', id: 'r1', link: 'tporfq0123456789abcdef', requestId: 'review_http_01' };
+    assert.equal((await post(wired!, '/api/options/review', { ...review, filledQty: '1' })).status, 400);
+    assert.equal((await post(wired!, '/api/options/review', review)).status, 409);
+    assert.equal((await (await lookup('evidence-review', review.requestId)).json() as { state: string }).state, 'rejected');
     const rfqRead = (await (await get(wired!, '/api/options/rfq')).json()) as { rfq: unknown; finished: boolean };
     assert.equal(rfqRead.rfq, null);
     assert.equal(rfqRead.finished, true);
@@ -2802,7 +2806,67 @@ test('询价：执行前复核报价覆盖、数量、有效期、风险上限�
   } finally { s.dispose(); }
 });
 
-test('询价：取消先记为待确认，交易所确认后结束；取消被拒绝恢复等待报价；成交记录两分钟对不上时按询价结构跟踪并通知一次', async () => {
+test('询价：实时 PendingFill 一直滞后，重启后在原号下核对历史与报价成交，人工与轮询均不重发、不重记', async () => {
+  const s = setup();
+  try {
+    const id = await activeRfq(s);
+    s.fake.addQuote({ quoteId: 'a' });
+    s.fake.executeOutcome = 'pending';
+    await s.engine.executeQuote({ rfqId: id, quoteId: 'a', confirmLive: true });
+    const link = s.engine.state().rfq!.linkId;
+    const previous = structuredClone(s.fake.rfq!);
+    s.fake.settleRfq('a');
+    const real = s.fake.fetch;
+    const before = s.fake.calls.length;
+    s.fake.fetch = async (input, init) => {
+      if (!new URL(input).pathname.endsWith('/rfq-realtime')) return real(input, init);
+      const filled = s.fake.rfq;
+      s.fake.rfq = previous;
+      try { return await real(input, init); } finally { s.fake.rfq = filled; }
+    };
+    await s.engine.close();
+    const engine = s.make(s.store);
+    s.fake.rfqHistory = false;
+    await engine.rfqTick();
+    assert.equal(engine.state().rfq!.status, 'PendingFill');
+    s.fake.rfqHistory = true;
+    const quote = s.fake.rfqTrades[0]!;
+    quote.quoteId = 'other';
+    await engine.rfqTick();
+    assert.equal(engine.rfqView().finished, false);
+    assert.match(engine.rfqView().readError!, /报价号/);
+    assert.deepEqual(engine.state().tracked.sizes, {});
+    await engine.close();
+    const reopened = s.make(s.store);
+    s.hooks.skewMs = 300_000;
+    await reopened.rfqTick();
+    assert.equal(reopened.rfqView().finished, false);
+    const input = { kind: 'rfq', id, link, requestId: 'review_rfq_test_01' };
+    const views = optionsViews(reopened);
+    const blocked = await views.review(input, 'session');
+    assert.equal(blocked.settled, false);
+    assert.match(blocked.message, /报价号/);
+    quote.quoteId = 'a';
+    const retry = { ...input, requestId: 'review_rfq_test_02' };
+    const settled = await views.review(retry, 'session');
+    assert.equal(settled.settled, true);
+    assert.deepEqual(await views.review(retry, 'session'), settled);
+    await Promise.all([reopened.rfqTick(), reopened.rfqTick()]);
+    assert.equal(reopened.state().tracked.groupId, reopened.state().rfq!.taskId);
+    assert.equal(Object.keys(reopened.state().tasks).length, 1);
+    assert.equal(Object.keys(reopened.state().journal).length, reopened.state().rfq!.legs.length);
+    assert.ok(s.fake.calls.slice(before).filter(c => c.path.endsWith('/rfq-list')).length >= 2);
+    assert.ok(!s.fake.calls.slice(before).some(c => c.method === 'POST'));
+    await reopened.close();
+    const last = s.make(s.store);
+    await last.rfqTick();
+    assert.equal(last.rfqView().finished, true);
+    assert.equal(Object.keys(last.state().tasks).length, 1);
+    await last.close();
+  } finally { s.dispose(); }
+});
+
+test('询价：取消确认与拒绝沿用原状，成交明细不一致两分钟后只通知一次，保持锁定直至核齐', async () => {
   const s = setup();
   try {
     const rfqId = await activeRfq(s);
@@ -2832,19 +2896,18 @@ test('询价：取消先记为待确认，交易所确认后结束；取消被�
     bad.hooks.skewMs = 120_000;
     await bad.engine.rfqTick();
     await bad.engine.rfqTick();
-    assert.equal(rfq.trackingApplied, true);
-    assert.ok(rfq.error?.includes('待人工核对'));
+    assert.equal(rfq.trackingApplied, false);
+    assert.ok(rfq.error?.includes('不一致'));
     assert.equal(bad.notes.filter(note => note.includes('待人工核对')).length, 1);
-    assert.equal(bad.engine.state().tracked.groupId, rfq.taskId);
-    assert.deepEqual(Object.values(bad.engine.state().tracked.sizes), rfq.legs.map(leg => leg.qty));
-    const links = bad.engine.state().tasks[rfq.taskId]!.links;
-    assert.ok(links.every(link => bad.engine.state().journal[link]!.orderId === ''), '没有成交记录就不编订单号');
-    assert.equal(bad.engine.rfqView().finished, true);
+    assert.equal(bad.engine.state().tracked.groupId, null);
+    assert.deepEqual(bad.engine.state().tracked.sizes, {});
+    assert.equal(bad.engine.state().tasks[rfq.taskId], undefined);
+    assert.equal(bad.engine.rfqView().finished, false);
+    await assert.rejects(bad.engine.createPlan({ operation: 'open' }), refused('rfq_active'));
   } finally { bad.dispose(); }
   const unread = setup();
   try {
-    // A trade list that never answers counts like one that lacks the trade; the wait starts when this process first sees
-    // the fill (here long after the execution was sent), so a late first look never tracks without waiting.
+    // The wait starts with the first observation of the fill. A missing list only triggers an alert.
     const rfqId = await activeRfq(unread);
     unread.fake.addQuote({ quoteId: 'a' });
     unread.fake.executeOutcome = 'pending';
@@ -2859,9 +2922,13 @@ test('询价：取消先记为待确认，交易所确认后结束；取消被�
     assert.ok(unread.engine.rfqView().readError?.includes('读取失败'));
     unread.hooks.skewMs = 420_000;
     await unread.engine.rfqTick();
-    assert.equal(rfq.trackingApplied, true);
+    assert.equal(rfq.trackingApplied, false);
     assert.ok(rfq.error?.includes('读取失败'));
     assert.equal(unread.notes.filter(note => note.includes('待人工核对')).length, 1);
+    unread.fake.tradeMode = 'ok';
+    await unread.engine.rfqTick();
+    assert.equal(rfq.trackingApplied, true);
+    assert.equal(unread.engine.state().tracked.groupId, rfq.taskId);
   } finally { unread.dispose(); }
   const held = setup();
   try {

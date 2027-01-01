@@ -1,4 +1,5 @@
 import { tradeRequestOriginalWritePath, tradeRequestWritePath } from '../../src/trade-request.ts';
+import { observeTradeSession, tradeSession } from './shared/trade-session.ts';
 import { stepUpScope } from '../../src/security/step-up-scope.ts';
 import type { StepUpIssueReply } from '../../src/security/types.ts';
 import { isDisplayRead, READ_CACHE } from '../../src/read-view.ts';
@@ -60,6 +61,11 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
   const originalWritePath = tradeRequestOriginalWritePath(requestPathname);
   const pathname = originalWritePath ?? requestPathname;
   const numberedWrite = verb !== 'GET' && originalWritePath !== undefined;
+  // Capture before any asynchronous Step-Up. The server also checks the active cookie on replay.
+  const session = numberedWrite || pathname === '/api/trade-requests/v1/status'
+    || pathname.startsWith('/api/varlighter/commands/v1/') || pathname === '/api/jobs/review-handoff'
+    || pathname.startsWith('/api/mev/transactions/') || pathname === '/api/options/review' || pathname === '/api/jobs/handoffs' || pathname === '/api/jobs/review-login'
+    ? tradeSession() : undefined;
   const display = !numberedWrite && isDisplayRead(verb, pathname);
   const payload = body === undefined ? undefined : JSON.stringify(body);
   // Preview and apply share the same route. Only an explicit preview in the submitted JSON is read-only.
@@ -86,8 +92,10 @@ export async function api<T>(path: string, { body, signal, timeoutMs = 15_000, m
       headers['x-pa-executor'] = '1';
       if (token) headers['x-pa-stepup-token'] = token;
     }
+    if (session) headers['x-pa-trade-session'] = session;
     if (known) headers[READ_CACHE] = known;
     const response = await fetch(path, { method: verb === 'GET' ? undefined : verb, credentials: 'same-origin', signal: controller.signal, headers, body: payload });
+    if (pathname === '/api/shell' && (response.ok || response.status === 304)) observeTradeSession(response.headers.get('x-pa-trade-session'));
     if (response.ok) {
       if (isLogoutEndpoint || isPolicyRevokeEndpoint) {
         tradingVerification = null;

@@ -4,7 +4,7 @@ import type { ModuleHttp, ModuleJsonReply, ModuleRequest } from './module-routes
 
 type ExecutionHttp = Pick<Executor, 'observe' | 'preview' | 'publicPreview' | 'confirm' | 'previewFourLeg' |
   'publicFourLegPreview' | 'confirmFourLeg' | 'jobView' | 'adoptStrategy' | 'confirmNotCreated' |
-  'releaseStrategy' | 'requestStop' | 'acknowledge'>;
+  'releaseStrategy' | 'requestStop' | 'acknowledge' | 'handoffs' | 'reviewHandoff' | 'reviewLogin'>;
 
 const ok = (body: unknown): ModuleJsonReply => ({ status: 200, body });
 
@@ -19,6 +19,16 @@ export function executionHttp(executor: ExecutionHttp): ModuleHttp {
     key: 'execution',
     enabled: () => true,
     routes: [
+      { method: 'POST', path: '/api/jobs/review-login', async handle(request) {
+        return ok(executor.reviewLogin(await request.readJson(), sessionId(request)));
+      } },
+      { method: 'GET', path: '/api/jobs/handoffs', handle(request) {
+        sessionId(request);
+        return ok(executor.handoffs(Number(request.url.searchParams.get('after') ?? 0)));
+      } },
+      { method: 'POST', path: '/api/jobs/review-handoff', async handle(request) {
+        return ok(await executor.reviewHandoff(await request.readJson(), sessionId(request)));
+      } },
       { method: 'GET', path: '/api/observe', async handle({ url }) {
         const venue = url.searchParams.get('venue') ?? '', symbol = url.searchParams.get('symbol') ?? '';
         if (!(VENUES as readonly string[]).includes(venue)) return { status: 400, body: { code: 'venue', message: '交易所无效' } };

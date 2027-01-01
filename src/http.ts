@@ -786,6 +786,13 @@ export function createExecutorServer({ executor, accessToken, sessions: given, s
       response.once('close', () => recordWriteAudit(true));
     }
     if (isWriteRequest && (request.headers['x-pa-executor'] !== '1' || !String(request.headers['content-type'] ?? '').startsWith('application/json'))) return send(response, 403, { code: 'csrf', message: '缺少本页面请求标记' });
+    const expectedScope = request.headers['x-pa-trade-session'];
+    if (expectedScope !== undefined || url.pathname === '/api/shell') {
+      const scope = createHash('sha256').update('trade-page:' + activeSession.id).digest('hex');
+      if (expectedScope !== undefined && expectedScope !== scope)
+        return send(response, 403, { code: 'trade_session_changed', message: '登录会话已变化，请刷新后重新核对' });
+      if (url.pathname === '/api/shell') response.setHeader('x-pa-trade-session', scope);
+    }
     if (isWriteRequest && security?.stepUp) {
       // CrossEx 的任务控制与人工交接共用路径。与模块共享同一次默认上限的 JSON 解析，保留原编号校验。
       let controlAction: unknown;

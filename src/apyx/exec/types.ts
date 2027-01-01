@@ -261,6 +261,7 @@ export interface ApyxTierPreview {
 }
 
 export interface ApyxExecStateView {
+  frozenStrc?: import('../strc-review.ts').FrozenStrcView[];
   available: boolean;
   mode: ApyxExecMode;
   status: ApyxExecStatus;

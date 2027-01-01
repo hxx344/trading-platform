@@ -10,10 +10,10 @@ export { M50_SIGNAL_HOUR_UTC, M50_SIGNAL_MINUTE_UTC, m50SignalDay } from './m50-
 import { add, cmp, decimal, DecimalError, isMultiple, isZero, min as minDecimal, sub } from '../decimal.ts';
 import { describe } from '../live/values.ts';
 import { parseExecution, parsePositions, pmMetrics, readAccountHealth, summarizeGreeks, type AccountHealth, type ExecutionRecord, type PmBaseline, type Position } from './account.ts';
-import type { OptionsClient, Row } from './client.ts';
+import type { OptionsClient, PerpHistoryWindow, Row } from './client.ts';
 import { QUOTE_STALE_MS, isSunday, type ChainSnapshot, type OptionMarket, type OptionRow, type OptionType } from './market.ts';
 import { HEDGE_MAX_PCT, HEDGE_MIN_PCT, HEDGE_SYMBOL, hedgeOpen, hedgePrice, hedgeSide, hedgeText, isHedgeTerminal, parsePerpInstrument, perpHeld, perpOutcome, sizeFixedHedge, sizeHedge, validHedgeRatio, type Hedge, type HedgeSizing, type PerpInstrument, type PlanHedge } from './hedge.ts';
-import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage } from './hedge-evidence.ts';
+import { failedHedgePage, observeHedgeExecutions, observeHedgeOrder, restoreHedgeEvidence, verifiedHedgePage, verifyHedgeHistory } from './hedge-evidence.ts';
 import { MAX_PAGES } from './listing.ts';
 import { RECONCILE_CHECKS, RECONCILE_INTERVAL_MS, followOrder, iocOrder, reconcileOrder, roundToTick, timeoutCancelMessage, toTick, type OrderOutcome, type OrderStatus } from './orders.ts';
 import { amount, amountText, buildPerformance, closureRowIdentity, dailyRealized, exact, settlementCurrency, thinPoints, type PerformanceInput, type Sample } from './performance.ts';
@@ -38,7 +38,7 @@ export const FALLBACK_DELAY_MS = 800;
 const HISTORY_LIMIT_MS = 180 * 86_400_000;
 const RETIRE_BUDGET_MS = 120_000;
 const READ_MS = 25_000;
-/** A filled RFQ is tracked from its saved structure once its trade list has not matched for this long (G2c). */
+/** Notify once when the filled RFQ is missing verified trades. The deadline never authorizes tracking. */
 const RFQ_TRADE_WAIT_MS = 120_000;
 /** M50 (docs/options.md, M50 均线择边): the daily signal from 08:15 UTC, a failed read retried each minute. */
 export const M50_RETRY_MS = 60_000;
@@ -1374,8 +1374,6 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
   let rfqVersion = 0, rfqTicking = false;
   let rfqQuotes: { rfqId: string; quotes: RfqQuote[]; at: number } | null = null;
   let rfqReadError: string | null = null;
-  /** When this process first saw the RFQ filled and untracked: the trade-list wait counts from here (a restart waits anew). */
-  let rfqFilledSeen: { rfqId: string; at: number } | null = null;
   /** The venue answered and the write did not happen (as orders.ts reads a refusal). */
   const definite = (error: unknown): boolean => error instanceof VenueError && (error.kind === 'rejected' || error.kind === 'not-sent');
   const rfqResponse = (rfq: RfqRecord) => ({ rfqId: rfq.rfqId, linkId: rfq.linkId, status: rfq.status, taskId: rfq.taskId, error: rfq.error });
@@ -1702,24 +1700,43 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const signal = AbortSignal.timeout(READ_MS);
       const by = rfq.rfqId ? { rfqId: rfq.rfqId } : { rfqLinkId: rfq.linkId };
       const find = (rows: Row[]): RfqObservation | null => {
-        for (const row of rows) if (row.rfqLinkId === rfq.linkId) return parseRfqRow(row);
-        return null;
+        if (!rows.length) return null;
+        const row = rows[0]!;
+        if (rows.length !== 1 || row.rfqLinkId !== rfq.linkId || (rfq.rfqId && rfq.rfqId !== row.rfqId)
+          || (rfq.selectedQuoteId && row.quoteId && row.quoteId !== rfq.selectedQuoteId)) throw new Error('询价记录重复或与原询价号、关联号、报价号不符');
+        if (row.status === 'Filled' && row.legs !== undefined) {
+          const legs = row.legs;
+          if (!Array.isArray(legs) || legs.length !== rfq.legs.length || rfq.legs.some(leg => !legs.some(other =>
+            other?.symbol === leg.symbol && decimal(other.qty, 'positive') === decimal(leg.qty, 'positive')))) {
+            throw new Error('询价历史与原询价的合约或数量不符');
+          }
+        }
+        return parseRfqRow(row);
       };
       // A filled RFQ not yet tracked only needs its trade. After a write, a live row still Active may lag the history.
       let seen: RfqObservation | null = null;
       if (!isTerminal(rfq.status)) {
         seen = find(await client.rfqs(by, false, signal));
-        if (!seen || (seen.status === 'Active' && rfq.status !== 'Active' && rfq.status !== 'CreationUnknown')) seen = find(await client.rfqs(by, true, signal)) ?? seen;
+        if (!seen || seen.status === 'PendingFill' || rfq.status === 'PendingFill'
+          || (seen.status === 'Active' && rfq.status !== 'Active' && rfq.status !== 'CreationUnknown')) {
+          const history = find(await client.rfqs(by, true, signal));
+          if (seen && history && ((isTerminal(seen.status) && isTerminal(history.status) && seen.status !== history.status)
+            || (seen.status === 'PendingFill' && isTerminal(history.status) && history.status !== 'Filled'))) {
+            throw new Error('实时询价与历史终态冲突，请按原询价号核对');
+          }
+          if (!seen || (history && (isTerminal(history.status) || seen.status === 'Active'))) seen = history;
+        }
       }
       const next: RfqRecord = structuredClone(rfq);
       if (seen) observe(next, seen, now());
+      if (next.status === 'Filled' && !next.trackingApplied) await verifyReviewAccount();
       const quotes = next.status === 'Active' && next.selectedQuoteId === null && next.rfqId ? parseQuotes(await client.quotes(next.rfqId, signal), next.rfqId) : null;
-      // A trade list that cannot be read counts like one that lacks the trade: Filled alone is the evidence (see below).
+      // A history status alone cannot establish the selected quote and all its legs.
       let tradeReadError: string | null = null;
       const trades = next.status === 'Filled' && !next.trackingApplied && next.rfqId
         ? await client.rfqTrades(next.rfqId, signal).catch((error: unknown) => { tradeReadError = describe(error); return [] as Row[]; }) : null;
       if (rfqVersion !== version || state.rfq !== rfq) return;
-      rfqReadError = null;
+      rfqReadError = next.status === 'PendingFill' ? '原询价的历史终态及各腿成交尚未核齐' : null;
       if (quotes) rfqQuotes = { rfqId: next.rfqId!, quotes, at: now() };
       else if (next.status !== 'Active') rfqQuotes = null;
       if (!seen && !isTerminal(rfq.status) && rfq.status === 'CreationUnknown' && now() - rfq.createdAt >= missingSettleMs) {
@@ -1732,26 +1749,24 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       const changed = sortedJson(next) !== sortedJson(rfq);
       if (changed) Object.assign(rfq, next);
       if (trades) {
-        // Filled is the venue's answer that the saved structure traded (the workbench tracks on it alone). The trade list
-        // adds the order ids; when it still lacks or contradicts the RFQ after RFQ_TRADE_WAIT_MS the structure is tracked
-        // without them and a person checks the fills.
         let orders: ReturnType<typeof filledOrders>, mismatch: string | null = tradeReadError === null ? null : `成交记录读取失败：${tradeReadError}`;
         try { orders = mismatch === null ? filledOrders(rfq, trades) : null; }
         catch (error) { orders = null; mismatch = describe(error); }
-        if (rfqFilledSeen?.rfqId !== rfq.rfqId) rfqFilledSeen = { rfqId: rfq.rfqId!, at: now() };
         const legsText = rfq.legs.map(leg => `${leg.side} ${leg.qty} ${leg.symbol}`).join('、');
-        let fallback = false;
         if (!orders) {
-          if (now() - rfqFilledSeen.at < RFQ_TRADE_WAIT_MS) {
-            rfqReadError = tradeReadError !== null ? `询价已成交，${mismatch}，继续核对` : mismatch ? `询价已成交，成交记录与询价暂不一致，继续核对：${mismatch}` : '询价已成交，等待成交记录';
-            if (changed) touchRfq(rfq);
-            return;
+          rfqReadError = tradeReadError !== null ? `询价已成交，${mismatch}，继续核对` : mismatch ? `询价已成交，成交记录与询价暂不一致，继续核对：${mismatch}` : '询价已成交，等待成交记录';
+          rfq.filledSeenAt ??= now();
+          const alert = !rfq.reviewAlerted && now() - rfq.filledSeenAt >= RFQ_TRADE_WAIT_MS;
+          if (alert) rfq.reviewAlerted = true;
+          if (changed || alert || rfq.error !== rfqReadError) {
+            rfq.error = rfqReadError;
+            touchRfq(rfq);
           }
-          orders = Object.fromEntries(rfq.legs.map(leg => [leg.symbol, { orderId: '', price: rfq.selectedPrices?.[leg.symbol] ?? 0 }]));
-          fallback = true;
+          if (alert) try { notify(`期权询价 ${rfq.rfqId} 待人工核对：${rfqReadError}，交易保持锁定`); }
+          catch (error) { log(`期权飞书通知未能写入：${describe(error)}`); }
+          return;
         }
         const task = adoptRfq(rfq, orders);
-        if (task && fallback) rfq.error = `询价已成交，但没有拿到与询价一致的成交记录，已按询价结构跟踪；成交明细与收益待人工核对${mismatch ? `：${mismatch}` : ''}`;
         touchRfq(rfq);
         if (!task) {
           if (mismatch) rfq.error = `${rfq.error}（成交记录：${mismatch}）`;
@@ -1760,8 +1775,8 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
           try { notify(`期权${rfq.error}：${legsText}`); } catch (error) { log(`期权飞书通知未能写入：${describe(error)}`); }
           return;
         }
-        log(`期权询价 ${rfq.rfqId} 已成交，开仓任务 ${task.id} 开始跟踪${fallback ? '（按询价结构，成交明细待核对）' : ''}`);
-        try { notify(fallback ? `期权${rfq.error}：${legsText}` : `期权询价开仓已成交（${rfq.selectedDesk || '做市商'}）：${legsText}`); } catch (error) { log(`期权飞书通知未能写入：${describe(error)}`); }
+        log(`期权询价 ${rfq.rfqId} 已成交，开仓任务 ${task.id} 开始跟踪`);
+        try { notify(`期权询价开仓已成交（${rfq.selectedDesk || '做市商'}）：${legsText}`); } catch (error) { log(`期权飞书通知未能写入：${describe(error)}`); }
         void loadExecutions(task.links).catch(error => log(`期权成交明细刷新失败：${describe(error)}`));
         return;
       }
@@ -2309,14 +2324,14 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
         catch (error) { hedge.reconciliation = observed; throw error; }
       }
     };
-    const readOrder = () => guardedRead(async () => {
+    const readOrder = (window?: PerpHistoryWindow) => guardedRead(async () => {
       let changed = false;
       const seenOrder = (_id: string, row: Row) => {
         const patch = observeHedgeOrder(hedge, row);
         if (patch) { Object.assign(hedge, patch); changed = true; }
       };
       const afterPage = () => { if (changed) { touchHedge(task, {}); changed = false; } };
-      const order = await client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder, afterPage);
+      const order = await client.perpOrder(hedge.link, AbortSignal.timeout(READ_MS), seenOrder, afterPage, window);
       if (order) seenOrder('', order);
       return order;
     });
@@ -2359,6 +2374,53 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
       return !current.sawRows;
     });
     const withinHistory = () => hedge.createdAt !== null && now() >= hedge.createdAt && now() - hedge.createdAt <= MISSING_SETTLE_MAX_AGE_MS;
+    // A restart during a read can have lost an observation. Past the normal history horizon the default listing
+    // can no longer prove coverage either. Neither condition is an absence proof, even on repeated empty reads.
+    const interrupted = hedge.reconciliation!.readGuard === 'interrupted';
+    if (interrupted || !withinHistory()) {
+      try {
+        if (hedge.evidence === 'conflict') throw new Error('原单身份或历史成交已存在冲突');
+        const created = hedge.createdAt, at = now();
+        if (!created || !Number.isSafeInteger(created) || created > at) throw new Error('缺少可信的原单发送时间');
+        await verifyReviewAccount();
+        // Old cursors belong to the original (unbounded) listing only. Never mix them into a dated scan.
+        if (hedge.reconciliation!.cursors?.length || hedge.reconciliation!.pages?.length) await scanFills();
+        const from = created - 600_000, until = Math.min(at, created + 86_400_000);
+        const window = { startTime: String(from), endTime: String(until) };
+        const before = await readOrder(window);
+        const rows = await guardedRead(async () => {
+          const raw: Row[] = [];
+          const page = (fills: Row[], _next?: string, unreadable?: boolean) => {
+            const patch = observeHedgeExecutions(hedge, fills, undefined, unreadable);
+            if (patch) touchHedge(task, patch);
+            raw.push(...fills);
+          };
+          await client.perpExecutions(hedge.link, AbortSignal.timeout(READ_MS), page, undefined, window);
+          return raw;
+        });
+        if (!before) throw new Error('指定时段没有找到原关联号的历史委托');
+        const after = await readOrder(window);
+        if (!after) throw new Error('逐笔读取后未再找到原单的历史终态');
+        const outcome = verifyHedgeHistory(hedge, before, after, rows, window);
+        let position: string | null = null;
+        if (interrupted) {
+          const positions = await client.perpPositions(AbortSignal.timeout(READ_MS));
+          if (positions.length !== 1 || hedge.heldQty === null) throw new Error('缺少原单发送前或复核后的 BTC 永续持仓');
+          position = perpHeld(positions);
+          const expected = (hedge.side === 'Buy' ? add : sub)(hedge.heldQty, outcome.filledQty);
+          if (cmp(position, expected)) throw new Error('BTC 永续持仓与发送前持仓及原单成交未对齐');
+        }
+        if (shutdown || state.tasks[task.id] !== task || task.hedge !== hedge || !hedgeOpen(hedge)) throw new Error('任务已变化或服务正在停止');
+        const rebuilt = { source: interrupted ? 'interrupted' as const : 'history' as const, at: now(), from, until, count: rows.length, position };
+        finishHedge(task, { status: outcome.status, filledQty: outcome.filledQty, orderId: outcome.orderId, avgPrice: outcome.avgPrice,
+          message: hedge.note ?? null, reconciliation: { ...hedge.reconciliation!, coverage: 'complete', readGuard: undefined, rebuilt } });
+        log(`期权任务 ${task.id} 按原单与 ${rows.length} 笔历史成交核清：${hedgeText(hedge)}`);
+      } catch (error) {
+        const message = `BTC 永续${interrupted ? '上次读取中断' : '超出默认历史核对期'}，${describe(error)}。请按原号核对后重新复核`;
+        if (hedge.message !== message) touchHedge(task, { message });
+      }
+      return;
+    }
     const settle = (order: Row, checkedFills: boolean) => {
       const outcome = perpOutcome(order, hedge);
       if (!outcome.terminal || (outcome.status !== 'filled' && !(checkedFills && withinHistory()))) return false;
@@ -2765,6 +2827,53 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     recordOrder(link, outcome); // No await between checking the journal, ledger and time and committing the decision.
     log(`期权订单 ${link} 超过接收时限且查无委托及成交，按未下单结算`);
     return outcome;
+  }
+
+  async function verifyReviewAccount() {
+    const { userID } = await client.queryApi(AbortSignal.timeout(READ_MS));
+    if ((typeof userID !== 'string' && !Number.isSafeInteger(userID)) || String(userID) !== uid || state.uid !== uid) {
+      throw new Error('无法确认当前凭据仍属于原期权账户');
+    }
+  }
+
+  /** Explicit, account-scoped read of one original order. Never call reconcileOnce here: it can cancel other orders. */
+  async function reviewEvidence(kind: 'hedge' | 'rfq', id: string, link: string, editor: DomainRequestEditor) {
+    return locked(async () => {
+      const task = state.tasks[id], rfq = state.rfq;
+      if (shutdown || (kind === 'hedge'
+        ? !task?.hedge || task.hedge.link !== link || link !== `tph-${task.id}` || !hedgeOpen(task.hedge)
+          || workers.has(id) || !['recovering', 'recovery_needed'].includes(task.status)
+        : !rfq || rfq.rfqId !== id || rfq.linkId !== link || !rfq.selectedQuoteId || rfqFinished(rfq) || rfqTicking)) {
+        return conflict('review_changed', '待核原单已变化、已结束或正在复核，请刷新后查看');
+      }
+      const ref = { kind: 'options-review', id: link };
+      const record = (settled: boolean, message: string) => {
+        const result = { kind, id, link, settled, message, at: now() };
+        editor.record(ref, result, result.at);
+        return result;
+      };
+      record(false, '复核已受理，请刷新查看最新结果');
+      log(`期权人工复核 ${link} 开始，只读取原单`);
+      try {
+        await verifyReviewAccount();
+        if (shutdown) throw new Error('服务正在停止');
+        if (kind === 'hedge') {
+          await settleHedge(task!);
+          const hedge = task!.hedge!;
+          if (hedgeOpen(hedge)) return record(false, hedge.message ?? '永续原单终态与逐笔尚未核齐');
+          finishTask(id);
+          return record(true, hedgeText(hedge));
+        }
+        if (state.rfq !== rfq || rfqTicking || rfqFinished(rfq)) return record(false, '询价状态已变化，请刷新查看最新结果');
+        await rfqTick();
+        if (unsavedRfq || state.rfq !== rfq || !rfqFinished(rfq)) {
+          return record(false, rfqReadError ?? '原询价的历史终态及各腿成交尚未核齐');
+        }
+        return record(true, rfq!.error ?? `原询价已核对：${RFQ_STATUS_NAMES[rfq!.status]}`);
+      } catch (error) {
+        return record(false, `原单复核未完成：${describe(error)}`);
+      }
+    });
   }
 
   /** Unfinished orders are cancelled and read back; recovered tasks end; positions sync and closed legs retire. */
@@ -3252,7 +3361,7 @@ export function createOptionsEngine({ client, market, store, uid, settings, now 
     };
   }
 
-  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, dailyRealizedView, rfqView, l205Claims, state: () => state, requests: store.requests, tradeRequestStatus,
+  return { createPlan, startTask, stopTask, createRfq, executeQuote, cancelRfq, rfqTick, reviewEvidence, reconcileOnce, refreshHealth, autoOpenTick, trendTick, setAutoOpen, performanceTick, close, marketView, previewView, customPreview, stateView, aiStateView, trackedGroupsView, performanceView, dailyRealizedView, rfqView, l205Claims, state: () => state, requests: store.requests, tradeRequestStatus,
     replayRfqCancel, hasRfqCancelRequest: (id: string) => store.hasRfqEvidence(cancelRequestKey(id)) };
 }
 export type OptionsEngine = ReturnType<typeof createOptionsEngine>;

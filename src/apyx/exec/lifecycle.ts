@@ -8,6 +8,7 @@ import { MANUAL_SHORT_CLOSE_REASON, cowRealizedPnlUsd } from '../exec-store.ts';
 import { hedgeAccountKey, idleAutoResumeView, sanitizeExecError, validateApyxExecConfig } from '../exec-types.ts';
 import type { ApyxCommandRecord } from '../exec-types.ts';
 import { UNSETTLED_HEDGE_RECHECK_MS } from '../hedger.ts';
+import { strcFrozenReason } from '../strc-order-evidence.ts';
 import { isLiveKyberOrderInVault } from '../kyber-engine.ts';
 import { verifiedKyberCancelKey } from '../kyber-finality.ts';
 import type { ExecEngineHost } from './context.ts';
@@ -768,6 +769,9 @@ export function dismissPosition(eng: ExecEngineHost, input: { requestId: string;
       const openOrders = eng.store.listTrackingCowOrders(pos.mode).filter(o => o.positionId === pos.id);
       const unsettledExit = eng.store.hasUnsettledExitOrder(pos);
       const unsettledHedges = eng.store.listUnsettledHedges().filter(h => h.positionId === pos.id);
+      if (unsettledHedges.some(h => h.mode === 'live' && strcFrozenReason(eng.store, h)?.startsWith('STRC 原单冻结'))) {
+        throw new ContractError(409, 'strc_frozen', '该仓存在冻结 STRC 原单，须先按原号复核，不能归档');
+      }
       const hasPendingRisk = hasResidualShort || openOrders.length > 0 || unsettledExit || unsettledHedges.length > 0;
 
       if (hasPendingRisk && !force) {

@@ -6,6 +6,7 @@ import { AbiCoder, computeAddress, TypedDataEncoder } from 'ethers';
 import { APYX_CONTRACTS, COW_CONTRACTS, COW_MAINNET_DOMAIN_SEPARATOR_HEX } from '../../src/apyx/contracts.ts';
 import { defaultFlashLoopMockChain, encodeFlashLoopVaultStateReturn } from '../../test/helpers/apyx-fixtures.ts';
 import { DEFAULT_APYX_EXEC_CONFIG } from '../../src/apyx/exec-types.ts';
+import { apyxHttp, apyxTradeRequests } from '../../src/apyx/http.ts';
 import { computeRuntimeCodeHash } from '../../src/apyx/flash-loop-codec.ts';
 import {
   DEFAULT_FLASH_LOOP_CONFIG,
@@ -347,6 +348,60 @@ async function checkApyxLayout(page, label) {
 }
 
 describe('apyx-vault-binding', { concurrency: 2 }, () => {
+  test('STRC 冻结原单在两页均可按原仓复核，缺证继续显示，核清后只刷新状态', async t => {
+    const now = Date.now();
+    for (const size of [viewport, mobile]) {
+      const engine = (name, state) => {
+        const calls = [];
+        const row = { clientOrderId: 'original-' + name, positionId: 'position-' + name, role: 'unwind', qty: '4',
+          remoteId: '12345', filledQty: '0', floor: '2', expectedEvidence: 'a'.repeat(64), issue: null };
+        return {
+          calls, row,
+          stateView: () => ({ ...state, frozenStrc: calls.length === 2 ? [] : [row] }),
+          historyView: () => ({ items: [], txs: [], nextCursor: null }),
+          async reviewStrc(input, session) {
+            assert.ok(session);
+            calls.push(input);
+            return { ...input, settled: calls.length === 2, message: calls.length === 2 ? '仅补记本仓三股' : '原账户仍有挂单，继续冻结' };
+          },
+        };
+      };
+      const exec = engine('exec', makeExecState(PINNED_VAULT, PINNED_OWNER, now));
+      const flashLoop = engine('loop', makeFlashState(PINNED_VAULT, PINNED_OWNER, now));
+      const site = await serve(t, () => ({
+        shell: () => ({ modules: { apyx: true }, monitor: null }),
+        moduleHttp: registerModuleHttp([apyxHttp({ view: () => makeMinimalSnapshot(now), exec, flashLoop })]),
+        tradeRequests: { apyx: apyxTradeRequests(exec, flashLoop) },
+      }));
+      const page = await openPage(t, browser, site, size);
+      for (const [name, owner] of [['trade', exec], ['flash-loop', flashLoop]]) {
+        await page.goto(site.origin + '/#/apyx/' + name);
+        const region = page.getByRole('region', { name: 'STRC 冻结原单' });
+        const review = region.getByRole('button', { name: '复核 STRC 原单' });
+        await review.waitFor();
+        await checkApyxLayout(page, name + '-strc-' + size.width);
+        const dialog = page.getByRole('dialog');
+        await review.click();
+        assert.match(await dialog.innerText(), new RegExp(owner.row.clientOrderId));
+        await dialog.getByRole('button', { name: '取消', exact: true }).click();
+        assert.equal(owner.calls.length, 0);
+        for (const message of ['原账户仍有挂单，继续冻结', '仅补记本仓三股']) {
+          await review.click();
+          await dialog.getByRole('button', { name: '确认复核' }).click();
+          await page.getByText(message).waitFor();
+        }
+        await region.waitFor({ state: 'hidden' });
+        assert.equal(owner.calls.length, 2);
+        assert.notEqual(owner.calls[0].requestId, owner.calls[1].requestId);
+        for (const body of owner.calls) {
+          const { clientOrderId, positionId, expectedEvidence } = owner.row;
+          assert.deepEqual(body, { requestId: body.requestId, clientOrderId, positionId, expectedEvidence });
+        }
+      }
+      await page.close();
+    }
+  });
+
   test('两类历史独立恢复，切换后首页失败不沿用旧记录和游标，重试从首页读取', async t => {
     const now = Date.now();
     const site = await serve(t, () => ({

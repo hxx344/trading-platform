@@ -1,4 +1,6 @@
-import { useId, type ReactNode } from 'react';
+import { useId, useRef, useState, type ReactNode } from 'react';
+import { api } from '../api.ts';
+import { RequestIds } from '../shared/request-ids.ts';
 import { parseOptionSymbolMeta } from './options-form.ts';
 import type { GreekName, OptionType, Side } from './options-types.ts';
 
@@ -8,6 +10,30 @@ export const WRITE_TIMEOUT_MS = 30_000;
 export type OptionsTab = 'desk' | 'positions' | 'orders' | 'performance' | 'rfq' | 'iv' | 'ai';
 
 export const errorText = (error: unknown): string => error instanceof Error ? error.message : String(error);
+
+export function EvidenceReview({ kind, id, link }: { kind: 'hedge' | 'rfq'; id: string; link: string }) {
+  const requests = useRef(new RequestIds()), active = useRef(false);
+  const [waiting, setWaiting] = useState(false), [message, setMessage] = useState('');
+  const review = async () => {
+    if (active.current) return;
+    active.current = true;
+    setWaiting(true);
+    setMessage('');
+    try {
+      const result = await requests.current.run(kind, JSON.stringify([id, link]), requestId =>
+        api<{ message: string }>('/api/options/review', { body: { kind, id, link, requestId }, timeoutMs: 90_000 }));
+      setMessage(result.message);
+    } catch (error) { setMessage(`复核未确认，请刷新查看原单。\n${errorText(error)}`); }
+    finally { active.current = false; setWaiting(false); }
+  };
+  return <div>
+    <button type="button" className="button ghost" disabled={waiting} onClick={() => void review()}>
+      {waiting ? '正在核对…' : kind === 'hedge' ? '复核永续原单' : '复核询价成交'}
+    </button>
+    <small className="muted"> 只读核对，不发单、不撤单</small>
+    {message && <p className="execution-caveat" role="status">{message}</p>}
+  </div>;
+}
 export const fixed = (value: number, digits: number): string => `${value > 0 ? '+' : ''}${value.toFixed(digits)}`;
 
 export const GREEK_TEXT: Record<GreekName, (value: number) => string> = {

@@ -71,6 +71,7 @@ export interface CockpitWiringInput {
   executor?: {
     unfinished(): string[];
     confirmedJobStops(ids: readonly string[]): number | null;
+    handoffs?(): { items: unknown[]; next: number | null };
     requestStop(jobId: string, requestId: string, session: string): unknown;
     nativeConfigured(): boolean;
     nativeState(): unknown;
@@ -376,7 +377,10 @@ function buildKillSwitchTargets(input: CockpitWiringInput): KillSwitchTarget[] {
       }
       const cancelled = await confirmStopCount(ctx.signal, () => exec.confirmedJobStops(unfinished));
       if (cancelled === null) {
-        return { status: 'unknown', message: '双腿任务或委托尚未核清，请核对交易所和待处理任务后重试', error: '双腿任务仍在途、持锁或委托未结清' };
+        const history = exec.handoffs?.();
+        const pending = history?.items.length ? `另有 ${history.items.length}${history.next ? '+' : ''} 笔历史接管委托未核清，请查看历史待核`
+          : '仍有在途任务、合约锁或未结委托，请核对后重试';
+        return { status: 'unknown', message: `本轮已提交 ${unfinished.length} 个任务的停发请求。${pending}`, error: '尚未确认全部停止' };
       }
       return cancelled > 0
         ? { status: 'cancelled', cancelledCount: cancelled, message: `已核实 ${cancelled} 个双腿任务停止，无未结委托` }

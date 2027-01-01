@@ -9,6 +9,7 @@ import type { DeskStrategyMode, PaneRefreshRef, RfqAccepted, RfqQuote, RfqStatus
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
 import { confirmedDomainTrade, hasPendingDomainTrade, scopedStopQuestion, submitDomainTrade } from '../domain-trade-requests.ts';
 import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
+import { EvidenceReview } from './OptionsShared.tsx';
 
 // 组合询价 (G2c) follows the workbench Greeks page's RFQ tab (modules/greeks/app/static/index.html and app.js renderRfq,
 // 2f0593d): status, create and cancel, the RFQ's id, type, expiry and quote count, then each market maker's quote
@@ -143,7 +144,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
   shownKey.current = statusKey;
   const [notice, setNoticeState] = useState<{ tone: 'info' | 'error'; text: string; key: string } | null>(null);
   const setNotice = (next: { tone: 'info' | 'error'; text: string; key?: string } | null) => setNoticeState(next && { ...next, key: next.key ?? shownKey.current });
-  const pendingExecute = hasPendingDomainTrade('options', 'rfq-execute');
+  const pendingExecute = hasPendingDomainTrade('options', 'rfq-execute', rfq?.rfqId ?? undefined);
   const executionPending = selected !== null && isRfqExecutionPending(selected.rfqId, selected.quote.quoteId, unansweredQuote, pendingExecute, rfq);
 
   // Keep the open confirmation on the quote as the server now shows it; a sent or vanished quote closes it unless outcome is pending/unknown (L204).
@@ -269,7 +270,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
     try {
       const result = await submitDomainTrade('options', 'rfq-execute', requestId =>
         api<RfqAccepted>(tradeRequestWritePath(`${RFQ_PATH}/execute`), { body: { ...rfqExecuteBody(choice.rfqId, choice.quote.quoteId), requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
-      { accepts: answer => acceptsRfq(answer) && answer.rfqId === choice.rfqId });
+      { targetKey: choice.rfqId, accepts: answer => acceptsRfq(answer) && answer.rfqId === choice.rfqId });
       if (!dialog.isAlive() || result.state === 'cancelled') return;
       setUnansweredQuote(null);
       setSelected(null);
@@ -279,7 +280,7 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
       else setNotice({ tone: answer.status === 'ExecutionUnknown' ? 'error' : 'info', text: `报价已提交（${SENT_TEXT[answer.status] ?? answer.status}），成交后按开仓组合跟踪。`, key: rfqKey(answer) });
     } catch (error) {
       if (!dialog.isAlive()) return;
-      const pending = hasPendingDomainTrade('options', 'rfq-execute');
+      const pending = hasPendingDomainTrade('options', 'rfq-execute', choice.rfqId);
       if (pending) setUnansweredQuote({ rfqId: choice.rfqId, quoteId: choice.quote.quoteId });
       setDialogError(pending ? `${UNKNOWN_EXECUTE}（${errorText(error)}）` : errorText(error));
       if (error instanceof ApiError && error.status === 401) onExpired();
@@ -317,7 +318,8 @@ export function RfqPane({ strategy, quantity, onExpired, onChanged, refreshRef }
           <button className="button ghost" type="button" disabled={createProblem !== null} title={createProblem ?? undefined} onClick={() => void create()}>{creating ? '创建中…' : '创建 RFQ ↗'}</button>
           <button className="button close-button" type="button" disabled={cancelProblem !== null} title={cancelProblem ?? undefined} onClick={() => void cancel()}>{canceling ? '取消中…' : '取消询价'}</button>
         </div>
-        {errors.map(text => <p key={text} className="loss" role="status">{text}</p>)}
+        {[...new Set(errors)].map(text => <p key={text} className="loss" role="status">{text}</p>)}
+        {live && shown?.rfqId && shown.selectedQuoteId ? <EvidenceReview key={shown.linkId} kind="rfq" id={shown.rfqId} link={shown.linkId} /> : null}
         <div className="rfq-meta">
           <span>询价 ID <b>{shown?.rfqId ?? '--'}</b></span><span>类型 <b>{shown ? rfqStrategyLabel(shown.mode) : '--'}</b></span>
           <span>有效期 <b>{shown?.expiresAt ? `${utcTime(shown.expiresAt).slice(6)} UTC` : '--'}</b></span><span>报价数 <b>{live ? view?.quotes.length ?? 0 : 0}</b></span>

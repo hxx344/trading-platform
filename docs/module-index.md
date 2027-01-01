@@ -12,6 +12,8 @@
 | CrossEx 残腿整步只减、共享腿 ADL 等待、自动调仓临发过期、PEPE 与 KORU 人工核单分页 | [CrossEx](crossex.md#残腿整步只减共享腿等待与人工逐笔复核2027-01-02r3) · [原号与补差](crossex-repair.md) · [审查与回归](reviews/2027-01-02-crossex-repair.md) |
 | CrossEx 全合约成交精度、旧争议保仓停止、原单阻塞提示和当前残腿 | [CrossEx](crossex.md#合约成交精度与争议批次保仓停止2027-01-02r3) · [原号与补差](crossex-repair.md) · [本地诊断](mcp.md#crossex-带仓停止诊断2027-01-02r3) |
 | 原生跨所 Bitget 平多平空、旧任务原号复核 | [单向平仓与升级复核](native-spread.md#bitget-单向平仓与升级复核2027-01-02r3) · [执行器](executor.md) |
+| 人工接管、追价拒绝、急停历史未结和旧登录原号 | [执行器](executor.md#追价拒绝与已接管委托复核r3回滚-v04383) · [交易回执](trade-requests.md#跨登录的回执隔离r3回滚-v04383) |
+| Maker 分片、MEV 同号轮查、期权永续与 RFQ、专户旧版核单和共享 STRC 冻结 | [DEX](dexspread.md) · [MEV](mev.md) · [期权](options.md) · [除息套利](exdiv-arb.md) · [Apyx](apyx.md) |
 | Bitget 统一账户空仓交接、CrossEx KORU 拒后中断与补记、CI 耗时追踪 | [四腿](exdiv-arb.md) · [原生跨所](native-spread.md) · [CrossEx](crossex.md) · [CI](ci.md) · [审查与回归](reviews/2027-01-01-koru-recovery-ci.md) |
 | 资产账本 Bitget 总资产估值同步与原生跨所账户只读复用（`asset:bitget` / `native-spread:bitget`，UTA 净权益+资金账户与经典全子账户估值、链上充值核验复用、资产页 Bitget 卡片一键复用与设置页统一管理，R3，回滚 `v0.435.0`） | [资产账本 Bitget 复用](asset.md#bitget-总资产估值同步与原生跨所账户只读复用2026-12-31r3回滚版本-v04350) · [跨模块复用](global-risk.md#7-gate-双池保证金展示与跨模块-api-互通复用r3--v03260) · [前端入口](frontend.md#2026-12-31-资产账本-bitget-总资产估值同步与跨所一键复用r3回滚-v04350) · [审查与验收](reviews/2026-12-31-asset-bitget-reuse.md) |
 | 跨所套利统一页签、通道切换、持仓与任务汇总、双通道对比 | [页面入口](frontend.md#跨所套利统一工作台r3) · [原生跨所](native-spread.md#跨所套利统一工作台r3) · [CrossEx](crossex.md#跨所套利统一工作台r3) · [审查与验收](reviews/2026-12-31-unified-arbitrage.md) |

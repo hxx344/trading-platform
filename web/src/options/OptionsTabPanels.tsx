@@ -2,7 +2,7 @@ import { useMemo } from 'react';
 import { hedgeTaskLine, isActive, money, orderState, quantityText, signedMoney, STATUS_TEXT, strategyName, taskSummary, utcTime, type OptionsLiveReadStatus } from './options-form.ts';
 import type { OptionsState, Task, TrackedGroupView } from './options-types.ts';
 import { useCoarseNow } from '../use-live-resource.ts';
-import { Bar, marginLabel, number, Panel } from './OptionsShared.tsx';
+import { Bar, EvidenceReview, marginLabel, number, Panel } from './OptionsShared.tsx';
 
 export function HealthPanel({ state }: { state: OptionsState | null }) {
   const health = state?.health ?? null;
@@ -68,6 +68,8 @@ function TaskCard({ task, state, stopping, onStop }: { task: Task; state: Option
       <div className="execution-leg-quantity"><span>{line.detail}</span><span className={line.tone}>{line.label}</span></div>
       {task.hedge.message ? <p className="execution-caveat">{task.hedge.message}</p> : null}
       {task.hedge.orderQty !== null ? <small className="muted">关联 {task.hedge.link} · 交易所 {task.hedge.orderId || '--'}</small> : null}
+      {task.status === 'recovery_needed' && task.hedge.status === 'unknown'
+        ? <EvidenceReview kind="hedge" id={task.id} link={task.hedge.link} /> : null}
     </div>; })() : null}</div>
     <details className="execution-identifiers"><summary>执行标识与时间</summary><p>任务 {task.id}<br />请求 {task.requestId}<br />方案 {task.planId}<br />创建 {utcTime(task.acceptedAt)} UTC{task.finishedAt ? <><br />结束 {utcTime(task.finishedAt)} UTC</> : null}</p></details>
   </article>;

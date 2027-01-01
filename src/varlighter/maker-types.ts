@@ -796,6 +796,7 @@ export interface MakerLiveStatusSummary {
   hedgeVenuesReady: MakerHedgeVenue[];
   pendingReconcilePairs: string[];
   attentionPairs: string[];
+  archiveHandoffs?: { pairKey: string; reason: string; at: number | null }[];
   adlIncidents: MakerAdlIncidentSummary[];
   privateStreamsConnected: number;
 }

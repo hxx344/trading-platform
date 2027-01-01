@@ -308,6 +308,18 @@ export function optionsViews(engine: OptionsEngine, ai?: OptionsAiService) {
       const { requestId } = exactKeys(body ?? {}, [], ['requestId']);
       return run('task-stop', requestId, subject, [taskId], editor => engine.stopTask(taskId, editor), true);
     },
+    review: async (body: unknown, subject?: string) => {
+      if (!subject) throw new ContractError(403, 'read_only', '仅登录会话可以发起原单复核');
+      const { kind, id, link, requestId } = exactKeys(body, ['kind', 'id', 'link', 'requestId']);
+      if ((kind !== 'hedge' && kind !== 'rfq') || typeof id !== 'string' || !/^[\w-]{1,80}$/.test(id)
+        || typeof link !== 'string' || !/^(?:tph-|tporfq)[a-z0-9]{8,16}$/i.test(link)) {
+        return reject('invalid_value', '原单类型、任务或询价编号、关联号无效');
+      }
+      return run('evidence-review', requestId, subject, [kind, id, link], editor => {
+        if (!editor) return reject('invalid_value', '复核需要请求编号');
+        return engine.reviewEvidence(kind, id, link, editor);
+      });
+    },
     autoOpen: (body: unknown, subject?: string) => {
       const value = exactKeys(body, ['enabled'], ['requestId']);
       if (typeof value.enabled !== 'boolean') reject('invalid_value', 'enabled 须为 true / false');
@@ -504,6 +516,7 @@ export function createOptionsSupervisor(config: OptionsConfig, credentials: Live
       plan: async body => current().plan(body),
       start: async (body, subject) => current().start(body, subject),
       stop: (taskId, body, subject) => current().stop(taskId, body, subject),
+      review: (body, subject) => current().review(body, subject),
       autoOpen: (body, subject) => current().autoOpen(body, subject),
       rfq: () => current().rfq(),
       rfqCreate: async (body, subject) => current().rfqCreate(body, subject),

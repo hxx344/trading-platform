@@ -6,6 +6,7 @@ import './mev.css';
 import { useEffect, useRef, useState } from 'react';
 import { LoaderCircle, Play, Plus, Save, Square, Trash2 } from 'lucide-react';
 import { api } from '../api.ts';
+import { RequestIds } from '../shared/request-ids.ts';
 import { DomainTradeRecovery } from '../DomainTradeRecovery.tsx';
 import { tradeRequestWritePath } from '../../../src/trade-request.ts';
 import { confirmedDomainTrade, scopedStopQuestion, submitDomainTrade } from '../domain-trade-requests.ts';
@@ -67,7 +68,7 @@ export function MevPage({ tab, onExpired }: { tab: MevTab; onExpired: () => void
       : !data ? <SetupPanel setup={page.setup} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} />
       : tab === 'overview' ? <Overview view={data} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} />
         : tab === 'opportunities' ? <Opportunities view={data} />
-          : tab === 'transactions' ? <Transactions view={data} />
+          : tab === 'transactions' ? <Transactions view={data} refreshFailed={refreshFailed} />
             : tab === 'pools' ? <Pools view={data} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} />
               : tab === 'deploy' ? <MevDeployGuide setup={page.setup} worker={data.worker} variant="page" mode={data.worker.mode} />
                 : <><SettingsTab view={data} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} /><WalletCard setup={page.setup} live={data.mode === 'live'} write={write} refreshFailed={refreshFailed} onChanged={live.refresh} /></>}
@@ -263,12 +264,63 @@ function TxTable({ view, limit }: { view: MevStateView; limit?: number }) {
     </tr>)}</tbody></table></div>;
 }
 
-function Transactions({ view }: { view: MevStateView }) {
-  return <section className="panel" aria-label="交易">
+function ReceiptHandoff({ view, refreshFailed }: { view: MevStateView; refreshFailed: boolean }) {
+  const requests = useRef(new RequestIds()), active = useRef(false);
+  const [selection, setSelection] = useState(''), [busy, setBusy] = useState(false), [notice, setNotice] = useState('');
+  const review = view.receiptReview;
+  if (!review || !Array.isArray(review.rows)) return <p className="vl-note">暂缺待核账本快照，请核对节点服务版本和连接。</p>;
+  if (!review.rows.length) return null;
+  const tx = selection ? review.rows.find(row => row.hash === selection) : review.rows[0];
+  const disabled = refreshFailed || view.worker.stale || view.mode !== 'observe' || !view.worker.instanceId;
+  const download = async () => {
+    if (!tx || disabled || active.current) return;
+    active.current = true;
+    setBusy(true);
+    setNotice('');
+    const body = { hash: tx.hash, nonce: tx.nonce, createdAt: tx.createdAt, operator: view.operator, instanceId: view.worker.instanceId, executor: view.executor };
+    try {
+      const report = await requests.current.run('review', JSON.stringify(body), async reviewId => {
+        const result = await api<{ reviewId: string; hash: string; status: string }>(`${MEV_BASE}/transactions/${reviewId}/review`, { body });
+        if (result?.reviewId !== reviewId || result.hash !== tx.hash || result.status !== 'unresolved') throw new Error('交接记录与所选原号不一致');
+        return result;
+      });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }));
+      a.download = `mev-review-${report.reviewId}.json`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1_000);
+      setNotice(`已生成交接记录 ${report.reviewId}。原号继续待核，未释放费用预留。`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : '交接记录暂不可用'); }
+    finally { active.current = false; setBusy(false); }
+  };
+  return <section className="panel" aria-label="待核交易交接">
+    <div className="panel-heading"><h2>待核交易交接</h2><span className="muted">未结 {review.total} 笔</span></div>
+    {review.total > review.rows.length ? <p className="vl-note">当前为第 {review.offset + 1} 至 {review.offset + review.rows.length} 笔，每分钟轮换。交接记录仅含本页同号候选。</p> : null}
+    <dl className="mev-facts">
+      <dt>原交易</dt><dd><select className="mev-select" aria-label="待核原交易" disabled={busy} value={tx?.hash ?? ''} onChange={event => { setSelection(event.target.value); setNotice(''); }}>
+        {!tx ? <option value="" disabled>原号已变化，请重新选择</option> : null}
+        {review.rows.map(row => <option key={row.hash} value={row.hash}>nonce {row.nonce} · {shortAddress(row.hash)} · {stamp(row.createdAt)}</option>)}
+      </select></dd>
+      {tx ? <>
+        <dt>原哈希</dt><dd><External href={explorerTx(tx.hash)}>{tx.hash}</External></dd>
+        <dt>仍缺证据</dt><dd>{tx.missing}</dd>
+        <dt>已见区块</dt><dd>{tx.block ?? '待核'} · {tx.blockHash ?? '未取得区块哈希'}</dd>
+      </> : null}
+    </dl>
+    <div className="mev-mode">
+      <button type="button" className="button ghost" disabled={disabled || busy || !tx} onClick={() => void download()}>{busy ? '生成中…' : '下载待核交接记录'}</button>
+      <span className="muted">{disabled ? '请在概览停止实盘并等待节点服务快照恢复。' : '按原钱包、nonce 和候选哈希核对节点历史。恢复节点查询后，观察模式会自动复查。'}</span>
+    </div>
+    {notice ? <p className="vl-note" role="status">{notice}</p> : null}
+  </section>;
+}
+
+function Transactions({ view, refreshFailed }: { view: MevStateView; refreshFailed: boolean }) {
+  return <><ReceiptHandoff key={view.worker.instanceId} view={view} refreshFailed={refreshFailed} /><section className="panel" aria-label="交易">
     <div className="panel-heading"><h2>交易</h2><span className="muted">最近 {view.transactions.length} 笔 · 结论只来自以太坊规范链回执、热钱包 nonce 与区块最终确认</span></div>
     <TxTable view={view} />
     <p className="vl-note">交易先入库再发单。私有 Bundle 未被 Builder 打包并在截止块 + 2 块后无链上回执自动过期，不会滑落公开内存池；任何结果不明的广播都继续按原哈希链上对账。</p>
-  </section>;
+  </section></>;
 }
 
 function Pools({ view, write, refreshFailed, onChanged }: { view: MevStateView; write: Write; refreshFailed: boolean; onChanged: Changed }) {

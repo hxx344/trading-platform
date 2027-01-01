@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -8,7 +8,7 @@ import { createBinanceClient } from '../src/exdiv-arb/bitget-koru/clients.ts';
 import { createBitgetKoruEngine } from '../src/exdiv-arb/bitget-koru/engine.ts';
 import { executeSingleOrder, type OrderRunnerDeps } from '../src/exdiv-arb/bitget-koru/order-runner.ts';
 import { openBitgetKoruStore } from '../src/exdiv-arb/bitget-koru/store.ts';
-import { ALL_SYMBOLS, KORU_SYMBOL, SKHY_SYMBOL, SKHYNIX_SYMBOL, type BinanceAccountMode, type BitgetKoruJob,
+import { ALL_SYMBOLS, EXDIV_BITGET_KORU_ACCOUNTS_FILE, KORU_SYMBOL, SKHY_SYMBOL, SKHYNIX_SYMBOL, type BinanceAccountMode, type BitgetKoruJob,
   type BitgetKoruSymbol, type ContractRule } from '../src/exdiv-arb/bitget-koru/types.ts';
 import type { FetchLike } from '../src/live/http.ts';
 import { createFakeBitgetKoruHarness } from './helpers/fake-bitget-koru.ts';
@@ -102,7 +102,7 @@ async function fixture(t: TestContext, maker: Maker, mode: BinanceAccountMode, r
       execute: () => open ? context.engine.executeOpen(payload, request) : context.engine.executeClose(payload, request),
     };
   };
-  return { h, paths, prepare, net, restart, access, alerts, get engine() { return context.engine; }, get store() { return context.store; } };
+  return { h, paths, prepare, net, restart, access, alerts, dir, get engine() { return context.engine; }, get store() { return context.store; } };
 }
 
 for (const maker of ['binance', 'bitget'] as const) {
@@ -492,7 +492,7 @@ for (const reply of ['different-id', 'rejected'] as const) {
   });
 }
 
-test('受理后挂单列表已见部成 3 股，撤单不带量且详情回退至零，重启仍保留原号及未核成交下界', async t => {
+async function pendingMakerFloor(t: TestContext) {
   const f = await fixture(t, 'binance', 'standard', 0);
   const { h, net } = f;
   let afterAck = false, canceled = false, lateZero = false;
@@ -535,9 +535,91 @@ test('受理后挂单列表已见部成 3 股，撤单不带量且详情回退�
     assert.equal(h.placedRequests.length, 1);
   };
   evidence();
+  return { f, evidence };
+}
+
+test('受理后挂单列表已见部成 3 股，撤单不带量且详情回退至零，重启仍保留原号及未核成交下界', async t => {
+  const { f, evidence } = await pendingMakerFloor(t);
   await f.restart();
   await f.engine.tickAuto();
   evidence();
+});
+
+test('四腿同户重存不升版本，旧版本错位只准人工按原号和逐笔复核，不撤余不重发不重复入账', async t => {
+  const { f, evidence } = await pendingMakerFloor(t);
+  const { h, paths } = f;
+  const original = f.engine.stateView().accounts.binance.pendingReviewId;
+  assert.ok(original);
+  const save = (requestId: string, extra = {}) => f.engine.configureBinanceAccount({
+    source: 'dedicated', accountMode: 'standard', apiKey: 'fake-bn-key', apiSecret: 'fake-bn-secret', ...extra,
+  }, { requestId });
+  await Promise.all([save('same'), save('same')]);
+  assert.equal(f.engine.stateView().accounts.binance.pendingReviewId, original);
+  await f.restart();
+  const review = (requestId: string) => f.engine.reconcile({}, { requestId });
+  assert.match((await review('original')).job.message!, /低于已见成交量/);
+  evidence();
+  const pendingReviewId = f.engine.stateView().accounts.binance.pendingReviewId;
+  assert.ok(pendingReviewId);
+  const rotate = { apiSecret: 'replacement' };
+  await assert.rejects(save('no-confirm', rotate), /确认同户/);
+  await assert.rejects(save('old-confirm', { ...rotate, pendingReviewId: original }), /确认同户/);
+  h.venues.binance.posMode = 'hedge';
+  await assert.rejects(save('mode', { ...rotate, pendingReviewId }), /持仓模式/);
+  h.venues.binance.posMode = 'one-way';
+  assert.equal(f.engine.stateView().accounts.binance.pendingReviewId, pendingReviewId);
+  await save('rotate', { ...rotate, pendingReviewId });
+  assert.notEqual(f.engine.stateView().accounts.binance.pendingReviewId, pendingReviewId);
+  const first = paths.length;
+  await f.restart();
+  await f.engine.tickAuto();
+  assert.ok(!paths.slice(first).some(s => s === 'GET /fapi/v1/order'));
+  const uid = h.venues.binance.uid;
+  h.venues.binance.uid = 'different';
+  assert.match((await review('other')).job.message!, /UID/);
+  h.venues.binance.uid = uid;
+  h.behavior.queryMode = () => 'not_found';
+  assert.match((await review('missing')).job.message!, /原号查无/);
+  h.behavior.queryMode = undefined;
+  assert.match((await review('regressed')).job.message!, /低于已见成交量/);
+  evidence();
+  const maker = h.orders[0];
+  maker.status = 'live';
+  h.appendFill(maker, '3', maker.price);
+  assert.match((await review('working')).job.message!, /仍在簿/);
+  maker.status = 'canceled';
+  assert.match((await review('unverified')).job.message!, /成交明细/);
+  evidence();
+  h.behavior.fillsEmptyWhenFilled = {};
+  const fetch = f.net.fetch;
+  f.net.fetch = async (url, init) => {
+    const res = await fetch(url, init);
+    if (new URL(url).pathname === '/fapi/v1/userTrades') {
+      const path = join(f.dir, EXDIV_BITGET_KORU_ACCOUNTS_FILE);
+      const file = JSON.parse(readFileSync(path, 'utf8'));
+      file.binance.credentialVersion++;
+      file.binance.apiSecret = 'rotated-again';
+      writeFileSync(path, JSON.stringify(file));
+    }
+    return res;
+  };
+  assert.match((await review('changed')).job.message!, /凭据版本已变化/);
+  evidence();
+  f.net.fetch = fetch;
+  await f.restart();
+  const [a, b] = await Promise.all([review('settle'), review('settle')]);
+  assert.equal(a.job.id, b.job.id);
+  assert.match(a.job.message!, /同户换密钥只读核清原单/);
+  assert.equal(a.job.status, 'completed', a.job.message!);
+  await f.restart();
+  await f.engine.tickAuto();
+  await review('again');
+  assert.equal(f.store.getOrder(maker.clOrdId)?.binding?.version, 1);
+  assert.equal(f.store.getOrder(maker.clOrdId)?.bookedFilledQty, '3');
+  assert.equal(f.store.listUnresolvedOrders().length, 0);
+  assert.equal(f.engine.stateView().exposure.koruCounterShortShares, '3');
+  assert.equal(h.placedRequests.length, 1);
+  assert.ok(paths.slice(first).every(p => !p.startsWith('DELETE ') && !p.startsWith('POST ')));
 });
 
 test('两侧较低可用保证金收紧偏离上限，不足共同最小量拒绝开仓，零倍数仅执行 KORU', async t => {

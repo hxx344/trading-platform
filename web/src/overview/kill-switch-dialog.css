@@ -29,3 +29,5 @@
   .ks-result-row{grid-template-columns:1fr auto}
   .ks-result-detail{grid-column:1/-1}
 }
+
+.ks-handoffs { overflow-wrap: anywhere; }

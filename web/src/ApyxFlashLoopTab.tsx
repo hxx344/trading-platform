@@ -26,6 +26,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type Dispatch, t
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
 import { api, ApiError } from './api.ts';
 import { useDialogGuard } from './AppDialog.tsx';
+import { ApyxStrcReview } from './ApyxStrcReview.tsx';
 import { buildClosePreviewKey, matchesClosePreview, type ClosePreviewIntent } from './ApyxFlashLoopClosePreview.ts';
 import { ApyxLoopVaultPanel } from './ApyxLoopVaultPanel.tsx';
 import { copyTextSafe, downloadJsonFile } from './apyx-browser-utils.ts';
@@ -1330,6 +1331,7 @@ export function ApyxFlashLoopTab({
             timeoutMs: 45_000,
           }),
           {
+            targetKey: effectivePosId ?? undefined,
             accepts: reply => {
               if (liveTestCloseMode === 'short_only') {
                 if (effectivePosId) {
@@ -1387,7 +1389,7 @@ export function ApyxFlashLoopTab({
       path: `${APYX_FLASH_LOOP_BASE}/positions/${positionId}/dismiss`,
       body: requestId => ({ requestId, note: '网页人工核实归档' }),
       timeoutMs: 20_000,
-      tradeOpts: { accepts: reply => !reply.activePositions.some(p => p.id === positionId && p.status === 'attention') },
+      tradeOpts: { targetKey: positionId, accepts: reply => !reply.activePositions.some(p => p.id === positionId && p.status === 'attention') },
       onSubmitted: () => ({ tone: 'info', text: `持仓 ${shortHex(positionId, 8, 4)} 已归档` }),
       errorFallback: '持仓归档失败',
     });
@@ -1779,6 +1781,10 @@ export function ApyxFlashLoopTab({
     {/* 顶层告警提示区 */}
     {liveError ? <Callout tone="error">状态轮询失败：{liveError}</Callout> : null}
     {notice ? <Callout tone={notice.tone} action={{ label: '知道了', onClick: () => setNotice(null) }}>{notice.text}</Callout> : null}
+    <ApyxStrcReview engine="flash-loop" rows={state.frozenStrc}
+      stopped={(state.status === 'stopped' || state.status === 'halted') && state.autoResume?.state !== 'pending'}
+      busy={Boolean(busy)} isBusy={() => Boolean(busyRef.current)} setBusy={next => setBusySync(next ? 'review-strc' : null)}
+      setNotice={setNotice} onExpired={onExpired} onRefresh={onRefresh} />
     {deployedProfile && state.wallet.configured && sameFlAddress(deployedProfile.vaultAddress, binding?.vaultAddress ?? state.wallet.vaultAddress) ? (
       <Callout
         tone="info"

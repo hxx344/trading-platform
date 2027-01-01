@@ -4,9 +4,11 @@ import { createHynixMarket } from '../../src/hynix/market.ts';
 import { DEFAULT_BALANCE_SETTINGS } from '../../src/hynix/balance.ts';
 import { hynixViews, openHynixBalance } from '../../src/service/oil.ts';
 import { SIM_ACCOUNTS, SIM_BINDINGS } from '../../src/simulation.ts';
-import { bindAccounts } from '../../test/harness.ts';
+import { createOilMarket } from '../../src/oil/market.ts';
+import { oilViews } from '../../src/service/oil.ts';
+import { bindAccounts, chaseIntent, previewAndConfirm } from '../../test/harness.ts';
 import { tradeRequestWritePath } from '../../src/trade-request.ts';
-import { freeze, hash, json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, visibleText } from './fixture.mjs';
+import { freeze, hash, json, lateReply, launchBrowser, mobile, nextRequest, openPage, serve, viewport, visibleText } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -346,4 +348,47 @@ test('P1-3 / P2-4：顶部账户摘要条、按数量平仓与本地追价动态
   assert.equal(await orderConfirm.isDisabled(), false, '原号未决重核态即使过期也不禁用确认钮');
   assert.equal(await orderConfirm.getAttribute('title'), null);
 });
+});
+
+for (const size of [viewport, mobile]) test(`双腿追价观察窗拒绝时断连，查到拒绝后才能再确认 · ${size.width}`, async t => {
+  let rig, id;
+  const site = await serve(t, async h => {
+    rig = h;
+    bindAccounts(h.ex);
+    h.bybit.inject({ operation: 'strategy-place', mode: 'lost-request' });
+    id = (await previewAndConfirm(h, chaseIntent())).jobId;
+    await h.ex.tick();
+    const market = createOilMarket({ connectors: [h.binance, h.bybit], accounts: SIM_BINDINGS, now: () => h.clock.now });
+    await market.refreshQuotes();
+    await market.refreshPositions();
+    return { views: { oil: oilViews({ market }, h.ex) } };
+  });
+  const page = await openPage(t, browser, site, size);
+  const sent = [], reads = [];
+  await page.route('**' + tradeRequestWritePath('/api/jobs/' + id + '/confirm-not-created'), async route => {
+    sent.push(route.request().postDataJSON().requestId);
+    if (sent.length > 1) return route.continue();
+    const res = await route.fetch();
+    assert.equal((await res.json()).code, 'create_window');
+    await route.abort('failed');
+  });
+  page.on('request', req => {
+    if (req.url().includes('/api/trade-requests/v1/status?')) reads.push(new URL(req.url()).searchParams.get('requestId'));
+  });
+  await page.goto(site.origin + '/#/oil');
+  const verify = async () => {
+    await page.locator('[data-oil-notcreated]').click();
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click();
+  };
+  await verify();
+  await page.getByText(/原请求被拒绝/).first().waitFor();
+  assert.deepEqual(reads, sent);
+  assert.equal(sent.length, 1);
+  rig.advance(121_000);
+  await verify();
+  await page.getByText(/已确认未创建/).first().waitFor();
+  assert.equal(sent.length, 2);
+  assert.notEqual(sent[0], sent[1]);
+  assert.equal(rig.ex.jobView(id).strategyPending, false);
+  assert.equal(rig.bybit.strategies.size, 0);
 });

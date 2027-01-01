@@ -6991,16 +6991,18 @@ export function createVarLighterEngine({ store, leadStoreFile, tickStoreFile, ti
         return res;
       },
       makerClearAttention: async (input: unknown, command?: DexCommandWrite) => {
+        if (isObject(input) && typeof input.handoffPairKey === 'string') {
+          if (input.pairKey !== undefined || input.confirm !== true) return reject('invalid_params', '请单独确认人工接管并保留隔离');
+          return makerEngine.recordArchiveHandoff(input.handoffPairKey.trim(), command);
+        }
         const pairKeyStr = typeof input === 'string'
           ? input.trim()
           : isObject(input) && typeof input.pairKey === 'string'
             ? input.pairKey.trim()
             : '';
         if (!pairKeyStr) return reject('invalid_params', '缺少待解除锁定的预测挂单实盘配对键 pairKey');
-        await makerEngine.clearLiveAttention(pairKeyStr);
-        const out = { ok: true as const, pairKey: pairKeyStr };
-        writeDexChange(command, command?.requestId ?? `maker/clear-attention:${pairKeyStr}`, () => {}, out);
-        return out;
+        await makerEngine.clearLiveAttention(pairKeyStr, command);
+        return { ok: true as const, pairKey: pairKeyStr };
       },
       doubleMaker: doubleMakerView,
       doubleMakerConfig: (patch: Partial<DoubleMakerConfig> | unknown, command?: DexCommandWrite): DoubleMakerConfig | Promise<DoubleMakerConfig> => {

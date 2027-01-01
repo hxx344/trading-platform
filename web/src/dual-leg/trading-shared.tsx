@@ -394,6 +394,13 @@ export const JobsSection = memo(function JobsSection({ jobs, stale, tracked, onU
         return result;
       }, {
         allowUnstoredStop: kind === 'stop',
+        recheckChase: kind !== 'notcreated' ? undefined : async id => {
+          if (!await dialog.confirm(`原请求 ${id} 的回执仍未知。是否沿用原号重新核查本次策略、持仓和挂单？不会重新下单。`,
+            { title: '按原号复核', confirmLabel: '重新核查', tone: 'danger' })) return false;
+          const current = await api<OilJob>('/api/jobs/' + job.id);
+          return dialog.isAlive() && current.id === job.id && current.createdAt === job.createdAt
+            && current.market === job.market && jobActions(current).strategy;
+        },
         beforeNewRequest: canReplay ? () => {
           if (!canReplay()) throw new Error('原生任务或处理依据已变化，请重新核对');
         } : undefined,

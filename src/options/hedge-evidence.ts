@@ -1,7 +1,7 @@
 // Evidence read back for the one BTCUSDT IOC. The order cumulative and the individual fills can overlap.
 import { cmp, fromUnits, units } from '../decimal.ts';
-import type { Row } from './client.ts';
-import { HEDGE_SYMBOL, perpOrderEvidence, quantityAttributed, reportedQuantity, venueOrderId, type Hedge, type HedgeEvidence } from './hedge.ts';
+import type { PerpHistoryWindow, Row } from './client.ts';
+import { HEDGE_SYMBOL, perpOrderEvidence, perpOutcome, quantityAttributed, reportedQuantity, venueOrderId, type Hedge, type HedgeEvidence } from './hedge.ts';
 
 interface ExecutionFact {
   id: string;
@@ -26,6 +26,7 @@ export interface HedgeReconciliation {
   sawRows?: true;
   /** A crash during a guarded read can lose evidence if the database stopped accepting writes. */
   readGuard?: 'reading' | 'interrupted';
+  rebuilt?: { source: 'interrupted' | 'history'; at: number; from: number; until: number; count: number; position: string | null };
   /** The order reported a fill with missing columns. A corrected cumulative can agree with the identified fills. */
   unverifiedOrderFill?: true;
   executions: ExecutionFact[];
@@ -35,6 +36,50 @@ export interface HedgeReconciliation {
   excluded?: { orderIds: string[]; execIds: string[] };
   /** A possible fill without a recoverable identity (including old aggregate-only journals). */
   unattributedFill?: true;
+}
+
+/** Only an actual, positively identified IOC terminal can be rebuilt. A fresh, bounded scan must explain both
+ * the cumulative and all prior fills. A saved total, a position or a previously complete page is never sufficient. */
+export function verifyHedgeHistory(hedge: Hedge, before: Row, after: Row, rows: Row[], window: PerpHistoryWindow) {
+  const journal = hedge.reconciliation!;
+  if (hedge.symbol !== HEDGE_SYMBOL || !hedge.link || journal.cursors?.length || journal.pages?.length
+    || hedge.evidence === 'unquantified' || hedge.evidence === 'conflict') {
+    throw new Error('永续原单身份、已见成交或遗留分页尚未核清');
+  }
+  const checked = { ...hedge, reconciliation: { ...journal, readGuard: undefined } };
+  const first = perpOutcome(before, checked), last = perpOutcome(after, checked);
+  if (!first.terminal || !last.terminal || first.orderId !== last.orderId || before.orderStatus !== after.orderStatus
+    || cmp(first.filledQty, last.filledQty) || first.avgPrice !== last.avgPrice) {
+    throw new Error('永续原单两轮历史终态、累计量或均价不一致');
+  }
+  if (last.status === 'unfilled' || !['Filled', 'Cancelled', 'PartiallyFilledCanceled'].includes(String(after.orderStatus))) {
+    throw new Error('缺少永续原单满成或部分成交撤余的明确终态，不能按零结清');
+  }
+  if (!hedge.price || [before, after].some(order => reportedQuantity(order.price, 'positive') !== reportedQuantity(hedge.price, 'positive')
+    || (order.timeInForce !== undefined && order.timeInForce !== 'IOC')
+    || (order.positionIdx !== undefined && order.positionIdx !== 0)
+    || (order.reduceOnly !== undefined && order.reduceOnly !== false))) {
+    throw new Error('永续历史委托的限价、时效或仓位模式与原单不符');
+  }
+  const ids = new Set<string>();
+  let total = 0n;
+  for (const row of rows) {
+    const id = execId(row), qty = reportedQuantity(row.execQty, 'positive'), time = Number(row.execTime);
+    const price = reportedQuantity(row.execPrice, 'positive');
+    if (!id || ids.has(id) || !qty || !price || (hedge.side === 'Buy' ? cmp(price, hedge.price) > 0 : cmp(price, hedge.price) < 0)
+      || row.symbol !== HEDGE_SYMBOL || row.side !== hedge.side || row.orderLinkId !== hedge.link
+      || venueOrderId(row) !== last.orderId || executionKind(row.execType) !== 'trade'
+      || !Number.isSafeInteger(time) || time < Number(window.startTime) || time > Number(window.endTime)) {
+      throw new Error('永续逐笔的编号、归属、成交时间、价格或数量缺失、重复或冲突');
+    }
+    ids.add(id);
+    total += units(qty);
+  }
+  if (total !== units(last.filledQty) || journal.executions.some(fill => fill.kind !== 'funding'
+    && (fill.linked || fill.orderId === last.orderId) && !ids.has(fill.id))) {
+    throw new Error('指定时段逐笔未覆盖已见成交，或合计与原单累计量不一致');
+  }
+  return last;
 }
 
 export function restoreHedgeEvidence(hedge: Hedge): HedgeReconciliation {

@@ -54,6 +54,22 @@ export interface MevTxView {
   error: string | null;
 }
 
+/** Only public chain identities and observations. Never serialize the signed transaction or an RPC response. */
+export interface MevReceiptCandidate {
+  hash: string;
+  nonce: number;
+  createdAt: number;
+  deadlineBlock: number;
+  status: TxStatus;
+  block: number | null;
+  blockHash: string | null;
+  receiptStatus: 'success' | 'reverted' | null;
+  feeWei: string | null;
+  missingChecks: number;
+  nextReceiptCheckAt: number;
+  missing: string;
+}
+
 export interface MevBuilderStatView {
   endpoint: string;
   accepted: number;
@@ -164,5 +180,7 @@ export interface MevStateView {
   pools: MevPoolView[];
   opportunities: MevOpportunityView[];
   transactions: MevTxView[];
+  /** Optional on older remote workers. Independent of the 60 most recent transactions. */
+  receiptReview?: { offset: number; total: number; rows: MevReceiptCandidate[] };
   setup?: MevSetupView;
 }

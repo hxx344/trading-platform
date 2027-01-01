@@ -4,6 +4,7 @@ import { DEX_COMMAND_PATH, canonicalJson, formatDexCommandId, isDexCommandId, is
 import { TRADE_REQUEST_STATUS_PATH, type TradeRequestStatus } from '../../../src/trade-request.ts';
 import { api, ApiError } from '../api.ts';
 import { isPreDispatchAuthRejection } from '../shared/pre-dispatch-rejection.ts';
+import { loginStorage } from '../shared/trade-session.ts';
 import { newRequestId } from '../shared/request-ids.ts';
 import { VARLIGHTER_BASE } from './varlighter-form.ts';
 
@@ -14,7 +15,8 @@ type Snapshot = { storage: 'ready' | 'invalid' | 'unavailable'; items: PendingVi
 type Accepted = Extract<TradeRequestStatus, { state: 'accepted' }>;
 const storageKey = 'trading-platform:dex-commands:v1';
 
-function readPending(getStorage: () => Storage): Snapshot {
+type DexStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+function readPending(getStorage: () => DexStorage): Snapshot {
   let saved: string | null;
   try { saved = getStorage().getItem(storageKey); } catch { return { storage: 'unavailable', items: [] }; }
   if (saved === null) return { storage: 'ready', items: [] };
@@ -45,14 +47,15 @@ function targetOf(operation: DexOperation, input: Input): string {
   if (operation === 'maker-stop') return `停机撤单 ${String(input.sessionId ?? '')}`;
   if (operation === 'maker-reset-paper') return '清空观察盘';
   if (operation === 'maker-close') return `实盘平仓 ${String(input.pairKey ?? '')}`;
-  if (operation === 'maker-clear-attention') return `解除锁定 ${String(input.pairKey ?? '')}`;
+  if (operation === 'maker-clear-attention') return input.handoffPairKey
+    ? `登记接管并保留隔离 ${String(input.handoffPairKey)}` : `解除锁定 ${String(input.pairKey ?? '')}`;
   if (operation === 'double-maker-config' && input.enabled === false) return '关闭双边被动挂单';
   if (operation === 'double-maker-acknowledge') return `解除双挂单锁定 ${String(input.pairKey ?? '')}`;
   if (operation === 'arb-config' && input.enabled === false) return '关闭策略';
   return String(input.id ?? input.runId ?? input.clientId ?? input.firstClientId ?? '');
 }
 
-export function createPendingDexCommands(getStorage: () => Storage, makeNonce = newRequestId) {
+export function createPendingDexCommands(getStorage: () => DexStorage, makeNonce = newRequestId) {
   let snapshot: Snapshot | undefined;
   const listeners = new Set<() => void>();
   const getSnapshot = () => snapshot ??= readPending(getStorage);
@@ -116,7 +119,7 @@ export function createPendingDexCommands(getStorage: () => Storage, makeNonce = 
   };
 }
 
-export const dexPendingCommands = createPendingDexCommands(() => sessionStorage);
+export const dexPendingCommands = createPendingDexCommands(() => loginStorage(sessionStorage));
 
 export function dexCommandStatusUrl({ operation, requestId }: PendingDexCommand): string {
   return `${TRADE_REQUEST_STATUS_PATH}?${new URLSearchParams({ domain: 'dex', operation, requestId })}`;

@@ -286,6 +286,7 @@ export function matchesTaskOrder(p: RemotePendingOrderInfo, o: BitgetKoruOrderRe
 
 export function matchesBinding(order: BitgetKoruOrderRecord, account: ResolvedAccountCredentials) {
   const b = order.binding;
+  if (account.source === 'dedicated' && (!b || !Number.isSafeInteger(b.version) || b.version! < 1)) return false;
   return !b || (b.source === account.source && b.mode === account.accountMode && b.posMode === account.posMode
     && b.uta === !!account.credentials.bitgetUtaUid && b.version === account.credentialVersion);
 }
@@ -416,6 +417,7 @@ function commitOrderFillProgress(
   order: BitgetKoruOrderRecord,
   account: ResolvedAccountCredentials,
   barrier?: BitgetKoruSettledBarrier,
+  reviewReason?: string,
 ): void {
   const t = deps.now();
   const pos = ensureAccountPosition(deps.store, account, t);
@@ -445,6 +447,10 @@ function commitOrderFillProgress(
   }
   if (barrier) {
     pos.settledOrderBarriers[barrier.clOrdId] = barrier;
+  }
+  if (reviewReason) {
+    pos.status = 'attention';
+    pos.attentionReason = reviewReason;
   }
   order.updatedAt = t;
   job.updatedAt = t;
@@ -728,6 +734,107 @@ export function validateOriginal(
   }
 }
 
+function verifyOriginalFills(order: BitgetKoruOrderRecord, report: RemoteOrderDetailInfo, fills: readonly BitgetKoruOrderFill[]) {
+  if (order.ownerConflict) throw new Error('逐笔核查时原单发生归属冲突');
+  const fresh = { ...order, fillsByTradeId: {} };
+  mergeFills(fresh, fills);
+  mergeFills(order, fills);
+  const sum = summarizeFills(order.fillsByTradeId);
+  if (cmp(sum.totalQty, report.filledQty) !== 0 || cmp(summarizeFills(fresh.fillsByTradeId).totalQty, report.filledQty) !== 0) {
+    throw new Error(`成交明细与委托详情不一致（${sum.totalQty}/${report.filledQty}）`);
+  }
+  if (report.reportedFeeUsd !== undefined && cmp(sum.totalFee, report.reportedFeeUsd) !== 0) {
+    throw new Error('逐笔 USDT 手续费与原单详情不一致');
+  }
+  order.avgPx = sum.avgPx;
+  order.fee = sum.totalFee;
+}
+
+/** 仅供明确的人工核单。换密钥后不能沿用旧版的撤余授权、查无计数或增量对冲回调。 */
+export async function reviewRotatedOrder(
+  deps: OrderRunnerDeps, job: BitgetKoruJob, order: BitgetKoruOrderRecord, account: ResolvedAccountCredentials,
+  signal: AbortSignal, confirmBinding: () => void,
+): Promise<Settlement> {
+  const b = order.binding;
+  if (!b || b.source !== 'dedicated' || account.source !== b.source
+    || !Number.isSafeInteger(b.version) || b.version! < 1 || !Number.isSafeInteger(account.credentialVersion)
+    || account.credentialVersion! <= b.version! || b.mode !== account.accountMode || b.posMode !== account.posMode
+    || b.uta !== !!account.credentials.bitgetUtaUid || order.venue !== account.venue || order.uid !== account.uid
+    || order.accountId !== account.accountId || job.id !== order.jobId || !job.orders.some(o => o.clOrdId === order.clOrdId)) {
+    return { status: 'error', message: '原单账户类型或凭据版本已变化，须恢复原专户、模式及有效版本后人工核单' };
+  }
+  if (order.ownerConflict || order.receiptConflict) return { status: 'error', message: '原号归属或受理回执冲突，禁止换密钥后结清' };
+  const { venue, symbol, clOrdId } = order;
+  const client = deps.getClient(venue);
+  const mode = account.accountMode === 'cross' ? undefined : account.accountMode;
+  const read = <T>(fn: (s: AbortSignal) => Promise<T>) => withPhaseSignal(deps.settleTimeoutMs, fn, [signal]);
+  const verify = () => {
+    signal.throwIfAborted();
+    deps.assertWriter?.();
+    confirmBinding();
+  };
+  let detail: RemoteOrderDetailInfo;
+  try {
+    verify();
+    const actual = await read(s => client.verifyCredentials(account.credentials, s, mode));
+    verify();
+    if (actual.venue !== venue || actual.uid !== order.uid || actual.mainUid !== account.mainUid
+      || actual.posMode !== b.posMode || actual.accountMode !== b.mode || !!actual.uta !== b.uta) {
+      throw new Error('重新核实的 UID、主账户或持仓模式与原专户不一致');
+    }
+    const report = await read(s => client.queryOrder(account.credentials, { symbol, clOrdId, ordId: order.remoteOrdId }, s, mode));
+    // 请求发出时已验证原账户。即使此时磁盘换密钥，也要先记下已读出的同号成交下界。
+    deps.assertWriter?.();
+    if (!report) throw new Error('原号查无，须取得原委托终态，禁止推断未创建');
+    validateOriginal(order, report, account);
+    detail = report;
+  } catch (err) {
+    if (err instanceof OrderOwnerConflict) freezeOwner(deps, account, job, order);
+    return { status: 'error', message: '换密钥只读复核未通过：' + sanitizeErrorText(err) };
+  }
+  order.remoteOrdId = detail.ordId;
+  order.filledQty = detail.filledQty;
+  order.acceptedAt ??= deps.now();
+  order.consecutiveMisses = 0;
+  order.status = 'uncertain';
+  order.updatedAt = deps.now();
+  order.lastError = detail.terminal ? '换密钥后等待核实原号逐笔、挂单和归属' : '原单仍在簿，请在原专户处理余单后再次核单';
+  persistPostSend(deps, account, order, job, undefined, '换密钥人工复核下界');
+  try {
+    verify();
+    if (!detail.terminal) return { status: 'still_working', message: order.lastError };
+    const fills = await read(s => client.readOrderFills(account.credentials, { symbol, ordId: detail.ordId,
+      ...(b.uta ? { clOrdId } : {}) }, s, mode));
+    verifyOriginalFills(order, detail, fills);
+    verify();
+    const pending = await read(s => client.readPendingOrders(account.credentials, s, mode, p => {
+      if (!s.aborted) observeUtaIdentity(deps, account, job, p, order);
+    }));
+    if (order.ownerConflict) throw new Error('原单归属已变化');
+    let stillOpen = false;
+    for (const row of [...pending.orders, ...pending.algos]) {
+      if (row.clOrdId !== clOrdId && row.ordId !== order.remoteOrdId) continue;
+      if (!matchesTaskOrder(row, order, account.posMode)) throw new OrderOwnerConflict('read-failed', '在簿委托与原号归属冲突');
+      if (cmp(row.filledQty, order.filledQty) > 0) order.filledQty = row.filledQty;
+      stillOpen = true;
+    }
+    verify();
+    if (stillOpen) throw new Error('原号仍见挂单，请在原专户核实余单');
+    validateOriginal(order, detail, account);
+  } catch (err) {
+    deps.assertWriter?.();
+    if (err instanceof OrderOwnerConflict) order.ownerConflict = true;
+    order.lastError = '换密钥只读复核待核：' + sanitizeErrorText(err);
+    persistPostSend(deps, account, order, job, undefined, '换密钥人工复核反证');
+    return { status: 'error', message: order.lastError };
+  }
+  const message = `同户换密钥只读核清原单：${detail.status}，成交 ${order.filledQty}`;
+  order.status = detail.status;
+  order.lastError = null;
+  commitOrderFillProgress(deps, job, order, account, undefined, message + '，待双读核仓');
+  return { status: 'settled', message };
+}
+
 // 正常执行和人工核单共用同一条原号结算路径。禁止在这里重发原委托。
 // 一个请求超时仍保留撤余与再查预算，所有阶段受独立总期限约束，急停不会截断收尾。
 async function settleOriginal(
@@ -807,19 +914,7 @@ async function settleOriginal(
 
     const verifyFills = async (report: RemoteOrderDetailInfo) => {
       const fills = await readFills(report.ordId);
-      if (order.ownerConflict) throw new Error('逐笔核查时原单发生归属冲突');
-      const fresh = { ...order, fillsByTradeId: {} };
-      mergeFills(fresh, fills);
-      mergeFills(order, fills);
-      const sum = summarizeFills(order.fillsByTradeId);
-      if (cmp(sum.totalQty, report.filledQty) !== 0 || cmp(summarizeFills(fresh.fillsByTradeId).totalQty, report.filledQty) !== 0) {
-        throw new Error(`成交明细与委托详情不一致（${sum.totalQty}/${report.filledQty}）`);
-      }
-      if (report.reportedFeeUsd !== undefined && cmp(sum.totalFee, report.reportedFeeUsd) !== 0) {
-        throw new Error('逐笔 USDT 手续费与原单详情不一致');
-      }
-      order.avgPx = sum.avgPx;
-      order.fee = sum.totalFee;
+      verifyOriginalFills(order, report, fills);
     };
     let detail: RemoteOrderDetailInfo | null;
     let updateError: string | null = null;

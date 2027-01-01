@@ -46,6 +46,8 @@ export const DOMAIN_OPERATION_LABELS: Readonly<Record<ManagedDomain, Readonly<Re
     pause: '暂停执行',
     stop: '停止执行',
     'emergency-cancel': '急停全撤',
+    'review-strc': '复核 STRC 原单',
+    'fl-review-strc': '复核循环贷 STRC 原单',
     unwind: '强平仓位',
     dismiss: '核实归档',
     approve: '链上授权',
@@ -71,6 +73,7 @@ export const DOMAIN_OPERATION_LABELS: Readonly<Record<ManagedDomain, Readonly<Re
     'rfq-create': '发起询价',
     'rfq-execute': '执行报价',
     'rfq-cancel': '取消询价',
+    'evidence-review': '核对期权原单',
   },
   mev: {
     'live-start': '开始实盘',

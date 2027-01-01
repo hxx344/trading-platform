@@ -423,6 +423,23 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
       const dialog = page.locator('[data-kill-switch-dialog]');
       await dialog.waitFor({ state: 'visible' });
       assert.match(await dialog.innerText(), /Bitget 四腿续批/);
+      let reviews = 0;
+      await page.route('**/api/jobs/handoffs?*', route => route.fulfill({ json: {
+        items: reviews ? [] : [{ jobId: 'job-a', venue: 'binance', symbol: 'CL', clientOrderId: 'orig-7',
+          at: Date.now(), filled: '1', review: 'a'.repeat(64), message: '缺少原单终态' }], next: null,
+      } }));
+      await page.route('**/api/jobs/review-handoff', route => {
+        assert.equal(route.request().postDataJSON().jobId, 'job-a');
+        assert.ok(route.request().headers()['x-pa-trade-session']);
+        reviews++;
+        return route.fulfill({ json: { message: '原委托已结清，累计成交 1' } });
+      });
+      await dialog.getByText('查看双腿历史待核').click();
+      await dialog.getByText(/客户号 orig-7/).waitFor();
+      await dialog.getByText('只读复核原单').click();
+      await dialog.getByText(/原委托已结清/).waitFor();
+      await dialog.getByText(/暂无人工接管/).waitFor();
+      assert.equal(reviews, 1);
       const submitBtn = dialog.locator('[data-ks-submit]');
       const confirmInput = dialog.locator('[data-ks-confirm-input]');
 
@@ -789,4 +806,34 @@ describe('overview cockpit and global kill-switch', { concurrency: 1 }, () => {
     assert.equal(await palette.evaluate(el => el.open), false, '打开态即使聚焦搜索框，再次 Ctrl+K 仍可关闭');
     await assertCleanLayout(page, 'desktop-1280:offline-stepup-and-cmd-palette');
   });
+});
+
+for (const size of [viewport, mobile]) test(`换登录后只登记旧请求交接，不读取前次登录回执 · ${size.width}`, async t => {
+  const site = await serve(t, () => ({ views: homeViews('nonempty', Date.now()) }));
+  const page = await openPage(t, browser, site, size);
+  await page.goto(site.origin + '/#/status');
+  const key = 'tp:pending-trade:v1:/:options';
+  const record = await page.evaluate(async key => {
+    const login = (await fetch('/api/shell')).headers.get('x-pa-trade-session');
+    const row = { sessionScope: login, operation: 'task-start', requestId: crypto.randomUUID() };
+    sessionStorage.setItem(key, JSON.stringify([row]));
+    return row;
+  }, key);
+  assert.match(record.sessionScope, /^[a-f0-9]{64}$/);
+  await site.login(page.context());
+  const writes = [], lookups = [];
+  page.on('request', req => {
+    if (req.url().includes('/api/trade-requests/v1/status?')) lookups.push(req.url());
+    if (req.method() === 'POST') writes.push(new URL(req.url()).pathname);
+  });
+  await page.reload();
+  const btn = page.getByRole('button', { name: '核对旧请求' });
+  await btn.waitFor();
+  assert.ok(!(await page.locator('body').innerText()).includes(record.requestId));
+  await btn.click();
+  await page.getByRole('button', { name: '已核实，登记交接' }).click();
+  await btn.waitFor({ state: 'hidden' });
+  assert.deepEqual(lookups, []);
+  assert.deepEqual(writes.filter(path => path.includes('/jobs/') || path.includes('/trade-requests/')), ['/api/jobs/review-login']);
+  assert.deepEqual(await page.evaluate(k => JSON.parse(sessionStorage.getItem(k)), key), [record]);
 });

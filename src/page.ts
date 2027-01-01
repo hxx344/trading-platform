@@ -106,7 +106,15 @@ document.addEventListener('click', async event => {
       delete strategyInputs[adopt]; delete manualRequests[adopt + ':adopt'];
     } else if (notcreated) {
       if (!confirm('确认已在交易所核对，该合约没有本次下单产生的追价策略？')) return;
-      await api('/api/jobs/' + notcreated + '/confirm-not-created', { requestId: manualRequestId(notcreated, 'notcreated', '') });
+      const requestId = manualRequestId(notcreated, 'notcreated', '');
+      try { await api('/api/jobs/' + notcreated + '/confirm-not-created', { requestId }); }
+      catch (error) {
+        const receipt = await api('/api/trade-requests/v1/status?domain=execution&operation=confirm-not-created&requestId=' + requestId).catch(() => null);
+        if (receipt?.version === 1 && receipt.requestId === requestId && receipt.domain === 'execution' &&
+            receipt.operation === 'confirm-not-created' && receipt.state === 'rejected' &&
+            manualRequests[notcreated + ':notcreated']?.requestId === requestId) delete manualRequests[notcreated + ':notcreated'];
+        throw error;
+      }
       delete manualRequests[notcreated + ':notcreated'];
     } else if (release) {
       if (!confirm('强制释放：本次追价策略可能已在交易所创建并成交，执行器将不再认领、核对或停止它，敞口与仍在运行的策略须由你在交易所自行处理。确定释放？')) return;

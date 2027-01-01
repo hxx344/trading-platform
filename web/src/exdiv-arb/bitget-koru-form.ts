@@ -224,6 +224,7 @@ export interface BitgetKoruExternalPosition {
 }
 
 export interface BitgetKoruAccountView {
+  pendingReviewId?: string;
   accountId: string;
   venue: BitgetKoruVenue;
   source: BitgetKoruAccountSource;

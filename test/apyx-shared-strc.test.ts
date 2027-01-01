@@ -9,6 +9,8 @@ import { DEFAULT_APYX_EXEC_CONFIG, hedgeAccountKey } from '../src/apyx/exec-type
 import { ApyxFlashLoopEngine, FlashLoopStrcHedger } from '../src/apyx/flash-loop-engine.ts';
 import { DEFAULT_FLASH_LOOP_CONFIG } from '../src/apyx/flash-loop-types.ts';
 import { createApyxL205Coordinator } from '../src/apyx/l205-coordinator.ts';
+import { apyxTradeRequests } from '../src/apyx/http.ts';
+import { settleArchivedHedge } from '../src/apyx/settle-archived-hedge.ts';
 import { OrderOwnerConflict, VenueError, verifyZeroFillCancellation, type OrderReport, type OrderRequest } from '../src/connector.ts';
 import type { AccountBinding } from '../src/contracts.ts';
 import { add, cmp, sub } from '../src/decimal.ts';
@@ -150,6 +152,116 @@ type Engines = ReturnType<typeof openEngines>;
 function loopHedger(engines: Engines): FlashLoopStrcHedger {
   return (engines.loop as unknown as { hedger: FlashLoopStrcHedger }).hedger;
 }
+
+function oldFrozenUnwind(engines: Engines, exchange: Exchange, owner: 'cow' | 'loop', filled: string) {
+  const clientOrderId = 'legacy-' + owner;
+  const request: OrderRequest = { clientOrderId, quantity: owner === 'cow' ? '8' : '4', symbol: APYX_HEDGE_SYMBOL, side: 'buy',
+    positionSide: 'short', reduceOnly: true, limitPrice: '101', type: 'limit', timeInForce: 'gtx' };
+  const remote = exchange.fill(request, filled, true, '100');
+  exchange.placed.push(request); // 升级前已发送的历史请求，同样纳入逐单对照。
+  const error = `STRC 原单冻结，${clientOrderId} 受理或成交证据读写失败，已见累计下限 1，时标 ${exchange.now()}，禁止自动查撤和重发，须人工核对原单归属`;
+  // 旧版独立冻结只有原行写入成功，元数据写入失败。
+  engines[owner].store.insertHedge({ ...request, binanceAccountKey: accountKey, positionId: owner, mode: 'live', role: 'unwind',
+    attempt: 1, orderType: 'LIMIT_GTX', qty: request.quantity, filledQty: '0', avgPrice: null, feeUsd: null, status: 'unknown',
+    positionSide: 'short', remoteId: remote.remoteId, sentAt: exchange.now(), ackAt: null, error });
+  return remote;
+}
+
+test('STRC 人工复核按两份原单分账，双冻结可分步核实，审计失败回滚，重启不重记', async () => {
+  await withTempDir('apyx-manual-books-', async dir => {
+    const exchange = sharedBinance();
+    let engines = openEngines(dir, exchange);
+    try {
+      await openBoth(engines, exchange);
+      const cow = oldFrozenUnwind(engines, exchange, 'cow', '3');
+      const loop = oldFrozenUnwind(engines, exchange, 'loop', '2');
+      const sends = exchange.placed.length;
+      const review = (owner: 'cow' | 'loop') => engines[owner].reviewStrc({
+        ...engines[owner].stateView().frozenStrc![0]!, requestId: randomUUID(),
+      }, 'audit');
+      const prior = engines.cow.store.getPosition('cow')!;
+      engines.cow.store.updatePosition({ ...prior, status: 'attention', attentionReason: 'STRC 原单冻结' });
+      await assert.rejects(engines.cow.dismissPosition({ positionId: 'cow', requestId: randomUUID(), force: true, note: '已核对' }, 'audit'),
+        { code: 'strc_frozen' });
+      assert.match((await review('cow')).message, /先复核/);
+      engines.close();
+      engines = openEngines(dir, exchange);
+      assert.equal((await review('loop')).settled, true);
+      assert.equal(engines.loop.store.getHedge(loop.clientOrderId)?.filledQty, '2');
+      assert.equal(engines.cow.store.getHedge(cow.clientOrderId)?.filledQty, '0');
+      const store = engines.cow.store, set = store.setMeta.bind(store);
+      store.setMeta = (key, value) => {
+        if (key.startsWith('strc_review_audit:')) throw new Error('模拟审计落盘失败');
+        set(key, value);
+      };
+      assert.match((await review('cow')).message, /落库失败/);
+      assert.equal(store.getHedge(cow.clientOrderId)?.status, 'unknown');
+      assert.equal(store.getPosition('cow')?.unwoundStrcQty, '0');
+      store.setMeta = set;
+      assert.equal((await review('cow')).settled, true);
+      checkFills(engines, exchange, '3', '2');
+      engines.close();
+      engines = openEngines(dir, exchange);
+      await Promise.all([engines.cow.recoverOnBoot(signal), engines.loop.recoverOnBoot(signal)]);
+      checkFills(engines, exchange, '3', '2');
+      assert.equal(exchange.placed.length, sends);
+    } finally { engines.close(); }
+  });
+});
+
+test('STRC 已归档旧仓不能绕过冻结，核清同号零余量后仍保留原归档', async () => {
+  await withTempDir('apyx-manual-archived-', async dir => {
+    const exchange = sharedBinance(), engines = openEngines(dir, exchange);
+    try {
+      await openBoth(engines, exchange);
+      const remote = oldFrozenUnwind(engines, exchange, 'cow', '8');
+      const store = engines.cow.store;
+      store.updatePosition({ ...store.getPosition('cow')!, status: 'closed', attentionReason: '人工核实归档：旧仓', closedAt: exchange.now() });
+      assert.throws(() => settleArchivedHedge(store, Buffer.from(JSON.stringify({
+        uid: binding.accountId, environment: 'mainnet', accountMode: 'standard', order: remote,
+      }))), /冻结 STRC 原单/);
+      const result = await engines.cow.reviewStrc({ ...engines.cow.stateView().frozenStrc![0]!, requestId: randomUUID() }, 'audit');
+      assert.equal(result.settled, true, result.message);
+      assert.equal(store.getPosition('cow')!.status, 'closed');
+      assert.equal(store.getPosition('cow')!.attentionReason, '人工核实归档：旧仓');
+      assert.equal(store.getPosition('cow')!.unwoundStrcQty, '8');
+    } finally { engines.close(); }
+  });
+});
+
+test('STRC 人工复核留存首读的新下限，遇到新旧异主反证时重启不放行', async () => {
+  await withTempDir('apyx-manual-floor-', async dir => {
+    const exchange = sharedBinance();
+    let engines = openEngines(dir, exchange);
+    try {
+      await openBoth(engines, exchange);
+      const remote = oldFrozenUnwind(engines, exchange, 'cow', '3');
+      const review = () => engines.cow.reviewStrc({ ...engines.cow.stateView().frozenStrc![0]!, requestId: randomUUID() }, 'audit');
+      const store = engines.cow.store, set = store.setMeta.bind(store);
+      store.setMeta = (key, value) => {
+        if (key.startsWith('strc_review_read:')) {
+          store.setMeta = set;
+          throw new Error('一次留证写入失败');
+        }
+        set(key, value);
+      };
+      assert.match((await review()).message, /另行保存下限/);
+      engines.close();
+      engines = openEngines(dir, exchange);
+      assert.equal(engines.cow.stateView().frozenStrc![0]!.floor, '3');
+      exchange.connector.query = async () => ({ ...remote, filledQuantity: '2' });
+      assert.match((await review()).message, /低于已见下限/);
+      exchange.connector.query = async () => ({ ...remote, clientOrderId: 'other' });
+      assert.match((await review()).message, /归属冲突/);
+      engines.close();
+      engines = openEngines(dir, exchange);
+      exchange.connector.query = async () => { assert.fail('已确认冲突禁止继续核销'); };
+      assert.match((await review()).message, /冲突/);
+      assert.equal(engines.cow.store.getHedge(remote.clientOrderId)!.status, 'unknown');
+      assert.equal(engines.cow.store.getPosition('cow')!.unwoundStrcQty, '0');
+    } finally { engines.close(); }
+  });
+});
 
 for (const owner of ['cow', 'loop'] as const) {
   test(`${owner} 首个终态成交事务回滚，查无、旧正量和更低累计都不得清账`, async () => {
@@ -613,6 +725,52 @@ for (const owner of ['cow', 'loop'] as const) {
             assert.equal((await recover()).settled, 0);
             assert.equal(reads, 0);
             assert.match(store().getHedge(issued.clientOrderId)!.error ?? '', /冻结/);
+            const review = () => engines[owner].stateView().frozenStrc![0]!;
+            const input = () => ({ ...review(), requestId: randomUUID() });
+            const check = (i = input()) => engines[owner].reviewStrc(i, 'manual-session');
+            assert.equal(review().floor, '2');
+            assert.equal(review().issue, null);
+            const stale = input();
+            assert.match((await check(stale)).message, /低于已见下限/);
+            assert.equal(closed(), '0');
+            const id = exchange.state.accountId;
+            exchange.state.accountId = 'wrong-user';
+            const beforeReads = reads;
+            assert.match((await check()).message, /账户/);
+            assert.equal(reads, beforeReads);
+            exchange.state.accountId = id;
+            reply = exchange.fill(issued, '3', true, issued.limitPrice!);
+            exchange.state.shortQty = '12';
+            assert.match((await check()).message, /明细合计/);
+            assert.equal(review().floor, '3');
+            assert.equal(closed(), '0');
+            assert.match(store().getHedge(issued.clientOrderId)!.error ?? '', /冻结/);
+            engines.close();
+            engines = openEngines(dir, exchange);
+            assert.equal(review().floor, '3');
+            exchange.state.shortQty = '9';
+            const first = input(), second = input();
+            const results = await Promise.all([check(first), check(first), check(second)]);
+            assert.equal(results[0].settled, true, results[0].message);
+            assert.deepEqual(results[0], results[1]);
+            assert.equal(results[2].settled, false);
+            assert.equal(closed(), '3');
+            assert.equal(store().getMeta(key), null);
+            assert.match(store().getMeta('strc_review_audit:' + issued.clientOrderId)!, /已见累计下限 2/);
+            const projection = apyxTradeRequests(engines.cow, engines.loop);
+            const query = { operation: owner === 'cow' ? 'review-strc' : 'fl-review-strc', requestId: first.requestId, domain: 'apyx' as const };
+            assert.equal((await projection.read(query, { subject: 'other-session', signal })).state, 'unknown');
+            assert.equal((await projection.read(query, { subject: 'manual-session', signal })).state, 'accepted');
+            const after = reads;
+            engines.close();
+            engines = openEngines(dir, exchange);
+            assert.deepEqual(await check(first), results[0]);
+            assert.equal((await recover()).checked, 0);
+            assert.equal(reads, after);
+            assert.deepEqual(engines[owner].stateView().frozenStrc, []);
+            assert.equal(closed(), '3');
+            assert.equal(sends, 1);
+            assert.equal(cancels, 1);
             return;
           }
           for (const [offset, qty] of [[10, '0'], [20, '1'], [19, '2'], [19, '3'], [21, '2']] as const) {

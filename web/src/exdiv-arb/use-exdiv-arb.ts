@@ -605,7 +605,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void, active = tab !
         'exdiv-arb',
         'reconcile',
         requestId => writeTradeRequest(`/api/exdiv-arb/positions/${pos.id}/reconcile`, { requestId }),
-        { accepts: r => Boolean(r?.id) },
+        { targetKey: pos.id, accepts: r => Boolean(r?.id) },
       );
       await refresh();
       setBanner({
@@ -642,7 +642,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void, active = tab !
           requestId,
           note: '页面人工核对后解除异常锁定',
         }),
-        { accepts: r => Boolean(r?.id) },
+        { targetKey: pos.id, accepts: r => Boolean(r?.id) },
       );
       await refresh();
       setBanner({
@@ -676,7 +676,7 @@ export function useExDivArb(tab: ExDivTab, onExpired: () => void, active = tab !
         'exdiv-arb',
         'sync-remote',
         requestId => writeTradeRequest(`/api/exdiv-arb/positions/${pos.id}/sync-remote`, { requestId }),
-        { accepts: r => Boolean(r?.id) },
+        { targetKey: pos.id, accepts: r => Boolean(r?.id) },
       );
       await refresh();
       setBanner({

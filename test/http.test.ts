@@ -753,3 +753,28 @@ test('HTTP v1：代理错误、空应答或无效成功正文替换已落盘的�
     } finally { globalThis.fetch = direct; }
   });
 });
+
+test('交易会话切换拒绝迟到写入和跨会话查询，旧号人工交接只登记同一复核一次', () => withServer(async (base, cookie, h) => {
+  const response = await fetch(base + '/api/shell', { headers: { cookie } });
+  const scope = response.headers.get('x-pa-trade-session')!;
+  assert.match(scope, /^[a-f0-9]{64}$/);
+  const next = await login(base);
+  const stale = { cookie: next, 'x-pa-trade-session': scope };
+  const requestId = executionRequestId();
+  const review = { requestId: randomUUID(), operation: 'task-start', original: randomUUID(), domain: 'options', confirm: true };
+  const path = '/api/jobs/review-login';
+  const status = TRADE_REQUEST_STATUS_PATH + '?' + new URLSearchParams({ domain: 'execution', operation: 'confirm', requestId });
+  assert.equal((await fetch(base + status, { headers: stale })).status, 403);
+  assert.equal((await post(base, tradeRequestWritePath('/api/confirm'), { requestId }, stale)).status, 403);
+  assert.equal((await post(base, path, review, stale)).status, 403);
+  assert.equal((await post(base, path, review, {})).status, 401);
+  assert.equal((await fetch(base + '/api/jobs/handoffs')).status, 401);
+  assert.equal((await post(base, '/api/jobs/review-handoff', {}, {})).status, 401);
+  const audit = () => h.store.db.prepare("SELECT json FROM events WHERE type='login-handoff'").all();
+  assert.equal(audit().length, 0);
+  for (let i=0; i<2; i++) assert.equal((await post(base, path, review, { cookie: next })).status, 200);
+  assert.equal((await post(base, path, review, { cookie })).status, 409);
+  assert.equal(audit().length, 1);
+  assert.ok(!JSON.stringify(audit()).includes(review.original));
+  assert.equal(h.ex.recentJobs(10).length, 0);
+}));

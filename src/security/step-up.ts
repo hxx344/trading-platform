@@ -116,6 +116,11 @@ const EXACT_LEVERAGE = new Set<string>([
 ]);
 
 const EXACT_FORCE_UNWIND = new Set<string>([
+  '/api/options/review',
+  '/api/apyx/exec/review-strc',
+  '/api/apyx/flash-loop/review-strc',
+  '/api/jobs/review-handoff',
+  '/api/jobs/review-login',
   '/api/apyx/flash-loop/deloop',
   '/api/crossex/balance',
   '/api/native-spread/manual-position',
@@ -261,6 +266,7 @@ const ROUTE_PATTERN_WALLET_CREDENTIAL: readonly HighRiskPolicyEntry[] = [
 ];
 
 const ROUTE_PATTERN_FORCE_UNWIND: readonly HighRiskPolicyEntry[] = [
+  { id: 'pattern:mev_transaction_review', category: 'force_unwind', path: /^\/api\/mev\/transactions\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/review$/ },
   { id: 'pattern:apyx_exec_position_unwind', category: 'force_unwind', path: /^\/api\/apyx\/exec\/positions\/[^/]+\/unwind$/ },
   { id: 'pattern:apyx_exec_position_dismiss', category: 'force_unwind', path: /^\/api\/apyx\/exec\/positions\/[^/]+\/dismiss$/ },
   { id: 'pattern:apyx_flash_loop_position_dismiss', category: 'force_unwind', path: /^\/api\/apyx\/flash-loop\/positions\/[^/]+\/dismiss$/ },

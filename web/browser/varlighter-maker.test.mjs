@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { localDexForward, openVarLighter, varLighterViews } from '../../src/dex/host.ts';
 import { DEFAULT_MAKER_PAIR } from '../../src/varlighter/maker-types.ts';
-import { launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
+import { json, launchBrowser, mobile, openPage, serve, viewport } from './fixture.mjs';
 
 let browser;
 before(async () => { browser = await launchBrowser(); });
@@ -111,6 +111,36 @@ test('预测挂单 M1 页签：1280/390 零溢出零 CSP、双路由可达、M2 
     await page.getByText('挂单寿命、毒流逃逸、Markout 遥测与模拟盘成交流水').first().waitFor();
     await page.getByRole('heading', { name: /近期挂单审计/ }).waitFor();
     await checkMakerLayout(page, `${label}:route-alias`);
+
+    const archived = 'lighter:NVDA|entropy:NVDA', legacy = 'rh:NVDA|entropy:NVDA';
+    const reviews = [];
+    await page.route('**/api/varlighter/maker', route => json(route, {
+      ...holder.engine.views.maker({ touch: false }),
+      liveStatus: { available: false, privateStreamsConnected: 0, slowVenuesReady: [], hedgeVenuesReady: [],
+        pendingReconcilePairs: [], adlIncidents: [], attentionPairs: reviews.length ? [legacy] : [archived, legacy],
+        archiveHandoffs: [{ pairKey: legacy, reason: '旧归档缺双腿原账户和分片证明', at: reviews.length > 1 ? clock : null }] },
+    }));
+    await page.route('**/api/varlighter/commands/v1/maker-clear-attention', route => {
+      const { requestId, input } = route.request().postDataJSON();
+      reviews.push(input);
+      return json(route, { version: 1, domain: 'dex', operation: 'maker-clear-attention', requestId,
+        state: 'accepted', receipt: { reference: { kind: 'maker-runtime', id: requestId }, acceptedAt: clock },
+        result: { state: 'available', value: { ok: true } } });
+    });
+    await page.reload();
+    await page.getByRole('button', { name: `核对后解除 ${archived} 锁定` }).click();
+    await page.getByRole('button', { name: '已核对，解除锁定' }).click();
+    await page.getByText(`已解除 ${archived} 实盘人工确认锁定`).first().waitFor();
+    assert.equal(await page.getByRole('button', { name: /核对后解除/ }).count(), 0);
+    await page.getByRole('button', { name: '登记人工接管' }).click();
+    await page.getByRole('button', { name: '登记接管', exact: true }).click();
+    await page.getByText('已登记人工接管，继续隔离').waitFor();
+    assert.deepEqual(reviews, [{ pairKey: archived }, { handoffPairKey: legacy, confirm: true }]);
+    await checkMakerLayout(page, `${label}:handoff`);
+    await page.unroute('**/api/varlighter/maker');
+    await page.unroute('**/api/varlighter/commands/v1/maker-clear-attention');
+    await page.reload();
+    await page.getByRole('heading', { name: /近期挂单审计/ }).waitFor();
 
     const telemetry = page.getByRole('region', { name: '预测挂单全链路遥测与平仓流水' });
     const pair = 'lighter:NVDA|entropy:NVDA';

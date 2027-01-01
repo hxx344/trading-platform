@@ -1,5 +1,6 @@
 // Apyx apyUSD 单块原子循环贷执行引擎编排门面（R3，Wave 4 结构拆分，零交易语义变更）。
 // 具体实现按职责拆分在 src/apyx/flash-loop/{types,receipt-events,hedger,context,wallet-rpc,pricing-gates,open-loop,exit-keeper,reconcile-tx,settlement,lifecycle,views-resume}.ts。
+import { reviewedPendingDelta, reviewFrozenStrc, type StrcReviewInput } from './strc-review.ts';
 import type { VenueConnector } from '../connector.ts';
 import type { AccountBinding, PageCursor } from '../contracts.ts';
 import type { FetchLike, RpcClient } from '../mev/rpc.ts';
@@ -252,6 +253,7 @@ export class ApyxFlashLoopEngine {
     if (this.l205Coordinator) {
       this.l205Unregister = this.l205Coordinator.registerParticipant({
         engineId: 'flash_loop',
+        reviewPending: (key, client, remote, self) => reviewedPendingDelta(this.store, key, client, remote, self),
         accountKey: () => this.hedger.accountKey(),
         readLedger: key => this.readSelfLedger(key),
         rememberHedgeRemoteId: (key, clientOrderId, remoteId) => this.store.rememberHedgeRemoteId(key, clientOrderId, remoteId),
@@ -661,6 +663,7 @@ export class ApyxFlashLoopEngine {
   busy(): string[] { return fn_busy(this.eng); }
   busySymbols(): ReadonlySet<string> { return fn_busySymbols(this.eng); }
   command(requestId: string, subject: string): FlashLoopCommandRecord | null { return fn_command(this.eng, requestId, subject); }
+  reviewStrc(input: StrcReviewInput, subject: string) { return reviewFrozenStrc(this.eng, 'flash_loop', input, subject); }
   private recordVerifiedHttpBlock(blockNumber: number, observedAtMs?: number): boolean { return fn_recordVerifiedHttpBlock(this.eng, blockNumber, observedAtMs); }
   private resetBlockHeightState(clearOnchain?: boolean): void { return fn_resetBlockHeightState(this.eng, clearOnchain); }
   private syncHealedWatermark(newHeight: number, observedAtMs: number): void { return fn_syncHealedWatermark(this.eng, newHeight, observedAtMs); }

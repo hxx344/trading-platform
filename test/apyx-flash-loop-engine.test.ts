@@ -1295,6 +1295,10 @@ test('HTTP routes: /api/apyx/flash-loop/* strict 403 for read-only token, exactK
       ['GET', '/api/apyx/flash-loop/history?limit=10'],
       ['POST', '/api/apyx/flash-loop/quote'],
       ['POST', '/api/apyx/flash-loop/config'],
+      ['POST', '/api/apyx/flash-loop/review-strc'],
+      ['POST', '/api/apyx/exec/review-strc'],
+      ['POST', '/api/trade-requests/v1/write/apyx/flash-loop/review-strc'],
+      ['POST', '/api/trade-requests/v1/write/apyx/exec/review-strc'],
       ['POST', '/api/apyx/flash-loop/wallet/rotate-operator'],
       ['POST', '/api/apyx/exec/wallet/rotate-operator'],
       ['GET', '/api/apyx/flash-loop/nonexistent'],
@@ -1311,6 +1315,12 @@ test('HTTP routes: /api/apyx/flash-loop/* strict 403 for read-only token, exactK
     const loginRes = await fetch(`${base}/login?token=fl-test-login`, { redirect: 'manual' });
     const cookie = loginRes.headers.get('set-cookie')!.split(';')[0]!;
     const sesHeaders = { cookie, 'content-type': 'application/json', 'x-pa-executor': '1' };
+
+    const withManualQty = await fetch(`${base}/api/trade-requests/v1/write/apyx/flash-loop/review-strc`, {
+      method: 'POST', headers: sesHeaders,
+      body: JSON.stringify({ requestId: 'review-strc-fixed', clientOrderId: 'test', positionId: 'test', expectedEvidence: 'a'.repeat(64), qty: '1' }),
+    });
+    assert.equal(withManualQty.status, 400, '不能手填成交量解冻');
 
     // 3) GET state & POST quote
     const stateRes = await fetch(`${base}/api/apyx/flash-loop/state`, { headers: { cookie } });

@@ -447,6 +447,7 @@ export interface SerializedBlockHeadWatcherStatus extends Omit<BlockHeadWatcherS
 }
 
 export interface FlashLoopStateView {
+  frozenStrc?: import('../strc-review.ts').FrozenStrcView[];
   status: FlashLoopStatus;
   mode: FlashLoopMode;
   sessionId: string | null;

@@ -527,7 +527,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
     try {
       const result = await submitDomainTrade('options', 'task-start', requestId =>
         api<TaskAccepted>(tradeRequestWritePath('/api/options/tasks'), { body: { ...built.body, requestId }, timeoutMs: WRITE_TIMEOUT_MS }),
-      { accepts: answer => acceptsTask(answer, plan.planId) && answer.operation === plan.operation });
+      { targetKey: plan.planId, accepts: answer => acceptsTask(answer, plan.planId) && answer.operation === plan.operation });
       if (result.state === 'cancelled') return;
       // A targeted close can consume a proposal even without a proposalId. Only a server read knows
       // whether another proposal (or another group of a close-all) still requires the reminder.
@@ -549,7 +549,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       void state.refresh();
     } catch (error) {
       if (!dialog.isAlive()) return;
-      const pending = hasPendingDomainTrade('options', 'task-start');
+      const pending = hasPendingDomainTrade('options', 'task-start', plan.planId);
       if (!pending && plan.operation === 'open' && plan.mode === 'trend_m50' && revision !== openingRevision.current) setPlan(null);
       setUnanswered(pending ? plan.planId : null);
       setPlanError(pending ? `${UNKNOWN_START}（${errorText(error)}）` : errorText(error));
@@ -629,7 +629,7 @@ export function OptionsPage({ tab, hasDesk, hasIv, onExpired }: { tab: OptionsTa
       }
     } catch (error) {
       if (dialog.isAlive()) {
-        const pending = hasPendingDomainTrade('options', 'task-stop');
+        const pending = hasPendingDomainTrade('options', 'task-stop', task.id);
         setNotice({ tone: 'error', text: pending ? `停止请求未确认：${errorText(error)}；请刷新核对后再试` : errorText(error) });
         if (error instanceof ApiError && error.status === 401) onExpired();
       }

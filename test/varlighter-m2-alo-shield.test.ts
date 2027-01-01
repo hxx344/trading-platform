@@ -484,6 +484,130 @@ function createLiveTestRig(opts?: LiveRigOptions) {
   };
 }
 
+test('Maker 核零先归档：重启后沿原号、双户和分片解除关注，迟到反证和旧归档缺证仅可登记接管', async () => {
+  const pairKey = 'lighter:NVDA|entropy:NVDA';
+  for (const scenario of ['原单', '旧活动单', '迟到成交', '旧无绑定'] as const) {
+    let changed = '', indices = scenario === '原单' ? [101] : [101, 102], truncated = true;
+    let opposed = false;
+    const rig = createLiveTestRig({
+      accountIdOf: v => (v === changed ? 'new-' : 'old-') + v,
+      hedgeAccountIndices: () => indices,
+      readHedgeShardPositions: async () => ({ 101: opposed ? 1 : 0, 102: opposed ? -1 : 0 }),
+      fetchSlowFillsWindow: async () => ({ fills: [], complete: !truncated, truncated, pages: 1, error: null }),
+    });
+    let engine = rig.engine;
+    const restart = () => { engine.close(); engine = rig.buildEngine(); };
+    const current = () => engine.view({ touch: false });
+    const snapshot = () => rig.store.state<{ orders: { hedgeIndices?: number[] }[]; attentionOrders?: unknown[] }>(MAKER_LIVE_STATE_KEY)!;
+    try {
+      engine.updateConfig({ on: true, mode: 'live',
+        pairs: { [pairKey]: { ...DEFAULT_MAKER_PAIR, enabled: true, notionalUsd: 300, minEdgeBps: 1 } } });
+      engine.tick();
+      await engine.waitLiveIdle();
+      rig.setCancelImpl(async () => ({ kind: 'unknown', reason: '断线' }));
+      rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '查无' }));
+      rig.advanceClock(100);
+      rig.binanceQuotes.set('NVDAUSDT', { bid: 198.2, ask: 198.3, bidQty: 2, askQty: 80, at: rig.now(), src: rig.now() });
+      engine.tick();
+      await engine.waitLiveIdle();
+      rig.advanceClock(6000);
+      await engine.reconcileLive();
+      truncated = false;
+      rig.setReadSlowPosImpl(async () => ({ qty: 1.5, at: rig.now() }));
+      rig.advanceClock(2000);
+      await engine.reconcileLive();
+      assert.deepEqual(current().liveStatus?.attentionPairs, [pairKey]);
+      engine.close();
+      if (scenario === '旧活动单') {
+        const old = snapshot();
+        delete old.orders[0]!.hedgeIndices;
+        rig.store.setState(MAKER_LIVE_STATE_KEY, old, rig.now());
+      }
+      engine = rig.buildEngine();
+      if (scenario === '旧活动单') {
+        rig.setReadSlowPosImpl(async () => { changed = 'entropy'; return { qty: 0, at: rig.now() }; });
+        rig.advanceClock(2000);
+        await engine.reconcileLive();
+        assert.equal(snapshot().orders.length, 1);
+        assert.equal(snapshot().attentionOrders?.length, 0);
+        changed = '';
+        rig.setQueryStatusImpl(async (_venue, order) => ({
+          kind: 'order', status: 'canceled', working: false, terminalCanceled: true, filledQty: 0, origQty: order.qty, oid: 50001,
+          placeChainAt: rig.now(), statusChainAt: rig.now(), note: '已撤单',
+        }));
+      }
+      rig.setReadSlowPosImpl(async () => ({ qty: 0, at: rig.now() }));
+      rig.advanceClock(2000);
+      await engine.reconcileLive();
+      await engine.waitLiveIdle();
+      assert.equal(current().activeOrders.length, 0);
+      assert.equal(snapshot().attentionOrders?.length, 1);
+      assert.deepEqual(current().liveStatus?.attentionPairs, [pairKey]);
+      assert.equal(engine.liveOccupancy().length, 2);
+      const funnel = current().funnel;
+      if (scenario === '旧无绑定') {
+        engine.close();
+        const legacy = snapshot();
+        delete legacy.attentionOrders;
+        rig.store.setState(MAKER_LIVE_STATE_KEY, legacy, rig.now());
+        engine = rig.buildEngine();
+      } else restart();
+      const clear = () => engine.clearLiveAttention(pairKey);
+      if (scenario === '迟到成交' || scenario === '旧无绑定') {
+        if (scenario === '迟到成交') {
+          const placed = rig.placedAloCalls[0]!;
+          await engine.onHlUserFill(parseHlUserFillItem({ tid: 8011, oid: 50001, cloid: placed.cloid, coin: 'io:NVDA',
+            px: String(placed.order.limit), sz: '0.1', side: 'B', time: rig.now() }, rig.now())!);
+          restart();
+        }
+        await assert.rejects(clear, { code: scenario === '迟到成交' ? 'archive_conflict' : 'account_changed' });
+        assert.equal(engine.recordArchiveHandoff(pairKey).isolated, true);
+        restart();
+        assert.equal(current().liveStatus?.archiveHandoffs?.[0]?.at, rig.now());
+        engine.recordArchiveHandoff(pairKey);
+        assert.equal(rig.store.events(20).filter(e => e.message.includes('已登记人工接管')).length, 1);
+        assert.deepEqual(current().liveStatus?.attentionPairs, [pairKey]);
+      } else {
+        for (changed of ['lighter', 'entropy']) await assert.rejects(clear, { code: 'account_changed' });
+        changed = '';
+        if (scenario === '原单') {
+          indices = [102];
+          await assert.rejects(clear, { code: 'account_changed' });
+          indices = [101];
+        } else {
+          rig.setQueryStatusImpl(async () => ({ kind: 'absent', reason: '归档后单号过期' }));
+          await assert.rejects(clear, /streak=1/);
+          await assert.rejects(clear, /streak=1/);
+          restart();
+          rig.advanceClock(2000);
+          await assert.rejects(clear, /streak=2/);
+          rig.advanceClock(2000);
+          opposed = true;
+          await assert.rejects(clear, { code: 'hedge_shard_unverified' });
+          opposed = false;
+        }
+        truncated = true;
+        await assert.rejects(clear, /未完整/);
+        truncated = false;
+        rig.setReadSlowPosImpl(async () => { changed = 'entropy'; return { qty: 0, at: rig.now() }; });
+        await assert.rejects(clear, { code: 'account_changed' });
+        changed = '';
+        rig.setReadSlowPosImpl(async () => ({ qty: 0, at: rig.now() }));
+        const first = clear();
+        await assert.rejects(clear, { code: 'pair_busy' });
+        await first;
+        restart();
+        await clear();
+        assert.deepEqual(current().liveStatus?.attentionPairs, []);
+        assert.deepEqual(engine.liveOccupancy(), []);
+        assert.equal(rig.store.events(20).filter(e => e.message.includes('人工复核已解除')).length, 1);
+      }
+      assert.deepEqual(current().funnel, funnel);
+      assert.deepEqual([rig.placedAloCalls.length, rig.hedgeIocCalls.length, rig.slowIocCalls.length], [1, 0, 0]);
+    } finally { engine.close(); rig.cleanup(); }
+  }
+});
+
 describe('§66.5 M2 泛化场所（entropy / xyz / hl 主盘）、ALO 连接器与私有流对账', () => {
   test('parseMakerPairKey 与 parseHyperliquidCoin 精确隔离 io / xyz / hl 主盘，拒绝现货与其他未授权子盘（D1）', () => {
     const ent = parseMakerPairKey('lighter:NVDA|entropy:NVDA');

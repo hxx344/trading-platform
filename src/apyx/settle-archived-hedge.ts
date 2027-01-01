@@ -7,6 +7,7 @@ import { cmp, fromUnits, isZero, units } from '../decimal.ts';
 import { APYX_HEDGE_SYMBOL } from './contracts.ts';
 import { ApyxExecStore } from './exec-store.ts';
 import { estimatedStrcFeeUsd, hedgeAccountKey } from './exec-types.ts';
+import { strcFrozenReason } from './strc-order-evidence.ts';
 
 function matchesReportedAverage(notional: bigint, quantity: bigint, rawAverage: string): boolean {
   const difference = notional - quantity * units(rawAverage);
@@ -37,6 +38,9 @@ export function settleArchivedHedge(store: ApyxExecStore, source: Buffer): void 
       throw new Error('该委托已有不同的人工结案凭据');
     }
     if (hedge.status !== 'unknown' && hedge.status !== 'inflight') throw new Error('该委托已结清');
+    if (strcFrozenReason(store, hedge)?.startsWith('STRC 原单冻结')) {
+      throw new Error('归档仓位仍有冻结 STRC 原单，请在 CoW 页按原账户复核');
+    }
     if ((pos.binanceAccountKey && pos.binanceAccountKey !== key)
       || store.listHedgesByPosition(pos.id).some(h => h.binanceAccountKey && h.binanceAccountKey !== key)
       || store.db.prepare('SELECT 1 FROM apyx_cow_orders WHERE position_id = ? AND binance_account_key <> ? LIMIT 1').get(pos.id, key)) {

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { verifyBatchPositions } from './batch-positions.ts';
 import { isPairCleanlyMatched, repairExposure, sameBatchScope } from './batch-rules.ts';
 import { adlPositions, cleanReviewReport, completeAccountLists, ReadFailure, settlementGap, settlementPart } from './client.ts';
-import { Exact, FULL_FILL_TIME_SKEW_MS, tickPlaces, lateEvidence, progressVerdict, truncation, retainProgress, sameFillAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
+import { Exact, FULL_FILL_TIME_SKEW_MS, tickPlaces, lateEvidence, progressVerdict, truncation, retainProgress, retainRejectedSegment, sameFillAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
 import { hasPrivateRead } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { requireOwned } from './guards.ts';
@@ -149,11 +149,12 @@ function requireEvidence(value: unknown, message = ordersError): asserts value {
 }
 
 // 只有明确反证封住旧版入口。查无、缺页、断流等缺证只拒绝这一次，允许原号重查。
-function contradict(book: Book, start: Ledger, order: Order): never {
+function contradict(book: Book, start: Ledger, order: Order, fact?: Observation): never {
   const s = book.state;
   if (s.bindingVersion === start.bindingVersion && s.job?.id === start.job?.id && s.inBatch &&
       s.hedgeVeto && s.hedgeVeto.batch === start.hedgeVeto?.batch && !s.hedgeVeto.hardConflict) {
     book.update(draft => {
+      retainRejectedSegment(draft.hedgeVeto!, order, fact);
       draft.hedgeVeto!.confirmedConflict = draft.hedgeVeto!.hardConflict = true;
       markDisputedHedge(draft, order);
     });
@@ -187,7 +188,7 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
       const terminal = fact?.hedgeTerminal?.executedAmount;
       const amount = terminal === undefined ? fact?.orderAmount : terminal;
       if (!trade && fact?.orderId === order.id && amount !== undefined && amount !== order.executedAmount) trace.check = 'order-amount';
-      return contradict(book, start, order);
+      return contradict(book, start, order, fact);
     }
     return {
       uid: start.binding!.uid, intent: order, orderId: order.id, stopTrace: trace,
@@ -308,6 +309,7 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
     verifyProgress(order, rows, evidence.veto, reject);
     if (order.text === disputed && !(order.symbol === BN_PEPE_CONTRACT && truncation(order) === 6)) {
       // 正序或反序都要用独立全量逐笔重现旧判据。只剩争议位和完全相符的均价不能证明误报。
+      trace.check = 'order-witness';
       const witness = veto.legacyWitness?.[order.text];
       requireEvidence([order.average, current.average, witness && echoes.includes(witness) ? witness : undefined]
         .some(average => average && tradeAmountConflict({ ...order, average, fillTick: undefined }, trades)));
@@ -374,6 +376,7 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
     const verified = await verifyFills(api, runtime, start, orders!, evidence, disputed).catch(error => {
       if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
       if (kind === 'precision') {
+        if (trace.check === 'order-witness') throw conflict('缺少本组原号的旧均价证据，请补齐原单回报或人工交接');
         if (trace.check === 'progress') throw conflict('中间成交进度未核清，请核对分段数量、均价和累计金额');
         if (['order-amount', 'order-average', 'trade-amount'].includes(trace.check))
           throw conflict('两腿原单累计金额或成交均价不符，请逐笔核对后人工交接');

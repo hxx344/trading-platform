@@ -1063,6 +1063,29 @@ test('CX-MAGMA-STOP 旧只减争议保留归属停止，重启后不再发单且
   } finally { db.close(); }
 });
 
+test('CX-FILL-RESTART 旧批次没有争议标记时仍按已存分段阻断金额倒挂，不等新回报', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const leg of [0, 1]) {
+    const h = await magmaBatch(t, true, MAGMA_PAIR, false, true);
+    const text = h.orders[leg].text;
+    h.book.update(s => {
+      delete s.hedgeVeto!.confirmedConflict;
+      s.hedgeVeto!.progressAmounts = { [text]: { '4': '12', '3': '15' } };
+    });
+    h.runtime.link?.close();
+    h.book.close();
+    const book = openLedger(h.dir, () => {});
+    try {
+      markRestart(book, Date.now());
+      assert.equal(book.hedgeDisputed(text), false);
+      await assert.rejects(reconcileGenericAccount({ ...h.runtime, book, reads: privateReads(book) }), /冲突/);
+      assert.equal(book.state.inBatch, true);
+      assert.equal(book.state.hedgeVeto!.progressAmounts![text]['3'], '15');
+      assert.equal(h.state.placeCalls, 2);
+    } finally { book.close(); }
+  }
+});
+
 test('CX-MAGMA-FLAG 单独批次争议标记阻断重启后普通核对，独立重现误报后才能确认停止', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   const { book, runtime, orders } = await magmaBatch(t, true, MAGMA_PAIR, false, true);
@@ -1085,7 +1108,8 @@ test('CX-MAGMA-REVERSE 旧精确均价先到，双读核验历史同额截短回
     const body = { revision: book.revision, bindingVersion: book.state.bindingVersion, jobId: book.state.job!.id };
     const result = verifyPepeStop(runtime, body, () => {}, () => true);
     if (echo === '3.85494' && !peer) assert.equal(await result, true);
-    else await assert.rejects(result);
+    else if (echo === '3.854947') await assert.rejects(result, /成交均价不符/);
+    else await assert.rejects(result, /缺少本组原号的旧均价证据/);
     assert.equal(book.state.inBatch, true);
   }
 });
@@ -1123,7 +1147,7 @@ test('CX-MAGMA-SOURCE 别组同价回声不能代替本组原号，后到的完�
     checkLateRouterEvidence(book, row, false, Date.now(), true);
     checkLateRouterEvidence(book, { ...row, attribute: undefined }, false, Date.now());
     assert.equal(book.state.hedgeVeto?.legacyWitness, undefined);
-    await assert.rejects(verify());
+    await assert.rejects(verify(), markerOnly ? /原单或逐笔成交未核清/ : /缺少本组原号的旧均价证据/);
     const before = book.revision;
     checkLateRouterEvidence(book, row, false, Date.now());
     assert.equal(book.revision, before + 1);

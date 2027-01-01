@@ -154,6 +154,7 @@ type StopReview = NonNullable<CrossExLocalSnapshot['stopReview']>;
 const stopChecks: Record<import('./crossex/stop-trace.ts').StopCheck, string> = {
   'order-read': '原单详情读取未通过', 'order-history': '历史原单未能唯一确认', 'order-page': '原单历史分页不完整',
   'order-fields': '原单字段缺失或不合规', 'order-missing': '未查到原单', 'order-time': '原单更新时间与本地记录不同',
+  'order-witness': '缺少本组原号的旧均价证据',
   'order-amount': '原单累计金额缺失或不符', 'order-average': '原单均价缺失或不符', 'order-mismatch': '原单与本批证据不符',
   'trade-read': '逐笔读取未通过', 'trade-page': '逐笔分页不完整或达到页上限', 'trade-fields': '逐笔字段缺失或不合规',
   'trade-identity': '逐笔身份或合约未核清', 'trade-duplicate': '页内成交号重复', 'trade-window': '成交时间超出查询区间',

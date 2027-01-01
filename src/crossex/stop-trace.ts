@@ -1,7 +1,7 @@
 // 仅用于本次人工停止的诊断。不能参与结算、自动恢复或命令重放。
 export type StopCheck =
   | 'order-read' | 'order-history' | 'order-fields' | 'order-missing' | 'order-time' | 'order-amount'
-  | 'order-average' | 'order-mismatch' | 'order-page' | 'trade-read' | 'trade-page' | 'trade-fields'
+  | 'order-witness' | 'order-average' | 'order-mismatch' | 'order-page' | 'trade-read' | 'trade-page' | 'trade-fields'
   | 'trade-identity' | 'trade-duplicate' | 'trade-window' | 'trade-missing' | 'trade-quantity'
   | 'trade-amount' | 'trade-conflict' | 'progress' | 'two-reads' | 'scope' | 'account-read'
   | 'account-positions' | 'account-identity' | 'position-time' | 'account-version' | 'private-reads' | 'commit';

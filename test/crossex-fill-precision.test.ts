@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { classify } from '../src/crossex/client.ts';
 import {
-  lateEvidence, partialCancelMatchesTrades, peerVeto, progressVerdict, reportVerdict,
+  lateEvidence, partialCancelMatchesTrades, peerVeto, progressVerdict, reportVerdict, retainProgress,
   settledReport, tradeAmountConflict, truncation,
 } from '../src/crossex/evidence-facts.ts';
 import { identifyObservations, mergeObservations } from '../src/crossex/evidence-merge.ts';
@@ -101,6 +101,48 @@ test('CX-FILL-PROGRESS 同毫秒分段先证明整笔数量，显式金额和其
   const wrong = parse({ ...progress, executed_amount: '15.41982' });
   assert.equal(lateEvidence(base, wrong, 'PARTIALLY_FILLED', false, undefined,
     { batch, trades: { [base.text]: trades } }), true);
+});
+
+test('CX-FILL-SEQUENCE 多段金额不能倒退或持平，早晚两序与首次补终额均核全序列', () => {
+  const order = { ...base, average: '3.854948', executedAmount: undefined };
+  const raw = (filled: string, average: string, executedAmount: string, full = false) => classify({
+    uid: '42', intent: order, orderId: order.id, record() {},
+  }, [{ trade: false, row: {
+    user_id: '42', symbol: order.symbol, text: order.text, order_id: order.id, side: order.side,
+    state: full ? 'FILLED' : 'PARTIALLY_FILLED', executed_qty: filled, executed_avg_price: average,
+    executed_amount: executedAmount, update_time: String(at - 5 + Number(filled)),
+  } }]).seen[0];
+  const full = raw('5', order.average, '19.27474', true), three = raw('3', '5', '15');
+  const four = raw('4', '5', '20');
+  function late(rows: Observation[]) {
+    const veto: NonNullable<import('../src/crossex/ledger.ts').Ledger['hedgeVeto']> = { batch };
+    for (const row of rows) {
+      const verdict = lateEvidence(order, row, row.hedgeTerminal?.status ?? 'PARTIALLY_FILLED', false, undefined, veto);
+      if (verdict === true) return true;
+      if (verdict) {
+        retainProgress(veto, order, verdict);
+        if (verdict.executedAmount !== undefined) (veto.amounts ??= {})[order.text] = verdict.executedAmount;
+      }
+    }
+    return false;
+  }
+  for (const [a, b] of [[three, raw('4', '3', '12')], [three, raw('4', '3.75', '15')], [four, full]]) {
+    for (const rows of [[a, b], [b, a]]) {
+      assert.equal(late(rows), true);
+      assert.equal(push(order, emptyEvidence(), ...rows).pendingConflict, true);
+    }
+  }
+  assert.equal(late([raw('5', order.average, '10000', true)]), true);
+  const good = raw('4', '4', '16');
+  for (const rows of [[full, good, three], [three, full, good], [good, three, full]]) {
+    assert.equal(late(rows), false);
+    assert.equal(push(order, emptyEvidence(), ...rows).pendingConflict, false);
+  }
+  const buy = { ...order, orderType: undefined, price: '5' };
+  const sell = { ...buy, side: 'SELL' as const, price: '2' };
+  for (const [intent, a, b] of [[buy, raw('3', '1', '3'), good], [sell, three, good]] as const) {
+    assert.equal(push(intent, emptyEvidence(), a, b).pendingConflict, true);
+  }
 });
 
 test('CX-FILL-GRID 无累计额的逐笔和跨毫秒撤余也必须逐笔验证价格步长与限价', () => {

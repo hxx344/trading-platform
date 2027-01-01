@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { alreadyCaptured, beforeRebalanceWindow, candidateAliases, classify, cleanMakerReport, cleanReviewReport, collectEvidence, confirmedPartialCancel, evidenceRows, orderUid, pushedOrder, type EvidenceRow } from './client.ts';
 import { MISSING_REASON } from './rejection-reason.ts';
-import { Exact, conflictingAverages, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
+import { Exact, amountSequenceConflict, conflictingAverages, lateEvidence, partialCancelMatchesTrades, peerVeto, reportVerdict, REPORT_TIME_ERROR, retainProgress, retainRejectedSegment, settledReport, sumObservedTrades, tradeAmountConflict, type ReportOptions } from './evidence-facts.ts';
 import { identifyObservations, mergeObservations } from './evidence-merge.ts';
 import { checkKoruVeto, isKoruRepair } from './koru-hedge-veto.ts';
 import { conflict, markDisputedHedge, type Book, type EvidenceSlot as Slot, type PendingEvidence } from './ledger.ts';
@@ -109,8 +109,11 @@ export function firstOrderDisputed(book: Book, first: Order) {
   const { hedgeVeto } = book.state;
   if (!hedgeVeto || (hedgeVeto.koruGate?.text !== first.text && !isGenericFirstOfBatch(first.text, hedgeVeto.batch))) return false;
   const trades = hedgeVeto.trades?.[first.text];
-  if (!trades) return false;
-  try { return tradeAmountConflict(settledReport(first, hedgeVeto), trades); }
+  try {
+    const report = settledReport(first, hedgeVeto);
+    return amountSequenceConflict(report, hedgeVeto.progressAmounts?.[first.text]) ||
+      (!!trades && tradeAmountConflict(report, trades));
+  }
   catch { return true; } // 损坏的旧记录交人工，保留重启核单入口。
 }
 
@@ -118,8 +121,9 @@ export function disputedFirstMessage(book: Book) {
   const first = settledFirst(book.state);
   if (first && firstOrderDisputed(book, first)) return FIRST_DISPUTE;
   const { job, hedgeVeto: veto } = book.state;
-  if (veto && veto.batch === job?.genericRepair?.batch &&
-      (veto.confirmedConflict || veto.hardConflict || veto.missingProgress)) return HEDGE_DISPUTE;
+  if (veto && veto.batch === job?.genericRepair?.batch && (veto.confirmedConflict || veto.hardConflict ||
+      veto.missingProgress || (veto.progressAmounts && book.batchHedges(veto.batch).some(order =>
+        amountSequenceConflict(settledReport(order, veto), veto.progressAmounts?.[order.text]))))) return HEDGE_DISPUTE;
 }
 
 // 只认本进程连续落盘的、已核实身份的逐笔。普通写入（包括仅标记 executions 争议）
@@ -136,6 +140,7 @@ export function onlySettledTrades(book: Book, start: Book['state'], revision: nu
     if (!trades || book.hedgeDisputed(order.text) || !sumObservedTrades(trades).eq(order.filled) ||
         Object.entries(trades).some(([key, t]) => !t.filled || !t.tradePrice || !t.at ||
           !t.verifiedTrade || t.orderId !== order.id || !t.tradeId || key !== 'trade-' + t.tradeId) ||
+        amountSequenceConflict(settledReport(order, s.hedgeVeto), s.hedgeVeto.progressAmounts?.[order.text]) ||
         tradeAmountConflict(settledReport(order, s.hedgeVeto), trades)) return false;
   }
   return true;
@@ -155,7 +160,7 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
     (book.hedgeDisputed(order.text) || (hedgeVeto?.batch === batch.batch && hedgeVeto.confirmedConflict)) &&
     order.executedAmount && order.average && new Exact(order.executedAmount).gte(new Exact(order.filled).mul(order.average));
   const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto, !!held);
-  if (verdict === true) return true;
+  if (verdict === true) return fact.progressAmount && !vetoOnly ? fact : true;
   // 同值的别组记录可能先到。每次都独立核对本组原始行，完整见证只记一次。
   let witness: string | undefined;
   if (held && !trade && !vetoOnly && !hedgeVeto?.legacyWitness?.[order.text] &&
@@ -268,10 +273,12 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
     contradictsHedge(book, first, row, trade, vetoOnly);
   // 同步拒绝没有执行记录，以已入账的首腿标记整批争议，不伪造成交。
   let missing = !refused && firstConflict === 'missing';
+  let rejected = typeof firstConflict === 'object' ? firstConflict : undefined;
   const prior = refused || firstConflict ? first : batch && book.batchHedges(batch.batch).find(o => {
     if (!matches(o.text) && (row.order_id !== o.id || otherOrderContract(row, o))) return false;
     const result = contradictsHedge(book, o, row, trade, vetoOnly);
     missing = result === 'missing';
+    rejected = typeof result === 'object' ? result : undefined;
     return !!result;
   });
   if (!prior || (!job.autoResume?.generic && book.hedgeDisputed(prior.text) &&
@@ -280,7 +287,10 @@ export function checkLateRouterEvidence(book: Book, row: Record<string, unknown>
     const j = s.job!;
     if (batch) {
       const veto = s.hedgeVeto ??= { batch: batch.batch };
-      if (veto.batch === batch.batch && !missing) veto.confirmedConflict = veto.hardConflict = true;
+      if (veto.batch === batch.batch && !missing) {
+        retainRejectedSegment(veto, prior, rejected);
+        veto.confirmedConflict = veto.hardConflict = true;
+      }
     }
     markDisputedHedge(s, prior);
     if (!j.autoResume?.generic && !(firstConflict && (j.status === 'running' || j.status === 'review'))) return;

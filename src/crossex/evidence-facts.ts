@@ -292,6 +292,7 @@ export function progressVerdict(report: ExecutionReport, rows: Fragment[],
   prices: Prices = {}, amounts: Amounts = {}, checks: Checks = {}) {
   const targets = [...new Set([...Object.keys(prices), ...Object.keys(amounts), ...Object.keys(checks)])];
   if (!targets.length) return;
+  if (amountSequenceConflict(report, amounts)) return 'conflict';
   if (!report.filled || !report.executedAmount) return 'missing';
   if (targets.some(q => !/^\d{1,30}(?:\.\d{1,36})?$/.test(q) || new Exact(q).toFixed() !== q ||
       !new Exact(q).gt(0) || new Exact(q).gt(report.filled!))) return 'missing';
@@ -332,20 +333,34 @@ export function progressVerdict(report: ExecutionReport, rows: Fragment[],
   if (missing) return 'missing';
 }
 
-// 分段金额也是独立下限。正成交的后续部分总会增加计价额，无需等逐笔齐全才可否决。
-function progressExceeds(report: ExecutionReport, amounts?: Amounts) {
-  if (!report.fillTick || !report.filled || !report.executedAmount || !amounts) return false;
-  const size = new Exact(report.filled), total = new Exact(report.executedAmount);
-  return Object.entries(amounts).some(([key, value]) => {
-    if (value === null || size.lt(key)) return true;
-    return size.eq(key) ? !total.eq(value) : !total.gt(value);
-  });
+// 仅把同一原单各行显式报告的累计额作为反证。终额缺失时仍检查各段，
+// 不按到达顺序比较，也不从均价、配对乘数、逐笔或别的订单补造金额。
+export function amountSequenceConflict(report: ExecutionReport, amounts?: Amounts, next?: Observation['progressAmount']) {
+  if (!amounts && !next) return false;
+  const points = Object.entries(amounts ?? {});
+  if (next) points.push([next.filled, next.amount]);
+  if (report.filled && report.executedAmount !== undefined) points.push([report.filled, report.executedAmount]);
+  const cap = report.filled ?? report.qty;
+  if (points.some(([size, total]) => total == null || !/^\d{1,30}(?:\.\d{1,36})?$/.test(size) ||
+      !/^\d{1,30}(?:\.\d{1,36})?$/.test(total))) return true;
+  let qty = new Exact(0), amount = new Exact(0);
+  for (const [size, total] of points.sort(([x], [y]) => new Exact(x).cmp(y))) {
+    if (!total || (cap && new Exact(size).gt(cap))) return true;
+    const delta = new Exact(size).minus(qty), cost = new Exact(total).minus(amount);
+    if (delta.isZero() ? !cost.isZero() : !cost.gt(0)) return true;
+    if (report.price && (report.side === 'BUY' ? cost.gt(delta.mul(report.price)) :
+        report.side === 'SELL' && cost.lt(delta.mul(report.price)))) return true;
+    if (report.fillTick && tickPlaces(report.fillTick) !== undefined && cost.lt(delta.mul(report.fillTick))) return true;
+    qty = new Exact(size);
+    amount = new Exact(total);
+  }
+  return false;
 }
 
 function completeProgressConflict(report: ExecutionReport, trades: PendingEvidence['pendingTrades'],
   prices?: Prices, amounts?: Amounts, checks?: Checks, onMissing?: () => void) {
-  if (progressExceeds(report, amounts)) return true;
-  if (!report.fillTick || !report.filled || !report.executedAmount || report.independentAmount === false ||
+  if (amountSequenceConflict(report, amounts)) return true;
+  if (!report.fillTick || !report.filled || !report.executedAmount ||
       ![prices, amounts, checks].some(map => map && Object.keys(map).some(q => q !== report.filled)) ||
       !sumObservedTrades(trades).eq(report.filled)) return false;
   const rows: Fragment[] = [];
@@ -376,6 +391,17 @@ export function peerVeto({ orderId, routerOutcome, verifiedTrade: _proof, ...fac
 export function hasSubmissionEvidence(current: PendingEvidence): boolean {
   return !!(current.orderEvidence || current.pendingId || current.pendingPositive ||
     current.pendingIdentityConflict || current.pendingConflict);
+}
+
+// 已明确否决的原始行仍须随争议事务保留，不覆盖旧值，也不写入可授权的证明表。
+export function retainRejectedSegment(veto: NonNullable<Ledger['hedgeVeto']>, order: Order, fact?: Observation) {
+  const part = fact?.progressAmount;
+  if (!part || !fact || fact.tradeId || fact.identityConflict || fact.vetoId || fact.orderId !== order.id ||
+      part.filled !== fact.filled || !new Exact(part.filled).gt(0) || !new Exact(part.filled).lt(order.filled)) return;
+  const amounts = (veto.progressAmounts ??= {})[order.text] ??= {};
+  const prices = (veto.progressAverages ??= {})[order.text] ??= {};
+  if (amounts[part.filled] === undefined && Object.keys(amounts).length < MAX_ALIASES) amounts[part.filled] = part.amount;
+  if (fact.orderAvg && prices[part.filled] === undefined && Object.keys(prices).length < MAX_ALIASES) prices[part.filled] = fact.orderAvg;
 }
 
 export function retainProgress(veto: NonNullable<Ledger['hedgeVeto']>, order: Order,
@@ -422,10 +448,18 @@ export function lateEvidence(
     // 同号终态带相同的独立金额时，可直接从原金额证实更精确的均价。不得用缺项回声改写结算。
     const echo = fact.hedgeTerminal;
     const segment = fact.progressAmount;
-    if (segment && order.fillTick && (progressExceeds(report, { [segment.filled]: segment.amount }) ||
-        (segment.amount && fact.orderAvg && segment.filled === fact.filled &&
-          tradeAmountConflict({ ...order, status: 'PARTIALLY_FILLED', filled: segment.filled,
-            average: fact.orderAvg, executedAmount: segment.amount }, {})))) return true;
+    const amounts = hedgeVeto?.progressAmounts?.[order.text];
+    const updated = report.executedAmount === undefined && echo?.executedAmount !== undefined
+      ? { ...report, executedAmount: echo.executedAmount } : report;
+    if (amountSequenceConflict(updated, amounts, segment)) return true;
+    if (echo && echo.executedAmount != null && echo.filled && echo.average && order.fillTick &&
+        tradeAmountConflict({ ...order, ...echo, independentAmount: true }, {})) return true;
+    if (updated !== report && (tradeAmountConflict({ ...updated, strictAmount: true }, prior) ||
+        completeProgressConflict(updated, prior, hedgeVeto?.progressAverages?.[order.text], amounts,
+          hedgeVeto?.averageChecks?.[order.text], missing))) return true;
+    if (segment?.amount && order.fillTick && fact.orderAvg && segment.filled === fact.filled &&
+        tradeAmountConflict({ ...order, status: 'PARTIALLY_FILLED', filled: segment.filled,
+          average: fact.orderAvg, executedAmount: segment.amount }, {})) return true;
     if (order.status === 'CANCELLED' && state === 'PARTIALLY_FILLED' && !echo && segment?.partial &&
         !fact.partialUnsafe && !fact.vetoId && fact.orderId === order.id && fact.at && fact.at <= order.at &&
         fact.filled === segment.filled && sameFillAverage(order, order, { status: state,
@@ -577,7 +611,7 @@ function reportAmountConflict(order: Order, current: PendingEvidence, prices = a
   const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
   return tradeAmountConflict({ ...order, executedAmount, independentAmount: !!order.executedAmount,
     ...reportAverages(order, prices) }, current.pendingTrades) ||
-    completeProgressConflict(order, current.pendingTrades, prices.pendingAverages, current.pendingPepeAmounts, prices.pendingAverageChecks);
+    completeProgressConflict({ ...order, executedAmount }, current.pendingTrades, prices.pendingAverages, current.pendingPepeAmounts, prices.pendingAverageChecks);
 }
 
 // 先独立验证原号、字段和已知下限。时间异常的部分撤单还需要调用方核实

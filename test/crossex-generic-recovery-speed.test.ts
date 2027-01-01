@@ -1161,7 +1161,7 @@ test('CX-PEPE-STOP-RAW 同页改量、跨轮换号和过早成交先于其他错
 
 test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核期间变化都不能交接', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
-  for (const mode of ['换号', '错仓时间', '新挂单', '原单消失', '换原号', '首腿改额', '错成交号', '错方向', '换户',
+  for (const mode of ['换号', '错仓时间', '新挂单', '原单消失', '换原号', '首腿改额', '首腿零额', '首腿坏额', '错成交号', '错方向', '换户',
     '逐笔缺失', '重复', '少报', '分页', '改价', '两读之间改号', '账本变化', '再次争议', '缺身份', '持仓归属', '未决',
     '早于原仓', '早于任务', '分页反证', '同户整页']) {
     const h = await sixthPlaceBatch(t, true);
@@ -1184,6 +1184,8 @@ test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核�
       if (mode === '原单消失') state.hideOrders = true;
       if (mode === '换原号') orders[1].text = 'other';
       if (mode === '首腿改额') orders[0].executed_amount = '1';
+      if (mode === '首腿零额') orders[0].executed_amount = '0';
+      if (mode === '首腿坏额') orders[0].executed_amount = 'bad';
       if (mode === '错成交号') a.transaction_id = '999';
       if (mode === '错方向') b.side = 'SELL';
       if (mode === '换户') b.user_id = '123';
@@ -1215,7 +1217,7 @@ test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核�
     assert.equal(trace.round, 2, mode);
     if (mode === '分页') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.reportedTotal], ['trade-page', 'maker', 1, 5]);
     if (mode === '分页反证') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.reportedTotal], ['trade-conflict', 'maker', 1, 5]);
-    if (mode === '首腿改额') assert.deepEqual([trace.check, trace.leg], ['order-amount', 'maker']);
+    if (mode.startsWith('首腿')) assert.deepEqual([trace.check, trace.leg], ['order-amount', 'maker'], mode);
     if (mode === '换户') assert.deepEqual([trace.check, trace.leg], ['trade-identity', 'hedge']);
     if (mode === '重复') assert.deepEqual([trace.check, trace.leg, trace.rows, trace.matched], ['trade-duplicate', 'hedge', 3, 2]);
     if (mode === '逐笔缺失') assert.deepEqual([trace.check, trace.leg, trace.matched, trace.matchedQty], ['trade-quantity', 'hedge', 1, '37674']);
@@ -1229,7 +1231,7 @@ test('CX-PEPE-STOP-GUARD 同量换仓、原号或逐笔反证、缺页与复核�
     assert.equal(state.placeCalls, 2, mode);
     assert.equal(state.cancelCalls, 0, mode);
     if (mode === '同户整页') assert.ok(captured);
-    if (['首腿改额', '改价', '两读之间改号', '再次争议', '早于原仓', '早于任务', '分页反证'].includes(mode)) {
+    if (mode.startsWith('首腿') || ['改价', '两读之间改号', '再次争议', '早于原仓', '早于任务', '分页反证'].includes(mode)) {
       state.historyHeaders = {};
       state.historyTrades[0].price = orders[0].price;
       orders[0].executed_amount = '194.755';

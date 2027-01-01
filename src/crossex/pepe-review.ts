@@ -147,8 +147,10 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
   function watch(order: Order, trade: boolean): EvidenceWatch {
     function reject(fact?: Observation): never {
       trace.check = trade ? 'trade-conflict' : 'order-mismatch';
-      const amount = fact?.hedgeTerminal?.executedAmount ?? fact?.orderAmount;
-      if (!trade && fact?.orderId === order.id && amount && amount !== order.executedAmount) trace.check = 'order-amount';
+      // 终态的 null 表示已收到无效金额，只有 undefined 才表示字段缺省。
+      const terminal = fact?.hedgeTerminal?.executedAmount;
+      const amount = terminal === undefined ? fact?.orderAmount : terminal;
+      if (!trade && fact?.orderId === order.id && amount !== undefined && amount !== order.executedAmount) trace.check = 'order-amount';
       return contradict(book, start, order);
     }
     return {

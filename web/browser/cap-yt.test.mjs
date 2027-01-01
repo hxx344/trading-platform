@@ -278,12 +278,16 @@ async function startCapYtPage(t, size, { empty = false, initialClock = Date.UTC(
         schemaVersion: 1,
         generatedAt: new Date(clock).toISOString(),
         exchanges: [{
+          id: 'bybit', name: 'Bybit', accounts: [{ configured: true, scopes: [
+            { id: 'inverse', status: 'error', error: 'offline', positions: [] },
+          ] }],
+        }, {
           id: 'binance',
           name: 'Binance',
           accounts: [{
             id: 'binance-1',
             name: 'Binance 主户',
-            configured: true,
+            configured: sourceMode !== 'unconfigured',
             revision: '1',
             scopes: [{
               id: 'um',
@@ -758,7 +762,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.ok(bodyText.includes('我的 YT-stcUSD 仓位'));
     assert.ok(bodyText.includes('已累计 $CAP 奖励'));
     assert.ok(bodyText.includes('预期净盈亏（当前规模）'));
-    assert.ok(bodyText.includes('已对冲 CAP 永续空单'));
+    assert.ok(bodyText.includes('已对冲 CAP 永续空单（Binance + 手动）'));
     assert.ok(bodyText.includes('主力钱包 (…1a2b)'));
     assert.ok(bodyText.includes('链上待下小时计入'));
     assert.equal(getHistoryPollCount(), 0, '首屏 overview 不轮询 /api/cap-yt/history');
@@ -784,8 +788,9 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(await healthBtn.getAttribute('aria-expanded'), 'true');
     const healthDrawer = page.getByRole('region', { name: '数据源健康详情' });
     await healthDrawer.getByText('mock-rpc').waitFor();
-    await healthDrawer.getByText('自动持仓').waitFor();
+    await healthDrawer.getByText('Binance 自动持仓', { exact: true }).waitFor();
     await assertCleanLayout(page, '桌面 overview + 健康抽屉');
+    if (process.env.CAP_YT_SCREENSHOT_DIR) await page.screenshot({ path: process.env.CAP_YT_SCREENSHOT_DIR + '/binance-1280.png' });
     await page.keyboard.press('Escape');
     await healthDrawer.waitFor({ state: 'hidden' });
 
@@ -946,6 +951,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
 
     // 已对冲空单合计行 + 手动对冲折叠表单 CRUD
     const hedgeSection = page.getByRole('region', { name: 'CAP 空单对冲明细' });
+    await hedgeSection.getByText(/仅自动同步 Binance USDⓈ-M 的 CAP 永续空单/).waitFor();
     await hedgeSection.locator('tfoot').getByText('合计').waitFor();
     await hedgeSection.locator('tfoot').getByText('1 笔').waitFor();
     assert.equal(await hedgeSection.locator('.capyt-hedge-form').count(), 0, '手动对冲表单默认收起');
@@ -1186,6 +1192,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     // 自动持仓过期（stale）：方案、稀释提示条与空单合计行均撤下
     await refreshWith('stale');
     await planPanel.getByText(/等待自动持仓更新/).waitFor();
+    await hedgeSection.getByText(/Binance USDⓈ-M 持仓未就绪或已过期/).waitFor();
     assert.doesNotMatch(await planPanel.innerText(), /当前空单 → 调整|加空|减空|建议空单/);
     assert.equal(await planPanel.locator('.capyt-dilution-bar').count(), 0, '自动持仓过期时即便选了 50M 也严禁渲染稀释提示条');
     assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '自动持仓过期时 KPI #4 严禁展示建议动作');
@@ -1250,7 +1257,7 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
   });
 
   test('移动端 390×844 与空地址引导态：无水平溢出且空钱包不展示对冲建议', async t => {
-    const { page, consoleErrors, failedUrls } = await startCapYtPage(t, mobile, {
+    const { page, consoleErrors, failedUrls, refreshWith } = await startCapYtPage(t, mobile, {
       empty: true,
       initialClock: Date.UTC(2026, 11, 17, 12, 30, 0),
     });
@@ -1280,7 +1287,13 @@ describe('cap-yt browser', { concurrency: 2 }, () => {
     assert.equal(await page.locator('.capyt-kpi-action').count(), 0, '空钱包选 50M 时 KPI #4 仍严禁展示建议动作');
     await planPanel.getByLabel('全网 YT 稀释情景').selectOption('current');
     await page.getByRole('region', { name: 'CAP 空单对冲明细' }).getByText('资产自动', { exact: true }).waitFor();
+    await page.getByText(/仅自动同步 Binance USDⓈ-M 的 CAP 永续空单/).waitFor();
     await assertCleanLayout(page, '移动端空钱包 hedge');
+    const shorts = page.getByRole('region', { name: 'CAP 空单对冲明细' });
+    if (process.env.CAP_YT_SCREENSHOT_DIR) await shorts.screenshot({ path: process.env.CAP_YT_SCREENSHOT_DIR + '/binance-390.png' });
+    await refreshWith('unconfigured');
+    await shorts.getByText(/Binance 未配置/).waitFor();
+    assert.equal(await shorts.getByText('资产自动', { exact: true }).count(), 0);
 
     // 切入 alerts：直展无需点击 summary
     await subNav.getByRole('link', { name: /告警与配置/ }).click();

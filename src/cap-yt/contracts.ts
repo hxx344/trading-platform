@@ -106,6 +106,15 @@ export function sanitizeCapYtError(input: unknown, fallback = '读取失败'): s
 
 const CAP_PERP_EXACT_RE = /^CAP(?:(?:[-_/]?)(?:USDT|USDC|USD))?(?:[-_/]?(?:SWAP|PERP))?$/;
 
+/** 资产持仓使用 Binance 原始合约代码，独立于多所公开行情的别名匹配。 */
+export function isCapYtBinanceScope(id: string): boolean {
+  return id === 'um' || id === 'pm-um';
+}
+
+export function isBinanceCapShort(position: { side: string; instrumentId: string }): boolean {
+  return position.side === 'short' && (position.instrumentId === 'CAPUSDT' || position.instrumentId === 'CAPUSDC');
+}
+
 /** 严格匹配基础标的为 CAP 的永续合约（排除 CAPTAIN、ICAP、1000CAP 等误匹配）。 */
 export function isCapPerpSymbol(symbol: string | null | undefined, instrumentId?: string | null): boolean {
   const candidates = [symbol, instrumentId];

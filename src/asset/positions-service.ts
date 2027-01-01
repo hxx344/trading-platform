@@ -17,6 +17,7 @@ import { BINANCE_OPTIONS_SCOPE, POSITIONS_CATALOG } from './positions-catalog.ts
 import type { PositionsExchangeId, ScopeDefinition } from './positions-catalog.ts';
 import type { HubPositions, Position, PositionCycle, PositionsScope } from './positions-types.ts';
 import { CAP_CASH_TTL, pendingCash, type CapCashRead } from '../cap-yt/cash.ts';
+import { isBinanceCapShort, isCapYtBinanceScope } from '../cap-yt/contracts.ts';
 import { CapCashEvidence, CashPending, capSignature, createBnbPriceReader, readCapCash, restoreCapCash } from './cap-history.ts';
 import { historyContext } from './positions-history.ts';
 import type { SnapshotScope } from './daily-positions.ts';
@@ -56,6 +57,7 @@ type CycleRead = (credentials: Credentials, scope: string, request: CycleRequest
 /** `entryPrice` joins the signature so a close and same-size reopen between two reads is not mistaken for the old cycle. */
 type CycleSlot = { side: Position['side']; quantity: string; entryPrice: string | null; cycle: PositionCycle; at: number };
 type Entry = { revision: string; sessionRevision?: number; scope: PositionsScope; attemptedAt: number; touchedAt: number; pending?: Promise<void>; abort?: AbortController;
+  capOnly?: boolean;
   capJob?: AbortController;
   capPromise?: Promise<void>;
   capResult?: { signature: string; at: number; generation: HistoryGeneration; value: CapCashRead };
@@ -66,6 +68,8 @@ const SLOW_TTL: Partial<Record<PositionsExchangeId, number>> = { variational: 30
 const STALE_AFTER = 90_000;
 const DEADLINE = 25_000;
 const SNAPSHOT_WAIT = 12_000;
+const CAP_YT_CATALOG = POSITIONS_CATALOG.filter(item => item.id === 'binance')
+  .map(item => ({ ...item, scopes: item.scopes.filter(scope => isCapYtBinanceScope(scope.id)) }));
 const IDLE = 15 * 60_000;
 // Cycle summaries walk fill history, so they refresh far less often than positions: on a quantity change after
 // CYCLE_MIN_AGE, otherwise after CYCLE_TTL (CYCLE_RETRY after a failure). One summary is read at a time globally.
@@ -95,6 +99,13 @@ export function connectionRows(database: Database | null): ConnectionRow[] {
 }
 export function connectionRow(database: Database | SnapshotDb | null, key: string): { encrypted: string } | null {
   return database ? withoutTable(() => database.prepare('SELECT encrypted FROM connections WHERE exchange = ?').bind(key).get<{ encrypted: string }>(), null) : null;
+}
+
+// Cap YT doesn't depend on another venue's account directory, session or fallback.
+function capYtAccount(database: Database | null): SourceAccount {
+  const row = connectionRow(database, 'binance');
+  return { id: 'default', name: '默认账号', exchange: 'binance', key: 'binance',
+    row: row ? { exchange: 'binance', encrypted: row.encrypted } : undefined };
 }
 
 function sharedVarSlot(variationalSession?: AssetVariationalSession): { revision: string; sessionRevision: number; status: AssetVariationalStatus } | null | undefined {
@@ -431,7 +442,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         if (c.exchange === 'binance' && !options.read && now() - capRequestedAt <= 45_000) {
           scheduleCapCash(database, account, entry, key, c, startedAt, generation);
         }
-        if (cyclesFor(account.exchange, entry.scope.id)) scheduleCycles(database, account, entry, key, c, startedAt, generation);
+        if (!entry.capOnly && cyclesFor(account.exchange, entry.scope.id)) scheduleCycles(database, account, entry, key, c, startedAt, generation);
       } catch (error) {
         if (error instanceof PositionsPermissionError) generation.deny(error);
         if (account.sharedVar && sharedVarSessionRev !== undefined && error instanceof Error && error.message === VARIATIONAL_ERRORS.unauthorized) {
@@ -468,10 +479,10 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
       void Promise.allSettled(pending).then(done);
     });
   }
-  async function readSnapshot(database: DatabaseSource, unseal: Unseal, spec: { exchange?: PositionsExchangeId; pending?: Set<Promise<void>>; triggerRefresh: boolean; overview?: boolean }): Promise<HubPositions> {
-    const { exchange, pending, triggerRefresh, overview } = spec;
+  async function readSnapshot(database: DatabaseSource, unseal: Unseal, spec: { exchange?: PositionsExchangeId; pending?: Set<Promise<void>>; triggerRefresh: boolean; overview?: boolean; capYt?: boolean }): Promise<HubPositions> {
+    const { exchange, pending, triggerRefresh, overview, capYt } = spec;
     const file = database(); selectFile(file);
-    const allAccounts = sourceAccounts(file, variationalSession, credentialFallback);
+    const allAccounts = capYt ? [capYtAccount(file)] : sourceAccounts(file, variationalSession, credentialFallback);
     // A cold configured scope must stay visible as loading. This projection never schedules a refresh.
     if (overview && !triggerRefresh && entries.size === 0 && !allAccounts.some(a => a.row || a.sharedVar || a.reusedHl)) {
       return { schemaVersion: 1, generatedAt: new Date(now()).toISOString(), exchanges: [] };
@@ -484,7 +495,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
         for (const scope of catalog.scopes) keep.add(cacheKey(account.key, scope.id));
       }
     }
-    const catalogList = exchange ? POSITIONS_CATALOG.filter(item => item.id === exchange) : POSITIONS_CATALOG;
+    const catalogList = capYt ? CAP_YT_CATALOG : exchange ? POSITIONS_CATALOG.filter(item => item.id === exchange) : POSITIONS_CATALOG;
     const targetAccounts = exchange ? allAccounts.filter(account => account.exchange === exchange) : allAccounts;
     // A single-venue caller can arrive first. Leave a slot for a later caller reading another configured venue.
     const reserveForPeer = !!exchange && allAccounts.some(account => account.exchange !== exchange && (account.row || account.sharedVar || account.reusedHl));
@@ -509,7 +520,7 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
           const sessionRotatedAfterError = Boolean(account.sharedVar && entry.scope.status === 'error' && entry.sessionRevision !== account.sharedVar.sessionRevision);
           // The asset page may have obtained the fresh position just before the Cap page opened.
           // Reuse it through the normal verified reader instead of waiting an entire Cap poll.
-          const firstCapRead = account.exchange === 'binance' && (scope.id === 'um' || scope.id === 'pm-um')
+          const firstCapRead = account.exchange === 'binance' && isCapYtBinanceScope(scope.id)
             && now() - capRequestedAt <= 45_000 && !entry.capResult && !entry.capJob && entry.scope.status === 'live' && !options.read;
           const attemptAge = now() - entry.attemptedAt;
           if (triggerRefresh && attemptAge < 0) {
@@ -518,7 +529,15 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
             entry.cycleAbort = undefined;
             entry.cycles?.clear();
           }
-          if (triggerRefresh && !entry.pending && (firstCapRead || sessionRotatedAfterError || attemptAge < 0 || attemptAge >= ttlFor(account.exchange))) refresh(database, account, entry, key, unseal, reserveForPeer);
+          // A regular caller joining a Cap refresh still needs cycle history. A later caller
+          // can reuse the verified full snapshot to start cycles without waiting for the TTL.
+          if (triggerRefresh && !capYt && entry.pending) entry.capOnly = false;
+          const firstCycleRead = !capYt && entry.capOnly && entry.scope.status === 'live'
+            && entry.scope.positions.length > 0 && cyclesFor(account.exchange, scope.id);
+          if (triggerRefresh && !entry.pending && (firstCapRead || firstCycleRead || sessionRotatedAfterError || attemptAge < 0 || attemptAge >= ttlFor(account.exchange))) {
+            entry.capOnly = capYt;
+            refresh(database, account, entry, key, unseal, reserveForPeer);
+          }
           if (entry.pending) pending?.add(entry.pending);
           const result = { ...entry.scope, positions: entry.scope.positions.map(item => ({ ...item })) };
           if (entry.restoredUnder) checkedViews.push({ scope: result, allowed: entry.restoredUnder.current, clear: true });
@@ -529,27 +548,27 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
               clear: account.exchange === 'binance' && scope.id === BINANCE_OPTIONS_SCOPE,
             });
           }
-          if (!overview && result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
+          if (!capYt && !overview && result.positions.length && cyclesFor(account.exchange, scope.id)) cycleViews.push({ account, entry, positions: result.positions });
           if (result.status === 'live' && !currentSample(result.fetchedAt)) result.status = 'stale';
           return [result];
         }) };
       }),
     }));
     for (const [key, entry] of entries) {
-      if (!keep.has(key) || now() - entry.touchedAt > IDLE) { stop(entry); entries.delete(key); }
+      if ((!capYt && !keep.has(key)) || now() - entry.touchedAt > IDLE) { stop(entry); entries.delete(key); }
     }
     // The workbench awaits its asynchronous database here and re-checks the connections. With this synchronous database
     // the re-check below only covers writes already queued as microtasks; a replaced key is kept out by the revision in
     // every cache key and by the current() checks before and after each refresh, not by this yield.
     await Promise.resolve();
     if (database() !== file) throw new Error(POSITIONS_FAILED);
-    const latest = connectionRows(database());
+    const latest = capYt ? null : connectionRows(file);
     for (const account of targetAccounts) {
       if (variationalSession && account.exchange === 'variational') {
         if ((sharedVarSlot(variationalSession)?.revision ?? null) !== (account.sharedVar?.revision ?? null)) throw new Error(POSITIONS_FAILED);
         continue;
       }
-      const row = latest.find(item => item.exchange === account.key);
+      const row = latest ? latest.find(item => item.exchange === account.key) : connectionRow(file, account.key);
       if ((row?.encrypted ?? null) !== (account.row?.encrypted ?? null)) throw new Error(POSITIONS_FAILED);
       if (!row && account.exchange === 'hyperliquid' && credentialFallback) {
         if ((reusedHlSlot(credentialFallback)?.revision ?? null) !== (account.reusedHl?.revision ?? null)) throw new Error(POSITIONS_FAILED);
@@ -569,29 +588,34 @@ export function createPositionsService(options: PositionsServiceOptions = {}) {
     }
     return boundPositionEvidence({ schemaVersion: 1, generatedAt: new Date(now()).toISOString(), exchanges });
   }
-  async function read(database: DatabaseSource, unseal: Unseal, readOptions?: PositionsReadOptions): Promise<HubPositions> {
-    const exchange = readOptions?.exchange;
-    const pending = readOptions?.wait ? new Set<Promise<void>>() : undefined;
-    const first = await readSnapshot(database, unseal, { exchange, pending, triggerRefresh: true });
-    if (!readOptions?.wait || !pending?.size || readOptions.signal?.aborted) return first;
+  async function readWithWait(database: DatabaseSource, unseal: Unseal, readOptions: PositionsReadOptions, capYt = false): Promise<HubPositions> {
+    const { exchange } = readOptions;
+    const pending = readOptions.wait ? new Set<Promise<void>>() : undefined;
+    const first = await readSnapshot(database, unseal, { exchange, capYt, pending, triggerRefresh: true });
+    if (!pending?.size || readOptions.signal?.aborted) return first;
     const maxWait = Math.min(readOptions.waitMs ?? options.waitMs ?? SNAPSHOT_WAIT, options.deadline ?? DEADLINE);
     await waitPending(pending, maxWait, readOptions.signal);
     if (readOptions.signal?.aborted) return first;
-    return readSnapshot(database, unseal, { exchange, triggerRefresh: false });
+    return readSnapshot(database, unseal, { exchange, capYt, triggerRefresh: false });
+  }
+  function read(database: DatabaseSource, unseal: Unseal, readOptions: PositionsReadOptions = {}) {
+    return readWithWait(database, unseal, readOptions);
   }
   async function readForCapYt(database: DatabaseSource, unseal: Unseal) {
     capRequestedAt = now();
-    const positions = await read(database, unseal, { wait: true, waitMs: 1800 });
+    const positions = await readWithWait(database, unseal, { exchange: 'binance', wait: true, waitMs: 1800 }, true);
     const account = positions.exchanges.find(x => x.id === 'binance')?.accounts.find(a => a.configured);
     if (!account) return { ...positions, capCash: () => pendingCash('未连接 Binance 只读账户，历史流水待核') };
-    const scopes = account.scopes.filter(s => s.id === 'um' || s.id === 'pm-um');
+    const scopes = account.scopes;
     const scope = scopes[0];
+    // Reconcile both CAPUSDT sides. Filter only the caller's copy, never a product-wide cache.
+    const signature = scope && capSignature(scope.positions);
+    for (const item of scopes) item.positions = item.positions.filter(isBinanceCapShort);
     if (scopes.length !== 1 || !scope || scope.status !== 'live' || scope.error) {
       return { ...positions, capCash: () => pendingCash('等待 Binance 普通或组合保证金持仓确认') };
     }
     const key = cacheKey('binance', scope.id);
     const entry = entries.get(key);
-    const signature = capSignature(scope.positions);
     const sample = Date.parse(scope.fetchedAt ?? '');
     const revision = account.revision;
     const sampleGeneration = entry?.positionGeneration;

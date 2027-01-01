@@ -345,14 +345,16 @@ function planFixture(t) {
       if (state.positions === 'failed') throw new Error('positions unavailable');
       return {
         schemaVersion: 1, generatedAt: iso(),
-        exchanges: state.positions === 'unconfigured' ? [] : [{
-          id: 'okx', accounts: [{ configured: true, id: 'account', name: '测试', scopes: [
-            { id: 'OPTION', status: 'unsupported', positions: [] },
+        exchanges: [{
+          id: 'okx', accounts: [{ configured: true, scopes: [{ id: 'SWAP', status: 'error', error: 'offline', positions: [] }] }],
+        }, {
+          id: 'binance', accounts: [{ configured: state.positions !== 'unconfigured', id: 'default', name: '测试', scopes: [
+            { id: 'cm', status: 'error', positions: [] },
             {
-              id: 'SWAP', label: '永续', status: state.positions, error: null,
+              id: 'pm-um', label: '组合保证金 USDⓈ-M', status: state.positions, error: null,
               fetchedAt: new Date(state.now - state.positionsAge).toISOString(),
               positions: [{
-                id: 'pos', symbol: 'CAP-USDT-SWAP', side: 'short', quantity: '20000', quantityUnit: 'CAP',
+                id: 'pos', symbol: 'CAPUSDT', instrumentId: 'CAPUSDT', side: 'short', quantity: '20000', quantityUnit: 'CAP',
                 sourceUpdatedAt: new Date(state.now - 86_400_000).toISOString(),
               }],
             },
@@ -428,7 +430,7 @@ test('价格与资金费分别计时，价格失效时无建议，只有有效�
   assert.equal(plan({ ...back, sources: { ...back.sources, price: { ...back.sources.price, ok: false } } }), null, '非空旧价不可重用');
 });
 
-test('自动持仓按各永续范围的实际读取时间过期，失败、旧缓存与手工写入不续期', async t => {
+test('自动持仓只按 Binance USDⓈ-M 采样过期，其他所与币本位异常不影响，失败、旧缓存与手工写入不续期', async t => {
   const { state, feed, poll, plan } = planFixture(t);
   feed.saveManualHedge({ venue: '外部', qty: 1000, entryPriceUsd: null, note: '' });
   const live = await poll({ positionsAge: 89_000 });
@@ -448,7 +450,7 @@ test('自动持仓按各永续范围的实际读取时间过期，失败、旧�
   assert.equal(plan(await poll({ positionsAge: 0 })).currentHedgeCap, 21_500);
   await poll({ positions: 'failed' });
   assert.equal(plan(await poll({ positions: 'live', positionsAge: 2000 })), null, '旧持仓缓存需要新采样才能恢复');
-  assert.equal(plan(await poll({ positions: 'unconfigured' })).currentHedgeCap, 1500, '确认未配置交易所时仅计手动');
+  assert.equal(plan(await poll({ positions: 'unconfigured' })).currentHedgeCap, 1500, '未配置 Binance 时即使有其他交易所也仅计手动');
 });
 
 test('未导入和未配置钱包无调整建议，新增、读取失败、恢复、删除与确认零余额分别处理', async t => {

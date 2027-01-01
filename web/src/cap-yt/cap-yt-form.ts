@@ -398,7 +398,7 @@ export function buildCapYtHealthItems(
     },
     {
       id: 'positions',
-      label: '自动持仓',
+      label: 'Binance 自动持仓',
       value: posValue,
       tone: posTone,
       detail: posHealth.error ?? assetStatus.positionsError ?? undefined,

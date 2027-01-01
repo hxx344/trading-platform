@@ -1,7 +1,7 @@
 // Cap Pendle YT-stcUSD 纯计算模型与视图契约（无 I/O，docs/cap-yt.md）。
 // 遵循 L208：链上 18 位精度余额在客户端层通过 BigInt 缩放后进入本模型；所有数值均做有限性保护。
 import { capPoolAtTvl, capRewardSchedule } from './rewards.ts';
-import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isCapPerpSymbol, shortHex } from './contracts.ts';
+import { CAP_YT_CAMPAIGN, CAP_YT_CONTRACTS, isBinanceCapShort, isCapYtBinanceScope, shortHex } from './contracts.ts';
 import {
   CAP_DUMP_UPBIT_MAX_AGE_MS,
   expireDumpMonitorAt,
@@ -541,99 +541,62 @@ export function computeYtExpectedCashYieldUsd(
   return Math.max(0, gross * (1 - yieldFee));
 }
 
-/** 从 Asset HubPositions 提取基础标的精确为 CAP 的永续空单。 */
+/** 只返回当前可以确认的 Binance CAP 永续空单。 */
 export function extractCapShortHedgesFromAsset(positions: HubPositions | null | undefined): CapYtHedgePositionView[] {
   if (!positions || !Array.isArray(positions.exchanges)) return [];
   return readCapHedges(positions, Date.now()).hedges;
 }
 
 export function readCapHedges(positions: HubPositions, now: number) {
-  const out: CapYtHedgePositionView[] = [];
-  let configured = false;
-  let at = now;
-  let error: string | null = null;
-  for (const exchange of positions.exchanges) {
-    for (const account of exchange.accounts) {
-      if (!account.configured) continue;
-      configured = true;
-      let hasPerpetual = false;
-      for (const scope of account.scopes) {
-        if (/^options?$/i.test(scope.id) || (exchange.id === 'okx' && /^(futures|margin)$/i.test(scope.id))) continue;
-        hasPerpetual = true;
-        // generatedAt 随读取刷新，sourceUpdatedAt 是仓位变更时间。空仓和有仓都以该范围的 fetchedAt 为准。
-        const fetchedAt = Date.parse(scope.fetchedAt ?? '');
-        if (scope.status !== 'live' || scope.error || !capYtFreshAt(fetchedAt, now, POSITIONS_STALE_MS - 1)) {
-          error = '部分永续持仓读取失败、尚未就绪或已过期';
-        } else {
-          at = Math.min(at, fetchedAt);
-        }
-        if (scope.status !== 'live' && scope.status !== 'stale') continue;
-        for (const pos of scope.positions) {
-          if (pos.side !== 'short') continue;
-          if (!isCapPerpSymbol(pos.symbol, pos.instrumentId)) continue;
-          const rawQty = parsePosDec(pos.quantity);
-          if (rawQty === null) {
-            error = '部分 CAP 空单数量不可用';
-            continue;
-          }
-          const unitRaw = (pos.quantityUnit || '').trim();
-          const unitUpper = unitRaw.toUpperCase();
-          const contractSize = parsePosDec(pos.contractSize);
-          const entry = parsePosDec(pos.entryPrice);
-          const mark = parsePosDec(pos.markPrice);
-          const refPrice = mark ?? entry;
+  const accounts = positions.exchanges.filter(exchange => exchange.id === 'binance')
+    .flatMap(exchange => exchange.accounts.filter(account => account.configured));
+  const unavailable = (error: string) => ({ hedges: [], configured: true, at: now, error });
+  const account = accounts[0];
+  if (!account) return { hedges: [], configured: false, at: now, error: null };
+  if (accounts.length !== 1) return unavailable('无法确认唯一的 Binance 账户');
 
-          let qty: number | null = null;
-          if (unitUpper === 'CAP') {
-            qty = rawQty;
-          } else if (unitUpper === 'USD' || unitUpper === 'USDT') {
-            // 反向 USD 名义单位需用标记价/开仓价折算 CAP 币数，缺价时跳过
-            qty = refPrice !== null ? rawQty / refPrice : null;
-          } else if (/^张[（(]\s*USD\s*\/\s*张\s*[）)]$/.test(unitUpper) || (unitUpper.includes('USD') && (unitUpper.includes('张') || unitUpper.includes('CONT')))) {
-            qty = contractSize !== null && refPrice !== null ? (rawQty * contractSize) / refPrice : null;
-          } else if (
-            /^张[（(]\s*CAP\s*\/\s*张\s*[）)]$/.test(unitUpper)
-            || unitUpper === 'CONTRACTS'
-            || unitUpper === '张'
-            || unitUpper === 'CONT'
-          ) {
-            // 线性合约张数必须乘以单张 CAP 乘数（如 OKX '张（CAP/张）'），缺失乘数时宁可跳过也不错报张数
-            qty = contractSize !== null ? rawQty * contractSize : null;
-          } else if (!unitUpper) {
-            qty = contractSize !== null ? rawQty * contractSize : rawQty;
-          } else {
-            // 无法识别的非 CAP 计量单位：保守跳过，避免静默误算
-            qty = null;
-          }
-          if (qty === null || !Number.isFinite(qty) || qty <= 0) {
-            error = '部分 CAP 空单数量无法换算';
-            continue;
-          }
-          const notional = capAmountUsd(parsePosDec(pos.notional), pos.notionalCurrency, mark)
-            ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
-          const upnl = capAmountUsd(parseAnyDec(pos.unrealizedPnl), pos.pnlCurrency, mark);
-          const parsedUpdated = pos.sourceUpdatedAt ? Date.parse(pos.sourceUpdatedAt) : (scope.fetchedAt ? Date.parse(scope.fetchedAt) : NaN);
-          out.push({
-            id: `asset:${exchange.id}:${account.id}:${scope.id}:${pos.id}`,
-            source: 'asset',
-            venue: exchange.name || exchange.id,
-            accountName: account.name || account.id,
-            symbol: pos.symbol || pos.instrumentId,
-            qty: roundNum(qty, 4) ?? qty,
-            ...(unitUpper.includes('USD') ? { markDependentQty: true } : {}),
-            entryPriceUsd: entry,
-            markPriceUsd: roundNum(mark, 6),
-            notionalUsd: roundNum(notional, 2),
-            unrealizedPnlUsd: roundNum(upnl, 2),
-            note: scope.status === 'stale' ? '资产持仓缓存偏旧' : scope.label,
-            updatedAt: Number.isFinite(parsedUpdated) ? parsedUpdated : null,
-          });
-        }
-      }
-      if (!hasPerpetual) error = '缺少永续持仓数据';
-    }
+  // 资产模块已排除非当前账户模式。两个模式同时返回时不能叠加或自行择一。
+  const scopes = account.scopes.filter(scope => isCapYtBinanceScope(scope.id));
+  const scope = scopes[0];
+  if (!scope) return unavailable('缺少 Binance USDⓈ-M 持仓数据');
+  if (scopes.some(item => item.status === 'loading')) return unavailable('等待 Binance USDⓈ-M 持仓同步');
+  if (scopes.some(item => item.error || item.status === 'error')) return unavailable('Binance USDⓈ-M 持仓读取失败，请在「持仓」页检查连接');
+  if (scopes.length !== 1) return unavailable('等待确认 Binance 普通或组合保证金账户模式');
+  // 空仓也必须有本次采样时间，不能以响应时间或最后一次仓位变动续期。
+  const at = Date.parse(scope.fetchedAt ?? '');
+  if (scope.status !== 'live' || !capYtFreshAt(at, now, CAP_YT_POSITIONS_MAX_AGE_MS)) {
+    return unavailable('Binance USDⓈ-M 持仓未就绪或已过期');
   }
-  return { hedges: out, configured, at, error };
+
+  const hedges: CapYtHedgePositionView[] = [];
+  for (const pos of scope.positions) {
+    if (!isBinanceCapShort(pos)) continue;
+    const qty = parsePosDec(pos.quantity);
+    if (pos.symbol !== pos.instrumentId || pos.quantityUnit !== 'CAP' || qty === null) {
+      return unavailable('Binance CAP 空单合约或数量无法核实');
+    }
+    const entry = parsePosDec(pos.entryPrice);
+    const mark = parsePosDec(pos.markPrice);
+    const notional = capAmountUsd(parsePosDec(pos.notional), pos.notionalCurrency, mark)
+      ?? (mark !== null ? qty * mark : entry !== null ? qty * entry : null);
+    const upnl = capAmountUsd(parseAnyDec(pos.unrealizedPnl), pos.pnlCurrency, mark);
+    const updated = Date.parse(pos.sourceUpdatedAt ?? '');
+    hedges.push({
+      id: `asset:binance:${account.id}:${scope.id}:${pos.id}`,
+      source: 'asset',
+      venue: 'Binance',
+      accountName: account.name || account.id,
+      symbol: pos.instrumentId,
+      qty: roundNum(qty, 4) ?? qty,
+      entryPriceUsd: entry,
+      markPriceUsd: roundNum(mark, 6),
+      notionalUsd: roundNum(notional, 2),
+      unrealizedPnlUsd: roundNum(upnl, 2),
+      note: scope.label,
+      updatedAt: Number.isFinite(updated) ? updated : at,
+    });
+  }
+  return { hedges, configured: true, at, error: null };
 }
 
 export const CAP_YT_DILUTION_SCENARIOS = [

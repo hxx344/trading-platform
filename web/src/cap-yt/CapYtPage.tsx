@@ -862,7 +862,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
 
         <article className="panel capyt-kpi">
           <div className="capyt-kpi-top">
-            <span className="capyt-kpi-label">已对冲 CAP 永续空单</span>
+            <span className="capyt-kpi-label">已对冲 CAP 永续空单（{assetStatus.positionsStatus === 'unconfigured' ? '仅手动' : 'Binance + 手动'}）</span>
             {kpi4ActionText !== null && hedgeAction !== null ? (
               <a href={capYtHref('hedge')} className={`capyt-badge ${hedgeAction.tone} capyt-kpi-action num`} title={hedgeDilutionTitle}>
                 {kpi4ActionText}
@@ -874,7 +874,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
             {positionsOk ? <>
               <span>覆盖已累计 {fmtPct(accruedCap === null ? null : hedge.coverageAccruedPct, 1)} · 覆盖预期总奖 {fmtPct(accruedCap === null ? null : hedge.coverageExpectedPct, 1)}</span>
               <span>净未对冲 {fmtCapQty(hedge.netUnhedgedCap, 0)} CAP · 均价 {fmtPriceUsd(hedge.weightedEntryPriceUsd)}</span>
-            </> : <span>{manualLabel}{!autoOk ? '，自动持仓待核实' : ''}</span>}
+            </> : <span>{manualLabel}{!autoOk ? '，Binance 持仓待核实' : ''}</span>}
           </div>
         </article>
       </div>
@@ -1181,9 +1181,10 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
         <section className="panel capyt-panel" aria-label="CAP 空单对冲明细">
           <div className="section-head">
             <div className="capyt-head-stack">
-              <h2>已对冲空单（资产自动 + 手动登记）</h2>
+              <h2>已对冲空单</h2>
               <span className="capyt-meta">
-                {autoOk ? `自动 ${fmtCapQty(hedge.autoShortCap, 0)}` : '自动持仓待核实'} · {manualLabel}
+                {!autoOk ? 'Binance 持仓待核实' : assetStatus.positionsStatus === 'unconfigured'
+                  ? 'Binance 未配置' : `Binance 自动 ${fmtCapQty(hedge.autoShortCap, 0)} CAP`} · {manualLabel}
               </span>
             </div>
             <button
@@ -1206,7 +1207,7 @@ export function CapYtPage({ tab, onExpired }: { tab: CapYtTab; onExpired: () => 
               <span>{hedgeFormOpen ? '收起表单' : '登记手动对冲'}</span>
             </button>
           </div>
-          <p className="capyt-note">仅同步资产实时持仓支持的场所。Gate、Bitget 等场所的空单可点右上角手动登记。</p>
+          <p className="capyt-note">仅自动同步 Binance USDⓈ-M 的 CAP 永续空单。其他平台的空单请手动登记，已同步的仓位无需重复登记。</p>
           {!autoOk ? <p className="capyt-note err">{sources.positions.error ?? '等待自动持仓'}，过期或不可用的自动空单已撤下</p> : null}
           {hedgeError ? <p className="capyt-note err">{hedgeError}</p> : null}
 

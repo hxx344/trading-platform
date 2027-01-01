@@ -941,6 +941,129 @@ test('跨模块复用 Hyperliquid 持仓回退：无独立连接时读复用地�
   assert.deepEqual(perp3.positions, []);
 });
 
+test('Cap YT 仅调度 Binance USDⓈ-M，空单筛选不污染完整持仓、其他账户缓存或触发无关成交回放', async t => {
+  const f = fixture();
+  await f.save('owner', 'okx', { exchange: 'okx', apiKey: 'fixture', apiSecret: 'fixture', passphrase: 'fixture' });
+  const db = () => f.database;
+  const calls: string[] = [], cycles: string[] = [];
+  const held = [position('CAPUSDT', 'short', '123', 'CAP'), position('CAPUSDT', 'long', '30', 'CAP'),
+    position('CAPTAINUSDT', 'short', '50', 'CAPTAIN'), ...sample];
+  const service = createPositionsService({
+    now: () => at,
+    read: async (c, id) => {
+      calls.push(c.exchange + '/' + id);
+      if (c.exchange === 'okx') return sample;
+      if (id === 'pm-um') return held;
+      throw new Error('portfolio only');
+    },
+    cycle: async (c, id, req) => { cycles.push(c.exchange + '/' + id + '/' + req.position.instrumentId); throw new CycleRetry(); },
+  });
+  t.after(() => { service.close(); f.database.close(); });
+  const read = () => service.readForCapYt(db, f.unseal);
+  const disconnected = await read();
+  assert.deepEqual(disconnected.exchanges.map(item => item.id), ['binance']);
+  assert.equal(disconnected.exchanges[0].accounts[0].configured, false);
+  assert.equal(calls.length, 0);
+  await service.read(db, f.unseal, { exchange: 'okx', wait: true });
+  await service.idle();
+  calls.length = 0; cycles.length = 0;
+  await f.save();
+  // A broken unrelated account directory must not prevent the private Cap read.
+  f.database.prepare("INSERT OR REPLACE INTO settings(key,value) VALUES('aster-accounts','invalid')").run();
+  const cap = await read();
+  await service.idle();
+  assert.deepEqual(calls.sort(), ['binance/pm-um', 'binance/um']);
+  assert.equal(cycles.length, 0);
+  assert.deepEqual(cap.exchanges.map(item => item.id), ['binance']);
+  assert.deepEqual(cap.exchanges[0].accounts[0].scopes.map(item => item.id), ['pm-um']);
+  assert.deepEqual(scope(cap, 'binance', 'default', 'pm-um').positions, [held[0]]);
+  f.database.prepare("DELETE FROM settings WHERE key='aster-accounts'").run();
+  const cached = await service.readCached(db, f.unseal);
+  assert.equal(scope(cached, 'okx', 'default', 'SWAP').status, 'live');
+  assert.deepEqual(scope(cached, 'binance', 'default', 'pm-um').positions.map(p => p.id), held.map(p => p.id));
+  await service.read(db, f.unseal, { exchange: 'binance', wait: true });
+  await service.idle();
+  assert.ok(cycles.includes('binance/pm-um/BTCUSDT'));
+  assert.equal(calls.filter(id => id === 'binance/pm-um').length, 1, '普通入口复用同一份已验完整快照');
+});
+
+test('Cap YT 不让健康的币本位缓存遮挡组合保证金，普通持仓并发加入时照常统计本轮成交', async t => {
+  const f = fixture(); await f.save();
+  const db = () => f.database;
+  const joined = deferred<void>(), release = deferred<void>();
+  let portfolio = false, cycles = 0;
+  const service = createPositionsService({
+    now: () => at,
+    ttl: 0,
+    read: async (_c, id) => {
+      if (id === 'cm' && !portfolio) return [];
+      if (id === 'pm-um' && portfolio) {
+        joined.resolve(); await release.promise;
+        return [position('CAPUSDT', 'short', '55', 'CAP')];
+      }
+      throw new Error('unavailable');
+    },
+    cycle: async () => { cycles++; throw new CycleRetry(); },
+  });
+  t.after(() => { release.resolve(); service.close(); f.database.close(); });
+  const ordinary = () => service.read(db, f.unseal, { exchange: 'binance', wait: true });
+  const before = await ordinary();
+  assert.equal(scope(before, 'binance', 'default', 'cm').status, 'live');
+  portfolio = true;
+  const pending = service.readForCapYt(db, f.unseal);
+  await joined.promise;
+  release.resolve();
+  const cap = await pending;
+  assert.equal(scope(cap, 'binance', 'default', 'pm-um').positions[0].quantity, '55');
+  assert.equal(cycles, 0);
+  const again = service.readForCapYt(db, f.unseal);
+  await Promise.all([again, ordinary()]);
+  await service.idle();
+  assert.ok(cycles > 0);
+});
+
+test('Cap YT 同持 CAPUSDT 多空时只返回空单，净收支仍以多空两侧核对', async t => {
+  const f = fixture(); await f.save();
+  const start = Date.parse('2026-11-26T09:00:00Z');
+  let clock = start + 300_000, longQty = '25';
+  const paths: string[] = [];
+  const service = createPositionsService({
+    now: () => clock, permission: async () => {},
+    fetcher: async input => {
+      const url = new URL(String(input));
+      paths.push(url.pathname);
+      if (url.pathname === '/papi/v1/um/positionRisk') throw new Error('classic only');
+      if (url.pathname === '/fapi/v3/positionRisk') return Response.json([
+        { symbol: 'CAPUSDT', positionSide: 'SHORT', positionAmt: '-100', entryPrice: '0.09' },
+        { symbol: 'CAPUSDT', positionSide: 'LONG', positionAmt: longQty, entryPrice: '0.08' },
+      ]);
+      if (url.pathname === '/fapi/v1/exchangeInfo') return Response.json({
+        symbols: [{ symbol: 'CAPUSDT', baseAsset: 'CAP', quoteAsset: 'USDT', marginAsset: 'USDT' }],
+      });
+      if (url.pathname.endsWith('/income')) return Response.json([]);
+      if (url.pathname.endsWith('/userTrades')) return Response.json([
+        { symbol: 'CAPUSDT', positionSide: 'SHORT', side: 'SELL', time: start, qty: '100', price: '0.09',
+          id: 10, realizedPnl: '0', commission: '1', commissionAsset: 'USDT' },
+        { symbol: 'CAPUSDT', positionSide: 'LONG', side: 'BUY', time: start + 1, qty: '25', price: '0.08',
+          id: 11, realizedPnl: '0', commission: '2', commissionAsset: 'USDT' },
+      ]);
+      throw new Error('unexpected path');
+    },
+  });
+  t.after(() => { service.close(); f.database.close(); });
+  const read = () => service.readForCapYt(() => f.database, f.unseal);
+  const snap = await read();
+  await service.idle();
+  assert.deepEqual(scope(snap).positions.map(p => [p.side, p.quantity]), [['short', '100']]);
+  assert.equal(snap.capCash().cash?.netUsd, -1, snap.capCash().issue ?? undefined);
+  assert.ok(paths.every(path => !path.includes('/cm/') && !path.startsWith('/eapi/') && !path.startsWith('/dapi/')));
+  longQty = '30'; clock += 6000;
+  const changed = await read();
+  await service.idle();
+  assert.equal(snap.capCash().cash, null, '只有多单变动也须立即撤下旧汇总');
+  assert.equal(changed.capCash().cash, null, '多单余额与成交回放不一致');
+});
+
 test('Cap YT 在空仓读取完整历史，普通持仓入口不触发或泄漏，拒权和换账户立即撤下', async t => {
   const f = fixture(); await f.save();
   const start = Date.parse('2026-11-26T09:00:00Z');

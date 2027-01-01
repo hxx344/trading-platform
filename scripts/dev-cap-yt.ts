@@ -331,24 +331,24 @@ const feed = createCapYtFeed({
     exchanges: values.empty
       ? []
       : [{
-          id: 'gate',
-          name: 'Gate',
+          id: 'binance',
+          name: 'Binance',
           accounts: [{
-            id: 'gate-1',
-            name: 'Gate 主账户',
+            id: 'default',
+            name: 'Binance 主账户',
             configured: true,
             revision: '1',
             scopes: [{
-              id: 'futures',
-              label: '合约',
+              id: 'um',
+              label: '普通 USDⓈ-M 合约',
               status: 'live',
               refreshing: false,
               fetchedAt: new Date(now).toISOString(),
               error: null,
               positions: [{
                 id: 'pos-cap-1',
-                symbol: 'CAP_USDT',
-                instrumentId: 'CAP_USDT',
+                symbol: 'CAPUSDT',
+                instrumentId: 'CAPUSDT',
                 side: 'short',
                 quantity: '380000',
                 quantityUnit: 'CAP',

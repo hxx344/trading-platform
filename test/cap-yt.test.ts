@@ -7,6 +7,7 @@ import { ASSET_DB_FILE } from '../src/asset/db.ts';
 import { CREDENTIAL_KEY_FILE } from '../src/asset/credentials.ts';
 import { importLedger } from '../src/asset/import.ts';
 import { createAssetStore } from '../src/asset/store.ts';
+import { position } from '../src/asset/positions-values.ts';
 import type { HubPositions } from '../src/asset/positions-types.ts';
 import {
   CAP_YT_CAMPAIGN,
@@ -23,6 +24,7 @@ import {
   capYtVenueAt,
   computeYtExpectedCashYieldUsd,
   extractCapShortHedgesFromAsset,
+  readCapHedges,
   type CapYtCampaignInput,
   type CapYtFundingVenueView,
   type CapYtMarketInput,
@@ -385,102 +387,74 @@ test('Cap YT 已累计 $CAP 按整点快照时持有 YT 外推到当前，与官
   }
 });
 
-test('extractCapShortHedgesFromAsset 正确处理币本位、OKX 线性张数与反向 USD 合约，跳过缺乘数/缺价/多单与离线账户', () => {
+test('Cap YT 只汇总 Binance 的 CAP 永续空单，其他交易所不能影响时间、状态和数量', () => {
+  const now = Date.now(), iso = new Date(now - 1000).toISOString();
+  const short = { ...position('CAPUSDT', 'short', '50000', 'CAP'), entryPrice: '0.042', markPrice: '0.04',
+    notional: '2000', notionalCurrency: 'USDT', unrealizedPnl: '100', pnlCurrency: 'USDT' };
+  const scope = { id: 'um', label: 'USDⓈ-M', status: 'live' as const, refreshing: false, fetchedAt: iso, error: null,
+    positions: [short, position('CAPUSDC', 'short', '20000', 'CAP'), position('CAPUSDT', 'long', '10000', 'CAP'),
+      position('CAPTAINUSDT', 'short', '999', 'CAPTAIN'), position('1000CAPUSDT', 'short', '900', '1000CAP'),
+      position('CAPUSDT_270326', 'short', '700', 'CAP')] };
+  const account = { id: 'default', name: '主户', configured: true, revision: '1', scopes: [scope] };
+  const view: HubPositions = { schemaVersion: 1, generatedAt: new Date(now).toISOString(), exchanges: [
+    { id: 'okx', name: 'OKX', accounts: [{ ...account, scopes: [
+      { ...scope, id: 'SWAP', status: 'error', error: 'offline' },
+    ] }] },
+    { id: 'bybit', name: 'Bybit', accounts: [{ ...account, scopes: [
+      { ...scope, id: 'linear-usdt', fetchedAt: new Date(now - 80000).toISOString(), positions: [short] },
+    ] }] },
+    { id: 'binance', name: 'Binance', accounts: [{ ...account, scopes: [
+      scope, { ...scope, id: 'cm', status: 'stale' }, { ...scope, id: 'options', status: 'error' },
+    ] }] },
+  ] };
+  const result = readCapHedges(view, now);
+  assert.equal(result.error, null);
+  assert.equal(result.at, now - 1000);
+  assert.deepEqual(result.hedges.map(h => [h.venue, h.symbol, h.qty]), [['Binance', 'CAPUSDT', 50000], ['Binance', 'CAPUSDC', 20000]]);
+  assert.equal(result.hedges[0].notionalUsd, 2000);
+  assert.equal(result.hedges[0].unrealizedPnlUsd, 100);
+  const binance = view.exchanges.pop()!;
+  assert.deepEqual(readCapHedges(view, now), { configured: false, hedges: [], at: now, error: null });
+  assert.deepEqual(extractCapShortHedgesFromAsset(view), []);
+  view.exchanges.push(binance);
+  const active = binance.accounts[0];
+  active.scopes = [{ ...scope, id: 'pm-um', positions: [] }];
+  assert.deepEqual(readCapHedges(view, now), { configured: true, hedges: [], at: now - 1000, error: null });
+  for (const scopes of [[], [scope, { ...scope, id: 'pm-um' }], [{ ...scope, id: 'cm' }],
+    [{ ...scope, fetchedAt: new Date(now - 90000).toISOString() }], [{ ...scope, error: 'incomplete' }]]) {
+    active.scopes = scopes;
+    const invalid = readCapHedges(view, now);
+    assert.match(invalid.error ?? '', /Binance/);
+    assert.equal(invalid.configured, true);
+    assert.deepEqual(invalid.hedges, []);
+  }
+  for (const bad of [{ quantityUnit: '张' }, { quantityUnit: 'USD' }, { quantity: '0' }, { symbol: 'ICAPUSDT' }]) {
+    active.scopes = [{ ...scope, positions: [scope.positions[1], { ...short, ...bad }] }];
+    const invalid = readCapHedges(view, now);
+    assert.match(invalid.error ?? '', /无法核实/);
+    assert.deepEqual(invalid.hedges, [], '不能用可读部分报告总量');
+  }
+});
+
+test('Binance CAP 空单按字段币种折算名义与浮盈，缺报价不以开仓价替代', () => {
   const iso = new Date().toISOString();
-  const positions: HubPositions = {
-    schemaVersion: 1,
-    generatedAt: iso,
-    exchanges: [
-      {
-        id: 'gate',
-        name: 'Gate',
-        accounts: [{
-          id: 'gate-1',
-          name: 'Gate A',
-          configured: true,
-          revision: '1',
-          scopes: [{
-            id: 'futures',
-            label: '合约',
-            status: 'live',
-            refreshing: false,
-            fetchedAt: iso,
-            error: null,
-            positions: [
-              { id: 'p1', symbol: 'CAP_USDT', instrumentId: 'CAP_USDT', side: 'short', quantity: '5000', quantityUnit: '张', contractSize: '10', entryPrice: '0.042', markPrice: '0.04', notional: '2000', unrealizedPnl: '100', leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
-              { id: 'p2', symbol: 'CAP_USDT', instrumentId: 'CAP_USDT', side: 'long', quantity: '10000', quantityUnit: 'CAP', contractSize: '1', entryPrice: '0.04', markPrice: '0.04', notional: '400', unrealizedPnl: '0', leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
-              { id: 'p3', symbol: 'CAPTAIN_USDT', instrumentId: 'CAPTAIN_USDT', side: 'short', quantity: '999', quantityUnit: 'CAPTAIN', contractSize: '1', entryPrice: '1', markPrice: '1', notional: '999', unrealizedPnl: '0', leverage: '1', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
-            ],
-          }],
-        }],
-      },
-      {
-        id: 'okx',
-        name: 'OKX',
-        accounts: [{
-          id: 'okx-1',
-          name: 'OKX 主户',
-          configured: true,
-          revision: '1',
-          scopes: [{
-            id: 'swap',
-            label: '永续',
-            status: 'live',
-            refreshing: false,
-            fetchedAt: iso,
-            error: null,
-            positions: [
-              // 真实 OKX 线性合约格式：'张（CAP/张）' 必须乘 contractSize=100 -> 20,000 CAP
-              { id: 'ok1', symbol: 'CAP-USDT-SWAP', instrumentId: 'CAP-USDT-SWAP', side: 'short', quantity: '200', quantityUnit: '张（CAP/张）', contractSize: '100', entryPrice: '0.045', markPrice: '0.04', notional: '800', unrealizedPnl: '100', leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
-              // 缺失 contractSize 的张数必须跳过（不得误当 500 CAP）
-              { id: 'ok2', symbol: 'CAP-USDT-SWAP', instrumentId: 'CAP-USDT-SWAP', side: 'short', quantity: '500', quantityUnit: '张（CAP/张）', contractSize: null, entryPrice: '0.045', markPrice: '0.04', notional: null, unrealizedPnl: null, leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
-              // 反向 USD 面值合约：100 张 × $10 / $0.04 = 25,000 CAP
-              { id: 'ok3', symbol: 'CAP-USD-SWAP', instrumentId: 'CAP-USD-SWAP', side: 'short', quantity: '100', quantityUnit: '张（USD/张）', contractSize: '10', entryPrice: '0.045', markPrice: '0.04', notional: '1000', unrealizedPnl: '50', leverage: '2', liquidationPrice: null, priceCurrency: 'USD', notionalCurrency: 'USD', pnlCurrency: 'CAP', marginMode: 'cross', sourceUpdatedAt: iso },
-              // 反向 USD 合约缺价必须跳过
-              { id: 'ok4', symbol: 'CAP-USD-SWAP', instrumentId: 'CAP-USD-SWAP', side: 'short', quantity: '100', quantityUnit: '张（USD/张）', contractSize: '10', entryPrice: null, markPrice: null, notional: null, unrealizedPnl: null, leverage: '2', liquidationPrice: null, priceCurrency: 'USD', notionalCurrency: 'USD', pnlCurrency: 'CAP', marginMode: 'cross', sourceUpdatedAt: iso },
-            ],
-          }],
-        }, {
-          id: 'okx-err',
-          name: 'OKX 离线',
-          configured: true,
-          revision: '1',
-          scopes: [{
-            id: 'swap',
-            label: '永续',
-            status: 'error',
-            refreshing: false,
-            fetchedAt: iso,
-            error: 'auth failed',
-            positions: [
-              { id: 'p4', symbol: 'CAP-USDT-SWAP', instrumentId: 'CAP-USDT-SWAP', side: 'short', quantity: '999999', quantityUnit: 'CAP', contractSize: '1', entryPrice: '0.04', markPrice: '0.04', notional: '40000', unrealizedPnl: '0', leverage: '2', liquidationPrice: null, priceCurrency: 'USDT', notionalCurrency: 'USDT', pnlCurrency: 'USDT', marginMode: 'cross', sourceUpdatedAt: iso },
-            ],
-          }],
-        }],
-      },
-    ],
-  };
-  const hedges = extractCapShortHedgesFromAsset(positions);
-  assert.equal(hedges.length, 3);
-  assert.equal(hedges[0]!.qty, 50_000);
-  assert.equal(hedges[1]!.qty, 20_000);
-  assert.equal(hedges[2]!.qty, 25_000);
-  assert.equal(hedges[2]!.notionalUsd, 1_000);
-  assert.equal(hedges[2]!.unrealizedPnlUsd, 2, 'OKX 币本位浮盈 50 CAP × 0.04 USD/CAP');
-  const scope = positions.exchanges[1]!.accounts[0]!.scopes[0]!;
-  const inverse = scope.positions[2]!;
-  scope.positions = [{
-    ...inverse, quantity: '1000', quantityUnit: 'USD', contractSize: '1',
-    notional: '25000', notionalCurrency: 'CAP', unrealizedPnl: '-50',
-  }];
-  const bybit = extractCapShortHedgesFromAsset(positions).at(-1)!;
-  assert.equal(bybit.notionalUsd, 1_000, '按币返回的合约价值 25000 CAP × 0.04');
-  assert.equal(bybit.unrealizedPnlUsd, -2);
-  scope.positions[0]!.markPrice = null;
-  assert.equal(extractCapShortHedgesFromAsset(positions).at(-1)!.unrealizedPnlUsd, null, '缺标记价不能用入场价折算盈亏');
-  scope.positions[0]!.markPrice = '0.04';
-  scope.positions[0]!.pnlCurrency = 'ETH';
-  assert.equal(extractCapShortHedgesFromAsset(positions).at(-1)!.unrealizedPnlUsd, null, '不能混入其他币种金额');
+  const row = { ...position('CAPUSDT', 'short', '25000', 'CAP'), entryPrice: '0.045', markPrice: '0.04' as string | null,
+    notional: '25000', notionalCurrency: 'CAP', unrealizedPnl: '-50', pnlCurrency: 'CAP' };
+  const view: HubPositions = { schemaVersion: 1, generatedAt: iso, exchanges: [
+    { id: 'binance', name: 'Binance', accounts: [{ id: 'default', name: '主户', configured: true, revision: '1', scopes: [
+      { id: 'pm-um', label: '组合保证金', status: 'live', refreshing: false, fetchedAt: iso, error: null, positions: [row] },
+    ] }] },
+  ] };
+  const hedge = () => extractCapShortHedgesFromAsset(view)[0]!;
+  assert.equal(hedge().notionalUsd, 1000);
+  assert.equal(hedge().unrealizedPnlUsd, -2);
+  row.unrealizedPnl = '50';
+  assert.equal(hedge().unrealizedPnlUsd, 2);
+  row.markPrice = null;
+  assert.equal(hedge().unrealizedPnlUsd, null);
+  row.markPrice = '0.04';
+  row.pnlCurrency = 'ETH';
+  assert.equal(hedge().unrealizedPnlUsd, null);
 });
 
 test('AssetStore.evmWalletAddresses 端到端解封真实 EVM 地址并隔离损坏密文', async () => {

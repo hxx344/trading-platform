@@ -134,8 +134,8 @@ test('Bitget UTA 四腿开仓复核只认后读的同户零资产证据，非零
   assert.equal(f.h.placedRequests.length, 0);
 });
 
-test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保留原归属', { timeout: 15000 }, async t => {
-  for (const reason of ['position', 'binding', 'multi', 'clean', 'list', 'list-multi', 'list-clean']) {
+async function handoffCases(t: TestContext, cases: string[]) {
+  for (const reason of cases) {
     const f = await fixture(t, 'bitget');
     const rec = f.store.listPoolAccounts('bitget')[0]!;
     const multi = reason.endsWith('multi'), explicit = reason.startsWith('list');
@@ -154,7 +154,8 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
     let release!: () => void, started!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
     const sent = new Promise<void>(resolve => { started = resolve; });
-    let pendingIdle = reason === 'position' || reason === 'list' || reason === 'list-multi';
+    const concurrent = reason === 'position' || (explicit && !reason.endsWith('clean'));
+    let pendingIdle = concurrent;
     let inHandoff = false, plans = 0, proofs = 0;
     let idle: Promise<unknown> | undefined;
     f.net.fetch = async (url, init) => {
@@ -168,6 +169,11 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
           f.bg.positions = [{ symbol: KORU_SYMBOL, signedQty: '2' }];
           return f.h.fetch(url, init);
         }
+        if (reason.startsWith('list-other') || reason === 'list-zero') {
+          return ok({ list: [{ category: 'USDT-FUTURES', marginCoin: 'USDT', holdMode: 'one_way_mode',
+            marginMode: 'crossed', posSide: 'long', symbol: reason === 'list-zero' ? KORU_SYMBOL : 'ETHUSDT',
+            total: reason === 'list-zero' ? '0' : '3' }] });
+        }
         return ok(explicit ? { list: [] } : {});
       }
       if (inHandoff && path === '/api/v3/account/assets') {
@@ -176,7 +182,7 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
       }
       if (inHandoff && path === '/api/v3/trade/unfilled-strategy-orders' && ++plans === 2) {
         await new Promise(resolve => setImmediate(resolve));
-        if (reason === 'position' || reason === 'list') {
+        if (concurrent && !multi) {
           f.h.advance(10);
           release();
           await idle;
@@ -211,6 +217,14 @@ test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保
     }
     assert.equal(f.h.placedRequests.length, 0);
   }
+}
+
+test('Bitget UTA 四腿交接等待第二次挂单时收到实仓或换绑，保留原归属', { timeout: 15000 }, async t => {
+  await handoffCases(t, ['position', 'binding', 'multi', 'clean', 'list', 'list-multi', 'list-clean']);
+});
+
+test('UTA-FILTER 四腿只见无关合约或目标零仓时仍复核并发实仓，原归属整批保留', async t => {
+  await handoffCases(t, ['list-other-clean', 'list-other', 'list-other-multi', 'list-zero']);
 });
 
 for (const maker of ['binance', 'bitget'] as const) {
@@ -295,6 +309,7 @@ async function tierFixture(t: TestContext) {
   f.bg.utaLeverage = '25';
   f.net.fetch = async (url, init) => {
     const path = new URL(url);
+    if (path.pathname === '/api/v3/position/current-position') f.h.advance(1);
     if (path.pathname === '/api/v3/market/position-tier' && path.searchParams.get('symbol') === KORU_SYMBOL) {
       return Response.json({ code: '00000', data: [
         { tier: '1', minTierValue: '0', maxTierValue: '500', leverage: '50', mmr: '0.005' },

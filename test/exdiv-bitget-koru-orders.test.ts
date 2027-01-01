@@ -575,7 +575,7 @@ test('L039 挂单先返回就保存经典同号反证和邻单成交下界，持
   assert.equal(f.h.placedRequests.length, 1);
 });
 
-test('L039 Bitget UTA 显式空列表后策略单等待期间出现实仓，禁止归档原号', async t => {
+async function blockStaleArchive(t: TestContext, unrelated: boolean) {
   const f = fixture(t);
   const creds = f.account.credentials;
   f.h.venues.bitget.uta = true;
@@ -586,7 +586,17 @@ test('L039 Bitget UTA 显式空列表后策略单等待期间出现实仓，禁�
   await f.reconcile();
   await f.reconcile();
   const client = f.deps.getClient('bitget');
-  const read = createBitgetUtaPositionLookup({ fetchImpl: f.h.fetch, now: f.h.now, monotonic: f.h.now });
+  const read = createBitgetUtaPositionLookup({ now: f.h.now, monotonic: f.h.now,
+    fetchImpl: async (url, init) => {
+      if (unrelated && new URL(url).pathname === '/api/v3/position/current-position' && !f.h.venues.bitget.positions?.length) {
+        return Response.json({ code: '00000', requestTime: f.h.now(), data: { list: [{
+          category: 'USDT-FUTURES', symbol: 'ETHUSDT', total: '3', holdMode: 'one_way_mode', marginCoin: 'USDT',
+          posSide: 'short', marginMode: 'crossed',
+        }] } });
+      }
+      return f.h.fetch(url, init);
+    },
+  });
   client.readUtaPositions = (account, signal) =>
     read({ ...creds, passphrase: creds.passphrase! }, account.uid, signal, () => {});
   let observed = false;
@@ -607,6 +617,14 @@ test('L039 Bitget UTA 显式空列表后策略单等待期间出现实仓，禁�
   assert.equal(f.read().consecutiveMisses, 0);
   assert.equal(f.store.listUnresolvedOrders()[0]?.clOrdId, f.read().clOrdId);
   assert.equal(f.h.placedRequests.length, 1);
+}
+
+test('L039 Bitget UTA 显式空列表后策略单等待期间出现实仓，禁止归档原号', async t => {
+  await blockStaleArchive(t, false);
+});
+
+test('L039 Bitget UTA 只见无关合约后又收到原单合约实仓，禁止归档原号', async t => {
+  await blockStaleArchive(t, true);
 });
 
 test('L039 Bitget UTA 查无归档前挂单尚未读完时空仓证据失效，保留原单待核', async t => {

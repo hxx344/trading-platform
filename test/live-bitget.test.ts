@@ -1178,6 +1178,10 @@ test('Bitget UTA 全仓快照含策略挂单、分页挂单、持仓与 USDT 资
   assert.equal(planPage.headers['ACCESS-SIGN'], bitgetSign(SECRET, planPage.headers['ACCESS-TIMESTAMP']!, 'GET', planPage.path, planPage.query.toString(), ''));
   assert.deepEqual(snap.positions, [{ symbol: 'ETHUSDT', side: 'short', quantity: '0.2' }]);
   assert.deepEqual(snap.openOrders.map(o => [o.remoteId, o.clientOrderId]), [['1001', CLIENT_ID], ['plan-2001', null], ['plan-2003', null]]);
+  // 同一毫秒少了另一合约，不能据此推断它已平仓。下一次回报晚于上次实仓才可采信。
+  positions(position);
+  await assert.rejects(connector.nativePositions!(binding(), send()), kind('read-failed', /空仓回报时间/));
+  venue.clock += 10;
   positions(position);
   const native = await connector.nativePositions!(binding(), send());
   assert.equal(native.positions[0]!.entryPrice, '3000');

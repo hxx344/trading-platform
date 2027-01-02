@@ -17,7 +17,7 @@ export function reconciledNotice(notice: string | null) {
 }
 
 export function canVerifyBatchStop(state: Pick<State, 'reviewBatch' | 'reviewBlock'>) {
-  return !state.reviewBlock && (state.reviewBatch === 'pepe' || state.reviewBatch === 'precision');
+  return !state.reviewBlock && (state.reviewBatch === 'pepe' || state.reviewBatch === 'precision' || state.reviewBatch === 'pending-close');
 }
 
 const reviewBlocks: Record<NonNullable<State['reviewBlock']>, string> = {
@@ -32,6 +32,9 @@ const reviewBlocks: Record<NonNullable<State['reviewBlock']>, string> = {
 
 export function reviewBatchHint(state: Pick<State, 'reviewBatch' | 'reviewBlock'>) {
   if (canVerifyBatchStop(state)) {
+    if (state.reviewBatch === 'pending-close') {
+      return '首腿已入账，只减对冲仍待核。请先核对原单、逐笔成交和两腿实仓。复核通过后仅补记原对冲，保留仓位并停止任务，不会重新下单。';
+    }
     const reason = state.reviewBatch === 'pepe' ? '本批两腿已记为满成，对冲均价可能被截短。'
       : '本批原单有争议，旧记录可能缺少冲突来源。';
     return reason + '请核对两腿原单、逐笔成交和实仓后选择「核实归属并停止」。通过后保留仓位，不再续批。';

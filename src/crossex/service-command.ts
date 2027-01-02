@@ -32,7 +32,7 @@ export function normalizeCommand(operation: Operation, raw: unknown, subject: st
           : action === 'handoff-conflict' ? ['uid', 'revision'] : [];
   // Keep old, flat-only commands replayable with their original digest.
   const scope = operation === 'leverage' ? ['revision', 'expectedPosition', 'positionVersion', 'symbol']
-    : action === 'stop' ? ['revision', 'bindingVersion']
+    : action === 'stop' ? ['revision', 'bindingVersion', 'pendingText', 'pendingId']
     : action === 'handoff' ? ['revision']
     : operation === 'settle-leverage' ? ['revision', 'positionVersion']
       : operation === 'rebalance-config' ? ['activePair', 'bindingVersion', 'revision', 'authorizationEpoch']
@@ -46,6 +46,8 @@ export function normalizeCommand(operation: Operation, raw: unknown, subject: st
     ? exactSecretKeys(raw, ['requestId', 'confirm', 'uid', 'portfolioKey', 'bindingVersion', 'revision', 'maxPair'], ['sessionScope', 'positionVersion'])
     : exactSecretKeys(raw, ['requestId', 'confirm', ...options[operation], ...extra], ['sessionScope', 'portfolioKey', ...scope, ...mode, ...grants]);
   if (body.sessionScope !== undefined && body.sessionScope !== sessionScope(subject)) throw conflict('登录会话已变化，请重新确认');
+  if (action === 'stop' && (body.pendingText !== undefined || body.pendingId !== undefined) &&
+      (!body.bindingVersion || !body.pendingText || !body.pendingId)) throw conflict('账户或任务状态已变化，请刷新后重新确认');
   if (!validTradeRequestId(body.requestId) || !subject || body.confirm !== true) throw conflict('须携带请求编号并明确确认操作');
   const fields = [...Object.keys(body), 'key', 'secret'].sort();
   // 调仓确认包含嵌套的限额与两条腿，顶层键白名单会把这些字段排除在幂等校验外。

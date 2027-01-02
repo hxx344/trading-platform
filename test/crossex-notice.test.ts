@@ -4,14 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { batchPositions } from '../src/crossex/batch-positions.ts';
+import { disputedClose } from '../src/crossex/batch-rules.ts';
 import { createClient, ReadFailure } from '../src/crossex/client.ts';
 import { saveCredentials } from '../src/crossex/credentials.ts';
-import { digest, flat, ledgerStore, openLedger } from '../src/crossex/ledger.ts';
+import { digest, flat, ledgerStore, openLedger, type Ledger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import { fingerprint } from '../src/crossex/service-access.ts';
-import type { Account, Job, LegSpec, PairConfig } from '../src/crossex/types.ts';
+import type { Account, Job, LegSpec, PairConfig, State } from '../src/crossex/types.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const a = 'BYBIT_FUTURE_MAGMA_USDT', b = 'BINANCE_FUTURE_MAGMA_USDT';
@@ -147,7 +148,7 @@ const pepe: PairConfig = { id: 'custom', ratioMode: 'qty', ratio: '1000',
   legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
   legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' } };
 
-async function peerFixture(t: TestContext, conflict = true) {
+async function peerFixture(t: TestContext, conflict = true, closing = false, change?: (s: Ledger) => void) {
   const dir = mkdtempSync(join(tmpdir(), 'cx-peer-notice-'));
   let service: ReturnType<typeof openCrossEx> | undefined;
   t.after(() => { service?.close(); rmSync(dir, { force: true, recursive: true }); });
@@ -184,12 +185,35 @@ async function peerFixture(t: TestContext, conflict = true) {
         s.pendingId = '712345';
         s.pendingConflict = conflict;
         s.pendingAt = now() - 1000;
+        if (closing) {
+          setOwnedSymbol(s, a, '33');
+          setOwnedSymbol(s, b, '-38');
+          const first = { ...s.job.pending!, id: '712344', filled: '5', average: '3.8', executedAmount: '19',
+            at: now() - 1200, status: 'FILLED', terminal: true } as const;
+          s.job.plan = { ...s.job.plan, qty: '137', slice: '5' };
+          s.job.done = '104';
+          s.job.startOwned = '137';
+          s.job.pending = { venue: 'BINANCE', symbol: b, side: 'BUY', reduceOnly: true, qty: '5', price: '',
+            text: 'cx-i-' + batch + '-0123456789abcdef', orderType: 'MARKET', tif: 'IOC' };
+          s.job.lastOrders = [first];
+          s.job.genericRepair = { batch, first, pair: pairKey(pair), binding: s.bindingVersion, until: s.job.validUntil,
+            beforeA: '38', beforeB: '-38', beforeDone: '99', maxA: '5', maxB: '5', target: '5', hedged: '0',
+            reduced: '0', reductions: 0, priorReductions: 0 };
+          s.pendingPositive = s.orderEvidence = true;
+          s.pendingFill = '5';
+          change?.(s);
+        }
       });
     } finally { other.close(); }
   } finally { book.close(); }
   const raw: Account = { uid, at: now(), positions: flat(), positionsBySymbol: {
     [pepe.legA.symbol]: '9459000', [pepe.legB.symbol]: '-9460000000', [a]: '137', [b]: '-138',
   }, equity: '5100.34', available: '1234', initialMargin: '100', leverage: flat(), openOrders: [], risks: {}, openBlocked: null };
+  if (closing) {
+    Object.assign(raw.positionsBySymbol!, { [pepe.legA.symbol]: '9460000', [a]: '33', [b]: '-33' });
+    raw.leverageBySymbol = { [pepe.legA.symbol]: '5', [pepe.legB.symbol]: '5' };
+    raw.assetPrices = { USDT: '1' };
+  }
   const source = { account: await withPositionEvidence(raw), reads: 0, writes: 0, auth: false };
   const read = async () => ({ gate: quote(pepe.legA), short: quote(pepe.legB) });
   service = openCrossEx({ dir, assertWriter() {}, now, market: { read, readPair: read },
@@ -203,9 +227,70 @@ async function peerFixture(t: TestContext, conflict = true) {
       place: async () => { source.writes++; throw new Error('unexpected order'); },
     }),
   });
-  return { source, raw, view: (subject = 'session', history = false, selection = pepe) =>
+  const resume = (s: State) => service!.command('control', { requestId: 'resume-isolated-pepe', confirm: true,
+    action: 'resume', jobId: 'pepe', portfolioKey: pairKey(pepe), uid, remaining: '11207000',
+    revision: s.revision, mode: 'maker', makerLeg: 'B', hedgeOrderType: 'market' }, 'session');
+  return { source, raw, resume, view: (subject = 'session', history = false, selection = pepe) =>
     service!.state('OKX', subject, { pair: selection, history }), local: () => service!.readonlyStateForPair(pairKey(pepe))! };
 }
+
+test('CX-CLOSE-ISOLATE 不共享合约的 PEPE 可独立核仓，MAGMA 只减原号仍待核且不记账', async t => {
+  const h = await peerFixture(t, true, true);
+  const before = h.local();
+  const s = await h.view('session', true);
+  assert.equal(s.accountError, null);
+  assert.ok(s.account);
+  assert.equal(s.account.positionsBySymbol?.[b], '0');
+  assert.equal(s.account.peerPositionsBySymbol?.[b], '-33');
+  assert.equal(s.account.positionsBySymbol?.[pepe.legA.symbol], '9460000');
+  assert.equal(s.account.available, '1234');
+  assert.equal(s.portfolioConflict, undefined);
+  assert.equal(s.job?.status, 'paused');
+  assert.equal(s.autoRecovering, false);
+  assert.equal(h.local().revision, before.revision);
+  const peer = await h.view('session', true, pair);
+  assert.equal(peer.pendingConflict, true);
+  assert.equal(peer.ownedBySymbol?.[b], '-38');
+  assert.equal(peer.job?.genericRepair?.hedged, '0');
+  assert.equal(peer.account?.positionsBySymbol?.[b], '-33');
+  for (const actual of ['-32', '-39', '0', '5']) {
+    h.source.account = await withPositionEvidence({ ...h.raw, positionsBySymbol: { ...h.raw.positionsBySymbol, [b]: actual } });
+    assert.equal((await h.view()).account, null, actual);
+  }
+  h.source.account = h.raw;
+  assert.equal((await h.view()).account, null);
+  h.source.account = await withPositionEvidence(h.raw);
+  assert.equal(h.local().job?.status, 'paused');
+  await h.resume(await h.view());
+  assert.equal(h.local().job?.status, 'running');
+  assert.equal((await h.view('session', false, pair)).pendingConflict, true);
+  assert.equal(h.source.writes, 0);
+});
+
+test('CX-CLOSE-ISOLATE 共享任一合约、身份不明、重号、越量、非只减或仍在运行均不隔离', async t => {
+  const h = await peerFixture(t, true, true, s => {
+    // 服务重启会把运行中的未决转为待核，在重启前检查运行态本身。
+    assert.equal(disputedClose({ ...s, job: { ...s.job!, status: 'running' } }), undefined);
+  });
+  assert.equal((await h.view('session', false, sibling)).account, null);
+  const peer = await h.view('session', false, pair);
+  h.source.account = await withPositionEvidence({ ...h.raw, openOrders: [{ ...peer.job!.pending!, id: '712345',
+    at: now(), terminal: false, status: 'OPEN', filled: '0', average: null }] });
+  assert.equal((await h.view()).account, null);
+  const cases: Record<string, (s: Ledger) => void> = {
+    身份: s => { s.pendingIdentityConflict = true; },
+    无号: s => { s.pendingId = null; },
+    重号: s => { s.job!.lastOrders[0].id = s.pendingId!; },
+    超额: s => { s.job!.pending!.qty = '6'; },
+    开仓: s => { s.job!.pending!.reduceOnly = false; },
+    批次: s => { s.job!.genericRepair!.batch = '00000000-0000-0000-0000-000000000008'; },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    const testCase = await peerFixture(t, true, true, change);
+    assert.equal((await testCase.view()).account, null, name);
+    assert.equal(testCase.source.writes, 0);
+  }
+});
 
 test('CX-PEER-VIEW MAGMA 原单冲突时 PEPE 可核对同次全户数量，不放行分仓和暂停任务', async t => {
   const h = await peerFixture(t);

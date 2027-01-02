@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from 'node:util';
 import { verifyBatchPositions } from './batch-positions.ts';
-import { isPairCleanlyMatched, repairExposure, sameBatchScope } from './batch-rules.ts';
+import { disputedClose, isPairCleanlyMatched, repairExposure, sameBatchScope } from './batch-rules.ts';
+import { applyGenericTerminal } from './batch-terminal.ts';
 import { adlPositions, cleanReviewReport, completeAccountLists, ReadFailure, settlementGap, settlementPart } from './client.ts';
-import { Exact, FULL_FILL_TIME_SKEW_MS, tickPlaces, lateEvidence, progressVerdict, truncation, retainProgress, retainRejectedSegment, sameFillAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
+import { Exact, FULL_FILL_TIME_SKEW_MS, tickPlaces, lateEvidence, progressVerdict, reportVerdict, sumObservedTrades, truncation, retainProgress, retainRejectedSegment, sameFillAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
 import { hasPrivateRead } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { requireOwned } from './guards.ts';
@@ -26,7 +27,49 @@ function sameFill(a: Order, b?: Order | null) {
 }
 
 type Block = NonNullable<import('./types.ts').State['reviewBlock']>;
-type Candidate = { kind: 'precision' | 'pepe'; orders: Order[]; disputed: string };
+type Candidate = { kind: 'precision' | 'pepe' | 'pending-close'; orders: Order[]; disputed: string; projected?: Ledger };
+
+// 预演只用于核对本批应有仓量及已见反证，不能替代两轮原号查单。
+function pendingReview(book: Book): Candidate | Block | undefined {
+  const s = book.state, close = disputedClose(s);
+  if (!close || close.intent.orderType !== 'MARKET' || close.job.plan.mode !== 'maker') return;
+  const { job, pair, batch, intent, first, id, sentAt } = close;
+  const veto = s.hedgeVeto, terminal = s.pendingHedgeTerminal;
+  if (book.blocked || !s.binding || !veto || veto.batch !== batch.batch || s.pendingReads || s.iocEvidence ||
+      job.hedgeCheck || job.conditionalExit || job.plan.exit || s.closeReview || s.dividendPosition ||
+      s.adl?.incident?.status === 'checking' || s.adl?.incident?.status === 'pending' ||
+      (job.autoResume && (!job.autoResume.generic || job.autoResume.until !== job.validUntil))) return 'scope';
+  if (!batch.positions?.a || !batch.positions.b) return 'identity';
+  if (s.pendingCloseVeto || veto.hardConflict || veto.confirmedConflict || veto.missingProgress ||
+      veto.refused?.length || batch.routerRejects?.length || s.pendingRouterOutcome === 'busy' ||
+      book.hedgeDisputed(first.text)) return 'conflict';
+  if (batch.hedged !== '0' || batch.reduced !== '0' || batch.reductions || batch.pendingReduction || batch.slices ||
+      batch.target !== intent.qty || !s.orderEvidence || !s.pendingPositive || s.pendingFill !== intent.qty ||
+      s.pendingOrderFill !== intent.qty || !sumObservedTrades(s.pendingTrades).eq(intent.qty)) return 'progress';
+  if (first.tif !== 'POC' || first.orderType || !first.reduceOnly || !sameFill(first, job.lastOrders[0]) ||
+      !sameFill(first, book.currentMakerExecution('text', first.text)) || first.id === id || book.batchHedges(batch.batch).length ||
+      !s.pendingOrderUpdate || !Number.isSafeInteger(s.pendingOrderUpdate) || s.pendingOrderUpdate < sentAt - 1000 ||
+      s.pendingOrderUpdate + FULL_FILL_TIME_SKEW_MS < s.pendingUpdate || terminal?.status !== 'FILLED' ||
+      terminal.filled !== intent.qty) return 'orders';
+  if (!terminal.average || !terminal.executedAmount || !new Exact(terminal.executedAmount).gt(0) ||
+      Object.entries(s.pendingTrades).some(([key, t]) => !t.tradeId || key !== 'trade-' + t.tradeId ||
+        t.orderId !== id || t.conflict || t.identityConflict || !t.tradePrice || !t.filled ||
+        !t.at || t.at < sentAt - 1000 || t.at > s.pendingOrderUpdate! + FULL_FILL_TIME_SKEW_MS)) return 'amount';
+  const hedge: Order = { ...intent, id, at: s.pendingOrderUpdate, status: 'FILLED', terminal: true,
+    filled: terminal.filled, average: terminal.average, executedAmount: terminal.executedAmount };
+  const projected = structuredClone(s);
+  applyGenericTerminal(projected, hedge, hedge.at);
+  if (!isPairCleanlyMatched(projected, pair)) return 'residual';
+  return { kind: 'pending-close', orders: [first, hedge], disputed: intent.text, projected };
+}
+
+// 并发的同户读账也必须否决与待补记后归属不一致的快照。
+export function reviewOwnership(book: Book) {
+  if (!book.state.job?.pending) return book.state;
+  const candidate = pendingReview(book);
+  if (!candidate || typeof candidate === 'string' || !candidate.projected) throw conflict(changed);
+  return candidate.projected;
+}
 
 // 旧记录可能只有争议位。先按执行表、批前归属和当前进度筛选，不能用展示尾表重建原单。
 // 本地候选仅允许发起核验，不能据此关闭批次或恢复自动授权。
@@ -82,6 +125,9 @@ function inspectReview(book: Book): Candidate | Block {
 
 function localReview(book: Book) {
   const { job, inBatch } = book.state;
+  if (inBatch && job?.status === 'review' && job.pending && book.state.pendingConflict) {
+    try { return pendingReview(book); } catch { return 'scope' as const; }
+  }
   if (inBatch && job?.status === 'review' && !job.pending && !job.ioc && !job.pendingHedge && job.genericRepair) {
     try { return inspectReview(book); } catch { return 'scope' as const; }
   }
@@ -114,30 +160,46 @@ export function stopReviewSnapshot(book: Book, pair: string) {
         !isGenericFirstOfBatch(maker.text, batch.batch) ||
         !sameLocalFill(maker, book.currentMakerExecution('text', maker.text))) return;
     const hedges = book.batchHedges(batch.batch), hedge = hedges[0];
-    if (hedges.length !== 1 || !(iocBatch(hedge.text) === batch.batch || hedge.text.startsWith('cx-h-' + batch.batch + '-')) ||
+    const pending = !hedges.length && disputedClose(s);
+    if (!pending && (hedges.length !== 1 || !(iocBatch(hedge.text) === batch.batch || hedge.text.startsWith('cx-h-' + batch.batch + '-')) ||
         !sameLocalFill(hedge, job.lastOrders[0]) ||
-        !sameLocalFill(maker, job.lastOrders[1])) return;
+        !sameLocalFill(maker, job.lastOrders[1]))) return;
     const leg = (order: Order) => ({
       venue: order.venue, filled: order.filled, average: order.average, executedAmount: order.executedAmount, at: order.at,
       truncatedPlaces: truncation(order), disputed: book.hedgeDisputed(order.text),
       strictAmount: veto.strictAmounts?.[order.text] === true, preciseAverage: veto.preciseAverages?.[order.text],
-      ...progressSnapshot(veto, order),
+      ...progressSnapshot(veto.progressAverages?.[order.text], veto.progressAmounts?.[order.text]),
       averageCheckCount: Object.values(veto.averageChecks?.[order.text] ?? {}).reduce((n, list) => n + list.length, 0),
       fragments: Object.entries(veto.trades?.[order.text] ?? {}).map(([key, t]) => ({
         qty: t.filled, price: t.tradePrice, at: t.at,
         identityConflict: !!((t.orderId && t.orderId !== order.id) || (t.tradeId && key !== 'trade-' + t.tradeId)),
       })),
     });
-    return {
-      localCandidate: typeof localReview(book) === 'object', confirmedConflict: veto.confirmedConflict === true,
+    const common = {
+      localCandidate: typeof localReview(book) === 'object', confirmedConflict: !!pending || veto.confirmedConflict === true,
       hasPositionIdentity: !!(batch.positions?.a && batch.positions.b),
-      maker: leg(maker), hedge: leg(hedge), lastFailure: book.latestStopFailure(),
+      maker: leg(maker), lastFailure: book.latestStopFailure(),
     };
+    if (!pending) return { ...common, hedge: leg(hedge) };
+    const { intent, id } = pending, final = s.pendingHedgeTerminal;
+    if (!sameLocalFill(maker, job.lastOrders[0]) || final?.status !== 'FILLED' || !final.filled || !s.pendingOrderUpdate) return;
+    const prices = { ...s.pendingAverages };
+    delete prices[final.filled];
+    return { ...common, pendingClose: true as const, hedge: {
+      venue: intent.venue, at: s.pendingOrderUpdate, filled: final.filled, average: final.average ?? null,
+      executedAmount: final.executedAmount ?? undefined, truncatedPlaces: truncation({ ...intent, ...final }),
+      disputed: true, strictAmount: final.strictAmount === true, preciseAverage: undefined,
+      ...progressSnapshot(prices, s.pendingPepeAmounts),
+      averageCheckCount: Object.values(s.pendingAverageChecks ?? {}).reduce((n, list) => n + list.length, 0),
+      fragments: Object.entries(s.pendingTrades).map(([key, t]) => ({
+        qty: t.filled, price: t.tradePrice, at: t.at,
+        identityConflict: !!(t.identityConflict || (t.orderId && t.orderId !== id) || (t.tradeId && key !== 'trade-' + t.tradeId)),
+      })),
+    } };
   } catch { return; } // 损坏的旧证据不影响读取其余本地状态。
 }
 
-function progressSnapshot(veto: NonNullable<Ledger['hedgeVeto']>, order: Order) {
-  const prices = veto.progressAverages?.[order.text] ?? {}, amounts = veto.progressAmounts?.[order.text] ?? {};
+function progressSnapshot(prices: Record<string, string> = {}, amounts: Record<string, string | null> = {}) {
   const keys = new Set([...Object.keys(prices), ...Object.keys(amounts)]);
   return { progressCount: keys.size, progress: [...keys].slice(0, 8).map(filled => ({
     filled, average: prices[filled], executedAmount: amounts[filled], amountConflict: amounts[filled] === null,
@@ -307,20 +369,31 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
     }
     trace.check = 'progress';
     verifyProgress(order, rows, evidence.veto, reject);
-    if (order.text === disputed && !(order.symbol === BN_PEPE_CONTRACT && truncation(order) === 6)) {
+    const pending = book.state.job?.pending;
+    const unbooked = pending && pending.text === order.text;
+    if (unbooked) {
+      trace.check = 'order-mismatch';
+      requireEvidence(earliest >= book.state.pendingAt! - 1000 &&
+        !reportVerdict({ ...current, fillTick: order.fillTick }, { ...pending, fillTick: order.fillTick },
+          book.state, book.blocked, { allowConflict: true }));
+    }
+    if (order.text === disputed && (unbooked || !(order.symbol === BN_PEPE_CONTRACT && truncation(order) === 6))) {
       // 正序或反序都要用独立全量逐笔重现旧判据。只剩争议位和完全相符的均价不能证明误报。
       trace.check = 'order-witness';
       const witness = veto.legacyWitness?.[order.text];
-      requireEvidence([order.average, current.average, witness && echoes.includes(witness) ? witness : undefined]
-        .some(average => average && tradeAmountConflict({ ...order, average, fillTick: undefined }, trades)));
+      const tied = unbooked && progressVerdict(order, rows, veto.progressAverages?.[order.text],
+        veto.progressAmounts?.[order.text], veto.averageChecks?.[order.text], true) === 'missing';
+      const oldPrecision = !unbooked || !pending.fillTick;
+      requireEvidence(tied || (oldPrecision && [order.average, current.average, witness && echoes.includes(witness) ? witness : undefined]
+        .some(average => average && tradeAmountConflict({ ...order, average, fillTick: undefined }, trades))));
     }
-    verified.push({ trades, latest, earliest });
+    verified.push({ trades, latest, earliest, execution: unbooked ? { ...current, fillTick: order.fillTick } : undefined });
   }
   return verified;
 }
 
 // 只接受本次明确确认的旧争议。同一任务即使重启过或计划已过期，也没有恢复或发送权限。
-export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, unknown>, checkScope: () => void, commit: (orders: Order[], verified: PendingEvidence['pendingTrades'][]) => T,
+export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, unknown>, checkScope: () => void, commit: (orders: Order[], verified: PendingEvidence['pendingTrades'][], execution?: Order) => T,
   trace = new StopTrace()) {
   const { book, now, reads } = runtime, start = book.state, job = start.job;
   const failures = book.historyPages.failures;
@@ -335,12 +408,16 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
   if (candidate === 'conflict') throw conflict('本批已有明确反证，请导出两腿原单与逐笔明细核对后人工交接');
   requireEvidence(candidate && typeof candidate === 'object' && job && start.hedgeVeto);
   const { orders, kind, disputed } = candidate;
+  const pending = kind === 'pending-close';
+  requireEvidence(pending ? body.pendingText === orders[1].text && body.pendingId === orders[1].id :
+    body.pendingText === undefined && body.pendingId === undefined, changed);
+  const expected = candidate.projected ?? start;
   trace.scope = book.stopScope();
   const api = runtime.client();
-  const evidence = stopEvidence(book, start, trace);
+  const evidence = stopEvidence(book, expected, trace);
   function positions(account: Account, verified: Awaited<ReturnType<typeof verifyFills>>) {
     trace.step('account-positions');
-    requireOwned(start, account, now());
+    requireOwned(expected, account, now());
     requireEvidence(completeAccountLists(account) && account.positionVersion, positionError);
     trace.step('account-identity');
     verifyBatchPositions(runtime, account, 'review');
@@ -355,7 +432,7 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
   }
   async function read(previous?: Awaited<ReturnType<typeof verifyFills>>) {
     unchanged();
-    if (kind === 'precision') {
+    if (kind !== 'pepe') {
       // 旧版没有随意图保存价格步长。两轮都按原合约读规则，不能用当前配对的另一腿替代。
       const pair = resolvePair(job!.plan);
       const { market } = runtime;
@@ -373,9 +450,9 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
       }
       unchanged();
     }
-    const verified = await verifyFills(api, runtime, start, orders!, evidence, disputed).catch(error => {
+    const verified = await verifyFills(api, runtime, expected, orders!, evidence, disputed).catch(error => {
       if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;
-      if (kind === 'precision') {
+      if (kind !== 'pepe') {
         if (trace.check === 'order-witness') throw conflict('缺少本组原号的旧均价证据，请补齐原单回报或人工交接');
         if (trace.check === 'progress') throw conflict('中间成交进度未核清，请核对分段数量、均价和累计金额');
         if (['order-amount', 'order-average', 'trade-amount'].includes(trace.check))
@@ -421,7 +498,10 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
       requireEvidence(!hasPrivateRead(book), changed);
       positions(last.account, last.verified);
       trace.step('commit');
-      return commit(orders, last.verified.map(v => v.trades));
+      const verified = last.verified[1].execution, ref = start.hedgeReference;
+      const execution = verified && ref?.text === verified.text ? { ...verified, hedgeReferencePx: ref.px } : verified;
+      requireEvidence(pending === !!execution, changed);
+      return commit(orders, last.verified.map(v => v.trades), execution);
     }, failures);
   } catch (error) {
     if (error instanceof ReadFailure) trace.readFailure = error.reason === 'asset' ? 'invalid' : error.reason;

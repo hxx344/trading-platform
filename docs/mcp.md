@@ -1,5 +1,9 @@
 # 只读 MCP 接入
 
+## 只减对冲待核诊断（2027-01-02，R3）
+
+指定 CrossEx 组合读取 `module_state` 的 `state` 时，对应批次已核首腿、只减对冲尚未入账且留有终态时，`job.genericRepair.stopReview.pendingClose` 为 true。此时对冲腿为本地已见回报及逐笔片段，不能视为已结成交。沿用原有数量、价格、时间、累计额和复核失败枚举的白名单，不返回原号、交易所编号或账户身份。涉及 `src/crossex/pepe-review.ts`、`src/read-projections.ts` 与脱敏回归。仍仅限原 portfolio 权限，不发起远程补查或触发写操作。缺少可用记录时不补造。回退版本为 `v0.439.5`。
+
 ## CrossEx 多配对组合持仓与冲突对账（2027-01-02，R3）
 
 `portfolio` 范围的只读状态投影（`src/crossex/portfolio.ts` `readonlyState()`）与本机 MCP 组合诊断（`tools/mcp/portfolio.ts` 的 `risk_summary`、`platform_changes`）按多配对逐组归属对账：

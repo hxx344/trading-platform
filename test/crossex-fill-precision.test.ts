@@ -82,6 +82,24 @@ test('CX-FILL-UNITS 所有交易场所和方向按本合约基础量计价，拒
   assert.equal(truncation({ ...base, fillTick: '1', average: '3', executedAmount: '19' }), 0);
 });
 
+test('CX-CLOSE-PROGRESS 只减市价全成且有分段原额时只允许同毫秒、同量同价互换', () => {
+  const x = { qty: '2', price: '3.85495', at }, y = { qty: '1', price: '3.85494', at };
+  const prices = { '2': x.price }, amounts = { '2': '7.7099' };
+  for (const rows of [[x, { ...x }, y], [y, { ...x }, x]]) {
+    assert.equal(progressVerdict(base, rows, prices, amounts), undefined);
+    assert.equal(progressVerdict(base, rows, prices, amounts, {}, true), 'missing');
+    assert.equal(progressVerdict(base, rows, prices), 'missing');
+    assert.equal(progressVerdict(base, rows, prices, { '2': '7.70991' }), 'conflict');
+    for (const patch of [{ reduceOnly: false }, { status: 'PARTIALLY_FILLED' }, { qty: '6' }, { fillTick: undefined }]) {
+      assert.equal(progressVerdict({ ...base, ...patch }, rows, prices, amounts), 'missing');
+    }
+  }
+  const different = { ...x, price: y.price };
+  for (const rows of [[x, different, y], [different, y, x], [x, { ...x, qty: '1' }, y, { ...y }]]) {
+    assert.equal(progressVerdict(base, rows, prices, amounts), 'missing');
+  }
+});
+
 test('CX-FILL-PROGRESS 同毫秒分段先证明整笔数量，显式金额和其他精度可否决，歧义保留待核', () => {
   const rows = [{ qty: '3', price: '3.85495', at }, { qty: '1', price: '3.85494', at },
     { qty: '1', price: '3.85495', at: at + 1 }];

@@ -67,6 +67,10 @@ export function taskCommands(commands: CrossExCommands) {
     const reviewClose = job.status === 'review' && job.plan.action === 'close' && job.plan.mode === 'maker' &&
       !isLegacyExecution(job.plan) && (action === 'handoff' || action === 'stop');
     const batchStop = action === 'stop' && job.status === 'review' && state && canVerifyBatchStop(state);
+    const pendingClose = batchStop && state.reviewBatch === 'pending-close';
+    if (pendingClose && (!job.pending || !state.pendingConflict || !state.pendingId || job.ioc || state.autoRecovering)) {
+      throw new Error('待核委托已变化，请刷新后重新核对');
+    }
     if (action === 'stop' && job.status === 'review' && (state?.reviewBatch || state?.reviewBlock) && !batchStop) {
       throw new Error(reviewBatchHint(state));
     }
@@ -79,10 +83,11 @@ export function taskCommands(commands: CrossExCommands) {
       : resumeHedge
         ? { action, jobId: job.id, uid: resumeHedge.uid, residualQty: resumeHedge.residualQty, revision: resumeHedge.revision, mode: resumeHedge.mode }
         : { action, jobId: job.id, ...(reviewStop && { revision: state!.revision }),
-            ...(batchStop && { bindingVersion: state!.bindingVersion }) };
+            ...(batchStop && { bindingVersion: state!.bindingVersion }),
+            ...(pendingClose && { pendingText: job.pending!.text, pendingId: state.pendingId }) };
     const label = {
       pause: '暂停', resume: '继续实盘', 'resume-hedge': '继续等价差补对冲',
-      stop: reviewStop ? '核实归属并停止' : '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
+      stop: pendingClose ? '核实补记并停止' : reviewStop ? '核实归属并停止' : '停止任务', reconcile: '核对订单与持仓', handoff: '确认外部全平',
     }[action];
     const maker = isMakerMode(job.plan.mode) && MAKER_MODES[job.plan.mode].label;
     const jobPair = resolvePair(job.plan);
@@ -90,6 +95,9 @@ export function taskCommands(commands: CrossExCommands) {
     const jobMakerLabel = isLegacyExecution(job.plan) ? 'Gate' : formatLegShort(jobMakerSpec);
     const what = job.autoResume && action === 'pause' && job.status !== 'running' ? '停止自动恢复。未决委托和单腿须人工核对，核清后可继续。'
       : batchStop ? formatPairLabel(jobPair) +
+        (pendingClose ? '\n仅补记已成交的只减对冲 ' + VENUE[job.pending!.venue] + ' ' +
+          (job.pending!.side === 'BUY' ? '买入 ' : '卖出 ') + job.pending!.qty + ' ' + (baseCoinOf(job.pending!.symbol!) ?? '') +
+          '\n原号 ' + job.pending!.text + ' · 订单号 ' + state.pendingId + '\n任何证据不符都保留待核。' : '') +
         (state.reviewBatch === 'precision' ? '\n旧记录可能缺少冲突来源，停止任务不会消除历史争议。' : '') +
         '\n请先核对两腿成交和持仓。系统将按原号复查逐笔成交，间隔至少 3 秒核对两次实仓和挂单。全部一致后永久停止本任务，保留现有仓位和争议记录。不会下单、撤单或平仓。' +
         '\n本组不再续批，ADL 自动只减和自动调仓将关闭。请自行管理剩余仓位。'
@@ -116,12 +124,15 @@ export function taskCommands(commands: CrossExCommands) {
       : dialog.isAlive() && current?.job?.id === job.id &&
       current.bindingVersion === state?.bindingVersion && current.sessionScope === sessionScope && matchesPortfolio(current, activeKey) &&
       (!reviewStop || current.revision === state?.revision) &&
+      (!pendingClose || (current.pendingConflict && current.pendingId === state.pendingId &&
+        current.job.pending?.text === job.pending!.text && !current.job.ioc && !current.autoRecovering)) &&
       (!batchStop || (!latest.current.unavailable && current.reviewBatch === state.reviewBatch && canVerifyBatchStop(current))) &&
       (current.job.status === job.status || (Boolean(job.autoResume) && (action === 'pause' || action === 'stop') &&
         ['running', 'paused', 'review'].includes(current.job.status)));
     if (action === 'stop' || action === 'pause') {
       await write('control', body, {
-        target: action + '/' + job.id + (reviewStop ? '/review/' + state!.revision : ''), confirmFirst: true, checkFirst: !!pauseRow, confirm,
+        target: action + '/' + job.id + (reviewStop ? '/review/' + state!.revision : ''), confirmFirst: true,
+        checkFirst: !!pauseRow || !!pendingClose, confirm,
         visible: () => same(latest.current.state), current: async () => same(await api<State>(latest.current.path)),
       }, pauseRow);
     } else if (await confirm()) {

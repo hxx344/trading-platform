@@ -59,7 +59,7 @@ export function confirmedMakerCancel(order: Order, receipts?: MakerReceipts) {
     order.status === 'CANCELLED' && order.makerZero === 'cancel';
 }
 
-function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false, receipts?: MakerReceipts) {
+export function applyGenericTerminal(s: Ledger, order: Order, now: number, repricing = false, receipts?: MakerReceipts) {
   const job = s.job!;
   const pair = resolvePair(job.plan);
   const sym = intentSymbol(order);

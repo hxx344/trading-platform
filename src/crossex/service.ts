@@ -24,13 +24,14 @@ import {
 import { accountWithKoruVeto, capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
 import { verifyPepeStop } from './pepe-review.ts';
+import { applyGenericTerminal } from './batch-terminal.ts';
 import { StopTrace } from './stop-trace.ts';
 import { hasAsterLeg } from './aster-rules.ts';
 import { active, D, isFlat, matched, requireCurrent, requireLeverageReady, requirePlan } from './guards.ts';
 import { executionReason } from './open-retry.ts';
 import { requireExitOwnership } from './conditional-exit.ts';
 import { positionEpoch, positionSeen, positionSegment, positionStateEpoch } from './portfolio-risk.ts';
-import { conflict, digest, openLedger, recordReviewStop, type Command, type Ledger } from './ledger.ts';
+import { conflict, digest, markDisputedHedge, openLedger, recordReviewStop, type Command, type Ledger } from './ledger.ts';
 import { createMarket, executionRead, type Market, type MarketFeed } from './market.ts';
 import {
   accountLevFor, continuousRepriceScope, closeOrderSide, collectRequiredSymbols, defaultPair, intentSymbol,
@@ -872,10 +873,14 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             }
           };
           await acquireRecoveryLock();
-          const message = '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录。本组 ADL 自动只减和自动调仓已关闭，请自行管理剩余仓位';
+          const message = (job.pending ? '已补记原只减对冲，' : '') + '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录。本组 ADL 自动只减和自动调仓已关闭，请自行管理剩余仓位';
           stopTrace = new StopTrace();
-          const receipt = await verifyPepeStop(runtime, body, checkScope, (orders, verified) => accept({ message, jobId: job.id }, (draft, at) => {
+          const receipt = await verifyPepeStop(runtime, body, checkScope, (orders, verified, execution) => accept({ message, jobId: job.id }, (draft, at) => {
             recordReviewStop(draft, at, orders, verified);
+            if (execution) {
+              markDisputedHedge(draft, execution);
+              applyGenericTerminal(draft, execution, at);
+            }
             disarmAdl(draft, '任务已停止，请人工核查 ADL');
             if (draft.rebalance) {
               draft.rebalance.config.enabled = false;
@@ -886,7 +891,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
             draft.job!.stopRequested = true;
             transition(draft, 'stopped', message, at);
             revokeJobResume(draft);
-          }), stopTrace);
+          }, execution), stopTrace);
           automaticCheck = false;
           runtime.stopMaker?.();
           return receipt;

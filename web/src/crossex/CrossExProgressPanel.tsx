@@ -92,7 +92,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
   const recovering = Boolean(state.autoRecovering);
   const recovery = jobRecovery(job, vm.now, recovering, state.bindingVersion);
   const review = status === 'review' && !recovering;
-  const batchReview = review && !unsettled && Boolean(state.reviewBatch || state.reviewBlock);
+  const pendingClose = review && state.reviewBatch === 'pending-close' && !!pending && !job.ioc &&
+    state.pendingConflict && !!state.pendingId;
+  const batchReview = review && (!unsettled || pendingClose || !!state.reviewBlock) && Boolean(state.reviewBatch || state.reviewBlock);
   const batchStop = batchReview && canVerifyBatchStop(state);
   const paused = status === 'paused' && !recovering;
   const waitingHedge = status === 'running' && Boolean(job.pendingHedge) && !unsettled;
@@ -202,7 +204,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
         : paused ? '授权已结束，停止任务后可重新预览。' : '等待条件退出'}</small>}
       {(conflict || review || recovering || waitingHedge || (unsettled && !routine) || showResumeHedge || (resume && !canResume)) &&
         <button className="cx-warn" type="button" onClick={() => jump('.cx-progress')}>
-          {conflict ? '委托冲突' : recovering ? '自动恢复中' : waitingHedge || showResumeHedge ? '待补对冲'
+          {pendingClose ? '只减对冲待核，可核实补记并停止' : conflict ? '委托冲突' : recovering ? '自动恢复中' : waitingHedge || showResumeHedge ? '待补对冲'
             : batchStop ? '原单争议，可核实归属并停止' : '请核对委托与持仓'} · 查看详情
         </button>}
       <div className="cxw-events" aria-label="近期任务记录">
@@ -240,8 +242,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
           <button type="button" className="button primary" disabled={locked || !canResume} onClick={() => void vm.control('resume')}>继续执行</button>
         </>}
         {showResumeHedge && <button type="button" className="button primary" disabled={locked || !canResumeHedge} onClick={() => void vm.control('resume-hedge')}>继续等价差补对冲</button>}
-        {review && !isLegacy && !unsettled && !state.rebalance?.pending && (!batchReview || batchStop) &&
-          <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('stop')}>核实归属并停止</button>}
+        {review && !isLegacy && (pendingClose || !unsettled) && !state.rebalance?.pending && (!batchReview || batchStop) &&
+          <button type="button" className="button danger" disabled={locked} onClick={() => void vm.control('stop')}>
+            {pendingClose ? '核实补记并停止' : '核实归属并停止'}</button>}
         {(status === 'running' || status === 'paused') && <button type="button" className="button danger" disabled={vm.stopBusy} onClick={() => void vm.control('stop')}><Square size={12} aria-hidden="true" />停止任务</button>}
         {isLegacyPair && status !== 'running' && !recovering && !unsettled && !residual.isZero() && <button type="button" className="button secondary" disabled={locked} onClick={jumpBalance}>去一键平衡</button>}
         {(review && !allConflicted || (!recovering && !vm.busyJob && hasOwned(state))) && <button type="button" className="button secondary" disabled={locked} onClick={() => void vm.control('reconcile')}>核对订单与持仓</button>}
@@ -311,7 +314,8 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
         <MakerProgress job={job} state={state} />
       </Callout> : pending && <Callout tone={conflict || review ? 'error' : 'warning'}>
         <p>待查 {pending.symbol ?? VENUE[pending.venue]} {pending.tif ?? (isJobFok(plan.mode, pending) ? 'FOK' : '')} {side[pending.side]} {pending.qty} {pendingUnit}，{isMarketOrder(pending) ? '市价单（无保护限价）' : '限价 ' + pending.price}，原号 {pending.text}，订单号 {state.pendingId ?? '待核实'}。</p>
-        <p>{state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
+        <p>{pendingClose ? '已见成交 ' + state.pendingFill + ' ' + pendingUnit + '，仍须按原号复核'
+          : state.pendingConflict ? '委托或成交回报冲突，无法确认成交数量，不能结清，请到 CrossEx 核实'
           : state.pendingPositive && state.pendingFill === '0' ? '有成交迹象，数量待核'
             : '已知成交下限 ' + state.pendingFill + ' ' + pendingUnit}。此委托未计入本模块已确认持仓。净敞口待核，核对前请勿重复发送。</p>
       </Callout>)}

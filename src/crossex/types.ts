@@ -898,7 +898,7 @@ export interface State {
   conflictHandoffAfter?: number | null;
   unknownIocHandoffAfter?: number | null;
   /** 在途批次不能直接停。只有服务端识别的旧均价争议可申请带仓核验。 */
-  reviewBatch?: 'unsettled' | 'pepe' | 'precision';
+  reviewBatch?: 'unsettled' | 'pepe' | 'precision' | 'pending-close';
   reviewBlock?: 'identity' | 'amount' | 'progress' | 'conflict' | 'residual' | 'orders' | 'scope';
   /** 本组可单独申请人工全平交接。服务端仍须检查原号与两次全户实仓。 */
   flatKoruHandoff?: true;

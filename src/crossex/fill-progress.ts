@@ -3,7 +3,8 @@ import Decimal from '../vendor/decimal.mjs';
 export const Exact = Decimal.clone({ precision: 144 });
 
 // 只有数量强制决定每一笔的归属时，才能核对毫秒内的进度。整笔纳入或排除，不用价格、成交号或返回顺序选取。
-export function forcedPrefix<T extends { qty: string; at: number }>(sorted: T[], filled: string) {
+export function forcedPrefix<T extends { qty: string; at: number }>(sorted: T[], filled: string,
+  samePrice?: (left: T, right: T) => boolean) {
   let needed = new Exact(filled);
   const selected = new Set<T>();
   for (let start = 0; start < sorted.length;) {
@@ -18,11 +19,22 @@ export function forcedPrefix<T extends { qty: string; at: number }>(sorted: T[],
       start = end;
       continue;
     }
-    for (const t of group.sort((a, b) => new Exact(b.qty).cmp(a.qty))) {
+    group.sort((a, b) => new Exact(b.qty).cmp(a.qty));
+    let equalEnd = 0;
+    for (const [i, t] of group.entries()) {
       available = available.minus(t.qty);
       if (needed.lt(t.qty)) continue;
-      // 当前笔放得下，余下所有笔合起来却不够，说明当前笔必在其中。否则保留待核。
-      if (needed.lte(available)) return;
+      if (needed.lte(available)) {
+        // 只核对分段金额时，同毫秒、同量、同价的分笔可以互换。只有排除整组
+        // 后余量不足，才确定至少还需一笔。不能按价格挑选不同价的等量成交。
+        if (!samePrice) return;
+        if (equalEnd <= i) {
+          equalEnd = i + 1;
+          while (equalEnd < group.length && group[equalEnd].qty === t.qty && samePrice(t, group[equalEnd])) equalEnd++;
+        }
+        const others = available.minus(new Exact(t.qty).times(equalEnd - i - 1));
+        if (needed.lte(others)) return;
+      }
       selected.add(t);
       needed = needed.minus(t.qty);
     }

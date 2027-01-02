@@ -104,7 +104,10 @@ export function mergeObservations(
   // Never infer the cause of an existing conflict from later clean rows. Older
   // ledgers have no provenance and may have discarded an incompatible trade.
   let recheck = old.pendingMakerRecheck;
+  let closeVeto = old.pendingCloseVeto;
   function dispute(makerReport = false) {
+    if (genericRepair && slot === 'pending' && intent.reduceOnly && intent.orderType === 'MARKET' &&
+        intent.text.startsWith('cx-i-')) closeVeto = true;
     if (!makerReport || checkingConflict) recheck = undefined;
     else if (!disputed) recheck = {};
     disputed = true;
@@ -250,7 +253,12 @@ export function mergeObservations(
   const { pendingAverages: averages, pendingAverageChecks: checks } = saved?.prices ?? {};
   if (!terminal && progressAmounts && amountSequenceConflict({ ...intent, filled: undefined, executedAmount: undefined }, progressAmounts)) dispute();
   if (terminal && (changed || progressAmounts !== old.pendingPepeAmounts || averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
-    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades, progressAmounts)) dispute();
+    // 该判据的量、价、分段和终态都随本次事务留存，人工核验可以按原号逐项复算。
+    // 其他冲突（例如同一成交号改价）可能没有保留第二份值，须额外锁住人工补记。
+    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades, progressAmounts)) {
+      disputed = true;
+      recheck = undefined;
+    }
   }
   const next: PendingEvidence = {
     pendingHedgeTerminal: terminal,
@@ -264,12 +272,13 @@ export function mergeObservations(
     pendingPepeAmounts: progressAmounts, pendingProgressProofs: proofs,
     pendingOrderRegressed: orderRegressed,
     pendingPositive: positive,
+    pendingCloseVeto: closeVeto,
     pendingConflict: disputed, pendingMakerRecheck: recheck, pendingIdentityConflict: identityConflict, pendingTrades: trades,
     pendingAliases: pendingId ? [] : buffered,
     orderEvidence: old.orderEvidence || rows.length > 0 || disputed,
     pendingReads: (old.pendingReads ?? 0) + readDelta,
   };
-  if (buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged ||
+  if (closeVeto !== old.pendingCloseVeto || buffered.length !== (old.pendingAliases?.length ?? 0) || readDelta || changed || partialChanged ||
       averages !== old.pendingAverages || checks !== old.pendingAverageChecks || progressAmounts !== old.pendingPepeAmounts || proofs !== old.pendingProgressProofs ||
       routerOutcome !== old.pendingRouterOutcome || terminal !== old.pendingHedgeTerminal ||
       next.orderEvidence !== old.orderEvidence || vetoId !== old.pendingVetoId || (identityConflict && !old.pendingIdentityConflict) ||

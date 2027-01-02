@@ -219,6 +219,7 @@ function stopLegView(leg: StopReview['maker'], fallback: 'OKX' | 'BINANCE', disp
 }
 function stopReviewView(data: StopReview) {
   return {
+    ...('pendingClose' in data && data.pendingClose === true && { pendingClose: true }),
     localCandidate: data.localCandidate === true, confirmedConflict: data.confirmedConflict === true,
     hasPositionIdentity: data.hasPositionIdentity === true, lastFailure: stopFailureView(data.lastFailure),
     maker: stopLegView(data.maker, 'OKX', data.confirmedConflict), hedge: stopLegView(data.hedge, 'BINANCE', data.confirmedConflict),

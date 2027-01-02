@@ -15,7 +15,7 @@ import { createMarket, type Market } from './market.ts';
 import { activeOwnedSymbols, isLegacyVenue, isTradingPair,
   legacyKoruSymbol, ownedSymbolMap, pairKey, parsePairConfig, resolvePair } from './pair.ts';
 import { registerPortfolioAdl } from './portfolio-adl.ts';
-import { stopReviewSnapshot } from './pepe-review.ts';
+import { reviewOwnership, stopReviewSnapshot } from './pepe-review.ts';
 import { portfolioClient } from './portfolio-account.ts';
 import { holdingIncome, recentFeeSamples } from './portfolio-income.ts';
 import { portfolioErrors as error } from './portfolio-policy.ts';
@@ -162,6 +162,7 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
         const binding = book.state.bindingVersion;
         const client = portfolioClient(raw, {
           self: () => book.state,
+          selected: () => selected(engine),
           peers: () => risk.peers(id).map(([,row]) => row.state),
           readFailed() {
             if (stopReview && root().bindingVersion === binding) stopReview.invalid = true;
@@ -171,9 +172,9 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
             risk.observe(id, a);
             if (stopReview && !stopReview.invalid) {
               try {
-                const target = store.rows.get(stopReview.id);
-                if (!target || a.openOrders.length) stopReview.invalid = true;
-                else requireOwned(target.state, projectBalanceAccount(store, stopReview.id, a), now());
+                const target = engines.get(stopReview.id)?.book;
+                if (!target || target.state !== store.rows.get(stopReview.id)?.state || a.openOrders.length) stopReview.invalid = true;
+                else requireOwned(reviewOwnership(target), projectBalanceAccount(store, stopReview.id, a), now());
               } catch { stopReview.invalid = true; }
             }
             // 全户回报先于分仓和数量断言；同户其他组合的读取也可能先见到反证。

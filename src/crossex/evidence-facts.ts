@@ -148,7 +148,7 @@ function contradictsAverage({ filled, average }: Order, prices: AverageEvidence)
 }
 
 type ExecutionReport = FillReport & { strictAmount?: boolean; independentAmount?: boolean } &
-  Partial<Pick<Order, 'text' | 'status' | 'venue' | 'symbol' | 'qty' | 'orderType' | 'tif' | 'fillTick' | 'side' | 'price'>>;
+  Partial<Pick<Order, 'text' | 'status' | 'venue' | 'symbol' | 'qty' | 'orderType' | 'tif' | 'fillTick' | 'side' | 'price' | 'reduceOnly'>>;
 
 // CrossEx 的 executed_qty 是本合约基础量，executed_amount 是本合约计价额。
 // 价格步长仅限定可验证的最低精度，不把均价当作委托价取整。旧 1000PEPE
@@ -290,7 +290,7 @@ type Checks = Record<string, string[]>;
 // 按原单时间和不可拆分的成交数量证明每个累计量。多个分段必须嵌套。
 // 歧义不是错价。继续检查其余可核段，防止一处缺证掩盖另一处反证。
 export function progressVerdict(report: ExecutionReport, rows: Fragment[],
-  prices: Prices = {}, amounts: Amounts = {}, checks: Checks = {}) {
+  prices: Prices = {}, amounts: Amounts = {}, checks: Checks = {}, strictIdentity = false) {
   const targets = [...new Set([...Object.keys(prices), ...Object.keys(amounts), ...Object.keys(checks)])];
   if (!targets.length) return;
   if (amountSequenceConflict(report, amounts)) return 'conflict';
@@ -307,7 +307,10 @@ export function progressVerdict(report: ExecutionReport, rows: Fragment[],
       if (explicit !== undefined && !total.eq(explicit)) return 'conflict';
       continue;
     }
-    const selected = forcedPrefix(sorted, filled);
+    const interchangeable = !strictIdentity && report.reduceOnly && report.status === 'FILLED' &&
+      report.qty === report.filled && !!report.fillTick && report.orderType === 'MARKET' && report.tif === 'IOC' &&
+      report.text?.startsWith('cx-i-') && iocBatch(report.text) && explicit;
+    const selected = forcedPrefix(sorted, filled, interchangeable ? (a, b) => a.price === b.price : undefined);
     if (!selected) { missing = true; continue; }
     if (previous) for (const t of previous) if (!selected.has(t)) missing = true;
     previous = selected;

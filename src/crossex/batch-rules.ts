@@ -4,9 +4,9 @@ import { D, matchedPairPositions } from './guards.ts';
 import type { Ledger } from './ledger.ts';
 import {
   closeOrderSide, intentSymbol, koreaPair, openOrderSide, ownedQtyFor, ownedSymbolMap, pairKey,
-  resolveMakerLeg, resolveRoleSpecs, signedFactor,
+  resolveMakerLeg, resolvePair, resolveRoleSpecs, signedFactor,
 } from './pair.ts';
-import { isGenericFirstText, isGenericHedgeText, isMakerMode, MAKER_MODES } from './order-identity.ts';
+import { iocBatch, isGenericFirstText, isGenericHedgeText, isMakerMode, MAKER_MODES } from './order-identity.ts';
 import type { Job, LegSpec, Order, PairConfig, Plan } from './types.ts';
 
 // Written with the first intent. The starting positions and confirmed fills
@@ -87,6 +87,27 @@ export function isPairCleanlyMatched(s: Ledger, pair: PairConfig, settledOrder?:
 export function sameBatchScope(s: Ledger, job: Job, batch: GenericRepair) {
   return batch.binding === s.bindingVersion && batch.until === job.validUntil &&
     !!s.activePair && batch.pair === pairKey(s.activePair);
+}
+
+// 只认已停发的同批只减对冲。此处只证明风险范围，不认领任何成交。
+export function disputedClose(s: Ledger) {
+  const job = s.job, intent = job?.pending, batch = job?.genericRepair, first = batch?.first;
+  if (!s.inBatch || !job || job.status !== 'review' || !batch || !first || !intent ||
+      !s.pendingConflict || s.pendingIdentityConflict || s.pendingOrderRegressed || s.pendingAliases?.length ||
+      !s.pendingId || !/^[1-9]\d{0,39}$/.test(s.pendingId) || (s.pendingVetoId && s.pendingVetoId !== s.pendingId) ||
+      !s.pendingAt || !Number.isSafeInteger(s.pendingAt) || s.pendingAt < job.createdAt || s.pendingAt < first.at - 1000 ||
+      job.ioc || job.pendingHedge || s.rebalance?.pending || s.leverage || !sameBatchScope(s, job, batch) ||
+      job.plan.action !== 'close' || !isMakerMode(job.plan.mode) || !intent.reduceOnly || intent.tif !== 'IOC' ||
+      !intent.text.startsWith('cx-i-') || iocBatch(intent.text) !== batch.batch ||
+      (intent.orderType === 'MARKET') !== (job.plan.hedgeOrderType === 'market') ||
+      (intent.orderType === 'MARKET' ? intent.price !== '' : !new D(intent.price).gt(0))) return;
+  const pair = resolvePair(job.plan);
+  const scope = repairExposure(s, job, batch, first, pair);
+  if (!scope?.target || !scope.target.eq(batch.target ?? '0') || scope.target.gt(scope.maxOther) ||
+      !new D(intent.qty).gt(0) || scope.hedged.plus(intent.qty).gt(scope.target) ||
+      intent.symbol !== scope.other.symbol || intent.venue !== scope.other.venue ||
+      intent.side !== closeOrderSide(scope.other.side) || new D(intent.qty).gt(new D(ownedQtyFor(s, intent.symbol)).abs())) return;
+  return { job, pair, intent, batch, first, id: s.pendingId, sentAt: s.pendingAt };
 }
 
 export function batchBelongsTo(s: Ledger, job: Job, batch: GenericRepair) {

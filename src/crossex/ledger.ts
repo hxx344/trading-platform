@@ -54,6 +54,8 @@ export interface PendingEvidence {
   pendingOrderRegressed?: boolean;
   pendingPositive: boolean;
   pendingConflict: boolean;
+  /** 只减对冲见到不能从留存量价复算的反证，不能由后续正常回声解除。 */
+  pendingCloseVeto?: true;
   /** Only an isolated maker report conflict can carry a completed batch's position evidence. */
   pendingMakerRecheck?: {
     firstGateFillAt?: number;
@@ -74,7 +76,7 @@ export const emptyEvidence = (): PendingEvidence => ({
   pendingPartialAmounts: undefined, pendingPepeAmounts: undefined, pendingProgressProofs: undefined,
   pendingOrderUpdate: 0, pendingOrderFill: '0', pendingOrderAvg: null, pendingAverages: undefined, pendingAverageChecks: undefined,
   pendingOrderRegressed: false, pendingPositive: false, pendingMakerRecheck: undefined, pendingRouterOutcome: undefined,
-  pendingConflict: false, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
+  pendingConflict: false, pendingCloseVeto: undefined, pendingIdentityConflict: false, pendingAliases: [], pendingReads: 0, pendingTrades: {}, orderEvidence: false,
 });
 export interface Ledger extends PendingEvidence {
   /** 只用于本批反证。同步拒绝无交易所号，已结成交按逐笔号保留已知量价和时间。 */
@@ -235,6 +237,11 @@ export function recordReviewStop(draft: Ledger, at: number, orders: Order[], ver
       rounds: 2, count: Object.keys(verified[i]).length,
       trades: digest(JSON.stringify(Object.entries(verified[i]).sort(([a], [b]) => a.localeCompare(b)))),
       prior: digest(JSON.stringify(veto)), retained: Object.keys(veto.trades?.[order.text] ?? {}).length,
+      ...(draft.job?.pending?.text === order.text && {
+        pendingConflict: draft.pendingConflict, pendingFill: draft.pendingFill,
+        pendingEvidence: digest(JSON.stringify([draft.pendingHedgeTerminal, draft.pendingTrades, draft.pendingAverages,
+          draft.pendingAverageChecks, draft.pendingPepeAmounts])),
+      }),
     }),
   })));
 }

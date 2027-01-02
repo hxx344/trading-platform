@@ -1,4 +1,5 @@
 import Decimal from '../vendor/decimal.mjs';
+import { disputedClose } from './batch-rules.ts';
 import { sameFillAverage } from './evidence-facts.ts';
 import {
   accountOrderVerified, AccountDataError, classify, cleanMakerFields, completeAccountLists, makerBase, portfolioReadOptions,
@@ -14,6 +15,7 @@ import { isMakerTif, isMarketOrder, LEGACY_VENUES, type Account, type CrossExCli
 
 export interface PortfolioAccountContext {
   self: () => Readonly<Ledger>;
+  selected?: () => PairConfig | undefined;
   peers: () => readonly Readonly<Ledger>[];
   availableDebit: () => string;
   observe: (account: Account) => void;
@@ -95,6 +97,25 @@ function signFor(s: Source, key: string) {
   return leg && (leg.side === 'LONG' ? 1 : -1);
 }
 
+function independentClose(item: Pending, self: Source, peers: readonly Source[], selected?: PairConfig) {
+  const close = disputedClose(item.source);
+  if (!close || close.intent !== item.intent) return false;
+  const keys = new Set([close.pair.legA.symbol, close.pair.legB.symbol]);
+  for (const other of [self, ...peers]) {
+    const duplicate = (id: string | null, text: string) => id === close.id || text === close.intent.text;
+    if (other.job?.lastOrders.some(o => duplicate(o.id, o.text))) orderConflict('ambiguous');
+    if (other === item.source) continue;
+    const pair = other.activePair ?? (other.job && resolvePair(other.job.plan)) ?? (other === self && selected);
+    if (!pair || keys.has(pair.legA.symbol) || keys.has(pair.legB.symbol) ||
+        [...keys].some(k => !quantity(ownedQtyFor(other, k)).isZero())) return false;
+    for (const p of pending(other)) {
+      if (duplicate(p.id, p.intent.text)) orderConflict('ambiguous');
+      if (keys.has(intentSymbol(p.intent))) return false;
+    }
+  }
+  return true;
+}
+
 function ownership(context: PortfolioAccountContext, uid: string, adl = false) {
   const self = context.self(), peers = context.peers();
   const held = new Map<string, Decimal>();
@@ -120,7 +141,7 @@ function ownership(context: PortfolioAccountContext, uid: string, adl = false) {
       const side = (intent.side === 'BUY' ? 1 : -1) * (intent.reduceOnly ? -1 : 1);
       const owned = quantity(ownedQtyFor(peer, key));
       if (moving.has(key)) orderConflict('ambiguous');
-      if (conflict) orderConflict('evidence', peer);
+      if (conflict && !independentClose(item, self, peers, context.selected?.())) orderConflict('evidence', peer);
       if (!(peer.inBatch && intent.text &&
         parseSymbolInfo(key)?.venue === intent.venue && signFor(peer, key) === side &&
         quantity(intent.qty).gt(0) && quantity(item.credited).gte(0) && quantity(item.credited).lte(intent.qty) &&
@@ -162,6 +183,7 @@ function retainOrders(orders: Order[], scope: Ownership) {
     if (hits.length !== 1 || ids.has(order.id) || texts.has(order.text) ||
         scope.ownOrders.some(p => order.id === p.id || order.text === p.intent.text) ||
         scope.self.job?.lastOrders.some(p => p.id === order.id || p.text === order.text)) orderConflict('ambiguous');
+    if (hits[0].conflict) orderConflict('evidence', hits[0].source);
     if (!sameOrder(order, hits[0])) {
       // 已经拒绝分仓。定位原因须同时核对现场与原意图的两种编号，不能只看已遍历的挂单。
       const hit = hits[0];
@@ -293,6 +315,7 @@ export function positionIdentityFor(account: Account, symbol: string) {
 export function projectAccount(raw: Account, context: PortfolioAccountContext, adl = false): Account {
   context.observe(raw);
   const scope = ownership(context, raw.uid, adl);
+  if (scope.active.some(p => p.conflict)) requireFact(completeAccountLists(raw), mismatch);
   const available = debit(raw.available, context.availableDebit());
   const openOrders = retainOrders(raw.openOrders, scope);
   const positions = projectPositions(raw, scope, adl);
@@ -316,7 +339,7 @@ function isPeerReport(row: Row, trade: boolean, uid: string, scope: Ownership) {
   if (scope.ownOrders.some(p => matches(p.id, p.intent)) || scope.self.job?.lastOrders.some(o => matches(o.id, o))) return false;
   const active = scope.active.filter(p => matches(p.id, p.intent));
   const settled = scope.settled.filter(o => o.terminal && matches(o.id, o));
-  if (active.length + settled.length !== 1) return false;
+  if (active.length + settled.length !== 1 || active[0]?.conflict) return false;
   const final = settled[0];
   const { id, intent } = active[0] ?? { id: final.id, intent: final };
   if (!id || id !== row.order_id || intentSymbol(intent) !== row.symbol || row.side !== intent.side) return false;

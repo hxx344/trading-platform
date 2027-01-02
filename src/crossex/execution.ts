@@ -118,7 +118,10 @@ export function markRestart(book: Book, now: number, autoResume = true) {
         transition(s, 'review', '平仓修复原号 ' + s.closeReview + ' 存在迟到推送冲突，请人工核对原单及持仓', now);
         return;
       }
-      if (disputedClose(s)?.intent.orderType === 'MARKET' && s.job!.plan.mode === 'maker') {
+      // 冲突回报落盘与任务转为待核不是同一笔写入。崩溃后按重启即将进入的待核态判断，
+      // 不让仍为 running 的旧快照重新获得自动授权。正常执行和分仓仍须已停发。
+      if (s.pendingConflict && s.job!.plan.mode === 'maker' &&
+          disputedClose({ ...s, job: { ...s.job!, status: 'review' } })?.intent.orderType === 'MARKET') {
         delete s.job!.autoResume;
         transition(s, 'review', '只减对冲成交待核，已停止自动执行，请按原号核对两腿成交和实仓', now);
         return;

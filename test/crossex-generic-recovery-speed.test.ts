@@ -1099,6 +1099,30 @@ function checkPendingMagma(runtime: Runtime, commit: (execution?: Order) => void
   (_orders, _trades, execution) => commit(execution));
 }
 
+test('CX-SEGMENT-RESTART 分段冲突落盘后仍为运行态即中断，重启不得重建自动授权或隐藏核验入口', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const prior of [false, true]) {
+    const { book, dir, runtime, state } = await pendingMagma(t, true, undefined, true);
+    book.update(s => {
+      s.job!.status = 'running';
+      if (!prior) delete s.job!.autoResume;
+    });
+    assert.ok(Date.now() < book.state.job!.validUntil);
+    runtime.link?.close();
+    book.close();
+    const next = openLedger(dir, () => {}, undefined, Date.now);
+    try {
+      markRestart(next, Date.now());
+      assert.equal(next.state.job?.status, 'review');
+      assert.equal(next.state.job?.autoResume, undefined);
+      assert.match(next.state.job!.message, /已停止自动执行/);
+      assert.equal(reviewBatch(next), 'pending-close');
+      assert.equal(state.placeCalls, 2);
+      assert.equal(state.cancelCalls, 0);
+    } finally { next.close(); }
+  }
+});
+
 test('CX-SEGMENT-SOURCE 四位分段按原号独立重算，不能用换号、拼接、错额或拆分毫秒组消除反证', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   for (const mode of ['首次', '旧单无来源字段', '无拒绝', '异批', '首腿拒绝', '错总额', '拒绝环节', '异号', '金额', '均价',

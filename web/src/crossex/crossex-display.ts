@@ -135,6 +135,14 @@ export function currentTaskAccount(state: State, now: number) {
   return !state.accountError && account && Number.isSafeInteger(account.at) && now >= account.at && now < account.at + ACCOUNT_TTL ? account : null;
 }
 
+// 只读参考与可执行账户分开。同一合约在另一组合也可能有份额，禁止按单腿或币名复用。
+export function currentPortfolioConflict(state: State, key: string, now: number) {
+  const view = state.portfolioConflict;
+  return state.configured && state.bindingVersion && !state.account && state.accountError &&
+    view?.pairKey === key && state.activePair && pairKey(state.activePair) === key &&
+    Number.isSafeInteger(view.at) && view.at <= state.now && view.at <= now && now < view.at + ACCOUNT_TTL ? view : null;
+}
+
 type AccountWindow = { scope: string; until: number; changing: boolean };
 
 // 只记录本地展示截止时间，不保留账户。连续竞争与切换历史页签都不能续期。
@@ -142,10 +150,10 @@ export function accountWindow(previous: AccountWindow | null, state: State, key:
   const scope = JSON.stringify([state.sessionScope, state.bindingVersion, key]);
   const changing = !state.account && state.accountError === ACCOUNT_CHANGING &&
     (!state.historyError || state.historyError === ACCOUNT_CHANGING);
-  const account = currentTaskAccount(state, state.now);
+  const reading = currentTaskAccount(state, state.now) ?? currentPortfolioConflict(state, key, state.now);
   const until = changing
     ? (previous?.scope === scope ? previous.until : startedAt + ACCOUNT_TTL)
-    : (account ? startedAt + ACCOUNT_TTL - (state.now - account.at) : startedAt);
+    : (reading ? startedAt + ACCOUNT_TTL - (state.now - reading.at) : startedAt);
   return { scope, until, changing };
 }
 

@@ -871,6 +871,16 @@ export interface PortfolioView {
 export interface State {
   /** 仅供已登录页面的跨组冲突交接，不能替代实盘读数。 */
   conflictUid?: string;
+  /** 分仓被拒时仅供页面核对的全户读数。不是本组份额，不含可用额度。 */
+  portfolioConflict?: {
+    reason: 'evidence' | 'pending' | 'order' | 'ambiguous';
+    peerKey?: string;
+    pairKey: string;
+    at: number;
+    equity: string;
+    qtyA: string;
+    qtyB: string;
+  };
   portfolio?: PortfolioView;
   accountFees?: AccountFees;
   feeSamples?: { bindingVersion: string; entries: FeeSample[] };

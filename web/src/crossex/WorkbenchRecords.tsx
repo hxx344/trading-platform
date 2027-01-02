@@ -49,7 +49,10 @@ function Legs({ position, state, vm, onRisk, single }: Props) {
           <th scope="row"><span className="cxw-exchange"><VenueMark venue={leg.venue} />{VENUE[leg.venue]}</span>
             {line?.shared && <small>共享</small>}</th>
           <td>{leg.side === 'LONG' ? <b className="cx-up">多</b> : <b className="cx-down">空</b>}</td>
-          <td>{formatDecimal(line?.qty, 18, { signed: true })} {baseCoinOf(leg.symbol)}</td>
+          <td>{formatDecimal(line?.qty, 18, { signed: true })} {baseCoinOf(leg.symbol)}
+            {vm.portfolioConflict && <small className="cx-warn">
+              全户 {formatDecimal(i ? vm.portfolioConflict.qtyB : vm.portfolioConflict.qtyA, 36, { signed: true })} {baseCoinOf(leg.symbol)}
+            </small>}</td>
           <td title={entry?.note ?? undefined}>{avg ?? '—'}</td>
           <td title={priceLabel(leg.symbol)}>{formatDecimal(marks[i], 12)}</td>
           <td>{formatDecimal(line?.notional, 2)}</td>
@@ -90,7 +93,8 @@ export function WorkbenchRecords(props: Props) {
       {(Object.keys(tabs) as (keyof typeof tabs)[]).map(key =>
         <button type="button" key={key} aria-pressed={key === tab || (key === 'trades' && tab === 'all')}
           onClick={() => select(key)}>{tabs[key]}{key === 'open' && !!account?.openOrders.length && ' ' + account.openOrders.length}</button>)}
-      <small>{tab === 'positions' ? account ? '账户快照 ' + clock(account.at) : '账户待刷新' : tab === 'funding' ? '本组' : '本地时间'}</small>
+      <small>{tab === 'positions' ? account ? '账户快照 ' + clock(account.at) :
+        vm.portfolioConflict ? '未分仓 ' + clock(vm.portfolioConflict.at) : '账户待刷新' : tab === 'funding' ? '本组' : '本地时间'}</small>
     </nav>
     {!ready ? <TableEmpty>核对组合中…</TableEmpty>
       : tab === 'positions' ? <Legs {...props} />

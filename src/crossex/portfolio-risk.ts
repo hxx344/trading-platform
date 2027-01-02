@@ -27,7 +27,7 @@ const fresh = (at: number, now: number) => at <= now && at > now - 6000;
 
 // notice 保存的是上一次核仓回执。仅识别两种完整成功回执，其他警告和账本原文保持不变。
 // 此处的账户必须已经按组分仓。当前读数只能提示反证，不能据此认领实仓或解除争议。
-export function reconciliationNotice(s: Ledger, pair: PairConfig, account?: Account | null, disputedOrder = false) {
+export function reconciliationNotice(s: Ledger, pair: PairConfig, account?: Account | null, disputedOrder = false, unallocated = false) {
   if (s.notice !== '实仓与账本一致' && s.notice !== '实仓与账本一致（存在残腿）') return s.notice;
   const job = s.job, batch = job?.genericRepair;
   const dispute = disputedOrder || s.pendingConflict || s.pendingIdentityConflict || s.iocEvidence?.pendingConflict ||
@@ -36,7 +36,9 @@ export function reconciliationNotice(s: Ledger, pair: PairConfig, account?: Acco
   const residual = !isPairCleanlyMatched(s, pair);
   let issue: string | undefined;
   if (account !== undefined) {
-    if (!account || account.uid !== s.binding?.uid || !completeAccountLists(account)) {
+    if (!account && unallocated) {
+      issue = '实仓归属待核';
+    } else if (!account || account.uid !== s.binding?.uid || !completeAccountLists(account)) {
       issue = '实仓读数不可用，请刷新核对';
     } else if (legs(pair).some(l => !new D(accountPosFor(account, l.symbol)).eq(ownedQtyFor(s, l.symbol)))) {
       issue = '实仓数量与账本不符，请核对原仓';

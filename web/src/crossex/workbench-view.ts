@@ -3,7 +3,7 @@ import { accountDetailFor, accountPosFor, baseCoinOf, fxRateForCoin, ownedSymbol
   quoteCoinOf, signedFactor } from '../../../src/crossex/pair.ts';
 import { D } from '../../../src/crossex/pair-pricing.ts';
 import { calibratedLegView, positionValuation, quoteView } from './crossex-form.ts';
-import { currentTaskAccount } from './crossex-display.ts';
+import { currentPortfolioConflict, currentTaskAccount } from './crossex-display.ts';
 import { entryBasisView, holdingResult, holdingView } from './desk-insights.ts';
 import { portfolioQuote, type PortfolioItem } from './portfolio-form.ts';
 import { topSpread } from './spread-series.ts';
@@ -103,9 +103,10 @@ export function workbenchPosition(state: State, item: PortfolioItem, now: number
     new D(row.ownedA).abs().times(row.pair.ratio).eq(new D(row.ownedB).abs());
   const ready = confirmed && row.revision === state.revision && !state.pendingConflict && !state.iocConflict &&
     !state.balanceCloseReview && (row.pair.ratioMode !== 'qty' || matched);
-  const entry = entryBasisView(row, ready, account?.at);
+  const conflict = same ? currentPortfolioConflict(state, row.key, now) : null;
+  const entry = entryBasisView(row, ready, account?.at ?? conflict?.at);
   const funding = confirmed && !shared ? holdingResult(state, row, now)?.funding ?? holdingView(state, row, now)?.paid : null;
-  const status = !account ? '账户待刷新' : mismatch ? '持仓归属待核' : item.attention ? item.issue || '需核对'
+  const status = conflict ? '实仓归属待核' : !account ? '账户待刷新' : mismatch ? '持仓归属待核' : item.attention ? item.issue || '需核对'
     : item.routine ? '挂单在途' : shared ? '共享合约' : !item.held ? '本组空仓' : matchedStatus(state, row, matched);
   // 摘要与两腿同口径。整组有账本数但单腿不可拆分时，保留来源，不用缺失腿补零。
   const [a, b] = legs;

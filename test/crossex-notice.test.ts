@@ -4,14 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { batchPositions } from '../src/crossex/batch-positions.ts';
-import { createClient } from '../src/crossex/client.ts';
+import { createClient, ReadFailure } from '../src/crossex/client.ts';
 import { saveCredentials } from '../src/crossex/credentials.ts';
 import { digest, flat, ledgerStore, openLedger } from '../src/crossex/ledger.ts';
 import type { Quote } from '../src/crossex/market.ts';
 import { pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { openCrossEx } from '../src/crossex/service.ts';
 import { fingerprint } from '../src/crossex/service-access.ts';
-import type { LegSpec, PairConfig } from '../src/crossex/types.ts';
+import type { Account, Job, LegSpec, PairConfig } from '../src/crossex/types.ts';
 import { withPositionEvidence } from './crossex-positions-fixture.ts';
 
 const a = 'BYBIT_FUTURE_MAGMA_USDT', b = 'BINANCE_FUTURE_MAGMA_USDT';
@@ -141,4 +141,133 @@ test('CX-NOTICE 同户共享持仓按组核对。另一组已配平的历史回�
   assert.equal(other.notice, '上次核对时实仓与账本一致');
   h.source.qtyB = '-136';
   assert.match((await h.view()).notice!, /实仓数量与账本不符/);
+});
+
+const pepe: PairConfig = { id: 'custom', ratioMode: 'qty', ratio: '1000',
+  legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
+  legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' } };
+
+async function peerFixture(t: TestContext, conflict = true) {
+  const dir = mkdtempSync(join(tmpdir(), 'cx-peer-notice-'));
+  let service: ReturnType<typeof openCrossEx> | undefined;
+  t.after(() => { service?.close(); rmSync(dir, { force: true, recursive: true }); });
+  const uid = '456789', credentials = { key: 'fixture-key', secret: 'fixture-secret' };
+  saveCredentials(dir, credentials);
+  const job: Job = {
+    id: 'pepe', status: 'paused', message: '同一进度自动恢复 40 次仍未通过，已停止自动恢复，请人工核对后继续',
+    done: '793000', startOwned: '8667000', batches: 17, nextAt: null, createdAt: now() - 60000,
+    validUntil: now() + 60000, updatedAt: now(), pending: null, lastOrders: [],
+    plan: { pair: pepe, mode: 'maker', makerLeg: 'B', action: 'open', short: 'OKX', hedgeOrderType: 'market',
+      qty: '12000000', slice: '50000', intervalSec: 2, spreadBps: '1', slippageBps: '10', capital: '50000',
+      gateLeverage: '5', shortLeverage: '5', feeBps: '5', dividend: '0' },
+  };
+  const store = ledgerStore(), book = openLedger(dir, () => {}, undefined, now, undefined, store);
+  try {
+    book.update(s => {
+      s.binding = { uid, fingerprint: fingerprint(credentials) };
+      s.activePair = pepe;
+      setOwnedSymbol(s, pepe.legA.symbol, '9460000');
+      setOwnedSymbol(s, pepe.legB.symbol, '-9460000000');
+      s.notice = '实仓与账本一致';
+      s.job = job;
+    });
+    const other = openLedger(dir, () => {}, undefined, now, undefined, store, digest(pairKey(pair)), pair);
+    try {
+      other.update(s => {
+        setOwnedSymbol(s, a, '137');
+        setOwnedSymbol(s, b, '-138');
+        s.inBatch = true;
+        s.job = { ...job, id: 'magma', status: 'review', message: '原号待核',
+          plan: { ...job.plan, pair, short: 'BINANCE', action: 'close', makerLeg: 'A' },
+          pending: { venue: 'BYBIT', symbol: a, side: 'SELL', price: '3.8', qty: '5',
+            text: 'cx-m-' + batch, tif: 'POC', reduceOnly: true } };
+        s.pendingId = '712345';
+        s.pendingConflict = conflict;
+        s.pendingAt = now() - 1000;
+      });
+    } finally { other.close(); }
+  } finally { book.close(); }
+  const raw: Account = { uid, at: now(), positions: flat(), positionsBySymbol: {
+    [pepe.legA.symbol]: '9459000', [pepe.legB.symbol]: '-9460000000', [a]: '137', [b]: '-138',
+  }, equity: '5100.34', available: '1234', initialMargin: '100', leverage: flat(), openOrders: [], risks: {}, openBlocked: null };
+  const source = { account: await withPositionEvidence(raw), reads: 0, writes: 0, auth: false };
+  const read = async () => ({ gate: quote(pepe.legA), short: quote(pepe.legB) });
+  service = openCrossEx({ dir, assertWriter() {}, now, market: { read, readPair: read },
+    holdLocks: async () => ({ release() {} }),
+    clientFactory: () => ({ ...createClient(credentials, async () => { throw new Error('unexpected request'); }),
+      account: async () => { source.reads++; return source.account; },
+      history: async () => {
+        if (source.auth) throw new ReadFailure('CrossEx 鉴权失败', true);
+        return { orders: [], trades: [] };
+      },
+      place: async () => { source.writes++; throw new Error('unexpected order'); },
+    }),
+  });
+  return { source, raw, view: (subject = 'session', history = false, selection = pepe) =>
+    service!.state('OKX', subject, { pair: selection, history }), local: () => service!.readonlyStateForPair(pairKey(pepe))! };
+}
+
+test('CX-PEER-VIEW MAGMA 原单冲突时 PEPE 可核对同次全户数量，不放行分仓和暂停任务', async t => {
+  const h = await peerFixture(t);
+  const before = h.local();
+  for (const history of [false, true]) {
+    const s = await h.view('session', history);
+    assert.equal(s.account, null);
+    assert.match(s.accountError!, /委托身份或成交证据冲突/);
+    assert.equal(s.leverageBlocked, s.accountError);
+    assert.deepEqual(s.portfolioConflict, { reason: 'evidence', peerKey: pairKey(pair), pairKey: pairKey(pepe),
+      at: now(), equity: '5100.34', qtyA: '9459000', qtyB: '-9460000000' });
+    assert.match(s.notice!, /本组账本两腿配比一致，实仓归属待核/);
+    assert.doesNotMatch(s.notice!, /请刷新|原单成交有争议/);
+    assert.equal(s.portfolio!.pairs.find(p => p.key === pairKey(pepe))!.notice, s.notice);
+    assert.equal(s.ownedBySymbol![pepe.legA.symbol], '9460000');
+    assert.equal(s.autoRecovering, false);
+    assert.equal(s.job?.status, 'paused');
+    assert.match(s.job!.message, /40 次/);
+    assert.equal(s.job?.autoResume, undefined);
+  }
+  assert.equal(h.source.reads, 2);
+  assert.equal(h.source.writes, 0);
+  assert.equal(h.local().revision, before.revision);
+  assert.ok(!('portfolioConflict' in h.local()));
+  const mismatch = await h.view('session', true, pair);
+  assert.equal(mismatch.account, null);
+  assert.match(mismatch.accountError!, /共享仓位与组合归属不符/);
+  assert.equal(mismatch.portfolioConflict, undefined);
+  h.source.account = await withPositionEvidence({ ...h.raw, positionsBySymbol: {
+    ...h.raw.positionsBySymbol, [pepe.legA.symbol]: '9460000',
+  } });
+  const other = await h.view('session', true, pair);
+  assert.ok(other.account);
+  assert.equal(other.portfolioConflict, undefined);
+  assert.equal(other.pendingConflict, true);
+});
+
+test('CX-PEER-VIEW 过期、缺列表证据、非登录或鉴权失败时不回退其他组或缓存的读数', async t => {
+  const h = await peerFixture(t);
+  assert.ok((await h.view()).portfolioConflict);
+  assert.equal((await h.view('')).portfolioConflict, undefined);
+  h.source.auth = true;
+  assert.equal((await h.view('session', true)).portfolioConflict, undefined);
+  h.source.auth = false;
+  for (const account of [h.raw, await withPositionEvidence({ ...h.raw, at: now() - 6000 }),
+    await withPositionEvidence({ ...h.raw, at: now() + 1 }), await withPositionEvidence({ ...h.raw, uid: '123' })]) {
+    h.source.account = account;
+    const s = await h.view();
+    assert.equal(s.account, null);
+    assert.equal(s.portfolioConflict, undefined);
+    assert.match(s.notice!, /实仓读数不可用/);
+  }
+});
+
+test('CX-PEER-VIEW 其他组有残腿和未决原号但无证据冲突，保留本组真实账实差异', async t => {
+  const h = await peerFixture(t, false);
+  const s = await h.view();
+  assert.equal(s.portfolioConflict, undefined);
+  assert.equal(s.accountError, null);
+  assert.equal(s.account?.positionsBySymbol?.[pepe.legA.symbol], '9459000');
+  assert.equal(s.account?.positionsBySymbol?.[a], '0');
+  assert.match(s.notice!, /实仓数量与账本不符/);
+  assert.equal(s.job?.status, 'paused');
+  assert.equal(h.source.writes, 0);
 });

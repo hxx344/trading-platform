@@ -17,7 +17,8 @@ export function CrossExExitEstimate({ row, vm, state, books }: {
 }) {
   if (row.ownedA === '0' && row.ownedB === '0') return null;
   const view = vm.unavailable || vm.mainBlocked || vm.switchingShort || vm.activeKey !== row.key
-    ? '等待本组快照刷新' : exitEstimate(state, row, vm.draft.feeBps, vm.now, books);
+    ? '等待本组快照刷新' : vm.portfolioConflict ? '实仓归属待核，暂不能估算本组收益'
+    : exitEstimate(state, row, vm.draft.feeBps, vm.now, books);
   const labels = marginLegLabels(row.pair);
   const title = '现在平仓预计净收益';
   if (typeof view === 'string' || view.type === 'partial') {

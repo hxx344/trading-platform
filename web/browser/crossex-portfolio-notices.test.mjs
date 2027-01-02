@@ -25,6 +25,105 @@ async function noticeShot(page, label) {
   }
 }
 
+test('CrossEx 同户冲突显示未分仓读数，PEPE 暂停时只读切到 MAGMA，1280 / 390', { timeout: 30000 }, async t => {
+  const { page, open, button, orders } = await desk(t);
+  await noticeHost(page);
+  const pepe = {
+    legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
+    legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1000',
+  };
+  const magma = {
+    legA: { venue: 'BYBIT', symbol: 'BYBIT_FUTURE_MAGMA_USDT', side: 'LONG' },
+    legB: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_MAGMA_USDT', side: 'SHORT' },
+    ratioMode: 'qty', ratio: '1',
+  };
+  const error = 'CrossEx 组合委托身份或成交证据冲突，请按原号核实';
+  const writes = [];
+  page.on('request', req => { if (req.method() === 'POST' && req.url().includes('/api/trade-requests/')) writes.push(req.url()); });
+  let phase = 'evidence';
+  await page.route('**/api/crossex/state?*', async route => {
+    const s = await (await route.fetch()).json();
+    const now = s.now, at = now - 30000;
+    const job = { id: 'paused-pepe', status: 'paused', pending: null, done: '793000', startOwned: '8667000',
+      batches: 17, createdAt: at - 3600000, updatedAt: at, validUntil: at + 3600000, lastOrders: [],
+      message: '同一进度自动恢复 40 次仍未通过，已停止自动恢复，请人工核对后继续',
+      pushChecks: [{ at, reason: '同一进度自动恢复 40 次仍未通过', result: '已停止自动恢复，转人工核对' },
+        { at: at - 3000, reason: '自动恢复时，账户查询超时', result: '继续自动复查' }],
+      plan: { pair: pepe, short: 'OKX', action: 'open', qty: '12000000', slice: '50000', mode: 'maker', makerLeg: 'B',
+        hedgeOrderType: 'market', intervalSec: 2, capital: '50000', gateLeverage: '25', shortLeverage: '18', spreadBps: '1',
+        slippageBps: '10', feeBps: '7.5', dividend: '0' } };
+    const row = { pair: pepe, key: pairKey(pepe), revision: 7, ownedA: '9460000', ownedB: '-9460000000',
+      saved: true, reservedUsd: '0', exposureUsd: null, pnlUsd: null, at: now, spreadBps: null, pending: false,
+      residual: false, adl: false, rebalance: false, job, notice: '本组账本两腿配比一致，实仓归属待核。' };
+    const other = { ...row, pair: magma, key: pairKey(magma), job: null, notice: '原号待核',
+      ownedA: '137', ownedB: '-138', pending: true, residual: true };
+    s.portfolio.pairs = [row, other];
+    if (pairKey(s.activePair) === row.key) {
+      for (const [quote, price] of [[s.market.gate, '0.0033803'], [s.market.short, '0.0000033795']]) {
+        Object.assign(quote, { mark: price, ask: price, bid: price, asks: [[price, '50000000']], bids: [[price, '50000000']] });
+      }
+      Object.assign(s, { revision: row.revision, notice: row.notice, ownedPair: pepe, job, account: null,
+        accountError: error, leverageBlocked: error, historyLoaded: true,
+        ownedBySymbol: { [pepe.legA.symbol]: row.ownedA, [pepe.legB.symbol]: row.ownedB },
+        portfolioConflict: { pairKey: row.key, at: phase === 'expired' ? now - 6000 : now, equity: '5100.34',
+          qtyA: '9459000', qtyB: row.ownedB, ...(phase === 'ambiguous' ? { reason: phase } : { reason: 'evidence', peerKey: other.key }) } });
+    }
+    await route.fulfill({ json: s });
+  });
+  await open();
+  const task = page.locator('.cx-progress'), board = page.locator('.cx-workbench');
+  const banner = page.locator('.cx-desk > .callout.error');
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    if (size === mobile) {
+      await button('切换组合').click();
+      await board.locator('.cxw-summary').filter({ hasText: '1000PEPE' }).click();
+    }
+    await banner.getByText(/Bybit MAGMA.*Binance MAGMA/).waitFor();
+    assert.match(await banner.innerText(), /全户快照.*5,100.34 USD/);
+    assert.match(await board.locator('.cxw-top').innerText(), /归属待核/);
+    if (size === viewport) assert.match(await board.locator('.cxw-top').innerText(), /可用保证金\s*—/);
+    await cxView(page, '总览');
+    await board.getByRole('table', { name: '双腿持仓' }).getByText('全户 +9,459,000 1000PEPE').waitFor();
+    await board.getByText('实仓归属待核，暂不能估算本组收益').first().waitFor();
+    if (size === viewport) {
+      await button('收益明细').click();
+      await board.locator('.cxw-income').getByText('实仓归属待核，暂不能估算本组收益').waitFor();
+      await noticeShot(page, 'peer-income');
+    }
+    await cxTask(page);
+    await task.getByText(/上次自动复查.*账户查询超时/).waitFor();
+    assert.equal(await task.getByText('全户实仓', { exact: true }).count(), 2);
+    assert.match(await task.locator('.cx-legs').innerText(), /\+9,460,000 1000PEPE[\s\S]*\+9,459,000 1000PEPE[\s\S]*-9,460,000,000 PEPE/);
+    assert.doesNotMatch(await task.innerText(), /本模块 = 实仓|与本模块不一致/);
+    assert.ok(await task.getByRole('button', { name: '继续执行' }).isDisabled());
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await noticeShot(page, 'peer-conflict');
+    await task.locator('.cx-legs').scrollIntoViewIfNeeded();
+    await noticeShot(page, 'peer-positions');
+    if (size === viewport) {
+      phase = 'ambiguous';
+      await button('刷新').click();
+      await banner.getByText(/多笔委托的归属无法区分/).waitFor();
+      assert.equal(await button('查看待核组合').count(), 0);
+      phase = 'expired';
+      await button('刷新').click();
+      await banner.getByText(error).waitFor();
+      assert.equal(await task.getByText('全户实仓').count(), 0);
+      assert.doesNotMatch(await board.locator('.cxw-top').innerText(), /5,100/);
+      phase = 'evidence';
+      await button('刷新').click();
+    }
+    await button('查看待核组合').click();
+    await board.locator('.cxw-pair').getByText('MAGMA/USDT').waitFor();
+    await board.locator('.cxw-connection[data-ready=true]').waitFor();
+    assert.equal(await button('查看待核组合').count(), 0);
+  }
+  assert.deepEqual(writes, []);
+  assert.deepEqual(orders, []);
+});
+
 test('CrossEx 工作台通知区分 PEPE 挂单、旧杠杆回执、部分成交和同账户其他组，1280 / 390', { timeout: 45000 }, async t => {
   const { page, open, button, orders, flags } = await desk(t);
   await noticeHost(page);

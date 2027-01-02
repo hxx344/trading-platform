@@ -1,7 +1,7 @@
 import type { EngineHooks } from './portfolio.ts';
 import { autoResumeJob } from './auto-resume.ts';
 import { ContractError } from '../contracts.ts';
-import { type createClient, makerBase } from './client.ts';
+import { type createClient, makerBase, ReadFailure } from './client.ts';
 import { readCredentials } from './credentials.ts';
 import { absentAfter, conflictHandoffAfter, unknownIocHandoffAfter } from './execution.ts';
 import { rememberEvidence } from './evidence.ts';
@@ -16,6 +16,7 @@ import {
   quoteCoinOf, resolvePair,
 } from './pair.ts';
 import { calibratePositionPnl } from './pnl-calibration.ts';
+import { portfolioConflictView } from './portfolio-account.ts';
 import { canHandoffFlatKoru } from './portfolio-handoff.ts';
 import { currentPair, reconciliationNotice } from './portfolio-risk.ts';
 import { reviewBatch, reviewBlock } from './pepe-review.ts';
@@ -46,6 +47,7 @@ type StateSnapshot = {
   quotes: State['market'];
   account: State['account'];
   accountError: string | null;
+  accountFailure?: unknown;
   historyError: string | null;
   historyLoaded: boolean;
   orders: State['orders'];
@@ -65,6 +67,7 @@ export function createServiceViews(options: ViewOptions) {
     short: ShortVenue, viewPair: PairConfig, useGenericMarket: boolean, binding: Ledger['binding'], loadHistory: boolean,
   ): Promise<StateSnapshot> {
     let accountError: string | null = null, historyError: string | null = null, historyLoaded = false;
+    let accountFailure: unknown;
     let orders: State['orders'] = [], trades: State['trades'] = [];
     let ordersTruncated = false, tradesTruncated = false;
     async function privateView(): Promise<State['account']> {
@@ -94,6 +97,7 @@ export function createServiceViews(options: ViewOptions) {
             read?.historyDone();
             try { return await accountTask; }
             catch (error) {
+              accountFailure = error;
               accountError = reason(error);
               return null;
             }
@@ -105,7 +109,12 @@ export function createServiceViews(options: ViewOptions) {
               return value;
             }).finally(read?.historyDone),
           ]);
-          if (balance.status === 'rejected') accountError = reason(balance.reason);
+          if (balance.status === 'rejected') {
+            accountError = reason(balance.reason);
+            if (history.status === 'fulfilled' || !(history.reason instanceof ReadFailure && history.reason.auth)) {
+              accountFailure = balance.reason;
+            }
+          }
           if (history.status === 'fulfilled') {
             ({ orders, trades } = history.value);
             ordersTruncated = Boolean(history.value.ordersTruncated);
@@ -129,7 +138,7 @@ export function createServiceViews(options: ViewOptions) {
       useGenericMarket ? market.readPair!(viewPair, false) : market.read(short, false),
       privateView(),
     ]);
-    return { quotes, account, accountError, historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated };
+    return { quotes, account, accountError, accountFailure, historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated };
   }
 
   async function state(short: ShortVenue, subject = '', opts: { history?: boolean; pair?: PairConfig } = {}, retry = true): Promise<State> {
@@ -179,6 +188,14 @@ export function createServiceViews(options: ViewOptions) {
     }
     const s = book.state, evidence = book.evidence;
     if (bindingVersion !== s.bindingVersion) throw conflict('连接已变化，请刷新');
+    let portfolioConflict: State['portfolioConflict'];
+    if (subject && binding && revision === book.revision && !account && result.accountFailure &&
+        !options.stopping && !blocked() && isTradingPair(viewPair)) {
+      try {
+        portfolioConflict = portfolioConflictView(result.accountFailure, viewPair, binding.uid, now());
+        if (portfolioConflict) connected();
+      } catch { portfolioConflict = undefined; }
+    }
     let leverageBlocked = blocked() ? '执行账本暂不可写' : accountError;
     if (account && !leverageBlocked) {
       try { requireLeverageReady(s, account, now()); }
@@ -240,6 +257,7 @@ export function createServiceViews(options: ViewOptions) {
       iocId: book.iocEvidence?.pendingId, iocFill: book.iocEvidence?.pendingFill,
       iocConflict: book.iocEvidence?.pendingConflict, iocPositive: book.iocEvidence?.pendingPositive,
       now: now(), configured: Boolean(binding), market: quotes, account, accountError,
+      ...(portfolioConflict && { portfolioConflict }),
       historyError, historyLoaded, orders, trades, ordersTruncated, tradesTruncated,
       ...(recentExecs && historyLoaded && !blocked()
         ? { historyRepairBatches: repairs(recentExecs.groups, orders),
@@ -257,7 +275,7 @@ export function createServiceViews(options: ViewOptions) {
       }),
       ...(makerCloseReview(s.closeReview) && { balanceCloseReview: true }),
       notice: blocked() ? '执行账本暂不可写，已拦截所有新委托，恢复后须人工核对'
-        : reconciliationNotice(s, currentPair(s) ?? viewPair, account, review === 'precision' || review === 'pepe'),
+        : reconciliationNotice(s, currentPair(s) ?? viewPair, account, review === 'precision' || review === 'pepe', !!portfolioConflict),
     };
   }
 

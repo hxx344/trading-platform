@@ -1,6 +1,6 @@
 import {
   accountPosFor, baseCoinOf, intentSymbol, isLegacyExecution, isLegacyKoruPair, isLegacyVenue,
-  ownedSymbolMap, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge,
+  ownedSymbolMap, pairKey, quoteCoinOf, resolveMakerLeg, resolvePair, resolveRoleSpecs, usesAnyMarketHedge,
 } from '../../../src/crossex/pair.ts';
 import {
   isJobFok, isMakerMode, isMarketOrder, MAKER_MODES, type Intent, type Job, type State,
@@ -48,6 +48,7 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
   const other = plan.short === 'OKX' ? 'BINANCE' : 'OKX';
   const net = legacy ? new Decimal(state.owned.GATE).plus(state.owned[plan.short]) : null;
   const stale = vm.unavailable || !currentTaskAccount(state, vm.now);
+  const whole = vm.portfolioConflict?.pairKey === pairKey(pair) ? vm.portfolioConflict : null;
   const pendingExposure = pending || ioc || job.status === 'review' || stale;
   const percent = taskPercent(job.done, plan.qty);
   return <div className="cx-overview" role="group" aria-label={opening ? '预计占用保证金' : '平仓进度'}>
@@ -104,7 +105,9 @@ export function CrossExTaskOverview({ job, state, vm, routine }: {
           </div> : null}
           <dl className="cx-leg-values">
             <div><dt>{samePosition ? '本模块 = 实仓' : '本模块'}</dt><dd>{position(booked)} {legUnit}</dd></div>
-            {!samePosition && <div><dt>{stale && actual != null ? '上次实仓' : '实仓'}</dt><dd>{position(actual ?? undefined)} {legUnit}
+            {whole ? <div><dt>全户实仓</dt><dd>{position(index ? whole.qtyB : whole.qtyA)} {legUnit}
+              <small className="cx-warn">未分仓</small></dd></div>
+            : !samePosition && <div><dt>{stale && actual != null ? '上次实仓' : '实仓'}</dt><dd>{position(actual ?? undefined)} {legUnit}
               {mismatch && <small className="cx-warn">与本模块不一致</small>}</dd></div>}
             {opening && <div><dt>预计保证金</dt><dd><b>{formatDecimal(index === 0 ? margin?.legA : margin?.legB, 2)}</b> {margin?.unit}</dd></div>}
           </dl>

@@ -8,9 +8,9 @@ import { requireOwned, requirePlan } from '../src/crossex/guards.ts';
 import { EWY, koreaView } from '../src/crossex/korea.ts';
 import { emptyEvidence, flat, type Ledger } from '../src/crossex/ledger.ts';
 import type { Market, Quote } from '../src/crossex/market.ts';
-import { legacyKoruPair, legacyKoruSymbol, setOwnedSymbol } from '../src/crossex/pair.ts';
+import { legacyKoruPair, legacyKoruSymbol, pairKey, setOwnedSymbol } from '../src/crossex/pair.ts';
 import { computePairPricing, pairWaitRisk } from '../src/crossex/pair-pricing.ts';
-import { portfolioClient, projectAccount, type PortfolioAccountContext } from '../src/crossex/portfolio-account.ts';
+import { portfolioClient, portfolioConflictView, projectAccount, type PortfolioAccountContext } from '../src/crossex/portfolio-account.ts';
 import { markSharedPositions } from '../src/crossex/portfolio-cost.ts';
 import { checkMarketHedge, koruWaitRisk, makerReservation, pricePlan } from '../src/crossex/pricing.ts';
 import type { PrivatePush } from '../src/crossex/private-stream.ts';
@@ -226,6 +226,45 @@ function fixture(ctx: PortfolioAccountContext, replies: Record<string, unknown> 
   }, undefined, uid, undefined, () => [g, b, o, x, y]);
   return portfolioClient(raw, ctx);
 }
+
+test('CX-PEER-ORDER 挂单异常仅定位唯一关联组，同号多义、换组及局部读取不提供错误归属', async () => {
+  const self = ledger(koru, '4', '-4'), peer = working(), peers = [peer], { ctx, seen } = scope(self, peers);
+  const blocked = async (replies: Record<string, unknown> = {}) => {
+    try { await fixture(ctx, replies).account(); }
+    catch (error) {
+      assert.ok(error instanceof AccountDataError);
+      assert.match(error.message, /组合委托身份或成交证据冲突/);
+      assert.doesNotMatch(JSON.stringify(error), /cx-m-peer|721|equity|fingerprint/);
+      return error;
+    }
+    assert.fail('冲突时不得返回分组账户');
+  };
+  const wrong = { open_orders: [{ ...order, qty: '9' }] };
+  const issue = await blocked(wrong);
+  const view = portfolioConflictView(issue, koru, uid, Date.now());
+  assert.deepEqual(view, { reason: 'order', peerKey: pairKey(btc), pairKey: pairKey(koru),
+    at: seen[0].at, equity: '200', qtyA: '4', qtyB: '-4' });
+  assert.equal(portfolioConflictView(issue, koru, '99', Date.now()), undefined);
+  assert.equal(seen[0].openOrders.length, 1);
+  peers[0] = working();
+  assert.equal(portfolioConflictView(issue, koru, uid, Date.now()), undefined);
+  // 本组另一合约历史单与他组活单同号，不能只指向后者。
+  self.job = { ...working().job!, plan, pending: null, lastOrders: [{ ...live, symbol: g, text: 'local' }] };
+  const duplicate = await blocked();
+  const ambiguous = portfolioConflictView(duplicate, koru, uid, Date.now());
+  assert.equal(ambiguous?.reason, 'ambiguous');
+  assert.equal(ambiguous?.peerKey, undefined);
+  self.job = null;
+  peers[0].inBatch = false;
+  assert.equal(portfolioConflictView(await blocked(), koru, uid, Date.now())?.reason, 'pending');
+  peers[0].pendingConflict = true;
+  const partial = await blocked({ accounts: new Response('', { status: 502 }) });
+  assert.equal(portfolioConflictView(partial, koru, uid, Date.now()), undefined);
+  peers[0] = working();
+  const ok = await fixture(ctx).account();
+  assert.equal(ok.positionsBySymbol?.[x], '0');
+  assert.equal(ok.openOrders.length, 0);
+});
 
 test('真实解析路径保留本组合约的身份时间、列表完整性和采证，ADL 核实不受其他组仓位与活单干扰', async () => {
   const peer = working(), self = ledger(koru, '4', '-4'), { ctx, seen } = scope(self, [peer], '20');

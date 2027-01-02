@@ -161,7 +161,7 @@ export function CrossExWorkbench(props: Props) {
   const needsReview = state.job?.status === 'review' || !!item?.attention;
   const tool = compact && screen !== 'overview' ? screen : panel ?? (active ? 'task' : item?.attention ? 'risk' : 'trade');
   const overview = !compact || screen === 'overview';
-  const position = item && workbenchPosition(state, item, vm.now, !account);
+  const position = item && workbenchPosition(state, item, vm.now, !account && !vm.portfolioConflict);
   const entry = position?.entry;
   const pair = vm.activePair;
   const single = state.configured && !portfolio
@@ -305,14 +305,14 @@ export function CrossExWorkbench(props: Props) {
     <header className="cxw-top">
       <strong><ArrowRightLeft size={22} aria-hidden="true" />CrossEx</strong>
       {!compact && state.configured && <>
-        <span>账户净值 <b>{amount(account?.equity)}</b> USD</span>
+        <span>账户净值 <b>{amount(account?.equity ?? vm.portfolioConflict?.equity)}</b> USD</span>
         <span title="本组可用，已扣除其他组合预留">可用保证金 <b>{amount(account?.available)}</b> USD</span>
         {risk && <span className="cxw-margin">初始占用 <b>{risk.imr.pct == null ? '—' : risk.imr.pct.toFixed(1) + '%'}</b>
           维持占用 <b className={risk.mmr.level !== 'normal' ? 'cx-warn' : ''}>{risk.mmr.pct == null ? '—' : risk.mmr.pct.toFixed(1) + '%'}</b></span>}
       </>}
       <span className="cxw-connection" data-ready={!!account} data-updating={vm.accountUpdating} role="status" title={'快照 ' + clock(state.now)}>
         {vm.switchingShort ? '切换中…' : vm.accountUpdating ? '更新中' : vm.loadingHistory ? '读取记录…' : vm.marketOnly ? '只读行情'
-          : !state.configured ? '未连接' : account ? '已连接' : '待刷新'}
+          : !state.configured ? '未连接' : account ? '已连接' : vm.portfolioConflict ? '归属待核' : '待刷新'}
       </span>
       <button type="button" disabled={vm.busy} aria-label="刷新" onClick={() => void vm.resource.refresh()}><RefreshCw size={16} aria-hidden="true" /></button>
       <button type="button" aria-label={state.configured ? '设置' : '连接账户'} title="账户与组合设置" onClick={() => open('settings')}>

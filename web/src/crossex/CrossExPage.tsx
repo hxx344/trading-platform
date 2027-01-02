@@ -16,12 +16,12 @@ import { Dividend, Quotes, QuoteSource, Risk } from './CrossExMarket.tsx';
 import { MakerAdvice, QuickSpread } from './CrossExMakerAdvice.tsx';
 import { CrossExWorkbench } from './CrossExWorkbench.tsx';
 import { CrossExCarry } from './CrossExCarry.tsx';
-import { portfolioLists } from './portfolio-form.ts';
+import { portfolioLists, portfolioTitle } from './portfolio-form.ts';
 import { CrossExPreview } from './CrossExPreview.tsx';
 import { OpeningMargin } from './OpeningMargin.tsx';
 import { PairLeverage } from './PairLeverage.tsx';
 import { OrderPreset } from '../shared/OrderPreset.tsx';
-import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, makerRepriceHint, marginLegLabels, modeLabel, num, shareUnit, spreadTerms, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
+import { closeQuickAmounts, closeSwitchPatch, DEFAULT_DRAFT, type Draft, estimateAmountDisplay, estimateDraftBatchUsd, formatDecimal, makerRepriceHint, marginLegLabels, modeLabel, num, shareUnit, spreadTerms, switchToQuantityPatch, toClose, VENUE } from './crossex-form.ts';
 import { useCrossEx, type CrossExVM } from './use-crossex.ts';
 import { useCrossExEntry } from './use-crossex-entry.ts';
 import { pairLeverageReceipt, reconciledNotice } from './crossex-display.ts';
@@ -400,10 +400,20 @@ function MarketOnlyNotice() {
   </Callout>;
 }
 
+const conflictReasons = {
+  evidence: '原单身份或成交证据有冲突',
+  pending: '未决委托与组合账本不符',
+  order: '当前挂单与原委托记录不符',
+  ambiguous: '多笔委托的归属无法区分',
+};
+
 function DeskNotices({ state, vm }: { state: State; vm: CrossExVM }) {
   const { banner, verified, pairReceipt } = vm;
   const localInfo = banner?.tone === 'info' || banner?.tone === 'success';
   const notice = !vm.switchingShort && state.notice;
+  const conflict = vm.portfolioConflict;
+  const peer = conflict?.peerKey && conflict.peerKey !== vm.activeKey && conflict.reason !== 'ambiguous'
+    ? state.portfolio?.pairs.find(row => row.key === conflict.peerKey && row.pending) : undefined;
   // 交易风险和错误没有关闭按钮。杠杆成功以当前账本为准，避免先关本地回执又被下一轮轮询打开。
   const coalesced = (localInfo && (banner.text === notice || pairLeverageReceipt(banner.text, vm.activePair))) ||
     (banner?.tone === 'warning' && !verified && banner.text === notice);
@@ -415,7 +425,12 @@ function DeskNotices({ state, vm }: { state: State; vm: CrossExVM }) {
     {verified && !pairReceipt && <details className="cx-receipt" key={vm.activeKey + notice}><summary>操作记录</summary><p>{notice}</p></details>}
     {notice && !reconciledNotice(notice) && !verified &&
       <Callout tone={notice.startsWith('执行账本暂不可写') ? 'error' : 'warning'}>{notice}</Callout>}
-    {!vm.switchingPair && !vm.accountUpdating && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
+    {conflict ? <Callout tone="error" action={peer && !vm.busy && !vm.stopBusy
+      ? { label: '查看待核组合', onClick: () => vm.selectPair(peer.pair) } : undefined}>
+      <strong>{peer ? portfolioTitle(peer.pair) : '同账户组合'}</strong> 的{conflictReasons[conflict.reason]}，请按原号核对委托和逐笔成交。
+      <p>全户快照 {clock(conflict.at)} · 净值 {formatDecimal(conflict.equity, 2)} USD ·
+        两腿实仓为全户合计，尚未分仓。</p>
+    </Callout> : !vm.switchingPair && !vm.accountUpdating && state.accountError && <Callout tone="error">{state.accountError}</Callout>}
   </>;
 }
 

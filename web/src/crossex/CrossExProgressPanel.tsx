@@ -101,6 +101,9 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
   const [detail, setDetail] = useState<'order' | 'plan' | 'log' | null>(null);
   const routine = vm.routine;
   const message = taskMessage(job, routine);
+  const [stopCheck, priorCheck] = job.pushChecks ?? [];
+  const lastRetry = paused && stopCheck?.result === '已停止自动恢复，转人工核对' &&
+    stopCheck.at === job.updatedAt && priorCheck?.result === '继续自动复查' && priorCheck.at <= stopCheck.at ? priorCheck : null;
   const last = job.lastOrders[0];
   const conflict = state.pendingConflict || state.iocConflict;
   const unit = sizeLabel(baseCoinOf(pair.legA.symbol) ?? '标的单位');
@@ -252,6 +255,7 @@ export function CrossExProgressPanel({ vm, job, state, onExpired, taskHost }: {
     </div>
     <div className="panel-body">
       {message && <p className={review ? 'err' : 'cx-job-message'} role="status">{message}</p>}
+      {lastRetry && <p className="muted">上次自动复查（{stamp(lastRetry.at)}）{lastRetry.reason.replace(/^自动恢复时，/, '')}</p>}
       {last && (last.status === 'REJECT' || last.status === 'FAIL') && <p className="cx-last-rejection">
         上笔委托 · {VENUE[last.venue]} {last.status} · {rejectionNote(last)}
       </p>}

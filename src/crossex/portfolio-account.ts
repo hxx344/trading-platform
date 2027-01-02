@@ -1,16 +1,16 @@
 import Decimal from '../vendor/decimal.mjs';
 import { sameFillAverage } from './evidence-facts.ts';
 import {
-  accountOrderVerified, AccountDataError, classify, cleanMakerFields, makerBase, portfolioReadOptions,
+  accountOrderVerified, AccountDataError, classify, cleanMakerFields, completeAccountLists, makerBase, portfolioReadOptions,
   positionVetoes, projectAccountEvidence, projectedTerminalError, pushedOrder, ReadFailure, readVeto, TerminalOpenOrdersError,
   type PositionVeto,
 } from './client.ts';
 import type { Ledger } from './ledger.ts';
-import { accountPosFor, intentSymbol, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap, parseSymbolInfo, resolvePair } from './pair.ts';
+import { accountPosFor, intentSymbol, legacyKoruSymbol, ownedQtyFor, ownedSymbolMap, pairKey, parseSymbolInfo, resolvePair } from './pair.ts';
 import { adlPeerOwned } from './portfolio-adl.ts';
 import { groupDetail } from './portfolio-cost.ts';
 import type { PrivatePush } from './private-stream.ts';
-import { isMakerTif, isMarketOrder, LEGACY_VENUES, type Account, type CrossExClient, type Intent, type Order, type PositionDetail } from './types.ts';
+import { isMakerTif, isMarketOrder, LEGACY_VENUES, type Account, type CrossExClient, type Intent, type Order, type PairConfig, type PositionDetail, type State } from './types.ts';
 
 export interface PortfolioAccountContext {
   self: () => Readonly<Ledger>;
@@ -25,6 +25,7 @@ export interface PortfolioAccountContext {
 const D = Decimal.clone({ precision: 144 });
 type Positions = Pick<Account, 'positions' | 'positionsBySymbol' | 'peerPositionsBySymbol'>;
 type Pending = {
+  source: Source;
   intent: Intent; id: string | null; credited: string; floor: string;
   conflict: boolean; sentAt: number | null;
 };
@@ -32,6 +33,31 @@ type Source = Readonly<Ledger>;
 type Row = Record<string, unknown>;
 const mismatch = 'CrossEx 共享仓位与组合归属不符，请先核实实仓和原单';
 const inconsistent = 'CrossEx 组合委托身份或成交证据冲突，请按原号核实';
+
+// 仅本次完整读取后的分仓异常可附带展示依据。异常原文、交易拒绝及局部读取的语义不变。
+type ConflictView = NonNullable<State['portfolioConflict']>;
+const orderConflicts = new WeakMap<AccountDataError, {
+  reason: ConflictView['reason'];
+  peer?: Source;
+  read?: { raw: Account; current: () => boolean };
+}>();
+
+function orderConflict(reason: ConflictView['reason'], peer?: Source): never {
+  const error = new AccountDataError(inconsistent);
+  orderConflicts.set(error, { reason, peer });
+  throw error;
+}
+
+export function portfolioConflictView(error: unknown, pair: PairConfig, uid: string, now: number): ConflictView | undefined {
+  const issue = error instanceof AccountDataError && orderConflicts.get(error);
+  if (!issue || !issue.read?.current()) return;
+  const { raw } = issue.read;
+  if (raw.uid !== uid || raw.peerPositionsBySymbol || !completeAccountLists(raw) ||
+      !Number.isSafeInteger(raw.at) || raw.at > now || now - raw.at >= 6000) return;
+  const peer = issue.peer?.activePair ?? (issue.peer?.job && resolvePair(issue.peer.job.plan));
+  return { reason: issue.reason, ...(peer && { peerKey: pairKey(peer) }), pairKey: pairKey(pair),
+    at: raw.at, equity: raw.equity, qtyA: accountPosFor(raw, pair.legA.symbol), qtyB: accountPosFor(raw, pair.legB.symbol) };
+}
 
 function requireFact(value: unknown, message: string): asserts value {
   if (!value) throw new AccountDataError(message);
@@ -46,18 +72,18 @@ function pending(s: Source): Pending[] {
   const items: Pending[] = [];
   const { job, iocEvidence: ioc } = s;
   if (job?.pending) items.push({
-    intent: job.pending, id: s.pendingId, sentAt: s.pendingAt,
+    source: s, intent: job.pending, id: s.pendingId, sentAt: s.pendingAt,
     credited: isMakerTif(job.pending.tif) ? job.makerFilled ?? '0' : '0',
     floor: s.pendingFill, conflict: !!(s.pendingConflict || s.pendingIdentityConflict || s.pendingOrderRegressed),
   });
   if (job?.ioc) items.push({
-    intent: job.ioc, id: ioc?.pendingId ?? null, sentAt: s.pendingAt,
+    source: s, intent: job.ioc, id: ioc?.pendingId ?? null, sentAt: s.pendingAt,
     credited: '0', floor: ioc?.pendingFill ?? '0',
     conflict: !ioc || !!(ioc.pendingConflict || ioc.pendingIdentityConflict || ioc.pendingOrderRegressed),
   });
   const reb = s.rebalance?.pending;
   if (reb) items.push({
-    intent: reb.intent, id: reb.orderId, sentAt: reb.sentAt,
+    source: s, intent: reb.intent, id: reb.orderId, sentAt: reb.sentAt,
     credited: '0', floor: reb.filled, conflict: reb.conflict || !!reb.orderRegressed,
   });
   return items;
@@ -93,11 +119,13 @@ function ownership(context: PortfolioAccountContext, uid: string, adl = false) {
       const key = intentSymbol(intent);
       const side = (intent.side === 'BUY' ? 1 : -1) * (intent.reduceOnly ? -1 : 1);
       const owned = quantity(ownedQtyFor(peer, key));
-      requireFact(!conflict && peer.inBatch && intent.text && !moving.has(key) &&
+      if (moving.has(key)) orderConflict('ambiguous');
+      if (conflict) orderConflict('evidence', peer);
+      if (!(peer.inBatch && intent.text &&
         parseSymbolInfo(key)?.venue === intent.venue && signFor(peer, key) === side &&
         quantity(intent.qty).gt(0) && quantity(item.credited).gte(0) && quantity(item.credited).lte(intent.qty) &&
         (!intent.reduceOnly || quantity(intent.qty).minus(item.credited).lte(owned.abs())) &&
-        quantity(item.floor).gte(0) && quantity(item.floor).lte(intent.qty), inconsistent);
+        quantity(item.floor).gte(0) && quantity(item.floor).lte(intent.qty))) orderConflict('pending', peer);
       active.push(item);
       moving.set(key, item);
     }
@@ -131,10 +159,10 @@ function retainOrders(orders: Order[], scope: Ownership) {
   const result = orders.filter(order => {
     const hits = scope.active.filter(p => order.id === p.id || order.text === p.intent.text);
     if (!hits.length) return true;
-    requireFact(hits.length === 1 && !ids.has(order.id) && !texts.has(order.text) &&
-      !scope.ownOrders.some(p => order.id === p.id || order.text === p.intent.text) &&
-      !scope.self.job?.lastOrders.some(p => p.id === order.id || p.text === order.text) &&
-      sameOrder(order, hits[0]), inconsistent);
+    if (hits.length !== 1 || ids.has(order.id) || texts.has(order.text) ||
+        scope.ownOrders.some(p => order.id === p.id || order.text === p.intent.text) ||
+        scope.self.job?.lastOrders.some(p => p.id === order.id || p.text === order.text)) orderConflict('ambiguous');
+    if (!sameOrder(order, hits[0])) orderConflict('order', hits[0].source);
     ids.add(order.id);
     texts.add(order.text);
     return false;
@@ -361,7 +389,8 @@ export function portfolioClient(raw: CrossExClient, context: PortfolioAccountCon
   const client: CrossExClient = Object.create(raw);
   client.account = async (watch, expected, options) => {
     const current = readContext(context);
-    const opts = context.peers().length ? portfolioReadOptions(options, {
+    const self = context.self(), peers = context.peers().slice();
+    const opts = peers.length ? portfolioReadOptions(options, {
       orders: (orders, uid) => retainOrders(orders, ownership(context, uid)),
       positions: (observed, uid) => projectPositions(observed, ownership(context, uid)),
     }) : options;
@@ -374,7 +403,21 @@ export function portfolioClient(raw: CrossExClient, context: PortfolioAccountCon
       return projectError(error, current);
     }
     if (options?.refreshActive?.() === false) throw new AccountDataError('挂单保活已失效');
-    return projectAccount(account, current);
+    try { return projectAccount(account, current); }
+    catch (error) {
+      const issue = error instanceof AccountDataError && orderConflicts.get(error);
+      if (issue && peers.length) {
+        // 读取账户、行情或历史时，其他组合也可能核清、换单或换绑。仅展示整次读取期间未变的同户现场。
+        issue.read = { raw: account, current: () => {
+          const latest = context.peers();
+          return context.self() === self && self.binding?.uid === account.uid &&
+            latest.length === peers.length && peers.every((p, i) =>
+              p === latest[i] && p.bindingVersion === self.bindingVersion && p.binding?.uid === account.uid &&
+              p.binding.fingerprint === self.binding?.fingerprint);
+        } };
+      }
+      throw error;
+    }
   };
   if (raw.adlAccount) client.adlAccount = async opts => {
     const current = readContext(context);

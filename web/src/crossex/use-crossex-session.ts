@@ -12,7 +12,7 @@ import { confirmedStepUpRefusal, handleCrossExSendError, type StepUpFailure } fr
 import { matchesPortfolio } from './portfolio-form.ts';
 import { useCrossExRead } from './use-crossex-read.ts';
 import { useCrossExInputs, useCrossExDrafts, errorText } from './use-crossex-drafts.ts';
-import { canDismissReceipt, currentTaskAccount, pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
+import { canDismissReceipt, currentPortfolioConflict, currentTaskAccount, pairLeverageReceipt, routineMaker, verifiedLeverageNotice } from './crossex-display.ts';
 
 type Operation = 'setup' | 'leverage' | 'settle-leverage' | 'start' | 'control' | 'balance' | 'rebalance' | 'rebalance-config' | 'portfolio';
 const ADL_REARM = '计价方式已变化，请重新开启 ADL 自动只减';
@@ -313,6 +313,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     livePreview, setPreview, liveBalancePreview, setBalancePreview, liveRebalancePreview, setRebalancePreview,
   };
   const view = {
+    portfolioConflict: state && !unavailable && !switching && !resource.error ? currentPortfolioConflict(state, activeKey, now) : null,
     accountUpdating: read.accountUpdating, historyChanging: read.historyChanging,
     routine: !!job && !!state && routineMaker(job, state, unavailable || halting || switchingShort, now),
     boardExitHost, setBoardExitHost, earningsExitHost, setEarningsExitHost,

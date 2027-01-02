@@ -22,6 +22,9 @@ import type { FundingWindowHours } from '../../../src/vendor/perpetual-funding-h
 import { createScannerDataPairSelector, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
 import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import { breakEvenLimitHours, filterOpportunities, opportunityFilterCount } from './perpetual-opportunity-filters.ts';
+import type { OpportunityFilters } from './perpetual-scanner.ts';
+import type { NativeSpreadImportOptions } from '../native-spread/native-spread-form.ts';
 import { pendingScannerSortCount, nextScannerSort, scannerSortRequirements, sortScannerRows, type ScannerSort, type ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { normalizeCapitalAssumptions, type CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
 import { readPerpetualChartSelection, type PerpetualChartSelection } from './perpetual-chart-state.ts';
@@ -93,19 +96,17 @@ const PerpetualVarQuoteBanner = lazy(() => import('./PerpetualVarDetail.tsx').th
 
 // 链接对应的筛选只在本次查看生效。用户修改哪一项，就只释放那一项。
 type OpportunityOverrides = {
-  pair?: { longExchange?: string; shortExchange?: string };
+  longExchange?: string;
+  shortExchange?: string;
   view?: 'rank';
   search?: string;
   favoritesOnly?: false;
   spreadMin?: '0' | '';
   spreadMax?: '';
 };
-const emptyPair: NonNullable<OpportunityOverrides['pair']> = {};
 function opportunityOverrides(params: URLSearchParams): OpportunityOverrides {
   const { symbol, ...pair } = opportunityLink(params);
-  const overrides: OpportunityOverrides = {};
-  if (pair.longExchange || pair.shortExchange) overrides.pair = pair;
-  return symbol ? { ...overrides, view: 'rank', search: symbol, favoritesOnly: false, spreadMin: '0', spreadMax: '' } : overrides;
+  return symbol ? { ...pair, view: 'rank', search: symbol, favoritesOnly: false, spreadMin: '0', spreadMax: '' } : pair;
 }
 
 // Ported from modules/monitor/app/perpetual-panel.tsx at workbench 7745181.
@@ -146,7 +147,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   const {
     varPrefs, setVarPrefs,
     filters: savedFilters, setFilters,
-    scanner, setScanner,
+    scanner: savedScanner, setScanner,
     scannerSort, setScannerSort,
     capitalAssumptions, setCapitalAssumptions,
     principal, setPrincipal,
@@ -157,7 +158,14 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   const [openGroup, setOpenGroup] = useState<string | null>(null);
   const [{ view: savedView, filtersOpen }, changeDisplay] = useListFilters('perpetual', { view: ['rank', 'quotes'], filtersOpen: false });
   const [overrides, setOverrides] = useState(() => opportunityOverrides(new URL(location.href).searchParams));
-  const hubPair = overrides.pair ?? emptyPair;
+  const opportunity = useMemo(() => ({
+    ...savedScanner.opportunity,
+    longExchange: overrides.longExchange ?? savedScanner.opportunity.longExchange,
+    shortExchange: overrides.shortExchange ?? savedScanner.opportunity.shortExchange,
+  }), [savedScanner.opportunity, overrides.longExchange, overrides.shortExchange]);
+  const scanner = useMemo(() => ({ ...savedScanner, opportunity }), [savedScanner, opportunity]);
+  const opportunityCount = opportunityFilterCount(scanner.opportunity);
+  const invalidDays = breakEvenLimitHours(scanner.opportunity) === undefined;
   const view = overrides.view ?? savedView;
   const filters = useMemo(() => ({
     ...savedFilters,
@@ -252,7 +260,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         // 站内导航只改 hash，清掉新页面继承的临时条件。后退仍能回到原链接。
         if (view === 'new-chart' || (location.search === activeSearchRef.current && (view === 'chart' || view === 'positions' || view === 'funding-ranking'))) {
           history.replaceState(history.state, '', withoutMonitorLink(location.href));
-        } else if (location.search === activeSearchRef.current && (selection.search || selection.pair)) {
+        } else if (location.search === activeSearchRef.current && (selection.search || selection.longExchange || selection.shortExchange)) {
           history.replaceState(history.state, '', withoutOpportunityLink(location.href));
         }
         return;
@@ -338,24 +346,31 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   }, [paused, inspection, opportunitiesActive, view, data, rankingFilters, now, selectRanking, qualityBudget, fx, varModeActive, varPrefs.onlyVariational, varSynthesis.rows]);
   const categoryRanking = useMemo(() => fullRanking.filter(row => {
     if (!categorySet.has(scannerPairCategory(row))) return false;
-    if (hubPair.longExchange && row.long.exchange !== hubPair.longExchange) return false;
-    if (hubPair.shortExchange && row.short.exchange !== hubPair.shortExchange) return false;
     if (varModeActive && varPrefs.stabilityFilter !== 'all') {
       const meta = activeVarMetaByKey.get(perpetualSpreadKey(row));
       if (!matchesVarStabilityFilter(meta, varPrefs.stabilityFilter)) return false;
     }
     return true;
-  }), [fullRanking, hubPair, categorySet, varModeActive, varPrefs.stabilityFilter, activeVarMetaByKey]);
+  }), [fullRanking, categorySet, varModeActive, varPrefs.stabilityFilter, activeVarMetaByKey]);
+  const nativeImportOptions = useMemo<NativeSpreadImportOptions>(() => ({
+    connected: nativeSpreadAvailable, now, staleAfterMs: data?.staleAfterMs ?? 30_000,
+    priceMode: filters.priceMode, opportunityKind: fundingSort ? "funding" : "spread",
+  }), [nativeSpreadAvailable, now, data?.staleAfterMs, filters.priceMode, fundingSort]);
+  const opportunityRanking = useMemo(() => paused ? categoryRanking : filterOpportunities(categoryRanking, scanner.opportunity, {
+    options: nativeImportOptions, crossExAvailable, capital: capitalAssumptions,
+    varMetaByKey: activeVarMetaByKey, varRestAt: activeVarRestAt, varStaleAfterMs: activeVarStaleAfterMs,
+  }), [paused, categoryRanking, scanner.opportunity, nativeImportOptions, crossExAvailable, capitalAssumptions,
+    activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs]);
   // Stage 1: apply High-FDV / Top-N and already-known low-liquidity rejection
   // before quote ranges and scanner-data batching so tail pairs never saturate wire batches.
   const curatedPreSelection = useMemo(() => {
     if (paused || (!curatedFdvActive && !curatedLiquidityActive)) {
-      return { matching: categoryRanking, pending: 0, needsMetricsFetch: false };
+      return { matching: opportunityRanking, pending: 0, needsMetricsFetch: false };
     }
     const matching: PerpetualSpread[] = [];
     let pending = 0;
     let needsMetricsFetch = false;
-    for (const row of categoryRanking) {
+    for (const row of opportunityRanking) {
       const res = evaluateCuratedPreFilter(row, truthPrefs, screenMeta, activeVarMetrics, now);
       if (res.state === "match") {
         matching.push(row);
@@ -365,7 +380,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       }
     }
     return { matching, pending, needsMetricsFetch };
-  }, [paused, curatedFdvActive, curatedLiquidityActive, categoryRanking, truthPrefs, screenMeta, activeVarMetrics, now]);
+  }, [paused, curatedFdvActive, curatedLiquidityActive, opportunityRanking, truthPrefs, screenMeta, activeVarMetrics, now]);
   // Apply inexpensive quote conditions first; the data queue always sees all
   // remaining candidates, before metric/history filtering and pagination.
   const quoteRangeSelection = useMemo(() => {
@@ -530,12 +545,13 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   }, [paused, rangeSelection.matching, effectiveScannerSort, sortUsesAsyncTruth, truthSelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, activeVarStatsWindow, depthReport, sortQualities, screenMeta]);
   const liveResults = opportunitiesActive && view === "rank" && !expired
     && !error && connection !== "error" && (data?.status === "live" || data?.status === "partial")
-    && ranges.valid && search === filters.search;
+    && ranges.valid && !invalidDays && search === filters.search;
   // Starring a row outside the favorites view should not move it.
   const orderFilters = useMemo(() => JSON.stringify(rankingFilters.favoritesOnly ? rankingFilters
     : { ...rankingFilters, favorites: undefined, favoritePairs: undefined }), [rankingFilters]);
   const readingScope = useMemo(() => liveResults ? {} : null, [liveResults, data?.streamId, ranges, orderFilters,
-    activeSort, scanner.groupByBase, scanner.categories, qualityBudget, truthPrefs, capitalAssumptions, varModeActive, varPrefs, hubPair]);
+    activeSort, scanner.groupByBase, scanner.categories, qualityBudget, truthPrefs, capitalAssumptions, varModeActive, varPrefs,
+    scanner.opportunity, nativeSpreadAvailable, crossExAvailable]);
   const selectCards = useCallback((displayed?: ReadonlyMap<string, string>) => shortlistOpportunities(
     !paused && readingScope && filters.priceMode === "book" ? truthSelection.matching : emptySpreads,
     fundingSort, qualityBudget, now, data?.staleAfterMs ?? 30_000, {
@@ -564,10 +580,10 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     return counts;
   }, [opportunitiesActive, quoteSelection, filters.priceMode, now, data?.staleAfterMs]);
   const itemPageSize = groups ? SCANNER_GROUP_PAGE_SIZE : 30;
-  const cacheable = opportunitiesActive && view === "rank" && fundingSort && !varModeActive && !paused && ranges.valid && search === filters.search;
+  const cacheable = opportunitiesActive && view === "rank" && fundingSort && !varModeActive && !paused && ranges.valid && !invalidDays && search === filters.search;
   const criteria = useMemo(() => cacheable ? criteriaId({ cacheRevision, rankingFilters, scanner, rangeInputs, activeSort,
-    truthPrefs, qualityBudget, capitalAssumptions, hubPair }) : null,
-  [cacheable, cacheRevision, rankingFilters, scanner, rangeInputs, activeSort, truthPrefs, qualityBudget, capitalAssumptions, hubPair]);
+    truthPrefs, qualityBudget, capitalAssumptions, nativeSpreadAvailable, crossExAvailable }) : null,
+  [cacheable, cacheRevision, rankingFilters, scanner, rangeInputs, activeSort, truthPrefs, qualityBudget, capitalAssumptions, nativeSpreadAvailable, crossExAvailable]);
   // A saved preview represents the actual top matches, independent of the reader's order.
   const cacheLeaders = useMemo(() => {
     if (!cacheable) return emptySpreads;
@@ -581,7 +597,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
   }, [cacheable, liveRanking, scanner.groupByBase, itemPageSize]);
   const cachedRanking = useCachedRanking({ criteria, data, now, interrupted: !!error || connection === 'error' || !!scannerError,
     total: categoryRanking.length, matched: ranking.length, pending: curatedPending + rangeSelection.pending + stabilitySelection.pending + truthSelection.pending,
-    candidates: curatedPreSelection.pending > 0 ? categoryRanking : candidateRanking, leaders: cacheLeaders, report: scannerData });
+    candidates: curatedPreSelection.pending > 0 ? opportunityRanking : candidateRanking, leaders: cacheLeaders, report: scannerData });
   const totalItems = view === "rank" ? groups ? groups.length : ranking.length : quoteSelection.keys.length;
   const totalPages = Math.max(1, Math.ceil(totalItems / itemPageSize));
   const visiblePage = Math.max(1, Math.min(paused ? inspection.page : page, totalPages));
@@ -795,7 +811,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     if (!preset && (Object.hasOwn(update, 'exchanges') || Object.hasOwn(update, 'crossCurrency'))) {
       setTruthPrefs(previous => isCrossExPreset(previous.activePreset) ? { ...previous, activePreset: null } : previous);
     }
-    if (Object.hasOwn(update, 'search')) releaseOverrides('search', 'pair');
+    if (Object.hasOwn(update, 'search')) releaseOverrides('search', 'longExchange', 'shortExchange');
     if (Object.hasOwn(update, 'favoritesOnly')) releaseOverrides('favoritesOnly');
     setInspection(null); setFilters(previous => rankingBasis({ ...previous, ...update })); setPage(1);
     if (Object.hasOwn(update, "sortBy")) setScannerSort(null);
@@ -813,7 +829,17 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       ...previous, [id]: { ...previous[id], [bound]: value },
     }));
   }
-  function clearRanges() { releaseOverrides('spreadMin', 'spreadMax'); setInspection(null); setPage(1); setRangeInputs(parseScannerRangeInputs(null)); }
+  function updateOpportunity(patch: Partial<OpportunityFilters>) {
+    if (patch.longExchange !== undefined) releaseOverrides('longExchange');
+    if (patch.shortExchange !== undefined) releaseOverrides('shortExchange');
+    setInspection(null); setOpenGroup(null); setPage(1);
+    setScanner(previous => ({ ...previous, opportunity: { ...previous.opportunity, ...patch } }));
+  }
+  function clearRanges() {
+    releaseOverrides('spreadMin', 'spreadMax');
+    updateOpportunity(defaultScannerPreferences.opportunity);
+    setRangeInputs(parseScannerRangeInputs(null));
+  }
   function closeRanges() { changeDisplay({ filtersOpen: false }); document.getElementById("perpetual-filter-toggle")?.focus({ preventScroll: true }); }
   function changeView(next: "rank" | "quotes") { releaseOverrides('view'); setInspection(null); changeDisplay({ view: next }); setPage(1); }
   function clearDefaultSpreadBoundIfNeeded() {
@@ -1000,7 +1026,10 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
               : "正在加载 CoinGecko 市值与 FDV 排名，就绪后自动筛选高 FDV 标的；也可切「全市场」查看。")
           : null)
     : null;
-  const rangeEmptyMessage = !ranges.valid ? "请修正筛选框中标出的无效范围。"
+  const rangeEmptyMessage = invalidDays ? "请在筛选面板输入大于 0 的回本天数。"
+    : !ranges.valid ? "请修正筛选框中标出的无效范围。"
+    : opportunityCount && categoryRanking.length && !opportunityRanking.length
+      ? "没有组合符合当前交易入口、回本时间或多空交易所条件。请检查交易所范围或放宽筛选。"
     : fundamentalsNotice && categoryRanking.length > 0 && !ranking.length
       ? fundamentalsNotice
     : curatedPending > 0 && categoryRanking.length > 0 && !ranking.length
@@ -1051,6 +1080,8 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       expired={expired}
       filters={filters}
       filtersOpen={filtersOpen}
+      onUpdateOpportunity={updateOpportunity}
+      allVenues={allVenues}
       ranges={ranges}
       rangeInputs={rangeInputs}
       scanner={scanner}
@@ -1113,6 +1144,8 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       onOpenAlerts={() => openTool("alerts")}
       ranges={ranges}
       categoryRankingLength={categoryRanking.length}
+      opportunityCount={opportunityCount}
+      invalidDays={invalidDays}
       rankingLength={ranking.length}
       rangePending={rangeSelection.pending}
       rangeMissing={rangeSelection.missing}
@@ -1203,7 +1236,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         activeVarMetaByKey={activeVarMetaByKey}
         activeVarRestAt={activeVarRestAt}
         activeVarStaleAfterMs={activeVarStaleAfterMs}
-        nativeSpreadAvailable={nativeSpreadAvailable}
+        nativeImportOptions={nativeImportOptions}
         crossExAvailable={crossExAvailable}
         depthReport={depthReport}
         targetNotional={truthPrefs.targetNotional}

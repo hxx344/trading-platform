@@ -5,7 +5,7 @@ import { createPerpetualScannerDataService } from '../../src/vendor/perpetual-sc
 import { monitorScopes } from '../../src/shell-view.ts';
 import { emptyNativePortfolioView } from '../../src/dual-leg/native-portfolio.ts';
 import { fundingRankingHttp } from '../../src/service/funding-ranking.ts';
-import { mobile, openPage, serve } from './fixture.mjs';
+import { mobile, openPage, serve, viewport } from './fixture.mjs';
 import { homeViews } from './loading-fixture.mjs';
 import { browser } from './monitor-loading-fixture.mjs';
 
@@ -245,6 +245,61 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   } };
 }
 
+test('机会筛选沿用回本收益列，叠加稳健门槛，桌面手机共用偏好与临时方向', async t => {
+  const { page } = await openStabilityWorkspace(t);
+  const home = page.url();
+  const row = page.locator('.scanner-table-wrap tr.scanner-chart-row').filter({ hasText: 'STEADY' });
+  const picks = page.getByRole('region', { name: '优先核对' }).locator('.perp-pick');
+  const select = name => page.getByRole('combobox', { name, exact: true });
+  const days = select('回本时间'), long = select('做多交易所'), short = select('做空交易所');
+  await row.waitFor();
+  assert.match(await row.locator('[data-column=breakEven]').innerText(), /天.*回本/);
+  await page.locator('#perpetual-filter-toggle').click();
+  assert.equal(await days.inputValue(), 'all');
+  await days.selectOption('3');
+  await row.waitFor({ state: 'detached' });
+  assert.equal(await picks.count(), 0);
+  await days.selectOption('7');
+  await row.waitFor();
+  await picks.first().waitFor();
+  assert.equal(await page.locator('[data-funding-stability-toggle]').getAttribute('aria-pressed'), 'true');
+  await days.selectOption('custom');
+  const custom = page.getByLabel('自定义回本天数');
+  await custom.fill('0');
+  await page.getByText('请输入大于 0 的天数', { exact: true }).waitFor();
+  assert.equal(await row.count(), 0);
+  await custom.fill('6.5');
+  await long.selectOption('binance');
+  await short.selectOption('bybit');
+  await row.waitFor();
+  for (const size of [viewport, mobile]) {
+    await page.setViewportSize(size);
+    await page.locator('#perpetual-filter-toggle').scrollIntoViewIfNeeded();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth
+      && document.querySelector('#perpetual-filters').scrollWidth <= document.querySelector('#perpetual-filters').clientWidth), true);
+    if (process.env.TP_FILTER_SHOTS) await page.screenshot({ path: process.env.TP_FILTER_SHOTS + '/opportunity-' + size.width + '.png' });
+  }
+  await short.selectOption('binance');
+  await row.waitFor({ state: 'detached' });
+  await short.selectOption('bybit');
+  await page.reload();
+  await row.waitFor();
+  assert.equal(await custom.inputValue(), '6.5');
+  assert.equal(await long.inputValue(), 'binance');
+  assert.equal(await short.inputValue(), 'bybit');
+  await page.goto(new URL('/?longExchange=bybit&shortExchange=binance#/perpetual', home).href);
+  assert.equal(await long.inputValue(), 'bybit');
+  await long.selectOption('');
+  assert.equal(await short.inputValue(), 'binance');
+  await page.goto(home);
+  await row.waitFor();
+  assert.equal(await long.inputValue(), '');
+  assert.equal(await short.inputValue(), 'bybit');
+  await page.getByRole('button', { name: '全部清除', exact: true }).click();
+  assert.equal(await short.inputValue(), '');
+  assert.equal(await days.inputValue(), 'all');
+});
+
 test('PEPE 稳定资金费排行可分别导入原生套利和 CrossEx，不发出交易请求', async t => {
   const { page } = await openStabilityWorkspace(t, { pepe: true });
   const row = page.locator('.scanner-table-wrap tbody tr').filter({ hasText: '1000PEPEUSDT' }).first();
@@ -260,6 +315,13 @@ test('PEPE 稳定资金费排行可分别导入原生套利和 CrossEx，不发�
   await page.route('**/api/native-spread/symbols', route => route.fulfill({ json: { symbols: ['PEPEUSDT'] } }));
   await native.waitFor();
   assert.ok(await native.isEnabled() && await cross.isEnabled(), await row.innerText());
+  const entryFilter = page.getByRole('combobox', { name: '交易入口' });
+  await entryFilter.selectOption('native');
+  await native.waitFor();
+  await page.locator('#perpetual-filter-toggle').click();
+  await page.getByRole('combobox', { name: '回本时间' }).selectOption('3');
+  assert.match(await row.locator('[data-column=breakEven]').innerText(), /已覆盖成本/);
+  await page.locator('#perpetual-filter-toggle').click();
   await native.scrollIntoViewIfNeeded();
   if (process.env.TP_CROSSEX_SCREENSHOTS) await page.screenshot({ path: 'output/playwright/pepe-ranking.png' });
   await native.click();
@@ -268,6 +330,9 @@ test('PEPE 稳定资金费排行可分别导入原生套利和 CrossEx，不发�
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
   await page.setViewportSize(mobile);
   await page.goBack();
+  await cross.waitFor();
+  assert.equal(await entryFilter.inputValue(), 'native');
+  await entryFilter.selectOption('crossex');
   await cross.waitFor();
   const symbols = ['BINANCE_FUTURE_1000PEPE_USDT', 'OKX_FUTURE_PEPE_USDT'];
   await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: {

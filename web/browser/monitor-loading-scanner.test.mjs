@@ -70,6 +70,31 @@ async function scannerPage(t, count, size, invalid, venues = ['binance', 'bybit'
   } };
 }
 
+test('指定多空交易所先筛全量再分组，暂停中改方向恢复第一页，固定顺序不留旧代表腿', async t => {
+  const { page } = await scannerPage(t, 24, undefined, undefined, ['binance', 'bybit', 'okx']);
+  const matches = count => page.getByLabel('全量筛选状态').getByText('匹配 ' + count, { exact: true }).waitFor();
+  const rows = page.locator('.scanner-table-wrap tr.scanner-chart-row');
+  const preview = page.getByRole('complementary', { name: '组合快速查看' });
+  await matches(144);
+  await page.getByRole('button', { name: '固定顺序' }).click();
+  await page.getByRole('button', { name: '下一页' }).click();
+  await rows.first().locator('.scanner-preview-toggle').click();
+  await preview.getByText('列表已暂停').waitFor();
+  await page.locator('#perpetual-filter-toggle').click();
+  await page.getByLabel('做多交易所', { exact: true }).selectOption('bybit');
+  await matches(48);
+  await page.getByLabel('做空交易所', { exact: true }).selectOption('binance');
+  await matches(24);
+  await preview.getByText('本页首行').waitFor();
+  assert.equal(await rows.count(), 20);
+  assert.equal(await rows.locator('.scanner-group-toggle').count(), 0);
+  for (const label of await rows.locator('.scanner-preview-toggle').evaluateAll(nodes => nodes.map(n => n.ariaLabel))) {
+    assert.match(label, /做多 bybit .*做空 binance/);
+  }
+  await page.getByRole('button', { name: '下一页' }).click();
+  assert.equal(await rows.count(), 4);
+});
+
 test('固定排行第二页保留展开币种，代表腿撤销后预览、暂停和核验使用新组合', async t => {
   const { page, snapshot } = await scannerPage(t, 24, undefined, undefined, ['binance', 'bybit', 'okx']);
   const matches = count => page.getByLabel('全量筛选状态').getByText('匹配 ' + count, { exact: true }).waitFor();

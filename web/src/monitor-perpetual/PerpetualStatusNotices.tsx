@@ -31,6 +31,8 @@ export interface PerpetualStatusNoticesProps {
   onOpenAlerts: () => void;
   ranges: CompiledScannerRanges;
   categoryRankingLength: number;
+  opportunityCount: number;
+  invalidDays: boolean;
   rankingLength: number;
   rangePending: number;
   rangeMissing: number;
@@ -108,8 +110,8 @@ export function PerpetualStatusNotices(props: PerpetualStatusNoticesProps) {
     {props.children}
     <div className="perp-scan-diagnostics">
     <RelatedPositions market="perpetual" symbols={contextBases} onExpired={onExpired} extra={<button type="button" className="detail-side-action" aria-expanded={toolsOpen && alertsOpen} aria-controls="perpetual-alert-region" onClick={onOpenAlerts}><Bell size={13} aria-hidden="true"/>提醒设置</button>}/>
-    {view === 'rank' && (ranges.active.length > 0 || truthGuardCount > 0 || stabilityFilterActive) ? <div className="scanner-filter-progress" role="status" aria-label="全量筛选状态">
-      {!ranges.valid ? <span className="scanner-filter-pending">请修正无效范围</span> : <>
+    {view === 'rank' && (ranges.active.length > 0 || props.opportunityCount > 0 || truthGuardCount > 0 || stabilityFilterActive) ? <div className="scanner-filter-progress" role="status" aria-label="全量筛选状态">
+      {!ranges.valid || props.invalidDays ? <span className="scanner-filter-pending">请修正无效范围</span> : <>
         <span>筛选范围：全部 {categoryRankingLength} 个候选组合</span><span>匹配 {rankingLength}</span>
         {rejected > 0 ? <span>未达条件 {rejected}</span> : null}
         {curatedPending > 0 ? <span className="scanner-filter-pending">精选元数据/流动性待补齐 {curatedPending}</span> : null}

@@ -12,6 +12,7 @@ import { perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from 
 import type { PerpetualExchange, PerpetualPriceMode, PerpetualQuote } from '../../../src/vendor/perpetual-types.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
 import { scannerCapitalMetrics } from './perpetual-capital.ts';
+import { varImportMeta } from './perpetual-opportunity-filters.ts';
 import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
 import type { ScannerSort, ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { annualizedFundingPercent, SCANNER_ROW_BUDGET, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
@@ -55,7 +56,7 @@ export interface PerpetualScannerTableProps {
   activeVarMetaByKey: Map<string, VarPairMeta>;
   activeVarRestAt: number | null;
   activeVarStaleAfterMs: number;
-  nativeSpreadAvailable: boolean;
+  nativeImportOptions: NativeSpreadImportOptions;
   crossExAvailable: boolean;
   onExpired: () => void;
   depthReport: PerpetualDepthVerifyReport | null;
@@ -112,7 +113,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     view, fundingSort, netSort, filters, totalItems, quotes, quoteRows, rows, venues, allVenues, fx = null,
     now, readNow, staleAfterMs, dataStatus, dataGeneratedAt, paused, previewOnly, expanded, previewKey,
     visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsWindow = null, varStatsUnsupported,
-    activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeSpreadAvailable, crossExAvailable,
+    activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeImportOptions, crossExAvailable,
     depthReport, targetNotional,
     qualities, favoritePairs, qualityReport, fundingScenarios, capitalAssumptions, principal,
     rowGroups, openGroup, openPageGroup, shownChildren, lastShownKey,
@@ -125,7 +126,6 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     onResetFilters, curatedActive = false, onSwitchToAllMarket, stabilityFilterActive = false, onDisableStabilityFilter, onChangePage, onFocusGroupSearch,
   } = props;
 
-  const nativeImportOptions: NativeSpreadImportOptions = { connected: nativeSpreadAvailable, now, staleAfterMs, priceMode: filters.priceMode, opportunityKind: fundingSort ? 'funding' : 'spread' };
   return <CrossExImportScope expanded={expanded} rows={crossExAvailable && view === 'rank' ? rows : []}
     options={nativeImportOptions} readNow={readNow} onExpired={props.onExpired}>
     <div className="scanner-rank-list" id="spread-results" tabIndex={-1}>
@@ -160,10 +160,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const varMeta = activeVarMetaByKey.get(rowKey);
         const isVar = Boolean(varMeta);
         const pairLabel = `${row.base}，做多 ${allVenues.get(row.long.exchange)?.name ?? row.long.exchange} ${row.long.symbol}，做空 ${allVenues.get(row.short.exchange)?.name ?? row.short.exchange} ${row.short.symbol}`;
-        const varNativeMeta = varMeta ? {
-          varItem: varMeta.varItem, varSide: varMeta.varSide, extVenue: varMeta.extVenue,
-          extSymbol: varMeta.extSymbol, extQuote: varMeta.extQuote, restAt: activeVarRestAt, restStaleAfterMs: activeVarStaleAfterMs,
-        } : undefined;
+        const varNativeMeta = varMeta ? varImportMeta(varMeta, activeVarRestAt, activeVarStaleAfterMs) : undefined;
         const quality = isVar ? null : qualities.get(rowKey)!;
         const isFavorite = favoritePairs.has(rowKey);
         const history = isVar ? undefined : pairQualityHistory(row, qualityReport);

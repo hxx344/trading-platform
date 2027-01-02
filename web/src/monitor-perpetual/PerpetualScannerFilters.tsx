@@ -1,5 +1,9 @@
 // 复制自 project-aggregation 工作台 modules/monitor/app/perpetual-scanner-filters.tsx（提交 c84ba27）。改动：导入路径与真实性防线配置。
 import type { ScannerRangeId, ScannerRangeInputs, CompiledScannerRanges } from "./perpetual-scanner-filters.ts";
+import type { PerpetualExchange } from "../../../src/vendor/perpetual-types.ts";
+import type { OpportunityFilters } from "./perpetual-scanner.ts";
+import { breakEvenLimitHours } from "./perpetual-opportunity-filters.ts";
+import { VARIATIONAL_EXCHANGE_ID } from "./perpetual-variational.ts";
 import {
   defaultCuratedFundingStabilityFilter, defaultStrictFundingStabilityFilter,
   hasCuratedFdvGuard, normalizeTargetNotional,
@@ -21,8 +25,12 @@ const groups: { title: string; help: string; rows: { id: ScannerRangeId; label: 
   ] },
 ];
 
-export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode = true, onChange, onUpdateTruth, onClear, onClose }: {
+export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode = true, opportunity, venues, selected, onUpdateOpportunity, onChange, onUpdateTruth, onClear, onClose }: {
   inputs: ScannerRangeInputs;
+  opportunity?: OpportunityFilters;
+  venues: ReadonlyMap<string, PerpetualExchange>;
+  selected: ReadonlySet<string> | null;
+  onUpdateOpportunity: (patch: Partial<OpportunityFilters>) => void;
   compiled: CompiledScannerRanges;
   truthPrefs?: PerpetualTruthPreferences;
   fundingMode?: boolean;
@@ -49,9 +57,44 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode 
     });
   };
   const fs = truthPrefs?.fundingStability;
+  const invalidDays = opportunity && breakEvenLimitHours(opportunity) === undefined;
   return <section id="perpetual-filters" className="scanner-range-panel" aria-label="套利组合范围筛选" onKeyDown={event => {
     if (event.key === "Escape") onClose();
   }}>
+    {opportunity && <div className="scanner-opportunity-filters">
+      <div className="scanner-truth-grid">
+        <label>回本时间
+          <select value={opportunity.breakEvenDays} aria-label="回本时间"
+            onChange={event => onUpdateOpportunity({ breakEvenDays: event.target.value as OpportunityFilters["breakEvenDays"] })}>
+            <option value="all">不限</option>
+            {["3", "7", "14"].map(days => <option key={days} value={days}>≤ {days} 天</option>)}
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        {opportunity.breakEvenDays === "custom" && <label>最多天数
+          <input aria-label="自定义回本天数" inputMode="decimal" maxLength={12} placeholder="可填小数" value={opportunity.customDays}
+            aria-invalid={invalidDays} aria-describedby={invalidDays ? "scanner-days-error" : undefined}
+            onChange={event => onUpdateOpportunity({ customDays: event.target.value })}/>
+          {invalidDays && <small id="scanner-days-error" className="scanner-range-error">请输入大于 0 的天数</small>}
+        </label>}
+        {(["longExchange", "shortExchange"] as const).map(key => {
+          const label = key === "longExchange" ? "做多交易所" : "做空交易所";
+          const id = opportunity[key];
+          return <label key={key}>{label}
+            <select value={id} aria-label={label} onChange={event => onUpdateOpportunity({ [key]: event.target.value })}>
+              <option value="">不限</option>
+              {id && !venues.has(id) && <option value={id} disabled>{id}（暂不可用）</option>}
+              {[...venues.values()].map(venue => {
+                const outside = selected !== null && !selected.has(venue.id) && venue.id !== VARIATIONAL_EXCHANGE_ID;
+                return <option key={venue.id} value={venue.id} disabled={outside}>{venue.name}{outside ? "（未勾选）" : ""}</option>;
+              })}
+            </select>
+          </label>;
+        })}
+      </div>
+      <p>按“回本 / 收益”列筛选，假设当前费率不变、退出价差归零。已覆盖成本计 0 天。{fundingMode && "可搭配“30天稳健”核对历史。"}
+        {venues.has(VARIATIONAL_EXCHANGE_ID) && "Variational 按点差回本计算，成本不全时不匹配。"}</p>
+    </div>}
     <div className="scanner-range-groups">{groups.map(group => <fieldset key={group.title}>
       <legend><span>{group.title}</span><details className="scanner-range-help" name="scanner-range-help">
         <summary aria-label={`${group.title}说明`}>?</summary><p>{group.help}</p>

@@ -2,11 +2,12 @@ import { ChevronDown, Search, SlidersHorizontal, Star, X } from 'lucide-react';
 import type { PerpetualFilters } from '../../../src/vendor/perpetual-spreads.ts';
 import type { PerpetualExchange } from '../../../src/vendor/perpetual-types.ts';
 import { ScannerRangeFilters } from './PerpetualScannerFilters.tsx';
+import { breakEvenLimitHours, opportunityFilterCount } from './perpetual-opportunity-filters.ts';
 import type { CompiledScannerRanges, ScannerRangeId, ScannerRangeInputs } from './perpetual-scanner-filters.ts';
 import { ScannerMenu } from './perpetual-scanner-parts.tsx';
 import {
   defaultScannerPreferences, SCANNER_CATEGORIES, SCANNER_COLUMNS,
-  type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences,
+  type OpportunityFilters, type ScannerCategoryId, type ScannerColumnId, type ScannerPreferences,
 } from './perpetual-scanner.ts';
 import {
   countActiveTruthGuards, formatNotionalTag, isCuratedPresetActive, normalizeTargetNotional,
@@ -25,6 +26,8 @@ export interface PerpetualToolbarProps {
   varPrefs: VarFundingPreferences;
   varModeActive: boolean;
   exchanges: readonly PerpetualExchange[];
+  allVenues: ReadonlyMap<string, PerpetualExchange>;
+  onUpdateOpportunity: (patch: Partial<OpportunityFilters>) => void;
   selected: ReadonlySet<string> | null;
   expired: boolean;
   filters: PerpetualFilters;
@@ -84,7 +87,13 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
   const hasColumn = (id: ScannerColumnId) => scanner.columns.includes(id);
   const curatedActive = isCuratedPresetActive(truthPrefs, fundingSort);
   const truthGuardCount = countActiveTruthGuards(truthPrefs, fundingSort);
-  const totalFilterCount = ranges.active.length + truthGuardCount;
+  const { entry, breakEvenDays, customDays, longExchange, shortExchange } = scanner.opportunity;
+  const totalFilterCount = ranges.active.length + truthGuardCount + (view === 'rank' ? opportunityFilterCount(scanner.opportunity) : 0);
+  const activeConditions = [
+    breakEvenDays !== 'all' && (breakEvenLimitHours(scanner.opportunity) === undefined ? '请修正回本天数' : `回本 ≤ ${breakEvenDays === 'custom' ? customDays.trim() : breakEvenDays} 天`),
+    longExchange && `多 ${props.allVenues.get(longExchange)?.name ?? longExchange}`,
+    shortExchange && `空 ${props.allVenues.get(shortExchange)?.name ?? shortExchange}`,
+  ].filter(Boolean).join(' · ');
   const notionalTag = formatNotionalTag(truthPrefs.targetNotional);
   const fs = truthPrefs.fundingStability;
   const stabilityTag = [
@@ -179,6 +188,15 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
         {exchanges.map(exchange => <label key={exchange.id}><input type="checkbox" checked={!selected || selected.has(exchange.id)} onChange={() => onToggleExchange(exchange.id)}/><span>{exchange.name}</span><small className={exchange.status === 'live' && !expired ? 'positive' : ''}>{expired ? '快照过期' : exchangeLabels[exchange.status]}</small></label>)}
         {!exchanges.length ? <p>正在读取交易所…</p> : null}
       </ScannerMenu>
+      {view === 'rank' && <label className={`perp-tool-button scanner-entry-filter${entry === 'all' ? '' : ' is-selected'}`}>
+        交易入口
+        <select aria-label="交易入口" value={entry} onChange={event => props.onUpdateOpportunity({ entry: event.target.value as OpportunityFilters['entry'] })}>
+          <option value="all">不限</option>
+          <option value="native">原生可用</option>
+          {crossExAvailable ? <option value="crossex">CrossEx 可用</option> : entry === 'crossex' && <option value="crossex" disabled>所选入口未启用</option>}
+          <option value="either">任一可用</option>
+        </select>
+      </label>}
       <label className="perp-search"><Search size={14} aria-hidden="true"/><input aria-label="搜索币种" placeholder="筛选币种…" value={filters.search} maxLength={40} onChange={event => onUpdateFilters({ search: event.target.value.toUpperCase() })}/>{filters.search ? <button type="button" aria-label="清空搜索" onClick={() => onUpdateFilters({ search: '' })}><X size={13}/></button> : null}</label>
       <button id="perpetual-filter-toggle" type="button" className={`perp-tool-button ${filtersOpen || totalFilterCount ? 'is-selected' : ''}`} aria-expanded={filtersOpen} aria-controls="perpetual-filters" onClick={onToggleFiltersOpen}><SlidersHorizontal size={14}/>筛选{totalFilterCount ? <span>{totalFilterCount}</span> : null}<ChevronDown size={12}/></button>
       {view === 'rank' ? <ScannerMenu label={`显示列（${scanner.columns.length} / ${SCANNER_COLUMNS.length}）`}>
@@ -197,7 +215,10 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
       <button type="button" className={`perp-tool-button ${filters.favoritesOnly ? 'is-selected' : ''}`} aria-pressed={filters.favoritesOnly} onClick={() => onUpdateFilters({ favoritesOnly: !filters.favoritesOnly })}><Star size={14}/>自选<span>{favoritePairsSize}{favoritesSize ? ` + ${favoritesSize} 币` : ''}</span></button>
       {view === 'rank' ? <button type="button" className={`perp-tool-button ${scanner.groupByBase ? 'is-selected' : ''}`} aria-pressed={scanner.groupByBase} title="每个币种只显示当前排序下最靠前的组合，其余组合点击币种旁的数量展开" onClick={onToggleGrouping}>按币种聚合</button> : null}
     </div>
-    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} truthPrefs={truthPrefs} fundingMode={fundingSort} onChange={onUpdateRange} onUpdateTruth={onUpdateTruthPrefs} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
+    {view === 'rank' && !filtersOpen && activeConditions && <button type="button" className="scanner-active-conditions" onClick={onToggleFiltersOpen} aria-controls="perpetual-filters">{activeConditions}<ChevronDown size={12} aria-hidden="true"/></button>}
+    {filtersOpen ? <ScannerRangeFilters inputs={rangeInputs} compiled={ranges} truthPrefs={truthPrefs} fundingMode={fundingSort}
+      opportunity={view === 'rank' ? scanner.opportunity : undefined} venues={props.allVenues} selected={selected}
+      onUpdateOpportunity={props.onUpdateOpportunity} onChange={onUpdateRange} onUpdateTruth={onUpdateTruthPrefs} onClear={onClearRanges} onClose={onCloseRanges}/> : null}
     {varModeActive ? <div className="scanner-var-bar" data-scanner-var-bar="" role="region" aria-label="Variational 资金费与稳定度筛选">
       <div className="scanner-var-group">
         <span>稳定度窗口</span>

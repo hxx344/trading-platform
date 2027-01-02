@@ -99,7 +99,7 @@ export function usePerpetualPreferences(onResetInspection: () => void, onResetPa
   const [scanner, setScanner] = useStoredPreference<ScannerPreferences>({
     key: scannerPreferencesKey,
     parse: parseScannerPreferences,
-    onRestore: resetInspection,
+    onRestore: resetInspectionAndPage,
   });
 
   const [scannerSort, setScannerSort] = useStoredPreference<ScannerSort | null>({

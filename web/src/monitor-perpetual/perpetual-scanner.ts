@@ -38,14 +38,42 @@ export const SCANNER_CATEGORIES = [
 ] as const;
 
 export type ScannerCategoryId = typeof SCANNER_CATEGORIES[number]["id"];
+export interface OpportunityFilters {
+  entry: "all" | "native" | "crossex" | "either";
+  breakEvenDays: "all" | "3" | "7" | "14" | "custom";
+  customDays: string;
+  longExchange: string;
+  shortExchange: string;
+}
+
+function parseOpportunityFilters(raw: unknown): OpportunityFilters {
+  const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const { entry, breakEvenDays, customDays } = value;
+  const venue = (id: unknown) => typeof id === "string" && /^[A-Za-z0-9._-]{1,48}$/.test(id) ? id : "";
+  return {
+    entry: entry === "native" || entry === "crossex" || entry === "either" ? entry : "all",
+    breakEvenDays: breakEvenDays === "3" || breakEvenDays === "7" || breakEvenDays === "14" || breakEvenDays === "custom" ? breakEvenDays : "all",
+    customDays: typeof customDays === "string" && customDays.length <= 12 ? customDays : "",
+    longExchange: venue(value.longExchange),
+    shortExchange: venue(value.shortExchange),
+  };
+}
+
 /** `groupByBase` shows one row per asset with its other combinations behind a toggle. */
-export interface ScannerPreferences { version: 6; columns: ScannerColumnId[]; categories: ScannerCategoryId[]; groupByBase: boolean }
+export interface ScannerPreferences {
+  version: 6;
+  columns: ScannerColumnId[];
+  categories: ScannerCategoryId[];
+  groupByBase: boolean;
+  opportunity: OpportunityFilters;
+}
 
 export const defaultScannerPreferences: ScannerPreferences = {
   version: 6,
   columns: SCANNER_COLUMNS.filter(column => column.defaultVisible).map(column => column.id),
   categories: SCANNER_CATEGORIES.map(category => category.id),
   groupByBase: true,
+  opportunity: parseOpportunityFilters(null),
 };
 
 /** Columns introduced after each saved version; explicitly hidden older columns stay hidden. */
@@ -62,7 +90,8 @@ const categoryIds = new Set<string>(SCANNER_CATEGORIES.map(category => category.
 
 /** Display preferences are independent of trading filters; an explicit empty list stays empty. */
 export function parseScannerPreferences(raw: string | null): ScannerPreferences {
-  const defaults = (): ScannerPreferences => ({ version: 6, columns: [...defaultScannerPreferences.columns], categories: [...defaultScannerPreferences.categories], groupByBase: true });
+  const defaults = (): ScannerPreferences => ({ ...defaultScannerPreferences, columns: [...defaultScannerPreferences.columns],
+    categories: [...defaultScannerPreferences.categories], opportunity: parseOpportunityFilters(null) });
   try {
     const value: unknown = JSON.parse(raw ?? "null");
     if (!value || typeof value !== "object" || Array.isArray(value)) return defaults();
@@ -78,6 +107,7 @@ export function parseScannerPreferences(raw: string | null): ScannerPreferences 
     return {
       version: 6,
       columns: migrated,
+      opportunity: parseOpportunityFilters(saved.opportunity),
       groupByBase: typeof saved.groupByBase === "boolean" ? saved.groupByBase : true,
       categories: Array.isArray(saved.categories)
         ? [...new Set(saved.categories.filter((id): id is ScannerCategoryId => typeof id === "string" && categoryIds.has(id)))]

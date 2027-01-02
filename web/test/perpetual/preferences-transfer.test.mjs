@@ -119,7 +119,8 @@ test('v5/v6 显示列与 v2/v3 稳健精选偏好可完整导入导出与迁移�
       requirePositiveNet30d: true, requirePositiveNet7d: true, requirePositiveCurrent8h: true,
     },
   });
-  const v6Scanner = json({ version: 6, categories: ['crypto'], columns: ['pair', 'fdv', 'fundingStability30d'], groupByBase: true });
+  const opportunity = { entry: 'either', breakEvenDays: 'custom', customDays: '5.5', longExchange: 'binance', shortExchange: 'okx' };
+  const v6Scanner = json({ version: 6, categories: ['crypto'], columns: ['pair', 'fdv', 'fundingStability30d'], groupByBase: true, opportunity });
   const dst2 = store();
   importPreferences(previewPreferences(exportPreferences(store({ [truthKey]: v3Truth, [scannerKey]: v6Scanner })), dst2), false, dst2);
   const rtTruth = JSON.parse(dst2.data.get(truthKey));
@@ -129,6 +130,7 @@ test('v5/v6 显示列与 v2/v3 稳健精选偏好可完整导入导出与迁移�
   assert.equal(rtTruth.fundingStability.maxStdAnnPercent, 10);
   assert.equal(rtTruth.fundingStability.allowVarSampled, true);
   assert.equal(JSON.parse(dst2.data.get(scannerKey)).version, 6);
+  assert.deepEqual(JSON.parse(dst2.data.get(scannerKey)).opportunity, opportunity);
 });
 
 test('恢复 CrossEx 预设只在四所或五所及跨币选项一致时保留标签，手选范围优先', () => {

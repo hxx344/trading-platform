@@ -10,7 +10,7 @@ import { matchingTruthPreset, parsePerpetualTruthPreferences, PERPETUAL_TRUTH_PR
 const workbenchLabels = {
   'market-monitor:perpetual:v1': '自选、屏蔽组合与交易所筛选',
   'market-monitor:perpetual-manual-pairs:v1': '手动配对与换算倍数',
-  'market-monitor:perpetual-scanner:v1': '显示列、资产类别与分组',
+  'market-monitor:perpetual-scanner:v1': '显示列、资产类别、分组与机会筛选',
   'market-monitor:perpetual-scanner-ranges:v1': '数值筛选范围',
   'market-monitor:perpetual-scanner-sort:v1': '表头排序',
   'market-monitor:perpetual-capital-assumptions:v1': '杠杆、保证金与持有时间',

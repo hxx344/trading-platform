@@ -8,7 +8,7 @@
 
 | 改动涉及 | 先读 |
 | --- | --- |
-| 合约价差资金费套利的分批一挂一吃回本、整笔深度、24h 净排序与回本上限 | [分批挂吃回本](monitor.md#合约价差分批挂吃回本) |
+| 合约价差资金费套利的分批一挂一吃回本、整笔深度、24h 净排序与回本上限 | [分批挂吃回本](monitor.md#合约价差分批挂吃回本) · [审查与验收](reviews/2027-01-02-perpetual-funding-payback.md) |
 | 合约价差发现机会的交易入口、回本时间、做多与做空交易所 | [组合筛选](monitor.md#合约价差的交易入口回本时间与多空交易所筛选2027-01-02r2) · [审查与验收](reviews/2027-01-02-perpetual-opportunity-filters.md) |
 | CrossEx 工作台与双通道对比的盘口校时、慢请求和断流回退 | [盘口校时](crossex.md#慢请求后的盘口校时2027-01-02r2) · [回归与审查](reviews/2027-01-02-crossex-book-clock.md) |
 | CrossEx 只减市价对冲分段均价、旧版拒绝重查与停发 | [分段核验](crossex-repair.md#只减市价对冲的分段均价复核2027-01-02r3) · [审查与跨版本回放](reviews/2027-01-02-crossex-segment-precision.md) |

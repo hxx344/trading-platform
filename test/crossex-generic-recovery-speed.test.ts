@@ -839,7 +839,7 @@ const MAGMA_PAIR: PairConfig = {
 };
 
 // 只减首腿已记，第二腿 3 笔共 5 枚。交易价格和时间均为替身数据。
-async function pendingMagma(t: TestContext, old = true, late?: { peer: boolean; progressFirst: boolean }) {
+async function pendingMagma(t: TestContext, old = true, late?: { sources: boolean[]; progressFirst: boolean }) {
   const pair = MAGMA_PAIR;
   const h = makeRealPepeHarness(t, {
     ownedA: '38', ownedB: '-38', done: '99', watchSettled: true,
@@ -874,7 +874,9 @@ async function pendingMagma(t: TestContext, old = true, late?: { peer: boolean; 
       h.state.onAccountRead = () => {
         if (h.book.state.job!.pending) return;
         h.state.onAccountRead = () => {};
-        const segment = () => checkLateRouterEvidence(h.book, progress, false, Date.now(), late.peer);
+        const segment = () => {
+          for (const peer of late.sources) checkLateRouterEvidence(h.book, progress, false, Date.now(), peer);
+        };
         if (late.progressFirst) segment();
         for (const row of fills) checkLateRouterEvidence(h.book, row, true, Date.now());
         if (!late.progressFirst) segment();
@@ -902,8 +904,13 @@ async function pendingMagma(t: TestContext, old = true, late?: { peer: boolean; 
 test('CX-CLOSE-LATE 已记账后本组分段与逐笔先后次序不影响核额，别组只能否决', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   const results = [];
-  for (const peer of [false, true]) for (const progressFirst of [true, false]) {
-    const { book, state, orders, runtime } = await pendingMagma(t, false, { peer, progressFirst });
+  const cases = [
+    { sources: [false], progressFirst: true }, { sources: [false], progressFirst: false },
+    { sources: [true], progressFirst: true }, { sources: [true], progressFirst: false },
+    { sources: [true, false], progressFirst: true }, { sources: [false, true], progressFirst: true },
+  ];
+  for (const scenario of cases) {
+    const { book, state, orders, runtime } = await pendingMagma(t, false, scenario);
     const veto = book.state.hedgeVeto, key = orders[1].text;
     assert.equal(veto?.progressAmounts?.[key]?.['2'], '6.65904');
     assert.equal(Object.keys(veto?.trades?.[key] ?? {}).length, 3);
@@ -917,7 +924,7 @@ test('CX-CLOSE-LATE 已记账后本组分段与逐笔先后次序不影响核额
     results.push([book.state.job!.status, !!veto?.progressProofs?.[key]?.['2'], !!veto?.missingProgress, book.hedgeDisputed(key)]);
   }
   const own = ['running', true, false, false], peer = ['review', false, true, true];
-  assert.deepEqual(results, [own, own, peer, peer]);
+  assert.deepEqual(results, [own, own, peer, peer, own, own]);
 });
 
 test('CX-MAGMA-PENDING 同毫秒同量同价分笔不因成交编号互换而误停', async t => {

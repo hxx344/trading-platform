@@ -94,6 +94,44 @@ test('CX-CLOSE-SOURCE 别组、缺原号或缺时间的分段金额只能否决�
   }
 });
 
+test('CX-CLOSE-MIXED 本组同值回报单独补来源且幂等，不拼接别组字段或清除旧争议', () => {
+  const own = { orderId: base.id, at, filled: '2', orderAvg: '3.85495', orderAmount: '7.7099',
+    progressAmount: { partial: true as const, filled: '2', amount: '7.7099' } };
+  const peer = peerVeto(own);
+  const parts = [{ ...first, filled: '2' }, { ...first, filled: '2', tradeId: '13' }, last];
+  for (const rows of [[peer, own], [own, peer]]) {
+    const seen = rows.reduce((s, row) => push(base, s, row), emptyEvidence());
+    assert.deepEqual(seen.pendingProgressProofs?.['2'], { id: base.id, average: own.orderAvg, amount: own.orderAmount });
+    assert.equal(push(base, seen, own), seen);
+    assert.equal(push(base, emptyEvidence(), ...rows, ...parts, terminal(base)).pendingConflict, false);
+    assert.equal(push(base, seen, ...parts, terminal(base)).pendingConflict, false);
+  }
+  for (const incomplete of [{ ...peer, orderAvg: undefined }, { ...peer, progressAmount: undefined }]) {
+    const seen = push(base, emptyEvidence(), incomplete, own, ...parts, terminal(base));
+    assert.equal(seen.pendingConflict, false);
+    assert.equal(seen.pendingProgressProofs?.['2']?.id, base.id);
+  }
+  const prior = push(base, emptyEvidence(), peer);
+  for (const row of [peer, { ...own, orderAvg: undefined }, { ...own, progressAmount: undefined },
+    { ...own, at: undefined }, { ...own, partialUnsafe: true as const }, { ...own, orderId: '999' }]) {
+    assert.equal(push(base, prior, row).pendingProgressProofs?.['2'], undefined);
+  }
+  const blocked = push(base, prior, ...parts, terminal(base));
+  assert.equal(blocked.pendingConflict, true);
+  assert.equal(push(base, blocked, own).pendingConflict, true);
+  const changed = push(base, prior, { ...own, progressAmount: { ...own.progressAmount, amount: '7.71' } });
+  assert.equal(changed.pendingProgressProofs?.['2'], undefined);
+  assert.equal(changed.pendingConflict, true);
+  const veto = { batch, progressAmounts: { [base.text]: { '2': own.orderAmount } },
+    progressAverages: { [base.text]: { '2': own.orderAvg } } };
+  const value = lateEvidence(base, own, 'PARTIALLY_FILLED', false, undefined, veto);
+  assert.ok(typeof value === 'object' && value.progressProof);
+  retainProgress(veto, base, value);
+  assert.equal(lateEvidence(base, own, 'PARTIALLY_FILLED', false, undefined, JSON.parse(JSON.stringify(veto))), false);
+  assert.equal(lateEvidence(base, { ...own, progressAmount: { ...own.progressAmount, amount: '7.71' } },
+    'PARTIALLY_FILLED', false, undefined, veto), true);
+});
+
 test('CX-CLOSE-PROGRESS 只减市价全成且有分段原额时只允许同毫秒、同量同价互换', () => {
   const x = { qty: '2', price: '3.85495', at }, y = { qty: '1', price: '3.85494', at };
   const prices = { '2': x.price }, amounts = { '2': '7.7099' };

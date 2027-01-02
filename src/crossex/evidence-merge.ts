@@ -4,7 +4,7 @@ import { isAdlRebalanceOrderText, isGenericBatchOrder } from './order-identity.t
 import type { Intent, Observation } from './types.ts';
 import {
   amountSequenceConflict, averageEvidence, conflictingAverages, Exact, finerAverage, independentPrice, inconsistentTerminal, MAX_ALIASES,
-  sameFillAverage, sumObservedTrades, terminalAmountConflict, timedReport, tradeAmountConflict, truncation, type PartialReport,
+  progressSource, sameFillAverage, sumObservedTrades, terminalAmountConflict, timedReport, tradeAmountConflict, truncation, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -148,8 +148,10 @@ export function mergeObservations(
           { status, filled, average: proof.average, executedAmount: amount },
           { status, filled, average: row.orderAvg, executedAmount: amount })) {
           row = { ...row, orderAvg: proof.average };
-        } else if (row.at && !proof && prior === undefined && (!proofs || Object.keys(proofs).length < MAX_ALIASES)) {
-          proofs = { ...proofs, [filled]: { id: pendingId, average: row.orderAvg, amount } };
+        } else if (!identityConflict && !proof && (prior === undefined || prior === amount) &&
+            (!proofs || Object.keys(proofs).length < MAX_ALIASES)) {
+          const source = progressSource(intent, pendingId, row, prior !== undefined);
+          if (source) proofs = { ...proofs, [filled]: source };
         }
       }
       if (own && row.orderAvg && row.filled === filled && amount && intent.fillTick && tradeAmountConflict({
@@ -252,7 +254,8 @@ export function mergeObservations(
   // 旧记录可能在发现矛盾前中断，即使本次只是同一终态的回声也要补记争议。
   const { pendingAverages: averages, pendingAverageChecks: checks } = saved?.prices ?? {};
   if (!terminal && progressAmounts && amountSequenceConflict({ ...intent, filled: undefined, executedAmount: undefined }, progressAmounts)) dispute();
-  if (terminal && (changed || progressAmounts !== old.pendingPepeAmounts || averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
+  if (terminal && (changed || progressAmounts !== old.pendingPepeAmounts || proofs !== old.pendingProgressProofs ||
+      averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
     // 该判据的量、价、分段和终态都随本次事务留存，人工核验可以按原号逐项复算。
     // 其他冲突（例如同一成交号改价）可能没有保留第二份值，须额外锁住人工补记。
     if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades, progressAmounts, proofs)) {

@@ -289,6 +289,22 @@ type Prices = Record<string, string>;
 type Amounts = Record<string, string | null>;
 type Checks = Record<string, string[]>;
 
+function closeMarketProgress(report: ExecutionReport) {
+  return report.reduceOnly && report.orderType === 'MARKET' && report.tif === 'IOC' &&
+    report.text?.startsWith('cx-i-') && !!iocBatch(report.text) && tickPlaces(report.fillTick) !== undefined;
+}
+
+// 金额去重和来源去重互相独立。只从本组同号的完整原始行取证明，不从累计表拼接字段。
+export function progressSource(intent: Intent, id: string | null, row: Observation, duplicate: boolean) {
+  const part = row.progressAmount;
+  if (!id || row.orderId !== id || row.vetoId || row.conflict || row.identityConflict || row.partialUnsafe ||
+      row.hedgeTerminal || row.tradeId || !row.at || !Number.isSafeInteger(row.at) || row.at < 0 ||
+      !intent.fillTick || !part?.partial || !part.amount || !row.orderAvg || row.filled !== part.filled ||
+      !new Exact(part.filled).gt(0) || !new Exact(part.filled).lt(intent.qty) ||
+      (duplicate && !closeMarketProgress(intent))) return;
+  return { id, average: row.orderAvg, amount: part.amount };
+}
+
 // 按原单时间和不可拆分的成交数量证明每个累计量。多个分段必须嵌套。
 // 歧义不是错价。继续检查其余可核段，防止一处缺证掩盖另一处反证。
 export function progressVerdict(report: ExecutionReport, rows: Fragment[],
@@ -313,9 +329,7 @@ export function progressVerdict(report: ExecutionReport, rows: Fragment[],
     const proof = report.progressProofs?.[filled];
     const interchangeable = explicit && prices[filled] && report.id && proof?.id === report.id &&
       proof.amount === explicit && proof.average === prices[filled] &&
-      report.reduceOnly && report.status === 'FILLED' && report.qty === report.filled &&
-      tickPlaces(report.fillTick) !== undefined && report.orderType === 'MARKET' && report.tif === 'IOC' &&
-      report.text?.startsWith('cx-i-') && iocBatch(report.text);
+      report.status === 'FILLED' && report.qty === report.filled && closeMarketProgress(report);
     const selected = forcedPrefix(sorted, filled, interchangeable ? (a, b) => a.price === b.price : undefined);
     if (!selected) { missing = true; continue; }
     if (previous) for (const t of previous) if (!selected.has(t)) missing = true;
@@ -527,8 +541,12 @@ export function lateEvidence(
       if (previous === undefined) progressAmount = p;
     }
     // 逐笔先到齐时，也要带上本条独立分段的同号证明，不能等下一条回报才生效。
-    const progressProof = ownSegment && fact.at && progress && progressAmount?.amount && order.fillTick
-      ? { id: order.id, average: progress.average, amount: progressAmount.amount } : undefined;
+    const duplicate = !progress || !progressAmount;
+    const progressProof = ownSegment && !existing && (!duplicate || (order.status === 'FILLED' && order.filled === order.qty)) &&
+      Object.keys(hedgeVeto?.progressProofs?.[order.text] ?? {}).length < MAX_ALIASES
+      ? progressSource(order, order.id, fact, duplicate) : undefined;
+    // 数值未变时仍须交接新证明及对应的量。上面已验证同一分段的显式金额一致。
+    if (progressProof) progressAmount ??= segment;
     const candidate = progressProof && progressAmount ? { ...report,
       progressProofs: { ...report.progressProofs, [progressAmount.filled]: progressProof } } : report;
     if ((progress || progressAmount) && !manualReview && !deferLegacyPrice &&

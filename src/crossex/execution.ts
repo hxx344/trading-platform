@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ContractError } from '../contracts.ts';
 import { disarmAdl } from './adl-outcome.ts';
 import { retainFillEvidence } from './batch-budget.ts';
+import { disputedClose } from './batch-rules.ts';
 import { completeAccountLists, completeOpenOrderList, confirmedRuleIssue, fokZeroKey, isFatalOrderRejection, makerBase, OrderEvidence, OrderRejected, ReadFailure, readVeto, tightenAccountAvailable } from './client.ts';
 import { D, isFlat, matched, requireCurrent, requireJobWindow, requireLeverageReady, requireOwned, requirePlan, residualInfo } from './guards.ts';
 import { accountWithKoruVeto, disputedFirstMessage, hasPrivateRead, hasSubmissionEvidence, hasUnboundPendingCandidate, koruVetoWatch, rememberEvidence, validateReport, watchEvidence, type privateReads } from './evidence.ts';
@@ -115,6 +116,11 @@ export function markRestart(book: Book, now: number, autoResume = true) {
       if (s.closeReview) {
         delete s.job!.autoResume;
         transition(s, 'review', '平仓修复原号 ' + s.closeReview + ' 存在迟到推送冲突，请人工核对原单及持仓', now);
+        return;
+      }
+      if (disputedClose(s)?.intent.orderType === 'MARKET' && s.job!.plan.mode === 'maker') {
+        delete s.job!.autoResume;
+        transition(s, 'review', '只减对冲成交待核，已停止自动执行，请按原号核对两腿成交和实仓', now);
         return;
       }
       if (firstDispute) {

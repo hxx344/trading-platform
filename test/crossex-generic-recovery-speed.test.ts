@@ -16,7 +16,7 @@ import { checkLateRouterEvidence, privateReads } from '../src/crossex/evidence.t
 import { markRestart, unknownIocHandoffAfter, verifyHandoffConflict, type Runtime } from '../src/crossex/execution.ts';
 import { executePairBatch, reconcileGenericAccount } from '../src/crossex/generic-exec.ts';
 import { D } from '../src/crossex/guards.ts';
-import { flat, markDisputedHedge, openLedger } from '../src/crossex/ledger.ts';
+import { digest, flat, ledgerStore, markDisputedHedge, openLedger } from '../src/crossex/ledger.ts';
 import { reviewBatch, stopReviewSnapshot, verifyPepeStop } from '../src/crossex/pepe-review.ts';
 import { fingerprint } from '../src/crossex/service-access.ts';
 import { executionPrices } from '../src/crossex/maker-market.ts';
@@ -139,6 +139,7 @@ function makePepePlan(overrides: Partial<Job['plan']> = {}): Job['plan'] {
 }
 
 function makeRealPepeHarness(t: TestContext, opts?: {
+  besidePepe?: boolean;
   watchSettled?: boolean;
   ownedA?: string;
   ownedB?: string;
@@ -161,6 +162,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   const posCreatedBySym: Record<string, string> = { [SYM_A]: created, [SYM_B]: created };
   const orders: Array<Row & { order_id: string; text: string; symbol: string; side: string; qty: string; price: string; state: string; executed_qty: string; executed_avg_price: string; update_time: string }> = [];
   const state = {
+    peerPositions: [] as Row[],
     available: opts?.available ?? '50000',
     portfolioDebit: opts?.portfolioDebit,
     equity: '60000',
@@ -308,7 +310,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
       });
     }
     if (method === 'GET' && path === 'positions') {
-      return json([positionFrame(SYM_A), positionFrame(SYM_B)]);
+      return json([positionFrame(SYM_A), positionFrame(SYM_B), ...state.peerPositions]);
     }
     if (method === 'GET' && path === 'open_orders') {
       const live = orders.filter(o => !['FILLED', 'CANCELLED', 'REJECT'].includes(o.state));
@@ -316,6 +318,7 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     }
     if (method === 'GET' && path === 'positions/leverage') {
       return json({
+        ...Object.fromEntries(state.peerPositions.map(p => [String(p.symbol), p.leverage])),
         [SYM_A]: state.leverageA,
         [SYM_B]: state.leverageB,
         GATE_FUTURE_KORU_USDT: '5',
@@ -451,7 +454,15 @@ function makeRealPepeHarness(t: TestContext, opts?: {
     return ws as unknown as WebSocket;
   };
 
-  const book = openLedger(dir, () => {}, undefined, now);
+  const store = ledgerStore();
+  const primary = openLedger(dir, () => {}, undefined, now, undefined, store);
+  if (opts?.besidePepe) primary.update(s => {
+    s.binding = { uid: UID, fingerprint: fingerprint(CREDS) };
+    s.activePair = PEPE_PAIR;
+    setOwnedSymbol(s, PEPE_PAIR.legA.symbol, '90000');
+    setOwnedSymbol(s, PEPE_PAIR.legB.symbol, '-90000000');
+  });
+  const book = opts?.besidePepe ? openLedger(dir, () => {}, undefined, now, undefined, store, digest(pairKey(pair)), pair) : primary;
   const plan = makePepePlan(opts?.planOverrides);
   const t0 = now();
   book.update(s => {
@@ -479,7 +490,8 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   });
 
   const makeApi = (guard?: () => void): CrossExClient => {
-    const raw = createClient(CREDS, fetchMock, guard, UID, socketFactory, () => [SYM_A, SYM_B]);
+    const raw = createClient(CREDS, fetchMock, guard, UID, socketFactory,
+      () => [SYM_A, SYM_B, ...state.peerPositions.map(p => String(p.symbol))]);
     const wrapped: CrossExClient = {
       ...raw,
       readBackoff: () => state.readBackoffMs,
@@ -590,12 +602,14 @@ function makeRealPepeHarness(t: TestContext, opts?: {
   t.after(() => {
     runtime.link?.close();
     book.close();
+    if (book !== primary) primary.close();
     rmSync(dir, { recursive: true, force: true });
   });
 
   return {
     dir,
     book,
+    primary,
     runtime,
     state,
     orders,
@@ -839,10 +853,11 @@ const MAGMA_PAIR: PairConfig = {
 };
 
 // 只减首腿已记，第二腿 3 笔共 5 枚。交易价格和时间均为替身数据。
-async function pendingMagma(t: TestContext, old = true, late?: { sources: boolean[]; progressFirst: boolean }) {
+async function pendingMagma(t: TestContext, old = true, late?: { sources: boolean[]; progressFirst: boolean }, short = false,
+  besidePepe = false) {
   const pair = MAGMA_PAIR;
   const h = makeRealPepeHarness(t, {
-    ownedA: '38', ownedB: '-38', done: '99', watchSettled: true,
+    ownedA: '38', ownedB: '-38', done: '99', watchSettled: true, besidePepe,
     planOverrides: { pair, action: 'close', short: 'BINANCE', qty: '137', slice: '5',
       makerLeg: 'A', hedgeOrderType: 'market', spreadBps: '-30' },
   });
@@ -859,16 +874,20 @@ async function pendingMagma(t: TestContext, old = true, late?: { sources: boolea
     const hedge = order.type === 'MARKET';
     if (hedge) order.price = '';
     h.fillOrder(order, order.qty);
-    order.executed_avg_price = hedge ? '3.32951' : order.price;
-    order.executed_amount = hedge ? '16.64759' : new D(order.price).times(order.qty).toFixed();
+    order.executed_avg_price = hedge ? (short ? '3.32331' : '3.32951') : order.price;
+    order.executed_amount = hedge ? (short ? '16.61657' : '16.64759') : new D(order.price).times(order.qty).toFixed();
     const trade = (transaction_id: string, qty: string, price: string) => ({
       user_id: UID, symbol: order.symbol, side: order.side, order_id: order.order_id,
       text: order.text, transaction_id, qty, price, create_time: String(Date.now()),
     });
     if (!hedge) { h.state.historyTrades.push(trade('500', '5', order.price)); return; }
-    const fills = [trade('501', '2', '3.32952'), trade('502', '2', '3.32952'), trade('503', '1', '3.32951')];
+    const fills = short
+      ? [trade('501', '2', '3.32316'), trade('502', '2', '3.3234'), trade('503', '1', '3.32345')]
+      : [trade('501', '2', '3.32952'), trade('502', '2', '3.32952'), trade('503', '1', '3.32951')];
+    if (short) fills[0].create_time = fills[1].create_time = String(Date.now() - 1);
     h.state.historyTrades.push(...fills);
-    const progress = { ...order, state: 'PARTIALLY_FILLED', executed_qty: '2',
+    const progress = short ? { ...order, state: 'PARTIALLY_FILLED', executed_qty: '4', update_time: fills[0].create_time,
+      executed_avg_price: '3.3232', executed_amount: '13.29312' } : { ...order, state: 'PARTIALLY_FILLED', executed_qty: '2',
       executed_avg_price: '3.32952', executed_amount: '6.65904' };
     if (late) {
       h.state.onAccountRead = () => {
@@ -886,9 +905,15 @@ async function pendingMagma(t: TestContext, old = true, late?: { sources: boolea
     h.pushPrivate('order', progress);
     for (const row of fills) h.pushPrivate('usertrades', row);
     // 旧版同毫秒两笔等价成交不能定位到单一成交号，终态核额留下冲突位。
-    if (old) h.book.update(s => { s.pendingConflict = true; });
+    if (old && !short) h.book.update(s => { s.pendingConflict = true; });
   };
   await executePairBatch(h.runtime);
+  if (besidePepe) {
+    h.state.peerPositions = [PEPE_PAIR.legA, PEPE_PAIR.legB].map((leg, i) => h.positionFrame(pair.legA.symbol, {
+      symbol: leg.symbol, exchange_type: leg.venue, position_id: String(8001 + i),
+      position_qty: h.primary.state.ownedBySymbol![leg.symbol], position_value: '300',
+    }));
+  }
   const s = h.book.state;
   if (!old) return h;
   assert.equal(s.pendingConflict, true, s.job?.message);
@@ -936,13 +961,41 @@ test('CX-MAGMA-PENDING 同毫秒同量同价分笔不因成交编号互换而误
   assert.equal(h.state.placeCalls, 2);
 });
 
-test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记原对冲，保留仓位并停止', async t => {
+// 升级前原号已在首轮核对到全量逐笔，唯独分段均价按五位核对失败。
+async function previousSegmentRefusal(t: TestContext, besidePepe = false) {
+  const h = await pendingMagma(t, true, undefined, true, besidePepe);
+  const { book } = h, trace = new StopTrace();
+  if (besidePepe) {
+    const other = h.state.historyTrades.at(-1)!;
+    for (let i = 1; i <= 23; i++) h.state.historyTrades.push({ ...other, text: 'unrelated-' + i,
+      order_id: String(6600 + i), transaction_id: String(8000 + i) });
+  }
+  assert.equal(book.state.pendingCloseVeto, undefined);
+  assert.equal(book.state.pendingProgressProofs?.['4']?.id, book.state.pendingId);
+  book.update(s => { s.hedgeVeto!.hardConflict = s.hedgeVeto!.confirmedConflict = true; });
+  trace.scope = book.stopScope();
+  trace.step('progress', 'hedge');
+  trace.rows = 26;
+  trace.matched = 3;
+  trace.matchedQty = '5';
+  trace.matchedAmount = '16.61657';
+  book.refuse({ requestId: 'previous-rejection', operation: 'control', hash: 'old', subject: 'tester' },
+    '中间成交进度未核清，请核对分段数量、均价和累计金额', Date.now(), trace);
+  return h;
+}
+
+test('CX-MAGMA-SEGMENT 升级带入旧分段硬冲突，重启、回滚重试及请求重放仅补记一次', t => verifyPendingStop(t, true));
+test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记原对冲，保留仓位并停止', t => verifyPendingStop(t, false));
+
+async function verifyPendingStop(t: TestContext, short: boolean) {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
-  const h = await pendingMagma(t);
-  assert.equal(reviewBatch(h.book), 'pending-close', h.book.state.job!.message);
+  const h = short ? await previousSegmentRefusal(t, true) : await pendingMagma(t);
+  if (!short) assert.equal(reviewBatch(h.book), 'pending-close', h.book.state.job!.message);
   const key = pairKey(MAGMA_PAIR);
   h.runtime.link?.close();
   h.book.close();
+  if (short) h.primary.close();
+  if (short) t.mock.timers.tick(14 * 3600_000);
   saveCredentials(h.dir, CREDS);
   const open = () => openCrossEx({ dir: h.dir, assertWriter() {}, now: Date.now, pause: h.runtime.pause,
     holdLocks: async () => ({ release() {} }), market: h.runtime.market,
@@ -953,6 +1006,9 @@ test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记
     await service.tick();
     const view = await service.state('BINANCE', 'tester', { pair: MAGMA_PAIR });
     assert.equal(view.reviewBatch, 'pending-close', view.job?.message);
+    assert.doesNotMatch(view.job!.message, /正在自动核对/);
+    assert.equal(view.autoRecovering, false);
+    assert.equal(view.job!.autoResume, undefined);
     const snapshot = service.readonlyStateForPair(key)!;
     const diag = (readTokenCrossExStateView(snapshot) as { job: { genericRepair: { stopReview: {
       pendingClose?: boolean; hedge: { retained: { fullAmountMatches: boolean; count: number; knownAmount: string };
@@ -961,8 +1017,8 @@ test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记
     assert.equal(diag?.pendingClose, true);
     assert.equal(diag?.hedge.retained.fullAmountMatches, true);
     assert.equal(diag?.hedge.retained.count, 3);
-    assert.equal(diag?.hedge.retained.knownAmount, '16.64759');
-    assert.equal(diag?.hedge.progress[0]?.filled, '2');
+    assert.equal(diag?.hedge.retained.knownAmount, short ? '16.61657' : '16.64759');
+    assert.equal(diag?.hedge.progress[0]?.filled, short ? '4' : '2');
     assert.doesNotMatch(JSON.stringify(diag), /cx-m-|cx-i-|trade-501|orderId|tradeId|user_id|bindingVersion/);
     const body = { action: 'stop', requestId: 'magma-pending-stop', confirm: true, revision: view.revision,
       bindingVersion: view.bindingVersion, jobId: view.job!.id, sessionScope: view.sessionScope, portfolioKey: key,
@@ -972,6 +1028,17 @@ test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记
     await assert.rejects(send({ requestId: 'magma-wrong-original', pendingText: 'stale' }), /已变化/);
     await assert.rejects(send({ requestId: 'magma-unacknowledged', pendingText: undefined, pendingId: undefined }), /已变化/);
     await assert.rejects(send({ requestId: 'magma-old-revision', revision: view.revision - 1 }), /已变化/);
+    if (short) {
+      h.state.historyHeaders = { 'x-pagination-total': '45' };
+      await assert.rejects(send({ requestId: 'magma-short-page' }), /成交明细不完整/);
+      h.state.historyHeaders = {};
+      service.close();
+      service = open();
+      await service.tick();
+      const retry = await service.state('BINANCE', 'tester', { pair: MAGMA_PAIR });
+      assert.equal(retry.reviewBatch, 'pending-close', retry.job?.message);
+      Object.assign(body, { revision: retry.revision, sessionScope: retry.sessionScope });
+    }
     const blocker = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'));
     try {
       blocker.exec("CREATE TRIGGER fail_pending BEFORE UPDATE ON executions WHEN json_type(NEW.payload, '$._stopReview') IS NOT NULL BEGIN SELECT RAISE(ABORT, 'failed'); END");
@@ -998,17 +1065,32 @@ test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记
     assert.equal(s.job!.done, '104');
     assert.equal(s.ownedBySymbol![MAGMA_PAIR.legA.symbol], '33');
     assert.equal(s.ownedBySymbol![MAGMA_PAIR.legB.symbol], '-33');
+    if (short) {
+      const peer = service.readonlyStateForPair(pairKey(PEPE_PAIR))!;
+      assert.equal(peer.ownedBySymbol![PEPE_PAIR.legA.symbol], '90000');
+      assert.equal(peer.ownedBySymbol![PEPE_PAIR.legB.symbol], '-90000000');
+    }
     assert.equal(s.pendingConflict, false);
     assert.equal(s.inBatch, false);
     const db = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'), { readOnly: true });
     try {
       const rows = db.prepare("SELECT json_type(payload, '$._stopReview') AS audit, json_extract(payload, '$._hedgeConflict') AS disputed FROM executions ORDER BY rowid").all();
       assert.deepEqual(rows.map(r => [r.audit, r.disputed]), [['object', null], ['object', 1]]);
+      if (short) {
+        const original = db.prepare("SELECT json_extract(payload, '$._stopReview') AS review FROM executions ORDER BY rowid DESC LIMIT 1").get();
+        const audit = JSON.parse(String(original!.review));
+        assert.equal(audit.hardConflict, true);
+        assert.equal(audit.confirmedConflict, true);
+        assert.equal(audit.segment.average, '3.3232');
+        assert.equal(audit.segment.exact, '3.32328');
+        assert.equal(audit.segment.amount, '13.29312');
+        assert.ok(audit.segment.rejectedAt);
+      }
     } finally { db.close(); }
     assert.equal(h.state.placeCalls, 2);
     assert.equal(h.state.cancelCalls, 0);
   } finally { service.close(); }
-});
+}
 
 function checkPendingMagma(runtime: Runtime, commit: (execution?: Order) => void) {
   const { book } = runtime, s = book.state;
@@ -1016,6 +1098,127 @@ function checkPendingMagma(runtime: Runtime, commit: (execution?: Order) => void
     jobId: s.job!.id, pendingText: s.job!.pending!.text, pendingId: s.pendingId }, () => {},
   (_orders, _trades, execution) => commit(execution));
 }
+
+test('CX-SEGMENT-SOURCE 四位分段按原号独立重算，不能用换号、拼接、错额或拆分毫秒组消除反证', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['首次', '旧单无来源字段', '无拒绝', '异批', '首腿拒绝', '错总额', '拒绝环节', '异号', '金额', '均价',
+    '额外分段', '同毫秒', '记录改价', '首腿', '独立冲突', '部分终态', '错合约']) {
+    const h = mode === '首次' ? await pendingMagma(t, true, undefined, true) : await previousSegmentRefusal(t);
+    const { book, runtime, state } = h;
+    book.update(s => {
+      if (mode === '旧单无来源字段') delete s.pendingProgressProofs;
+      if (mode === '异号') s.pendingProgressProofs!['4'].id = '9003';
+      if (mode === '金额') s.pendingProgressProofs!['4'].amount = s.pendingPepeAmounts!['4'] = '13.2931';
+      if (mode === '均价') s.pendingProgressProofs!['4'].average = s.pendingAverages!['4'] = '3.3231';
+      if (mode === '额外分段') s.pendingPepeAmounts!['2'] = '6.64632';
+      if (mode === '同毫秒') s.pendingTrades['trade-503'].at = s.pendingTrades['trade-501'].at;
+      if (mode === '记录改价') {
+        s.pendingTrades['trade-501'].tradePrice = '3.32315';
+        s.pendingTrades['trade-503'].tradePrice = '3.32347';
+      }
+      if (mode === '首腿') markDisputedHedge(s, s.job!.genericRepair!.first!);
+      if (mode === '独立冲突') s.pendingCloseVeto = true;
+      if (mode === '部分终态') s.pendingHedgeTerminal!.status = 'CANCELLED';
+      if (mode === '错合约') s.job!.pending!.symbol = 'BINANCE_FUTURE_1000PEPE_USDT';
+    });
+    if (['无拒绝', '异批', '首腿拒绝', '错总额', '拒绝环节'].includes(mode)) {
+      const db = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'));
+      try {
+        if (mode === '无拒绝') db.exec('DELETE FROM stop_diagnostics');
+        if (mode === '异批') db.exec("UPDATE stop_diagnostics SET scope='other'");
+        if (mode === '首腿拒绝') db.exec("UPDATE stop_diagnostics SET payload=json_set(payload,'$.leg','maker')");
+        if (mode === '错总额') db.exec("UPDATE stop_diagnostics SET payload=json_set(payload,'$.matchedAmount','16.61656')");
+        if (mode === '拒绝环节') db.exec("UPDATE stop_diagnostics SET payload=json_set(payload,'$.check','trade-conflict')");
+      } finally { db.close(); }
+    }
+    let committed = false;
+    const eligible = ['首次', '旧单无来源字段'].includes(mode);
+    assert.equal(reviewBatch(book) === 'pending-close', eligible, mode);
+    state.historyTrades.reverse();
+    const attempt = checkPendingMagma(runtime, () => { committed = true; });
+    if (eligible) await attempt;
+    else await assert.rejects(attempt, mode);
+    assert.equal(committed, eligible, mode);
+    assert.equal(book.currentExecutions(5).length, 1);
+    assert.equal(state.placeCalls, 2);
+    assert.equal(state.cancelCalls, 0);
+  }
+});
+
+test('CX-SEGMENT-FENCE 二次核验遇新反证持久停发，重启后的干净回报不能覆盖，写失败仍有保护', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['改价', '原号错额', '新成交号', '写失败', '同量换仓', '实仓不符', '账户变化']) {
+    const { book, runtime, state, dir, orders, qtyBySym, posIdBySym } = await previousSegmentRefusal(t);
+    const pause = runtime.pause, symbol = MAGMA_PAIR.legB.symbol;
+    let reads = 0, committed = false;
+    runtime.pause = async ms => {
+      reads++;
+      await pause(ms);
+      if (mode === '改价' || mode === '写失败') state.historyTrades[1].price = '3.32315';
+      if (mode === '原号错额') orders[1].executed_amount = '16.61658';
+      if (mode === '新成交号') state.historyTrades[1].transaction_id = '803';
+      if (mode === '同量换仓') posIdBySym[symbol] = '9002';
+      if (mode === '实仓不符') qtyBySym[symbol] = '-34';
+      if (mode === '账户变化') book.update(s => { s.bindingVersion = 'different'; });
+    };
+    const db = new DatabaseSync(join(dir, 'crossex-koru.sqlite'));
+    try {
+      if (mode === '写失败') db.exec("CREATE TRIGGER deny_review BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'failed'); END");
+      await assert.rejects(checkPendingMagma(runtime, () => { committed = true; }), mode);
+      if (mode === '写失败') {
+        assert.equal(book.blocked, true);
+        db.exec('DROP TRIGGER deny_review');
+      }
+    } finally { db.close(); }
+    assert.equal(reads, 1, mode);
+    assert.equal(committed, false, mode);
+    assert.equal(book.state.pendingConflict, true);
+    assert.equal(book.state.pendingAverages?.['4'], '3.3232');
+    assert.equal(book.state.ownedBySymbol![symbol], '-38');
+    assert.equal(book.currentExecutions(4).length, 1);
+    if (['同量换仓', '实仓不符', '账户变化'].includes(mode)) continue;
+    state.historyTrades[1].price = '3.32316';
+    state.historyTrades[1].transaction_id = '501';
+    orders[1].executed_amount = '16.61657';
+    runtime.link?.close();
+    book.close();
+    const next = openLedger(dir, () => {}, undefined, Date.now);
+    try {
+      assert.ok(next.state.pendingCloseVeto || next.state.pendingIdentityConflict, mode);
+      assert.notEqual(reviewBatch(next), 'pending-close');
+      await assert.rejects(checkPendingMagma({ ...runtime, book: next, reads: privateReads(next) }, () => { committed = true; }));
+      assert.equal(committed, false);
+      assert.equal(state.placeCalls, 2);
+      assert.equal(state.cancelCalls, 0);
+    } finally { next.close(); }
+  }
+});
+
+test('CX-SEGMENT-ECHO 旧分段在复核中原样重现仍可逐笔核实，回报变更则永久否决', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const changed of [true, false]) {
+    const { runtime, book, orders } = await previousSegmentRefusal(t);
+    const client = runtime.client;
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup.bind(api);
+      api.lookup = async (intent, id, watch) => {
+        if (watch && intent.text === orders[1].text) {
+          const row = { ...orders[1], state: 'PARTIALLY_FILLED', executed_qty: '4',
+            executed_avg_price: '3.3232', executed_amount: changed ? '13.29308' : '13.29312' };
+          watch.record(classify(watch, [{ row, trade: false }]).seen);
+        }
+        return lookup(intent, id, watch);
+      };
+      return api;
+    };
+    let accepted = false;
+    const attempt = checkPendingMagma(runtime, () => { accepted = true; });
+    if (changed) await assert.rejects(attempt);
+    else await attempt;
+    assert.equal(accepted, !changed);
+    assert.equal(!!book.state.pendingCloseVeto, changed);
+  }
+});
 
 test('CX-CLOSE-RETRY 原号复核断流后新分段与既有分段都保留，重启不可绕过错额', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });

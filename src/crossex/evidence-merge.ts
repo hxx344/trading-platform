@@ -4,7 +4,7 @@ import { isAdlRebalanceOrderText, isGenericBatchOrder } from './order-identity.t
 import type { Intent, Observation } from './types.ts';
 import {
   amountSequenceConflict, averageEvidence, conflictingAverages, Exact, finerAverage, independentPrice, inconsistentTerminal, MAX_ALIASES,
-  progressSource, sameFillAverage, sumObservedTrades, terminalAmountConflict, timedReport, tradeAmountConflict, truncation, type PartialReport,
+  progressSource, sameFillAverage, shortCloseAverage, sumObservedTrades, terminalAmountConflict, timedReport, tradeAmountConflict, truncation, type PartialReport,
 } from './evidence-facts.ts';
 
 // 只为部分撤单的跨通道核对保留回报。先到的终态不能遮住后到的中间进度。
@@ -156,7 +156,15 @@ export function mergeObservations(
       }
       if (own && row.orderAvg && row.filled === filled && amount && intent.fillTick && tradeAmountConflict({
         ...intent, status: 'PARTIALLY_FILLED', filled, average: row.orderAvg, executedAmount: amount,
-      }, {})) dispute();
+      }, {})) {
+        // 仍立刻停发。仅当原行及其同号证明均已保留时，允许稍后按完整逐笔复算。
+        const source = proofs?.[filled];
+        if (source?.id === pendingId && source.average === row.orderAvg && source.amount === amount &&
+            progressSource(intent, pendingId, row, true) && shortCloseAverage(intent, filled, row.orderAvg, amount)) {
+          disputed = true;
+          recheck = undefined;
+        } else dispute();
+      }
       if (intent.fillTick && (amount === null || (prior !== undefined && prior !== amount))) dispute();
       if (prior === undefined && progressAmounts && Object.keys(progressAmounts).length >= MAX_ALIASES) dispute();
       else if (prior !== null && prior !== amount) {

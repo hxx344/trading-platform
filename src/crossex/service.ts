@@ -23,6 +23,7 @@ import {
 } from './execution.ts';
 import { accountWithKoruVeto, capturePush, checkLateRouterEvidence, disputedFirstMessage, privateReads, rememberEvidence, watchEvidence } from './evidence.ts';
 import { reconcileGenericPending } from './generic-exec.ts';
+import { disputedClose } from './batch-rules.ts';
 import { verifyPepeStop } from './pepe-review.ts';
 import { applyGenericTerminal } from './batch-terminal.ts';
 import { StopTrace } from './stop-trace.ts';
@@ -205,6 +206,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     markRestart(book, now(), autoResume && (!fullMakerConflict(book.state) || canCheckMakerConflict(book.state)));
   } catch (error) { book.close(); throw error; }
   automaticCheck = Boolean(book.state.inBatch && book.state.job?.status === 'review' && !book.state.job.autoResume &&
+    !(book.state.job.plan.mode === 'maker' && disputedClose(book.state)?.intent.orderType === 'MARKET') &&
     !book.state.closeReview && !book.state.rebalance?.pending && !fullMakerConflict(book.state));
 
   let held: { uid: string; release(): void } | undefined;
@@ -875,8 +877,8 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
           await acquireRecoveryLock();
           const message = (job.pending ? '已补记原只减对冲，' : '') + '两腿原单、逐笔成交与实仓已复核，任务已停止，保留归属持仓和原争议记录。本组 ADL 自动只减和自动调仓已关闭，请自行管理剩余仓位';
           stopTrace = new StopTrace();
-          const receipt = await verifyPepeStop(runtime, body, checkScope, (orders, verified, execution) => accept({ message, jobId: job.id }, (draft, at) => {
-            recordReviewStop(draft, at, orders, verified);
+          const receipt = await verifyPepeStop(runtime, body, checkScope, (orders, verified, execution, segment) => accept({ message, jobId: job.id }, (draft, at) => {
+            recordReviewStop(draft, at, orders, verified, segment);
             if (execution) {
               markDisputedHedge(draft, execution);
               applyGenericTerminal(draft, execution, at);

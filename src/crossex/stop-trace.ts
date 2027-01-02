@@ -1,4 +1,4 @@
-// 仅用于本次人工停止的诊断。不能参与结算、自动恢复或命令重放。
+// 仅记录人工停止的失败环节。可排除其他原因留下的硬冲突，不能证明成交、恢复授权或替代命令重放。
 export type StopCheck =
   | 'order-read' | 'order-history' | 'order-fields' | 'order-missing' | 'order-time' | 'order-amount'
   | 'order-witness' | 'order-average' | 'order-mismatch' | 'order-page' | 'trade-read' | 'trade-page' | 'trade-fields'
@@ -7,6 +7,8 @@ export type StopCheck =
   | 'account-positions' | 'account-identity' | 'position-time' | 'account-version' | 'private-reads' | 'commit';
 
 export interface StopFailure {
+  /** 同一作用域的旧分段拒绝。重查断流时也保留其原始环节，不把新失败误认成旧反证。 */
+  priorProgress?: Omit<StopFailure, 'priorProgress'>;
   at: number;
   round: 1 | 2;
   leg: 'maker' | 'hedge' | 'both';
@@ -22,6 +24,7 @@ export interface StopFailure {
 
 export class StopTrace {
   scope?: string;
+  priorProgress?: StopFailure['priorProgress'];
   round: 1 | 2 = 1;
   leg: StopFailure['leg'] = 'both';
   check: StopCheck = 'scope';
@@ -42,6 +45,7 @@ export class StopTrace {
 
   failure(at: number): StopFailure {
     const { round, leg, check, rows, reportedTotal, matched, matchedQty, matchedAmount, timeDeltaMs, readFailure } = this;
-    return { at, round, leg, check, rows, reportedTotal, matched, matchedQty, matchedAmount, timeDeltaMs, readFailure };
+    return { at, round, leg, check, rows, reportedTotal, matched, matchedQty, matchedAmount, timeDeltaMs, readFailure,
+      ...(this.priorProgress && { priorProgress: this.priorProgress }) };
   }
 }

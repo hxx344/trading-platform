@@ -7,6 +7,7 @@ import { openManagedSqlite, type ManagedSqlite } from '../core/sqlite-base.ts';
 import { nyDateYmd } from '../market/nyse-calendar.ts';
 import type { TradeRequestResolution } from '../trade-request.ts';
 import type { StopFailure, StopTrace } from './stop-trace.ts';
+import type { CloseSegment } from './close-progress.ts';
 import { isGenericChildOrder, isIncrementalOrder, isMakerMode, makerBatch, MAKER_MODES, type Job, type LegacyVenue, type Observation, type Order, type PairConfig, type RebalanceState, type Receipt, type State } from './types.ts';
 import { disarmAdl, reportAdlTransition, settleAdlStatus } from './adl-outcome.ts';
 import { koruBalanceKind } from './order-identity.ts';
@@ -226,10 +227,15 @@ function readExecution(payload: string) {
 export interface ExecutionRecord { rowid: number; jobId: string | null; order: Order; binding?: string; hedgeConflict?: true }
 // 只在撤权的同一笔事务中追加统计标记，不改原委托字段、成交或账本进度。
 const stopAudits = new WeakMap<Ledger, Array<{ order: Order; audit: string }>>();
-export function recordReviewStop(draft: Ledger, at: number, orders: Order[], verified: PendingEvidence['pendingTrades'][]) {
+export function recordReviewStop(draft: Ledger, at: number, orders: Order[], verified: PendingEvidence['pendingTrades'][],
+  segment?: CloseSegment & { rejectedAt?: number }) {
   const veto = draft.hedgeVeto;
-  if (!veto || veto.hardConflict || veto.batch !== draft.job?.genericRepair?.batch ||
+  if (!veto || draft.pendingCloseVeto || veto.batch !== draft.job?.genericRepair?.batch ||
       orders.length !== 2 || verified.length !== 2) throw conflict('账户或任务状态已变化，请刷新后重新确认');
+  if ((veto.hardConflict && (!veto.confirmedConflict || !segment?.rejectedAt)) ||
+      (segment && (!draft.pendingConflict || draft.job?.pending?.text !== segment.text || draft.pendingId !== segment.id ||
+        orders[1].text !== segment.text || orders[1].id !== segment.id || draft.pendingAverages?.[segment.size] !== segment.average ||
+        draft.pendingPepeAmounts?.[segment.size] !== segment.amount))) throw conflict('账户或任务状态已变化，请刷新后重新确认');
   stopAudits.set(draft, orders.map((order, i) => ({
     order,
     audit: JSON.stringify({
@@ -238,6 +244,8 @@ export function recordReviewStop(draft: Ledger, at: number, orders: Order[], ver
       trades: digest(JSON.stringify(Object.entries(verified[i]).sort(([a], [b]) => a.localeCompare(b)))),
       prior: digest(JSON.stringify(veto)), retained: Object.keys(veto.trades?.[order.text] ?? {}).length,
       ...(draft.job?.pending?.text === order.text && {
+        ...(segment && { segment: { size: segment.size, amount: segment.amount, average: segment.average, exact: segment.exact,
+          source: segment.source, rejectedAt: segment.rejectedAt }, hardConflict: veto.hardConflict === true }),
         pendingConflict: draft.pendingConflict, pendingFill: draft.pendingFill,
         pendingEvidence: digest(JSON.stringify([draft.pendingHedgeTerminal, draft.pendingTrades, draft.pendingAverages,
           draft.pendingAverageChecks, draft.pendingPepeAmounts])),

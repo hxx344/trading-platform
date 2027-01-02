@@ -294,6 +294,17 @@ function closeMarketProgress(report: ExecutionReport) {
     report.text?.startsWith('cx-i-') && !!iocBatch(report.text) && tickPlaces(report.fillTick) !== undefined;
 }
 
+// 这类分段可能只给四位均价。只标记可复算的形状，绝不据此认定成交或跳过全量核验。
+export function shortCloseAverage(intent: Intent, filled: string, average: string, amount: string) {
+  if (!closeMarketProgress(intent) || intent.venue !== 'BINANCE' || intent.symbol !== 'BINANCE_FUTURE_MAGMA_USDT' ||
+      intent.side !== 'BUY' || !new Exact(intent.fillTick!).eq('0.00001') || !new Exact(filled).gt(0) ||
+      !new Exact(filled).lt(intent.qty) || !new Exact(average).gt(0)) return;
+  const exact = new Exact(amount).div(filled);
+  if (exact.toDecimalPlaces(4, Exact.ROUND_DOWN).eq(average) && !exact.toDecimalPlaces(5, Exact.ROUND_DOWN).eq(average)) {
+    return exact.toFixed();
+  }
+}
+
 // 金额去重和来源去重互相独立。只从本组同号的完整原始行取证明，不从累计表拼接字段。
 export function progressSource(intent: Intent, id: string | null, row: Observation, duplicate: boolean) {
   const part = row.progressAmount;
@@ -484,7 +495,13 @@ export function lateEvidence(
           hedgeVeto?.averageChecks?.[order.text], missing))) return true;
     if (segment?.amount && order.fillTick && fact.orderAvg && segment.filled === fact.filled &&
         tradeAmountConflict({ ...order, status: 'PARTIALLY_FILLED', filled: segment.filled,
-          average: fact.orderAvg, executedAmount: segment.amount }, {})) return true;
+          average: fact.orderAvg, executedAmount: segment.amount }, {})) {
+      // 人工读取可能再次收到原分段。只允许完全相同的同号原行继续交给本轮全量逐笔复算。
+      if (!manualReview || amounts?.[segment.filled] !== segment.amount || !fact.at || fact.at > order.at ||
+          hedgeVeto?.progressAverages?.[order.text]?.[segment.filled] !== fact.orderAvg ||
+          !progressSource(order, order.id, fact, true) ||
+          !shortCloseAverage(order, segment.filled, fact.orderAvg, segment.amount)) return true;
+    }
     if (order.status === 'CANCELLED' && state === 'PARTIALLY_FILLED' && !echo && segment?.partial &&
         !fact.partialUnsafe && !fact.vetoId && fact.orderId === order.id && fact.at && fact.at <= order.at &&
         fact.filled === segment.filled && sameFillAverage(order, order, { status: state,

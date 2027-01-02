@@ -325,7 +325,7 @@ export function useCrossExSession(onExpired: () => void, retired: boolean, showH
     balancePreview: liveBalancePreview, clearBalancePreview: () => setBalancePreview(null),
     rebalancePreview: liveRebalancePreview, clearRebalancePreview: () => setRebalancePreview(null),
     state, resource, busy, stopBusy: halting || retired, busyJob, unavailable, switching, switchingShort, loadingHistory,
-    stale, now, deny, seal,
+    stale, now, bookTiming: read.bookTiming, deny, seal,
     ...feedback,
   };
   return { view, commands };

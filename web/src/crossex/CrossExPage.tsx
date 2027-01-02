@@ -457,7 +457,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
     const { current } = portfolioLists(state.portfolio.pairs);
     if (current.length && !current.some(item => item.row.key === vm.activeKey)) vm.selectPair(current[0].row.pair);
   }, [state, vm]);
-  if (!state) {
+  if (!state || !vm.bookTiming) {
     if (status === 'loading') return <StatePanel kind="loading" title={vm.isLegacyPair ? '正在读取 CrossEx 规则与 KORU 盘口…' : '正在读取 CrossEx 规则与双腿盘口…'} />;
     return <StatePanel kind="error" title="无法读取 CrossEx" detail={error?.message ?? '检查服务连接'}>
       <button type="button" className="button secondary" onClick={() => void refresh()}>重新连接</button>
@@ -517,7 +517,7 @@ function CrossExDesk({ onExpired, retired, initialPair }: PageProps & { initialP
       </Callout>}
     <DeskNotices state={state} vm={vm} />
     {!vm.switchingPair && <PendingLeverage vm={vm} state={state} />}
-    <QuoteSource key={bindingKey} short={vm.draft.short} now={now} enabled={!retired && !vm.switchingPair}
+    <QuoteSource key={bindingKey} short={vm.draft.short} timing={vm.bookTiming} enabled={!retired && !vm.switchingPair}
       market={state.market} pair={vm.activePair}>
       <ActiveCross value={vm}>{overlay}</ActiveCross>
       <CrossExWorkbench state={state} vm={vm} direct={!!initialPair}

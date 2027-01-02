@@ -12,13 +12,12 @@ import { startCoarseClock, useLiveResource } from '../use-live-resource.ts';
 import { activePairOfDraft, type Draft, STATE_PATH } from './crossex-form.ts';
 import { createWriteReadFence } from './crossex-write.ts';
 import { matchesPortfolio, portfolioOccupied } from './portfolio-form.ts';
-import { accountWindow, createReadClock } from './crossex-display.ts';
+import { accountWindow, crossReadClock as clock } from './crossex-display.ts';
 
 // TimedRead is shared by URL. A channel remount or a second read-only subscriber must
 // observe the same write generation and monotonic clock as the original subscriber.
 const crossReadFence = createWriteReadFence();
-const clock = createReadClock();
-type TimedRead = { state: State; startedAt: number; key: string };
+type TimedRead = { state: State; startedAt: number; receivedAt: number; key: string };
 const active = (job: Job | null | undefined) => !!job && (['running', 'paused', 'review'].includes(job.status) || !!job.pending || !!job.ioc);
 
 export function useCrossExRead(
@@ -43,7 +42,7 @@ export function useCrossExRead(
       const startedAt = clock();
       const snapshot = await api<State>(path, { signal: s, timeoutMs: 15000 });
       if (!matchesPortfolio(snapshot, activeKey)) throw new Error('返回的组合或任务与所选双腿不符，请重新读取');
-      return { state: snapshot, startedAt, key: activeKey };
+      return { state: snapshot, startedAt, receivedAt: clock(), key: activeKey };
     }, signal), [path, activeKey]);
   const [retryPath, setRetryPath] = useState<string | null>(null);
   const source = useLiveResource<TimedRead>(path, {
@@ -119,6 +118,9 @@ export function useCrossExRead(
   }), [needSecondClock, clock]);
   const serverNow = (at = clock()) => snapshot ? snapshot.state.now + Math.max(0, at - snapshot.startedAt) : Date.now();
   const now = serverNow(localNow);
+  const bookTiming = snapshot && {
+    serverAt: snapshot.state.now, startedAt: snapshot.startedAt, receivedAt: snapshot.receivedAt,
+  };
   const stateExpired = !snapshot || localNow - snapshot.startedAt > 12000;
   const stale = stateExpired || (!!state?.account && expired);
   const switchingPair = !!state && !matchesPortfolio(state, activeKey);
@@ -166,7 +168,7 @@ export function useCrossExRead(
     !!(state.adl?.enabled || state.adl?.restoring);
   const canDisableRebalance = canRevoke && !!state.rebalance?.config.enabled && state.rebalance.authorizedPair === activeKey;
   return {
-    activePair, activeKey, isLegacyPair, isLegacyExec, resource, path, refresh, readFence, now, serverNow, stale, state,
+    activePair, activeKey, isLegacyPair, isLegacyExec, resource, path, refresh, readFence, now, serverNow, bookTiming, stale, state,
     switchingPair, portfolioFull, hyperliquidUnavailable, asterUnavailable, mainSymbol, mainBlocked, mainLeg, asterSelected,
     canDisarmAdl, canDisableRebalance, marketOnly, onMainConflict, pairScope, account, job, accountId, busyJob, anyRunning, anyOccupied,
     switchingShort, loadingHistory, switching, sessionScope, unavailable, retired, accountUpdating,

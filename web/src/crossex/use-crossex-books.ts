@@ -3,6 +3,18 @@ import { sameSpec } from '../../../src/crossex/book-spec.ts';
 import type { Book, BookChange, BookFrame, BookSpec, Market, Quote } from '../../../src/crossex/market.ts';
 import { legacyKoruSymbol } from '../../../src/crossex/pair.ts';
 import { isTradingVenue, type ShortVenue } from '../../../src/crossex/types.ts';
+import { crossReadClock } from './crossex-display.ts';
+
+export type BookTiming = { serverAt: number; startedAt: number; receivedAt: number };
+
+// 服务端在读取后生成 state.now。只有实际观测的时间能跨请求、断线与切组保留。
+// REST、试算与账户仍按请求起点计算本轮时效，推送按独立的服务端时间判定。
+export function bookTimes(timing: BookTiming, previousOffset: number, local: number) {
+  const offset = Math.max(previousOffset, timing.serverAt - timing.receivedAt);
+  const streamTime = local + offset;
+  const time = Math.max(streamTime, timing.serverAt + Math.max(0, local - timing.startedAt));
+  return { offset, streamTime, time };
+}
 
 function isPositiveBookDecimal(text: unknown): boolean {
   if (typeof text !== 'string') return false;
@@ -94,11 +106,14 @@ export function newestChange(now: number, ...observations: (SeenChange | undefin
   return newest;
 }
 
-export function displayBook(ws: Book | null, rest: Quote | null, now: number, withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: SeenChange) {
+export function displayBook(ws: Book | null, rest: Quote | null, times: number | ReturnType<typeof bookTimes>,
+  withdrawn = 0, spec?: BookSpec, previousRest?: BookSpec, seen?: SeenChange) {
+  const now = typeof times === 'number' ? times : times.time;
+  const streamTime = typeof times === 'number' ? times : times.streamTime;
   const recent = previousRest && now - previousRest.at < 30_000 ? previousRest : undefined;
   const expected = rest?.bookSpec ?? recent;
   const nativeSpec = rest?.venue && (rest.venue === 'LIGHTER' || rest.venue === 'ASTER' || !isTradingVenue(rest.venue));
-  const validSpec = (s?: BookSpec) => s?.native && s.at <= now + 1000 && now - s.at < 30_000;
+  const validSpec = (s?: BookSpec) => s?.native && s.at <= streamTime + 1000 && now - s.at < 30_000;
   if ((ws?.native && expected?.native && ws.native !== expected.native)
     || (nativeSpec && ws && (!validSpec(spec) || ws.native !== spec?.native))
     || (nativeSpec && recent && expected && !sameSpec(recent, expected))
@@ -109,21 +124,21 @@ export function displayBook(ws: Book | null, rest: Quote | null, now: number, wi
     return { book: null, source: rest?.halted ? '暂停交易' : '规格不可用', at: rest?.withdrawnAt };
   }
   const invalidAt = Math.max(withdrawn, rest?.withdrawnAt ?? 0, rest?.bookSpec?.validAfter ?? 0, ws && !ws.bids.length ? ws.at : 0);
-  const latest = newestChange(now, seen, ws?.change, rest?.change);
-  const fresh = (book: Book) => (!latest || (!latest.empty && book.change?.id === latest.id
+  const latest = newestChange(streamTime, seen, ws?.change, rest?.change);
+  const fresh = (book: Book, time: number) => (!latest || (!latest.empty && book.change?.id === latest.id
     && book.change.at >= (latest.epochAt ?? 0)))
     && validBook(book)
-    && book.at > 0 && book.at <= now + 1000 && now - book.at < 6000
+    && book.at > 0 && book.at <= streamTime + 1000 && time - book.at < 6000
     && book.bids.length > 0 && book.asks.length > 0;
   // 原生 REST 有源时刻时可取更新的同合约快照。请求时间不能抢占仍有效的 WS。
   const allowRest = !nativeSpec || validSpec(rest?.bookSpec);
   if (rest && (rest.venue === 'HYPERLIQUID' || (nativeSpec && allowRest && !rest.bookTimeSource))
-    && ws && fresh(ws) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest) && ws.native) {
+    && ws && fresh(ws, streamTime) && rest.at > Math.max(invalidAt, ws.at) && fresh(rest, now) && ws.native) {
     return { book: rest, source: 'REST 更新', at: rest.at };
   }
-  if (ws && ws.at > invalidAt && fresh(ws)) return { book: ws, source: 'WS', at: ws.at };
-  if (rest && allowRest && rest.at > invalidAt && fresh(rest)) return { book: rest, source: ws?.bids.length ? 'WS 过期 · REST' : 'REST 回退', at: rest.at };
-  if (invalidAt && now - invalidAt < 6000) return { book: null, source: '深度无效', at: invalidAt };
+  if (ws && ws.at > invalidAt && fresh(ws, streamTime)) return { book: ws, source: 'WS', at: ws.at };
+  if (rest && allowRest && rest.at > invalidAt && fresh(rest, now)) return { book: rest, source: ws?.bids.length ? 'WS 过期 · REST' : 'REST 回退', at: rest.at };
+  if (invalidAt && streamTime - invalidAt < 6000) return { book: null, source: '深度无效', at: invalidAt };
   const at = ws?.at || rest?.at;
   return { book: null, source: at ? '已过期' : '无数据', at };
 }
@@ -192,7 +207,7 @@ function sameBookFrame(prev: BookFrame | null, next: BookFrame): boolean {
 // 独立于状态与预览。仅同一订阅因标签隐藏暂停时保留展示帧，仍由 displayBook 校验时效与撤盘。
 export function useCrossExBooks(
   short: ShortVenue,
-  now: number,
+  timing: BookTiming,
   enabled: boolean,
   market: Market | null,
   pair?: { legASymbol: string; legBSymbol: string },
@@ -268,11 +283,10 @@ export function useCrossExBooks(
             || ![frame.gate, frame.rpi, frame.hedge].every(validBook)) return;
           // 缓冲的旧帧不能把行情时钟拨回。页面时钟也会在推送停滞时继续推进。
           const prevOffset = clockOffset.current;
-          const nextOffset = frame.now - Date.now();
+          const local = crossReadClock();
+          const nextOffset = frame.now - local;
           clockOffset.current = Math.max(prevOffset, nextOffset);
-          const clockJumped = prevOffset === -Infinity
-            ? Math.abs(nextOffset) > 500
-            : nextOffset > prevOffset + 500;
+          const clockJumped = nextOffset > prevOffset + 500;
           for (const key of ['gate', 'rpi', 'hedge'] as const) {
             const book = frame[key];
             const bucket = buckets[key];
@@ -281,7 +295,7 @@ export function useCrossExBooks(
               knownSpecs.current[bucket] = spec;
             }
             if (key !== 'rpi') {
-              changes.current[bucket] = newestChange(Date.now() + clockOffset.current, changes.current[bucket], frame.changes?.[key], book?.change);
+              changes.current[bucket] = newestChange(local + clockOffset.current, changes.current[bucket], frame.changes?.[key], book?.change);
             }
             const at = frame.withdrawn?.[key];
             if (Number.isSafeInteger(at) && at <= frame.now + 1000) {
@@ -322,8 +336,8 @@ export function useCrossExBooks(
       window.removeEventListener('online', handleEnvChange);
     };
   }, [short, enabled, pairId]);
-  const local = Date.now();
-  clockOffset.current = Math.max(clockOffset.current, now - local);
+  const times = bookTimes(timing, clockOffset.current, crossReadClock());
+  clockOffset.current = times.offset;
   const frame = enabled && received && (pair
     ? received.legASymbol === pair.legASymbol && received.legBSymbol === pair.legBSymbol
     : received.short === short && (
@@ -338,11 +352,10 @@ export function useCrossExBooks(
     if (quote.bookSpec && quote.bookSpec.at >= (restSpecs.current[quote.symbol]?.at ?? 0)) {
       restSpecs.current[quote.symbol] = quote.bookSpec;
     }
-    const time = local + clockOffset.current;
-    changes.current[quote.symbol] = newestChange(time, changes.current[quote.symbol], quote.change);
-    rememberWithdrawals(withdrawn.current, quote, time);
+    changes.current[quote.symbol] = newestChange(times.streamTime, changes.current[quote.symbol], quote.change);
+    rememberWithdrawals(withdrawn.current, quote, times.streamTime);
   }
-  return { frame, changes: changes.current, time: local + clockOffset.current, status, specs: knownSpecs.current, restSpecs: restSpecs.current, withdrawn: {
+  return { frame, changes: changes.current, times, status, specs: knownSpecs.current, restSpecs: restSpecs.current, withdrawn: {
     gate: withdrawn.current[buckets.gate] ?? 0,
     hedge: withdrawn.current[buckets.hedge] ?? 0,
     rpi: withdrawn.current[buckets.rpi] ?? 0,

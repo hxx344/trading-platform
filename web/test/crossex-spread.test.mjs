@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { PAIR_PRESETS, legacyKoruPair } from '../../src/crossex/pair.ts';
-import { displayBook } from '../src/crossex/use-crossex-books.ts';
+import { bookTimes, displayBook } from '../src/crossex/use-crossex-books.ts';
 import { PRICE_HOUR_MS as hour, perpetualPriceIdentity } from '../../src/vendor/perpetual-price-history.ts';
 import { LIVE_WINDOW, extendOpenSeries, hourlySpread, readSpreadHistory, recordSpread, spreadPair, spreadUnit, topSpread } from '../src/crossex/spread-series.ts';
 
@@ -9,6 +9,34 @@ const bn = legacyKoruPair('BINANCE');
 const book = (at, bid, ask) => ({ at, bids: [[bid, '1']], asks: [[ask, '1']] });
 const a = book(10000, '99', '100'), b = book(12000, '101', '102');
 const initial = { rows: [], gap: true };
+
+test('CrossEx 盘口校时只记服务端观测，慢读和滞留响应都不能给旧盘口续期', () => {
+  const quote = { ...a, venue: 'BYBIT' };
+  const slow = { startedAt: 100, receivedAt: 6600, serverAt: 10000 };
+  const first = bookTimes(slow, -Infinity, 6600);
+  assert.equal(first.streamTime, 10000);
+  assert.equal(first.time, 16500);
+  assert.equal(displayBook(null, quote, first).book, null);
+  assert.equal(displayBook(a, quote, first).source, 'WS');
+  assert.equal(displayBook({ ...a, at: 11001 }, quote, first).book, null, '不能借请求耗时放行未来报价');
+  assert.equal(displayBook(a, quote, first, a.at).book, null, '保留撤盘证据');
+
+  const quick = { startedAt: 6720, receivedAt: 6740, serverAt: 10130 };
+  const next = bookTimes(quick, first.offset, 6740);
+  assert.equal(next.time, 10150);
+  assert.equal(displayBook(null, quote, next).source, 'REST 回退');
+  assert.equal(displayBook(null, { ...quote, at: 4150 }, next).book, null);
+  // 同一快照重新挂载，接收时刻不能重置。盘口满 6 秒即失效。
+  assert.equal(displayBook(a, null, bookTimes(slow, -Infinity, 12599)).book, a);
+  assert.equal(displayBook(a, null, bookTimes(slow, -Infinity, 12600)).book, null);
+  // 服务端先生成，再在网络中滞留。已见推送时间在断流后仍阻止旧帧与旧 REST。
+  const delayed = bookTimes(slow, 10000 - slow.startedAt, slow.receivedAt);
+  assert.equal(delayed.streamTime, 16500);
+  assert.equal(displayBook(a, quote, delayed).book, null);
+  const replay = bookTimes(quick, delayed.offset, 6740);
+  assert.equal(replay.time, 16640);
+  assert.equal(displayBook(null, quote, replay).book, null);
+});
 
 test('KORU 按完整场所与实际方向确定多空和监控目录，排除异币与同名异物', () => {
   assert.deepEqual(spreadPair(bn).history, { base: 'EQUITY:KORU', longKey: 'gate:KORU_USDT', shortKey: 'binance:KORUUSDT' });

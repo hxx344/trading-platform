@@ -133,6 +133,9 @@ export function createReadClock(monotonic = () => performance.now(), wall = () =
   };
 }
 
+// 同地址订阅和重新挂载共用同一时间轴，接收时刻随快照保存。
+export const crossReadClock = createReadClock();
+
 export function currentTaskAccount(state: State, now: number) {
   const { account } = state;
   return !state.accountError && account && Number.isSafeInteger(account.at) && now >= account.at && now < account.at + ACCOUNT_TTL ? account : null;

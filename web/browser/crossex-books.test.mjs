@@ -1,7 +1,7 @@
-import { cxDepth, cxTask, cxView } from './crossex-fixture.mjs';
+import { cxDepth, cxTask, cxView, desk } from './crossex-fixture.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hidden, launchBrowser, mobile, nextRequest, openPage } from './fixture.mjs';
+import { freeze, hidden, launchBrowser, mobile, nextRequest, openPage } from './fixture.mjs';
 import { quote, layout, tradingSite } from './crossex-fixture.mjs';
 import { legacyKoruPair, pairKey } from '../../src/crossex/pair.ts';
 
@@ -253,6 +253,59 @@ test('CrossEx 首屏按需读取已收盘成交，缺口断线，切腿、断源
   await legend.getByText(/OKX 空/).waitFor();
   assert.equal(JSON.parse(history.at(-1).searchParams.get('pair')).legB.venue, 'OKX');
   assert.ok(history.every(url => url.pathname === '/api/crossex/price-history'));
+  assert.equal(orders.length, 0);
+});
+
+test('CrossEx 慢请求不能永久推快双腿盘口时钟，实时推送与下一轮 REST 独立恢复', { timeout: 30000 }, async t => {
+  const { page, site, flags, books, orders } = await desk(t);
+  const legASymbol = 'BYBIT_FUTURE_MAGMA_USDT', legBSymbol = 'BINANCE_FUTURE_MAGMA_USDT';
+  const items = ['BYBIT', 'BINANCE'].map(venue => ({
+    venue, symbol: venue + '_FUTURE_MAGMA_USDT', base: 'MAGMA', quote: 'USDT', supportCross: true,
+  }));
+  flags.wideSpread = false;
+  await page.route('**/api/crossex/catalog?*', route => route.fulfill({ json: { stale: false, items } }));
+  const tape = page.locator('.cxw-tape'), connection = page.locator('.cxw-connection');
+  const path = '**/api/crossex/state?*';
+  const stream = page.waitForResponse(r => r.url().includes('/api/crossex/books?') && r.ok());
+  await freeze(page, '2040-01-01T00:00:00Z');
+  await page.goto(site.origin + '/#/crossex/' + legASymbol + '/' + legBSymbol);
+  await stream;
+  await tape.getByText('同步', { exact: true }).waitFor();
+  await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 250)));
+  const slow = await nextRequest(page, path);
+  await page.locator('.cxw-top').getByRole('button', { name: '刷新' }).click();
+  const route = await slow.taken;
+  const body = await (await route.fetch()).json();
+  // 服务端在慢读取结束后才生成时间戳。下一轮读先挂起，单独核对推送。
+  await page.clock.fastForward(6500);
+  const next = await nextRequest(page, path);
+  const at = body.now + 6500;
+  body.now = body.account.at = at;
+  body.market.gate.at = body.market.short.at = at;
+  await route.fulfill({ json: body });
+  await connection.getByText('待刷新').waitFor();
+  await page.clock.runFor(1);
+  const fast = await next.taken;
+  await tape.getByText('待刷新').waitFor();
+  const book = (bid, ask) => ({ at, bids: [[bid, '100']], asks: [[ask, '100']] });
+  const push = (gate, hedge) => books.push('BINANCE', { now: at, gate, hedge, rpi: null }, { legASymbol, legBSymbol });
+  push(book('3.50', '3.51'), book('3.52', '3.53'));
+  await tape.getByText('3.51', { exact: true }).waitFor();
+  await tape.getByText('3.52', { exact: true }).waitFor();
+  await tape.getByText('同步', { exact: true }).waitFor();
+  assert.equal(await connection.innerText(), '待刷新', '行情恢复不能续期账户');
+  push(null, null);
+  await tape.getByText('待刷新').waitFor();
+  // 同一份服务端读数经下一轮快速请求核实后，REST 也能接替推送。
+  await fast.fulfill({ json: body });
+  await connection.getByText('已连接').waitFor();
+  await tape.getByText('6.51', { exact: true }).waitFor();
+  await tape.getByText('同步', { exact: true }).waitFor();
+  await layout(page, '1280-books-clock');
+  await page.setViewportSize(mobile);
+  await cxDepth(page);
+  assert.equal(await page.locator('.cx-depth thead').getByText('REST 回退').count(), 2);
+  await layout(page, '390-books-clock');
   assert.equal(orders.length, 0);
 });
 

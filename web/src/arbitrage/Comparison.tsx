@@ -113,8 +113,8 @@ function WithBooks({ read, ...props }: CrossProps & { read: Read }) {
 function ReadCross(props: CrossProps) {
   const draft = entryDraft(props.pair);
   const read = useCrossExRead(draft, false, props.onExpired, false, false, props.pair);
-  if (!read.state) return <Grid {...props} cross={{ error: waiting(read.resource, 'CrossEx 组合') }} />;
-  return <QuoteSource key={read.sessionScope} short={draft.short} now={read.now}
+  if (!read.state || !read.bookTiming) return <Grid {...props} cross={{ error: waiting(read.resource, 'CrossEx 组合') }} />;
+  return <QuoteSource key={read.sessionScope} short={draft.short} timing={read.bookTiming}
     market={read.state.market} enabled={!read.switching && ready(read.resource)} pair={read.activePair}>
     <WithBooks {...props} pair={read.activePair} read={read} />
   </QuoteSource>;

@@ -7,7 +7,7 @@ import { compareDepth, type Pricing } from '../../../src/crossex/pricing.ts';
 import { isMarketOrderVenue, type PairConfig, type Preview, type ShortVenue, type Venue } from '../../../src/crossex/types.ts';
 import { pepeHedge, OK_PEPE_CONTRACT } from '../../../src/crossex/pepe.ts';
 import { entrySymbols } from './crossex-entry.ts';
-import { displayBook, useCrossExBooks } from './use-crossex-books.ts';
+import { displayBook, useCrossExBooks, type BookTiming } from './use-crossex-books.ts';
 import { clock, stamp } from '../labels.ts';
 import { formatDecimal, marginLegLabels, num, quoteView, VENUE } from './crossex-form.ts';
 import { Callout } from '../StateViews.tsx';
@@ -50,7 +50,7 @@ function bookTime(at?: number) {
 const WS_LIMIT: Partial<Record<Venue, number>> = { GATE: 100, BINANCE: 20, OKX: 5, BYBIT: 50, HYPERLIQUID: 20 };
 
 // 工作台各区域共用订阅。切换时不能丢掉撤盘、规格或已见报价时间。
-function useQuoteSource(short: ShortVenue, now: number, enabled: boolean, market: Market, pair: PairConfig) {
+function useQuoteSource(short: ShortVenue, timing: BookTiming, enabled: boolean, market: Market, pair: PairConfig) {
   const isLegacy = isLegacyKoruPair(pair);
   const legAVenue: Venue = isLegacy ? 'GATE' : pair.legA.venue;
   const legBVenue: Venue = isLegacy ? short : pair.legB.venue;
@@ -61,14 +61,15 @@ function useQuoteSource(short: ShortVenue, now: number, enabled: boolean, market
       || Boolean(market.short.symbol && market.short.symbol !== legacyKoruSymbol(short))
     : (market.gate.symbol !== pair.legA.symbol || market.short.symbol !== pair.legB.symbol
       || market.gate.venue !== legAVenue || market.short.venue !== legBVenue);
-  const { frame, time, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, now, enabled, mismatched ? null : market, bookPair);
+  const { frame, times, status, specs, restSpecs, withdrawn, changes } = useCrossExBooks(short, timing, enabled, mismatched ? null : market, bookPair);
+  const { time } = times;
   const symA = bookPair?.legASymbol ?? legacyKoruSymbol('GATE');
   const symB = bookPair?.legBSymbol ?? legacyKoruSymbol(short);
-  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, time, withdrawn.gate, specs[symA], restSpecs[symA], changes[symA]);
-  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, time, withdrawn.hedge, specs[symB], restSpecs[symB], changes[symB]);
+  const gate = displayBook(frame?.gate ?? null, mismatched ? null : market.gate, times, withdrawn.gate, specs[symA], restSpecs[symA], changes[symA]);
+  const hedge = displayBook(frame?.hedge ?? null, mismatched ? null : market.short, times, withdrawn.hedge, specs[symB], restSpecs[symB], changes[symB]);
   const switching = mismatched || gate.source === '规格待确认' || hedge.source === '规格待确认';
   const gateSide = legAVenue === 'GATE' ? gate : hedge;
-  const rpi = gateSide.source === '规格待确认' ? gateSide : displayBook(frame?.rpi ?? null, null, time, withdrawn.rpi);
+  const rpi = gateSide.source === '规格待确认' ? gateSide : displayBook(frame?.rpi ?? null, null, times, withdrawn.rpi);
   const latest = useRef(new Map<string, number>());
   const a = gate.book?.at ?? 0, b = hedge.book?.at ?? 0;
   const regressedA = a > 0 && a < (latest.current.get(symA) ?? 0);
@@ -89,10 +90,10 @@ export function useWorkbenchBooks() {
   return useContext(BookContext)!;
 }
 
-export function QuoteSource({ short, now, enabled, market, pair, children }: {
-  short: ShortVenue; now: number; enabled: boolean; market: Market; pair: PairConfig; children: ReactNode;
+export function QuoteSource({ short, timing, enabled, market, pair, children }: {
+  short: ShortVenue; timing: BookTiming; enabled: boolean; market: Market; pair: PairConfig; children: ReactNode;
 }) {
-  const value = useQuoteSource(short, now, enabled, market, pair);
+  const value = useQuoteSource(short, timing, enabled, market, pair);
   return <BookContext.Provider value={value}>{children}</BookContext.Provider>;
 }
 

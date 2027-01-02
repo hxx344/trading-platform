@@ -1,5 +1,6 @@
 // From workbench modules/monitor/lib/perpetual-scanner.ts (7745181).
 import type { PerpetualSpread } from "../../../src/vendor/perpetual-spreads.ts";
+import type { FundingRoute } from "./perpetual-funding-payback.ts";
 import type { PerpetualQuote } from "../../../src/vendor/perpetual-types.ts";
 
 export const SCANNER_COLUMNS = [
@@ -205,6 +206,14 @@ export function formatBreakEvenHours(hours: number): string {
   if (hours <= 720) return `${(hours / 24).toFixed(hours < 240 ? 1 : 0)} 天`;
   return ">30 天";
 }
+
+export function paybackLabel(hours: number | null) {
+  if (hours === null) return "费差非正";
+  if (hours === 0) return "回本 0h";
+  return `回本 ${hours < 48 ? formatBreakEvenHours(hours) : `${(hours / 24).toFixed(1)}天`}`;
+}
+
+export const routeLabel = (route: FundingRoute) => route.maker === "long" ? "多挂空吃" : "空挂多吃";
 
 /** Principal used to turn ROC into an amount; browser storage is untrusted and clamped. */
 export const DEFAULT_SCANNER_PRINCIPAL = 1000;

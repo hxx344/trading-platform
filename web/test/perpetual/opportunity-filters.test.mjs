@@ -8,7 +8,7 @@ import { defaultScannerPreferences, parseScannerPreferences } from '../../src/mo
 
 const now = 1_800_000_000_000;
 const options = { connected: true, priceMode: 'book', opportunityKind: 'funding', now, staleAfterMs: 10_000 };
-const context = { options, crossExAvailable: true, capital: DEFAULT_CAPITAL_ASSUMPTIONS,
+const context = { options, fx: null, budget: { takerOverrides: { bybit: 0.055 }, slippagePercent: 0.1 }, crossExAvailable: true, capital: DEFAULT_CAPITAL_ASSUMPTIONS,
   varMetaByKey: new Map(), varRestAt: now, varStaleAfterMs: 30_000 };
 const leg = (exchange, symbol, rate = 0) => ({
   exchange, symbol, base: 'BTC', quoteCurrency: 'USDT', multiplier: 1,
@@ -36,19 +36,40 @@ test('旧筛选默认不限，非法项独立回退，回本、方向与入口�
   }
 });
 
-test('回本使用净价差与名义加权资金费，比较未舍入的小时数，不依赖深度核验', () => {
+test('资金费按分批一挂一吃筛选，比较未舍入小时数，忽略收敛收益和整笔滑点', () => {
+  // 0.14% / 0.125% × 8 = 8.96h. A rounded 9.0h cannot be used for selection.
+  const rows = [pair, { ...pair, netSpreadPercent: 5, short: { ...pair.short, fundingRate: 0 } },
+    { ...pair, short: { ...pair.short, fundingRate: -0.1 } },
+    { ...pair, short: { ...pair.short, fundingAt: now - 300_001 } },
+    { ...pair, long: { ...pair.long, bidAskAt: now - 5_001 } }];
+  const filter = { breakEvenDays: 'custom', customDays: '0.3734' };
+  assert.deepEqual(select(rows, filter), [pair]);
+  assert.deepEqual(select(rows, { ...filter, customDays: '0.3733' }), []);
+  assert.deepEqual(select(rows, filter, { budget: { takerOverrides: {} } }), []);
+  assert.deepEqual(select(rows, filter, { options: { ...options, priceMode: 'mark' } }), []);
+  const budget = { ...context.budget, slippagePercent: 10, makerOverrides: { gate: 0, bybit: 0.5 } };
+  assert.deepEqual(select(rows, { ...filter, customDays: '0.30' }, { budget }), [pair]);
+  const cross = { ...pair, crossCurrency: true, short: { ...pair.short, quoteCurrency: 'USDC' } };
+  assert.deepEqual(select([cross], { breakEvenDays: '7' }), []);
+  const fx = { baseCurrency: 'USDT', staleAfterMs: 60_000, rates: { USDC: { bid: 0.9999, ask: 1.0001, at: now } } };
+  assert.deepEqual(select([cross], { breakEvenDays: '7' }, { fx }), [cross]);
+  assert.deepEqual(select([cross], filter, { fx }), []);
+});
+
+test('价格套利回本使用净价差与名义加权资金费，比较未舍入的小时数，不依赖深度核验', () => {
+  const prices = (rows, filters) => select(rows, filters, { options: { ...options, opportunityKind: 'spread' } });
   const covered = { ...pair, netSpreadPercent: 0 };
   const over = { ...pair, netSpreadPercent: -2.62501 };
   const never = { ...pair, short: { ...pair.short, fundingRate: 0 } };
   const stale = { ...pair, short: { ...pair.short, fundingAt: now - 301_000 } };
   const rows = [covered, pair, over, never, stale, { ...pair, netSpreadPercent: null },
     { ...covered, long: { ...pair.long, bidAskAt: now - 10_001 } }, { ...covered, crossCurrency: true }];
-  assert.deepEqual(select(rows, { breakEvenDays: '3' }), [covered]);
-  assert.deepEqual(select(rows, { breakEvenDays: '7' }), [covered, pair]);
-  assert.deepEqual(select(rows, { breakEvenDays: '14' }), [covered, pair, over]);
-  assert.deepEqual(select(rows, { breakEvenDays: 'custom', customDays: '7.01' }), [covered, pair, over]);
+  assert.deepEqual(prices(rows, { breakEvenDays: '3' }), [covered]);
+  assert.deepEqual(prices(rows, { breakEvenDays: '7' }), [covered, pair]);
+  assert.deepEqual(prices(rows, { breakEvenDays: '14' }), [covered, pair, over]);
+  assert.deepEqual(prices(rows, { breakEvenDays: 'custom', customDays: '7.01' }), [covered, pair, over]);
   const weighted = { ...pair, sellPrice: 101, netSpreadPercent: -2.64 };
-  assert.deepEqual(select([weighted], { breakEvenDays: '7' }), [weighted]);
+  assert.deepEqual(prices([weighted], { breakEvenDays: '7' }), [weighted]);
 });
 
 test('原生和 CrossEx 各自校验，任一取并集，行情入口、过期、只减仓和身份不符不得通过', () => {
@@ -68,7 +89,7 @@ test('原生和 CrossEx 各自校验，任一取并集，行情入口、过期�
   assert.deepEqual(select([pair, reverse], { shortExchange: 'gate' }), [reverse]);
 });
 
-test('Variational 原生入口按方向和 REST 时效校验，点差回本下限不能证明在上限内', () => {
+test('Variational 原生入口按方向和 REST 时效校验，点差回本不能证明分批挂吃满足上限', () => {
   for (const varSide of ['long', 'short']) {
     const ext = pair.short;
     const row = { ...pair, [varSide]: leg('variational', 'BTC'), [varSide === 'long' ? 'short' : 'long']: ext };
@@ -76,8 +97,9 @@ test('Variational 原生入口按方向和 REST 时效校验，点差回本下�
       varSide, extQuote: ext, extVenue: ext.exchange, extSymbol: ext.symbol, payback: { hours: 12, complete: true } };
     const varMetaByKey = new Map([[perpetualSpreadKey(row), meta]]);
     const filters = { entry: 'native', [varSide + 'Exchange']: 'variational', breakEvenDays: '3' };
-    assert.deepEqual(select([row], filters, { varMetaByKey }), [row]);
-    assert.deepEqual(select([row], filters, { varMetaByKey, varRestAt: now - 30_001 }), []);
+    assert.deepEqual(select([row], { ...filters, breakEvenDays: 'all' }, { varMetaByKey }), [row]);
+    assert.deepEqual(select([row], filters, { varMetaByKey }), []);
+    assert.deepEqual(select([row], { ...filters, breakEvenDays: 'all' }, { varMetaByKey, varRestAt: now - 30_001 }), []);
     assert.deepEqual(select([row], { entry: 'crossex' }, { varMetaByKey }), []);
     meta.payback.complete = false;
     assert.deepEqual(select([row], filters, { varMetaByKey }), []);

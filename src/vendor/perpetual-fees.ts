@@ -1,4 +1,4 @@
-// 原样复制自 project-aggregation 工作台 modules/monitor/lib/perpetual-fees.ts（提交 c84ba27）；服务端（perpetual-depth.mjs）与页面共用。
+// 改自 project-aggregation 工作台 modules/monitor/lib/perpetual-fees.ts（提交 c84ba27）；服务端（perpetual-depth.mjs）与页面共用。
 import type { PerpetualQuote } from './perpetual-types.ts';
 
 /** Percentage points throughout this module; quote metadata uses decimal rates. */
@@ -10,7 +10,14 @@ export const takerFeeVenues = [
 ] as const;
 export type TakerFeeVenue = typeof takerFeeVenues[number]['id'];
 export type TakerFeeOverrides = Partial<Record<TakerFeeVenue, number>>;
-export interface QualityBudget { takerOverrides: TakerFeeOverrides; slippagePercent: number }
+export interface QualityBudget {
+  takerOverrides: TakerFeeOverrides;
+  /** Browser-only assumptions for sliced funding payback, separate from taker rates and alerts. */
+  makerOverrides?: Partial<Record<TakerFeeVenue, number>>;
+  slippagePercent: number;
+}
+/** Per-fill funding scenario assumption in percentage points, not a published rate. */
+export const DEFAULT_MAKER_PERCENT = 0.02;
 export const defaultQualityBudget: QualityBudget = { takerOverrides: {}, slippagePercent: 0.10 };
 export interface TakerFee {
   percent: number | null;
@@ -41,14 +48,20 @@ export function parseQualityBudget(value: string | null): QualityBudget {
   try {
     const input = value ? JSON.parse(value) : null;
     if (input?.version !== 1 && input?.version !== 2) return { ...defaultQualityBudget, takerOverrides: {} };
-    const takerOverrides: TakerFeeOverrides = {};
-    // Migrate only slippage. A legacy four-fill budget is not a per-venue taker rate.
-    if (input.version === 2 && input.takerOverrides && typeof input.takerOverrides === 'object' && !Array.isArray(input.takerOverrides)) {
-      for (const venue of takerFeeVenues) {
-        if (Object.hasOwn(input.takerOverrides, venue.id) && validFeePercent(input.takerOverrides[venue.id])) takerOverrides[venue.id] = input.takerOverrides[venue.id];
+    // Legacy four-fill budgets are not per-venue rates. Only migrate their slippage.
+    const parseRates = (rates: unknown) => {
+      const overrides: Partial<Record<TakerFeeVenue, number>> = {};
+      if (input.version === 2 && rates && typeof rates === 'object' && !Array.isArray(rates)) {
+        for (const { id } of takerFeeVenues) {
+          const value = Object.hasOwn(rates, id) ? (rates as Record<string, unknown>)[id] : undefined;
+          if (validFeePercent(value)) overrides[id] = value;
+        }
       }
-    }
-    return { takerOverrides, slippagePercent: validFeePercent(input.slippagePercent) ? input.slippagePercent : defaultQualityBudget.slippagePercent };
+      return overrides;
+    };
+    const takerOverrides = parseRates(input.takerOverrides), makerOverrides = parseRates(input.makerOverrides);
+    return { takerOverrides, ...(Object.keys(makerOverrides).length ? { makerOverrides } : {}),
+      slippagePercent: validFeePercent(input.slippagePercent) ? input.slippagePercent : defaultQualityBudget.slippagePercent };
   } catch { return { ...defaultQualityBudget, takerOverrides: {} }; }
 }
 

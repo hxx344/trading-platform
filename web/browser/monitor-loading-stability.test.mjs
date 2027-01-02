@@ -245,7 +245,7 @@ async function openStabilityWorkspace(t, { allPending = false, scannerPendingOnl
   } };
 }
 
-test('机会筛选沿用回本收益列，叠加稳健门槛，桌面手机共用偏好与临时方向', async t => {
+test('机会筛选沿用分批挂吃回本，叠加稳健门槛，桌面手机共用偏好与临时方向', async t => {
   const { page } = await openStabilityWorkspace(t);
   const home = page.url();
   const row = page.locator('.scanner-table-wrap tr.scanner-chart-row').filter({ hasText: 'STEADY' });
@@ -257,6 +257,11 @@ test('机会筛选沿用回本收益列，叠加稳健门槛，桌面手机共�
   await page.locator('#perpetual-filter-toggle').click();
   assert.equal(await days.inputValue(), 'all');
   await days.selectOption('3');
+  // 0.16% / 0.025% × 8 = 51.2h, while the independent convergence scenario exceeds 3 days.
+  await row.getByText('回本 2.1天', { exact: true }).waitFor();
+  await page.getByText(/按“深度 \/ 回本”列筛选/).waitFor();
+  await days.selectOption('custom');
+  await page.getByLabel('自定义回本天数').fill('2.1');
   await row.waitFor({ state: 'detached' });
   assert.equal(await picks.count(), 0);
   await days.selectOption('7');

@@ -6,13 +6,11 @@ import type { PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
 import { CrossExImportButton } from './CrossExImportButton.tsx';
 import { NativeSpreadImportButton } from '../native-spread/NativeSpreadImportButton.tsx';
-import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import type { FundingPayback } from './perpetual-funding-payback.ts';
 import { scannerPercent } from './perpetual-scanner-parts.tsx';
 import type { VarPairMeta } from './perpetual-variational.ts';
 import { formatPayback } from '../var-screener/var-screener.ts';
 import { DelistingNotice, FundingHistory, percent, stamp, type DetailTab, type ScannerRowCapital, type ScannerRowRoc } from './PerpetualShared.tsx';
-
-type HoldingScenario = ReturnType<typeof estimatePerpetualHoldingScenario>;
 
 export interface PerpetualScannerDetailRowProps {
   row: PerpetualSpread;
@@ -45,7 +43,7 @@ export interface PerpetualScannerDetailRowProps {
   rowCapital: ScannerRowCapital;
   rowRoc: ScannerRowRoc;
   capitalAssumptions: CapitalAssumptions;
-  fundingScenario: HoldingScenario | undefined;
+  fundingPayback: FundingPayback | undefined;
   detailContent: ReactNode;
   onSelectTab: (tab: DetailTab) => void;
   onCloseInspection: () => void;
@@ -59,7 +57,7 @@ export function PerpetualScannerDetailRow(props: PerpetualScannerDetailRowProps)
     row, detailId, colSpan, isVar, varMeta, varNativeMeta, detailTab, pairLabel,
     nativeImportOptions, crossExAvailable, readNow, now, dataGeneratedAt, staleAfterMs,
     fundingSpread, annualized, fundingSort, longFundingLeg, shortFundingLeg,
-    rowCapital, rowRoc, capitalAssumptions, fundingScenario, detailContent,
+    rowCapital, rowRoc, capitalAssumptions, fundingPayback, detailContent,
     onSelectTab, onCloseInspection, onOpenChart, onConfigureAlert, onBlockPair,
   } = props;
 
@@ -99,7 +97,9 @@ export function PerpetualScannerDetailRow(props: PerpetualScannerDetailRowProps)
       </div>
       <div role="tabpanel" id={`${detailId}-content`} aria-labelledby={`${detailId}-tab-${activeVarTab}`} className="perp-detail-content">{detailContent}</div>
     </> : <>
-      <div className="scanner-detail-evidence"><button type="button" className="perp-refresh" onClick={() => onOpenChart(row)}>创建价差图表 · 资金费稳定度</button><DelistingNotice quote={row.long} now={now}/><DelistingNotice quote={row.short} now={now}/><FundingHistory long={longFundingLeg} short={shortFundingLeg} now={now}/><p>所需资本 {rowCapital.capitalPercent === null ? '—' : `${rowCapital.capitalPercent.toFixed(1)}%`} 多腿名义 · ROC（{capitalAssumptions.holdingHours}h）{scannerPercent(rowRoc.rocPercent, 2)} · 资金费年化 ROC {scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}{rowRoc.reason ? ` · ${rowRoc.reason}` : ''}</p>{fundingScenario ? <p>未来 24h 资金费 {percent(fundingScenario.fundingPercent, 4)} · 未来 24h 扣费后 {percent(fundingScenario.estimatedNetPercent, 4)}{fundingScenario.reasons.length ? ` · ${fundingScenario.reasons[0]}` : ''}</p> : null}</div>
+      <div className="scanner-detail-evidence"><button type="button" className="perp-refresh" onClick={() => onOpenChart(row)}>创建价差图表 · 资金费稳定度</button><DelistingNotice quote={row.long} now={now}/><DelistingNotice quote={row.short} now={now}/><FundingHistory long={longFundingLeg} short={shortFundingLeg} now={now}/><p>所需资本 {rowCapital.capitalPercent === null ? '—' : `${rowCapital.capitalPercent.toFixed(1)}%`} 多腿名义 · ROC（{capitalAssumptions.holdingHours}h）{scannerPercent(rowRoc.rocPercent, 2)} · 资金费年化 ROC {scannerPercent(rowRoc.fundingRocAnnualizedPercent, 1)}{rowRoc.reason ? ` · ${rowRoc.reason}` : ''}</p>
+        {fundingPayback?.best ? <p>按当前费差折算 24h 资金费 {percent(fundingPayback.spread8hPct * 3, 4)} · 分批开平后 {percent(fundingPayback.best.net24hPct, 4)}</p> : null}
+      </div>
       <div className="perp-detail-navigation"><div role="tablist" aria-label="组合详情" onKeyDown={event => handleTabKeyDown(event, ['execution', 'quality', 'exit', 'quotes'], detailTab)}>{([{ id: 'execution', label: '成交与持有' }, { id: 'quality', label: '质量依据' }, { id: 'exit', label: '平仓与跟踪' }, { id: 'quotes', label: '各平台报价' }] as const).map(tab => <button type="button" role="tab" key={tab.id} id={`${detailId}-tab-${tab.id}`} aria-selected={detailTab === tab.id} tabIndex={detailTab === tab.id ? 0 : -1} aria-controls={`${detailId}-content`} onClick={() => onSelectTab(tab.id)}>{tab.label}</button>)}</div>
         <div className="perp-detail-actions">
           <NativeSpreadImportButton row={row} pairLabel={pairLabel} options={nativeImportOptions} readNow={readNow}/>

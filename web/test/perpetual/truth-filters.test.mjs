@@ -15,6 +15,7 @@ import { createPerpetualQualityCache } from '../../src/monitor-perpetual/perpetu
 import { startPerpetualQualityFeed } from '../../src/monitor-perpetual/perpetual-quality-feed.ts';
 import { mergeDepthVerifyReport } from '../../src/monitor-perpetual/use-perpetual-depth-verify.ts';
 import { parseScannerPreferences } from '../../src/monitor-perpetual/perpetual-scanner.ts';
+import { estimateFundingPayback } from '../../src/monitor-perpetual/perpetual-funding-payback.ts';
 import { sortScannerRows } from '../../src/monitor-perpetual/perpetual-scanner-sort.ts';
 import { exportPreferences, importPreferences, previewPreferences } from '../../src/monitor-perpetual/perpetual-preferences-transfer.ts';
 import { shortlistOpportunities } from '../../src/monitor-perpetual/perpetual-shortlist.ts';
@@ -182,7 +183,55 @@ test('evaluateRowTruthState separates persistence warmup pending vs reject vs ma
   assert.equal(evaluateRowTruthState(row, { truth, fundingMode: true, qualityReport: sustainedQuality, depthReport: mkDepth('insufficient'), now: NOW }), 'reject');
 });
 
-test('summarizeDepthEntry and evaluateFundingReadiness surface break-even, spike warnings and risks', () => {
+const paybackInput = { now: NOW, staleAfterMs: 30_000, priceMode: 'book' };
+
+test('分批一挂一吃用同一挂单腿开平，计两次各自费用与吃单一档，不计整笔滑点和挂单点差收益', () => {
+  const row = makeRow('SOL', {
+    long: { bid: 99, ask: 101, fundingIntervalHours: 4 },
+    short: { bid: 99.99, ask: 100.01, fundingRate: 0.0012 },
+  });
+  const budget = { makerOverrides: { binance: 0.01, bybit: 0 }, takerOverrides: { binance: 0.04, bybit: 0.03 }, slippagePercent: 5 };
+  const { best, alternative, spread8hPct } = estimateFundingPayback(row, { ...paybackInput, budget });
+  const near = (value, expected) => assert.ok(Math.abs(value - expected) < 1e-9, `${value} vs ${expected}`);
+  assert.equal(best.maker, 'long');
+  near(spread8hPct, 0.1);
+  near(best.feePct, 0.08);
+  near(best.bookCostPct, 0.02);
+  near(best.totalCostPct, 0.1);
+  near(best.breakEvenHours, 8);
+  near(best.net24hPct, 0.2);
+  assert.equal(alternative.maker, 'short');
+  near(alternative.feePct, 0.08);
+  near(alternative.bookCostPct, 2);
+  near(alternative.net24hPct, -1.78);
+  const changed = estimateFundingPayback(row, { ...paybackInput, budget: { ...budget, makerOverrides: { binance: 1.1, bybit: 0 } } });
+  assert.deepEqual(changed.best, alternative);
+  for (const rate of [0.0002, -0.0001]) {
+    const nonpositive = estimateFundingPayback({ ...row, short: { ...row.short, fundingRate: rate } }, paybackInput);
+    assert.equal(nonpositive.best.breakEvenHours, null);
+    assert.ok(nonpositive.best.net24hPct < 0);
+  }
+});
+
+test('分批回本拒绝过期、不同步、标记价、缺费率和无效盘口，跨币额外核对双向汇率', () => {
+  const calc = (extra, inputs = {}) => estimateFundingPayback(makeRow('SOL', extra), { ...paybackInput, ...inputs });
+  for (const long of [{ bid: null }, { bid: 0 }, { ask: NaN }, { bid: 105 }, { bidAskAt: NOW - 5001 },
+    { receivedAt: NOW - 30_001 }, { fundingAt: NOW - 300_001 }, { fundingIntervalHours: 0 }, { fundingRate: null }]) {
+    assert.equal(calc({ long }).best, null, JSON.stringify(long));
+  }
+  assert.equal(calc({}, { priceMode: 'mark' }).best, null);
+  assert.equal(calc({ short: { takerFeeAt: NOW - 900_001 } }).best, null);
+  const cross = { long: { quoteCurrency: 'USDC' }, crossCurrency: true, fxAdjusted: true, fxAt: NOW };
+  const fx = { baseCurrency: 'USDT', staleAfterMs: 10_000, rates: { USDC: { bid: 0.999, ask: 1.001, at: NOW } } };
+  assert.equal(calc(cross).best, null);
+  const value = calc(cross, { fx });
+  assert.equal(value.best.maker, 'short');
+  assert.ok(Math.abs(value.best.bookCostPct - (0.2 + 5 / 100.025)) < 1e-9);
+  fx.rates.USDC.at -= 10_001;
+  assert.equal(calc(cross, { fx }).best, null);
+});
+
+test('整笔可吃、整笔不足、过期与未核验使用相同分批回本，核验状态独立保留', () => {
   const row = makeRow('SOL');
   const verifiedEntry = {
     key: 'k', base: 'SOL', longKey: 'binance:SOLUSDT', shortKey: 'bybit:SOLUSDT', notional: 20_000,
@@ -193,22 +242,35 @@ test('summarizeDepthEntry and evaluateFundingReadiness surface break-even, spike
     },
   };
 
-  const fundingView = summarizeDepthEntry(verifiedEntry, row, 20_000, true, NOW);
+  const payback = estimateFundingPayback(row, paybackInput);
+  assert.equal(payback.best.maker, 'short');
+  assert.equal(payback.best.makerPercent, 0.02);
+  const fundingView = summarizeDepthEntry(verifiedEntry, row, 20_000, payback, NOW);
   assert.equal(fundingView.tone, 'positive');
-  assert.match(fundingView.label, /回本 9\.2h/);
-  assert.match(fundingView.sublabel, /24h净 \+0\.36%/);
+  assert.equal(fundingView.label, '回本 22h');
+  assert.equal(fundingView.sublabel, '24h净 +0.02%');
+  assert.match(fundingView.title, /空挂多吃/);
+  assert.match(fundingView.depthNote, /整笔 2万U ✓/);
+  for (const [entry, notional, expected] of [
+    [{ ...verifiedEntry, expiresAt: NOW }, 20_000, '2万U 已过期'],
+    [{ ...verifiedEntry, status: 'insufficient', estimate: null }, 20_000, '不足 2万U'],
+    [{ ...verifiedEntry, status: 'pending', estimate: null }, 20_000, '2万U 核验中'],
+    [undefined, 100_000, '10万U 点查'],
+  ]) {
+    const view = summarizeDepthEntry(entry, row, notional, payback, NOW);
+    assert.equal(view.label, fundingView.label);
+    assert.equal(view.sublabel, fundingView.sublabel);
+    assert.equal(view.depthNote, expected);
+    assert.notEqual(view.status, 'verified');
+  }
+  const staleRow = estimateFundingPayback(row, { ...paybackInput, now: NOW + 31_000 });
+  assert.equal(summarizeDepthEntry(verifiedEntry, row, 20_000, staleRow, NOW + 31_000).label, '回本 —');
+  assert.equal(summarizeDepthEntry(verifiedEntry, row, 20_000, undefined, NOW).label, '开仓 +0.280%');
+  assert.equal(summarizeDepthEntry(undefined, row, 20_000, undefined, NOW).label, '一档 $8.00k');
+});
 
-  const staleView = summarizeDepthEntry(verifiedEntry, row, 20_000, true, NOW + 61_000);
-  assert.equal(staleView.tone, 'muted');
-  assert.match(staleView.sublabel, /刷新中/);
-
-  const insuffView = summarizeDepthEntry({ ...verifiedEntry, status: 'insufficient', estimate: null }, row, 20_000, true, NOW);
-  assert.equal(insuffView.tone, 'negative');
-  assert.equal(insuffView.label, '深度不足');
-
-  const idleView = summarizeDepthEntry(undefined, row, 20_000, true, NOW);
-  assert.match(idleView.label, /一档 \$8\.00k/);
-
+test('evaluateFundingReadiness retains depth, spike and reduce-only gates', () => {
+  const row = makeRow('SOL');
   // evaluateFundingReadiness: ready, verifying, spike warning, reduceOnly risk, insufficient risk.
   const goodHistory = {
     shortTerm: { windowSec: 180, samples: 40, continuousPositiveSpreadSec: 40, continuousPositiveFundingSec: 40, positiveSpreadRatio: 1, positiveFundingRatio: 1, minSpreadPct: 0.1, medianSpreadPct: 0.2, minFundingSpread8hPct: 0.05, medianFundingSpread8hPct: 0.05, lastAt: NOW },
@@ -277,7 +339,15 @@ test('scanner v3->v4 depth column migration, depth/quality sorting, 9-key prefer
     },
   };
   const baseSortData = { now: NOW, net: true, fundingMode: true, priceMode: 'book', staleAfterMs: 30_000, metrics: {}, history: {}, fx: null, depthReport };
-  const sortedDepth = sortScannerRows([a, c, b], { column: 'depth', direction: 'desc' }, baseSortData);
+  // Funding ranks by sliced 24h net even when the single-order book is thin.
+  const richer = makeRow('AAA', { short: { fundingRate: 0.002 } });
+  const narrow = makeRow('CCC', { long: { ask: 100.001 } });
+  const stale = makeRow('DDD', { long: { fundingAt: NOW - 300_001 } });
+  for (const direction of ['asc', 'desc']) {
+    const sorted = sortScannerRows([stale, richer, narrow, b], { column: 'depth', direction }, baseSortData);
+    assert.deepEqual(sorted.map(r => r.base), direction === 'desc' ? ['AAA', 'CCC', 'BBB', 'DDD'] : ['BBB', 'CCC', 'AAA', 'DDD']);
+  }
+  const sortedDepth = sortScannerRows([a, c, b], { column: 'depth', direction: 'desc' }, { ...baseSortData, fundingMode: false });
   assert.deepEqual(sortedDepth.map(r => r.base), ['BBB', 'CCC', 'AAA']);
 
   const qualities = new Map([

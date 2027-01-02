@@ -13,7 +13,7 @@ import type { PerpetualExchange, PerpetualPriceMode, PerpetualQuote } from '../.
 import type { NativeSpreadImportOptions } from '../native-spread/NativeSpreadImportButton.tsx';
 import { scannerCapitalMetrics } from './perpetual-capital.ts';
 import { varImportMeta } from './perpetual-opportunity-filters.ts';
-import type { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import type { FundingPayback } from './perpetual-funding-payback.ts';
 import type { ScannerSort, ScannerSortColumn } from './perpetual-scanner-sort.ts';
 import { annualizedFundingPercent, SCANNER_ROW_BUDGET, type ScannerColumnId, type ScannerRowGroup } from './perpetual-scanner.ts';
 import { formatNotionalTag } from './perpetual-truth.ts';
@@ -22,8 +22,6 @@ import { CrossExImportScope } from './CrossExImportButton.tsx';
 import { PerpetualScannerDetailRow } from './PerpetualScannerDetail.tsx';
 import { buildScannerRowCells } from './PerpetualScannerRowCells.tsx';
 import { fundingDifference, QuoteDetails, sortableScannerColumns, type DetailTab } from './PerpetualShared.tsx';
-
-type HoldingScenario = ReturnType<typeof estimatePerpetualHoldingScenario>;
 
 export interface PerpetualScannerTableProps {
   view: 'rank' | 'quotes';
@@ -64,7 +62,7 @@ export interface PerpetualScannerTableProps {
   qualities: Map<string, OpportunityQuality>;
   favoritePairs: ReadonlySet<string>;
   qualityReport: PerpetualQualityReport | null;
-  fundingScenarios: Map<string, HoldingScenario> | null;
+  fundingPaybacks: Map<string, FundingPayback> | null;
   capitalAssumptions: CapitalAssumptions;
   principal: number;
   rowGroups: Map<string, { group: ScannerRowGroup<PerpetualSpread>; child: boolean }>;
@@ -115,7 +113,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
     visibleColumns, hasPairColumn, activeSort, varModeActive, varPrefs, varStatsWindow = null, varStatsUnsupported,
     activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs, nativeImportOptions, crossExAvailable,
     depthReport, targetNotional,
-    qualities, favoritePairs, qualityReport, fundingScenarios, capitalAssumptions, principal,
+    qualities, favoritePairs, qualityReport, fundingPaybacks, capitalAssumptions, principal,
     rowGroups, openGroup, openPageGroup, shownChildren, lastShownKey,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
     screenMeta = null, curatedOiFallbackKeys,
@@ -151,7 +149,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
       return <th scope="col" key={column.id} data-column={column.id} aria-sort={sortable && sorted ? activeSort.direction === 'desc' ? 'descending' : 'ascending' : undefined}>
         {sortable ? <button type="button" className="scanner-sort-column" aria-label={`${label}，${dualLeg ? '多腿，' : ''}点击按${nextDirection()}排序`} onClick={() => onChangeScannerSort(sortable, dualLeg ? 'long' : undefined)}>{label}<span aria-hidden="true">{arrow}</span></button> : label}
         {dualLeg && sortable ? <div className="scanner-sort-legs">{(['long', 'short'] as const).map(leg => <button type="button" key={leg} data-sort-leg={leg} aria-pressed={sorted && activeSort.leg === leg} aria-label={`${label}，${leg === 'long' ? '多腿' : '空腿'}，点击按${nextDirection(leg)}排序`} onClick={() => onChangeScannerSort(sortable, leg)}>{leg === 'long' ? '多' : '空'}{sorted && activeSort.leg === leg ? <span aria-hidden="true">{arrow}</span> : null}</button>)}</div> : null}
-        {column.id === 'fdv' ? <small>估值 · 排名</small> : column.id === 'fundingSpread' ? <small>/ 8h</small> : column.id === 'fundingStability30d' ? <small>正日 · 连负 · 回撤 · σ</small> : column.id === 'depth' ? <small>{formatNotionalTag(targetNotional)} 往返</small> : column.id === 'annualized' ? <small>当前费率估算</small> : column.id === 'capital' ? <small>占多腿名义</small> : column.id === 'roc' ? <small>{capitalAssumptions.holdingHours}h 情景</small> : column.id === 'breakEven' ? <small>本金 {principal.toLocaleString('zh-CN')} U · {capitalAssumptions.holdingHours}h</small> : column.id === 'fundingStability' ? <small>{varModeActive ? 'Var 15m 桶 / 11所 24h' : '均值 · 最高 · 连续为正'}</small> : column.id === 'quote' ? <small>{filters.priceMode === 'book' ? '多卖一 / 空买一' : '标记价 · 仅供参考'}</small> : null}
+        {column.id === 'fdv' ? <small>估值 · 排名</small> : column.id === 'fundingSpread' ? <small>/ 8h</small> : column.id === 'fundingStability30d' ? <small>正日 · 连负 · 回撤 · σ</small> : column.id === 'depth' ? <small>{fundingSort ? '分批一挂一吃' : `${formatNotionalTag(targetNotional)} 往返`}</small> : column.id === 'annualized' ? <small>当前费率估算</small> : column.id === 'capital' ? <small>占多腿名义</small> : column.id === 'roc' ? <small>{capitalAssumptions.holdingHours}h 情景</small> : column.id === 'breakEven' ? <small>本金 {principal.toLocaleString('zh-CN')} U · {capitalAssumptions.holdingHours}h</small> : column.id === 'fundingStability' ? <small>{varModeActive ? 'Var 15m 桶 / 11所 24h' : '均值 · 最高 · 连续为正'}</small> : column.id === 'quote' ? <small>{filters.priceMode === 'book' ? '多卖一 / 空买一' : '标记价 · 仅供参考'}</small> : null}
       </th>;
     })}<th scope="col"><span className="perp-sr-only">展开组合详情</span></th></tr></thead>
       <tbody>{rows.map(row => {
@@ -166,7 +164,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const history = isVar ? undefined : pairQualityHistory(row, qualityReport);
         const shortTerm = isVar ? undefined : pairQualityShortTerm(row, qualityReport);
         const fundingSpread = fundingDifference(row, now);
-        const fundingScenario = isVar ? undefined : fundingScenarios?.get(rowKey);
+        const fundingPayback = isVar ? undefined : fundingPaybacks?.get(rowKey);
         const annualized = annualizedFundingPercent(fundingSpread);
         const { capital: rowCapital, roc: rowRoc, breakEven } = isVar
           ? { capital: { capitalPercent: null, reason: 'Variational 无实时买卖盘口' }, roc: { rocPercent: null, fundingRocAnnualizedPercent: null, fundingAvailable: false, reason: 'Variational 无实时买卖盘口' }, breakEven: { status: 'unavailable' as const, hours: null, reason: '' } }
@@ -174,7 +172,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
         const rowGroup = rowGroups.get(rowKey);
         const cells = buildScannerRowCells({
           row, rowKey, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
-          staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, shortTerm, qualityGeneratedAt: qualityReport?.generatedAt ?? null, fundingSpread, annualized,
+          staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, fundingPayback, depthEntry: isVar ? undefined : depthReport?.items[rowKey], quality, history, shortTerm, qualityGeneratedAt: qualityReport?.generatedAt ?? null, fundingSpread, annualized,
           rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsWindow, varStatsUnsupported,
           effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
           screenMeta, oiFallback: Boolean(curatedOiFallbackKeys?.has(rowKey)),
@@ -199,7 +197,7 @@ export function PerpetualScannerTable(props: PerpetualScannerTableProps) {
           dataGeneratedAt={dataGeneratedAt} staleAfterMs={staleAfterMs} fundingSpread={fundingSpread} annualized={annualized} fundingSort={fundingSort}
           longFundingLeg={fundingHistoryReport?.legs[`${row.long.exchange}:${row.long.symbol}`]}
           shortFundingLeg={fundingHistoryReport?.legs[`${row.short.exchange}:${row.short.symbol}`]}
-          rowCapital={rowCapital} rowRoc={rowRoc} capitalAssumptions={capitalAssumptions} fundingScenario={fundingScenario}
+          rowCapital={rowCapital} rowRoc={rowRoc} capitalAssumptions={capitalAssumptions} fundingPayback={fundingPayback}
           detailContent={renderDetailContent({ row, isVar, varMeta, quality })}
           onSelectTab={onSelectDetailTab} onCloseInspection={onCloseInspection} onOpenChart={onOpenChart}
           onConfigureAlert={onConfigureAlert} onBlockPair={onBlockPair}

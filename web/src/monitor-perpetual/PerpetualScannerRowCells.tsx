@@ -14,6 +14,7 @@ import { NativeSpreadImportButton, type NativeSpreadImportOptions } from '../nat
 import { ScannerFundingRate, ScannerHistory, ScannerLeg, ScannerMarketMetric, scannerPercent, scannerPolarity } from './perpetual-scanner-parts.tsx';
 import { metricForQuote } from './perpetual-scanner-filters.ts';
 import { formatBreakEvenHours, formatRunDuration, fundingStabilityView, SCANNER_CATEGORIES, scannerPairCategory, type ScannerColumnId } from './perpetual-scanner.ts';
+import type { FundingPayback } from './perpetual-funding-payback.ts';
 import { formatCompactUsd, summarizeDepthEntry } from './perpetual-truth.ts';
 import { VARIATIONAL_EXCHANGE_ID, type VarFundingPreferences, type VarPairMeta } from './perpetual-variational.ts';
 import { formatBps, formatFunding, formatPayback, stabilityGradeLabel } from '../var-screener/var-screener.ts';
@@ -45,6 +46,7 @@ export interface BuildScannerCellsArgs {
   netSort: boolean;
   fundingSort: boolean;
   targetNotional: number;
+  fundingPayback: FundingPayback | undefined;
   depthEntry: PerpetualDepthVerifyEntry | undefined;
   quality: OpportunityQuality | null;
   history: PairQualityHistory | undefined;
@@ -104,7 +106,7 @@ function resolveDirectedStability(
 export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<ScannerColumnId | 'tradeEntry', ReactNode> {
   const {
     row, pairLabel, isVar, varMeta, varNativeMeta, nativeImportOptions, crossExAvailable, readNow, now, paused,
-    staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, depthEntry, quality, history, shortTerm: rowShortTerm, qualityGeneratedAt = null, fundingSpread, annualized,
+    staleAfterMs, allVenues, filters, netSort, fundingSort, targetNotional, fundingPayback, depthEntry, quality, history, shortTerm: rowShortTerm, qualityGeneratedAt = null, fundingSpread, annualized,
     rowCapital, rowRoc, breakEven, capitalAssumptions, principal, varPrefs, varStatsWindow = null, varStatsUnsupported,
     effectivePageMetrics, fundingHistoryReport, scannerHistoryHours, scannerStabilityActive, scannerData,
     screenMeta = null, oiFallback = false,
@@ -121,7 +123,7 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
   const longMetric = metricForQuote(row.long, effectivePageMetrics?.[historyPair.longKey]);
   const shortMetric = metricForQuote(row.short, effectivePageMetrics?.[historyPair.shortKey]);
   const varStab = varMeta?.stability ?? null;
-  const depthView = isVar ? null : summarizeDepthEntry(depthEntry, row, targetNotional, fundingSort, now);
+  const depthView = isVar ? null : summarizeDepthEntry(depthEntry, row, targetNotional, fundingPayback, now);
   const stability30d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 30, now, scannerStabilityActive, scannerHistoryHours);
   const stability7d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 7, now, scannerStabilityActive, scannerHistoryHours);
   const stability3d = isVar ? undefined : resolveDirectedStability(scannerData, fundingHistoryReport, historyPair, 3, now, scannerStabilityActive, scannerHistoryHours);
@@ -275,9 +277,10 @@ export function buildScannerRowCells(args: BuildScannerCellsArgs): Record<Scanne
       : <span title={row.crossCurrency ? '跨计价币组合暂无同口径费差历史' : '需近 24h 至少 12 个真实 5 分钟样本且最新样本在 10 分钟内；历史积累中或读取暂停时显示 —'}>—</span>,
     depth: isVar
       ? <span className="scanner-var-unsupported" title="Variational 无公开 50 档实时深度接口">—</span>
-      : <button type="button" className={`scanner-depth-cell is-${depthView!.tone}`} title={depthView!.title} aria-label={`${pairLabel} 深度核验：${depthView!.label}，${depthView!.sublabel}`} onClick={() => onInspect(row, false, 'execution')}>
+      : <button type="button" className={`scanner-depth-cell is-${depthView!.tone}`} title={depthView!.title} aria-label={`${pairLabel} ${fundingPayback ? "分批一挂一吃" : "深度核验"} ${depthView!.label}，${depthView!.sublabel} ${depthView!.depthNote ?? ""}`} onClick={() => onInspect(row, false, 'execution')}>
           <strong>{depthView!.label}</strong>
           <small className="secondary">{depthView!.sublabel}</small>
+          {depthView!.depthNote ? <small className={depthView!.status === 'insufficient' ? 'negative' : 'secondary'}>{depthView!.depthNote}</small> : null}
         </button>,
     breakEven: isVar
       ? <div className={varMeta!.payback?.hours !== null && varMeta!.payback?.hours !== undefined && Number.isFinite(varMeta!.payback.hours) ? 'positive' : ''} title={varMeta!.payback ? `Var 点差回本（外所吃单口径）：总成本 ${formatBps(varMeta!.payback.totalCostBps)}${varMeta!.payback.missingNote ? ` · ${varMeta!.payback.missingNote}` : ''}` : '仅对当前实时净收资金费的方向估算点差回本'}>

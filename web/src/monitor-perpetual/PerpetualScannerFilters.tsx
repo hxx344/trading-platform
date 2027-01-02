@@ -92,8 +92,10 @@ export function ScannerRangeFilters({ inputs, compiled, truthPrefs, fundingMode 
           </label>;
         })}
       </div>
-      <p>按“回本 / 收益”列筛选，假设当前费率不变、退出价差归零。已覆盖成本计 0 天。{fundingMode && "可搭配“30天稳健”核对历史。"}
-        {venues.has(VARIATIONAL_EXCHANGE_ID) && "Variational 按点差回本计算，成本不全时不匹配。"}</p>
+      <p>{fundingMode
+        ? "按“深度 / 回本”列筛选。开平都分批一挂一吃，取成本较低的方向。可搭配“30天稳健”核对历史。"
+        : "按“回本 / 收益”列筛选，假设当前费率不变、退出价差归零。已覆盖成本计 0 天。"}
+        {fundingMode && venues.has(VARIATIONAL_EXCHANGE_ID) && "Variational 无双边挂单盘口，设置回本上限时不参与。"}</p>
     </div>}
     <div className="scanner-range-groups">{groups.map(group => <fieldset key={group.title}>
       <legend><span>{group.title}</span><details className="scanner-range-help" name="scanner-range-help">

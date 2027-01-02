@@ -6,6 +6,8 @@ import { fundingStabilityRankScore } from "../../../src/vendor/perpetual-funding
 import { scannerDataStabilityForRow } from "../../../src/vendor/perpetual-scanner-data.ts";
 import type { OpportunityQuality } from "../../../src/vendor/perpetual-quality.ts";
 import { DEFAULT_CAPITAL_ASSUMPTIONS, type CapitalAssumptions } from "../../../src/vendor/capital-metrics.mjs";
+import type { QualityBudget } from "../../../src/vendor/perpetual-fees.ts";
+import { estimateFundingPayback } from "./perpetual-funding-payback.ts";
 import { scannerCapitalMetrics } from "./perpetual-capital.ts";
 import { delistingDue, scannerAmountValue, scannerCurrencyValue, scannerHistoryValue, type ScannerRangeData, type ScannerRangeValue } from "./perpetual-scanner-filters.ts";
 import { annualizedFundingPercent } from "./perpetual-scanner.ts";
@@ -52,6 +54,7 @@ export function scannerSortRequirements(sort: ScannerSort | null): { metrics: bo
 type SortData = ScannerRangeData & {
   net: boolean;
   fundingMode?: boolean;
+  budget?: QualityBudget;
   priceMode: PerpetualFilters["priceMode"];
   staleAfterMs: number;
   capital?: CapitalAssumptions;
@@ -89,13 +92,11 @@ function sortValue(row: PerpetualSpread, sort: ScannerSort, data: SortData): num
     return finite(fundingStabilityRankScore(s30.metrics, s7?.status === "ready" && s7.validDays === 7 ? s7.metrics : null));
   }
   if (sort.column === "depth") {
+    if (data.fundingMode) return estimateFundingPayback(row, data).best?.net24hPct ?? null;
     const entry = data.depthReport?.items[perpetualSpreadKey(row)];
     if (!entry || entry.status !== "verified" || !entry.estimate) return null;
     if (entry.expiresAt !== null && entry.expiresAt <= data.now) return null;
     const rt = entry.estimate.roundTrip;
-    if (data.fundingMode) {
-      return finite(rt?.net24hAfterRoundTripPct) ?? (finite(rt?.totalCostPct) !== null ? -rt!.totalCostPct! : null);
-    }
     const entrySpread = finite(entry.estimate.estimatedSpreadPct);
     const fee = finite(rt?.roundTripFeePct);
     return entrySpread === null ? null : fee !== null ? entrySpread - fee : entrySpread;

@@ -322,6 +322,51 @@ test('合约价差按全量费后结果选币，选择后暂停核对，恢复�
   assert.equal(await panel.count(), 0);
 });
 
+test('资金费分批回本独立于单笔金额，挂吃方案、排序和费率覆盖同步，1280 / 390', async t => {
+  const { page, table } = await openRanking(t, { shortlist: true });
+  await page.getByRole('button', { name: '资金费套利', exact: true }).click();
+  const heading = table.locator('thead [data-column="depth"]');
+  assert.match(await heading.innerText(), /分批一挂一吃/);
+  assert.doesNotMatch(await heading.innerText(), /2万U 往返/);
+  await heading.locator('button').click();
+  const first = table.locator('tbody tr.scanner-chart-row').first();
+  await first.getByText('BNB', { exact: true }).first().waitFor();
+  const cell = first.locator('[data-column="depth"] button');
+  const label = cell.locator('strong');
+  assert.equal(await label.innerText(), '回本 3.9h');
+  assert.match(await cell.innerText(), /24h净 \+0\.73%/);
+  assert.match(await cell.getAttribute('title'), /空挂多吃/);
+  await page.locator('.scanner-tools > summary').click();
+  await page.locator('.perp-quality-budget > summary').click();
+  await page.getByLabel('Binance 账户单次 Maker 费率 / %').fill('0');
+  await cell.getByText('回本 3.1h', { exact: true }).waitFor();
+  assert.match(await cell.getAttribute('title'), /多挂空吃/);
+  await page.locator('.scanner-tools > summary').click();
+  await cell.click();
+  const detail = table.locator('.perp-execution-payback');
+  await detail.getByText('多挂空吃 · 回本 3.1h（列表）', { exact: true }).waitFor();
+  assert.match(await detail.innerText(), /空挂多吃 · 回本 3\.9h/);
+  const amount = table.getByLabel('做多腿目标金额');
+  assert.equal(await amount.inputValue(), '20000');
+  await amount.fill('500');
+  await table.locator('.perp-execution-form button[type="submit"]').click();
+  await table.getByText('立即平仓价差', { exact: true }).waitFor();
+  assert.equal(await table.getByText('资金费回本 / 24h 净估算').count(), 0);
+  for (const size of [{ width: 1280, height: 800 }, mobile]) {
+    await page.setViewportSize(size);
+    await detail.scrollIntoViewIfNeeded();
+    assert.equal(await label.innerText(), '回本 3.1h');
+    assert.match(await detail.innerText(), /多挂空吃 · 回本 3\.1h/);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), 0);
+    assert.ok(await detail.evaluate(el => el.scrollWidth <= el.clientWidth));
+    if (process.env.TP_PAYBACK_SCREENSHOTS) {
+      await detail.screenshot({ path: `output/playwright/payback-${size.width}.png` });
+      await cell.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: `output/playwright/payback-table-${size.width}.png` });
+    }
+  }
+});
+
 // Exercise the packaged app and the real HTTP body limit, including a 30-pair
 // registration followed by a healthy tail. Only the public market data is synthetic.
 

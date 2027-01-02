@@ -10,6 +10,8 @@ import { isShortTermFresh, pairQualityShortTerm, type PerpetualQualityReport } f
 import { scannerDataStabilityForRow, type PerpetualScannerDataReport } from '../../../src/vendor/perpetual-scanner-data.ts';
 import { normalizedFunding8h, perpetualSpreadKey, type PerpetualFilters, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import { parseScannerRangeInputs, scannerAmountValue, type ScannerRangeInputs } from './perpetual-scanner-filters.ts';
+import { paybackLabel, routeLabel } from './perpetual-scanner.ts';
+import type { FundingPayback } from './perpetual-funding-payback.ts';
 import { matchesSettledDays } from './perpetual-stability-match.ts';
 import type { VarPairMeta } from './perpetual-variational.ts';
 
@@ -831,120 +833,81 @@ export interface DepthSummaryView {
   sublabel: string;
   tone: 'positive' | 'negative' | 'warning' | 'muted';
   title: string;
-  breakEvenHours: number | null;
-  net24hPct: number | null;
-  totalCostPct: number | null;
+  depthNote?: string;
 }
 
 export function summarizeDepthEntry(
   entry: PerpetualDepthVerifyEntry | undefined,
   row: Pick<PerpetualSpread, 'longTopNotionalUsd' | 'shortTopNotionalUsd'>,
   targetNotional: number,
-  fundingMode: boolean,
+  payback: FundingPayback | undefined,
   now: number,
 ): DepthSummaryView {
   const tag = formatNotionalTag(targetNotional);
+  const depth = summarizeSingleOrder(entry, row, tag, now);
+  if (!payback) return depth;
+
+  const depthNote = depth.status === 'verified' ? `整笔 ${tag} ✓` : depth.sublabel;
+  const best = payback.best;
+  const title = best
+    ? [`分批开平 · ${routeLabel(best)} · 以单腿等名义估算`,
+      `单次 Maker ${best.makerPercent.toFixed(4)}%（假设）+ Taker ${best.takerPercent.toFixed(4)}%`,
+      `往返手续费 ${best.feePct.toFixed(3)}% + 一档点差与换汇 ${best.bookCostPct.toFixed(3)}%`,
+      `分批成本 ${best.totalCostPct.toFixed(3)}% · 8h 费差 ${payback.spread8hPct.toFixed(3)}%`,
+      '按分批 24h 净收益排序，整笔深度单独核验'].join('，')
+    : payback.reason;
+  return {
+    status: depth.status, depthNote,
+    label: best ? paybackLabel(best.breakEvenHours) : '回本 —',
+    sublabel: best ? `24h净 ${best.net24hPct >= 0 ? '+' : ''}${best.net24hPct.toFixed(2)}%` : payback.reason,
+    tone: !best ? 'muted' : best.net24hPct > 0 ? 'positive' : 'warning',
+    title: `${title}\n整笔深度 · ${depthNote} · ${depth.title}`,
+  };
+}
+
+function summarizeSingleOrder(
+  entry: PerpetualDepthVerifyEntry | undefined,
+  row: Pick<PerpetualSpread, 'longTopNotionalUsd' | 'shortTopNotionalUsd'>,
+  tag: string,
+  now: number,
+): DepthSummaryView {
   const minTop = typeof row.longTopNotionalUsd === 'number' && typeof row.shortTopNotionalUsd === 'number'
-    ? Math.min(row.longTopNotionalUsd, row.shortTopNotionalUsd)
-    : null;
-  const topText = minTop !== null ? `一档 ${formatCompactUsd(minTop)}` : '点查深度';
-
-  if (!entry) {
-    return {
-      status: 'idle',
-      label: topText,
-      sublabel: `${tag} 点查`,
-      tone: 'muted',
-      title: `点击按 ${targetNotional.toLocaleString('zh-CN')} USDT 查双腿 50 档开平深度`,
-      breakEvenHours: null,
-      net24hPct: null,
-      totalCostPct: null,
-    };
+    ? Math.min(row.longTopNotionalUsd, row.shortTopNotionalUsd) : null;
+  const label = minTop !== null ? `一档 ${formatCompactUsd(minTop)}` : '点查深度';
+  if (!entry) return { status: 'idle', label, sublabel: `${tag} 点查`, tone: 'muted', title: `点击按 ${tag} 查双腿 50 档开平深度` };
+  const { status, reason, estimate } = entry;
+  if (entry.expiresAt !== null && entry.expiresAt <= now) {
+    return { status: 'pending', label, sublabel: `${tag} 已过期`, tone: 'muted', title: '整笔深度已过期，等待复核' };
   }
-
-  const stale = entry.status === 'verified' && entry.expiresAt !== null && entry.expiresAt <= now;
-  const rt = entry.estimate?.roundTrip ?? null;
-
-  if (entry.status === 'verified' && entry.estimate) {
-    const breakEven = rt?.fundingBreakEvenHours ?? null;
-    const net24h = rt?.net24hAfterRoundTripPct ?? null;
+  if (status === 'verified' && estimate) {
+    const rt = estimate.roundTrip;
     const totalCost = rt?.totalCostPct ?? null;
-    const entrySpread = entry.estimate.estimatedSpreadPct;
-    const label = fundingMode
-      ? breakEven !== null && Number.isFinite(breakEven)
-        ? `回本 ${breakEven < 1 ? '<1h' : breakEven < 48 ? `${breakEven < 10 ? breakEven.toFixed(1) : Math.round(breakEven)}h` : `${(breakEven / 24).toFixed(1)}天`}`
-        : totalCost !== null ? `成本 ${totalCost.toFixed(2)}%` : `${tag} 可吃`
-      : entrySpread !== null ? `开仓 ${entrySpread >= 0 ? '+' : ''}${entrySpread.toFixed(3)}%` : `${tag} 可吃`;
-    const sublabel = fundingMode
-      ? net24h !== null
-        ? `24h净 ${net24h >= 0 ? '+' : ''}${net24h.toFixed(2)}%${stale ? ' · 刷新中' : ''}`
-        : totalCost !== null ? `往返 ${totalCost.toFixed(2)}%` : `${tag} 通过`
-      : totalCost !== null ? `往返成本 ${totalCost.toFixed(2)}%` : `${tag} 通过`;
-    const tone: DepthSummaryView['tone'] = stale
-      ? 'muted'
-      : fundingMode
-        ? net24h !== null && net24h > 0 && (breakEven === null || breakEven <= 24) ? 'positive' : net24h !== null && net24h <= 0 ? 'warning' : 'muted'
-        : totalCost !== null && entrySpread !== null && entrySpread > (rt?.roundTripFeePct ?? 0) ? 'positive' : 'warning';
+    const entrySpread = estimate.estimatedSpreadPct;
     const parts = [
       `目标规模 ${entry.notional.toLocaleString('zh-CN')} USDT（公开 50 档开平同快照估算）`,
       entrySpread !== null ? `开仓价差 ${entrySpread.toFixed(3)}%` : '',
-      rt?.exitSpreadPct !== null && rt?.exitSpreadPct !== undefined ? `立即平仓价差 ${rt.exitSpreadPct.toFixed(3)}%` : '',
-      rt?.bookCostPct !== null && rt?.bookCostPct !== undefined ? `盘口往返损耗 ${rt.bookCostPct.toFixed(3)}%` : '',
-      rt?.roundTripFeePct !== null && rt?.roundTripFeePct !== undefined ? `双腿往返手续费 ${rt.roundTripFeePct.toFixed(3)}%` : '',
+      rt?.exitSpreadPct != null ? `立即平仓价差 ${rt.exitSpreadPct.toFixed(3)}%` : '',
+      rt?.bookCostPct != null ? `盘口往返损耗 ${rt.bookCostPct.toFixed(3)}%` : '',
+      rt?.roundTripFeePct != null ? `双腿往返手续费 ${rt.roundTripFeePct.toFixed(3)}%` : '',
       totalCost !== null ? `往返总成本 ${totalCost.toFixed(3)}%` : '',
-      net24h !== null ? `24h 费差扣往返净估算 ${net24h >= 0 ? '+' : ''}${net24h.toFixed(3)}%` : '',
       ...(rt?.reasons ?? []),
     ].filter(Boolean);
-    return { status: 'verified', label, sublabel, tone, title: parts.join('；'), breakEvenHours: breakEven, net24hPct: net24h, totalCostPct: totalCost };
-  }
-
-  if (entry.status === 'insufficient') {
     return {
-      status: 'insufficient',
-      label: '深度不足',
-      sublabel: `不足 ${tag}`,
-      tone: 'negative',
-      title: entry.reason || `${targetNotional.toLocaleString('zh-CN')} USDT 公开 50 档开平深度不足`,
-      breakEvenHours: null,
-      net24hPct: null,
-      totalCostPct: null,
+      status, title: parts.join('，'),
+      label: entrySpread !== null ? `开仓 ${entrySpread >= 0 ? '+' : ''}${entrySpread.toFixed(3)}%` : `${tag} 可吃`,
+      sublabel: totalCost !== null ? `往返成本 ${totalCost.toFixed(2)}%` : `${tag} 通过`,
+      tone: totalCost !== null && entrySpread !== null && entrySpread > (rt?.roundTripFeePct ?? 0) ? 'positive' : 'warning',
     };
   }
-
-  if (entry.status === 'unsupported') {
-    return {
-      status: 'unsupported',
-      label: topText,
-      sublabel: '手动点查',
-      tone: 'muted',
-      title: entry.reason || '该场所暂不支持后台自动深度，请点击进入详情手动查询',
-      breakEvenHours: null,
-      net24hPct: null,
-      totalCostPct: null,
-    };
+  if (status === 'insufficient') {
+    return { status, label: '深度不足', sublabel: `不足 ${tag}`, tone: 'negative', title: reason || `${tag} 公开 50 档开平深度不足` };
   }
-
-  if (entry.status === 'error' || entry.status === 'cooldown') {
-    return {
-      status: entry.status,
-      label: topText,
-      sublabel: '深度待重试',
-      tone: 'warning',
-      title: entry.reason || '后台深度读取限流或异常，冷却后自动重试',
-      breakEvenHours: null,
-      net24hPct: null,
-      totalCostPct: null,
-    };
+  if (status === 'unsupported') {
+    return { status, label, sublabel: '手动点查', tone: 'muted', title: reason || '该场所暂不支持后台自动深度，请点击进入详情手动查询' };
   }
-
-  return {
-    status: entry.status,
-    label: topText,
-    sublabel: entry.status === 'deferred' ? '高负载延后' : `${tag} 核验中`,
-    tone: 'muted',
-    title: entry.reason || `正在后台按 ${targetNotional.toLocaleString('zh-CN')} USDT 核验双腿开平深度`,
-    breakEvenHours: null,
-    net24hPct: null,
-    totalCostPct: null,
-  };
+  if (status === 'error' || status === 'cooldown') {
+    return { status, label, sublabel: '深度待重试', tone: 'warning', title: reason || '后台深度读取限流或异常，冷却后自动重试' };
+  }
+  return { status: status === 'deferred' ? 'deferred' : 'pending', label, sublabel: status === 'deferred' ? '高负载延后' : `${tag} 核验中`,
+    tone: 'muted', title: reason || `正在后台按 ${tag} 核验双腿开平深度` };
 }

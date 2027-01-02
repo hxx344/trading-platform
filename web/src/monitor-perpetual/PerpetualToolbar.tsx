@@ -90,7 +90,7 @@ export function PerpetualToolbar(props: PerpetualToolbarProps) {
   const { entry, breakEvenDays, customDays, longExchange, shortExchange } = scanner.opportunity;
   const totalFilterCount = ranges.active.length + truthGuardCount + (view === 'rank' ? opportunityFilterCount(scanner.opportunity) : 0);
   const activeConditions = [
-    breakEvenDays !== 'all' && (breakEvenLimitHours(scanner.opportunity) === undefined ? '请修正回本天数' : `回本 ≤ ${breakEvenDays === 'custom' ? customDays.trim() : breakEvenDays} 天`),
+    breakEvenDays !== 'all' && (breakEvenLimitHours(scanner.opportunity) === undefined ? '请修正回本天数' : `${fundingSort ? "分批回本" : "回本"} ≤ ${breakEvenDays === 'custom' ? customDays.trim() : breakEvenDays} 天`),
     longExchange && `多 ${props.allVenues.get(longExchange)?.name ?? longExchange}`,
     shortExchange && `空 ${props.allVenues.get(shortExchange)?.name ?? shortExchange}`,
   ].filter(Boolean).join(' · ');

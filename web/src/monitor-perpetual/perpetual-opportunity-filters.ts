@@ -1,10 +1,13 @@
 import type { CapitalAssumptions } from '../../../src/vendor/capital-metrics.mjs';
+import type { QualityBudget } from '../../../src/vendor/perpetual-fees.ts';
+import type { PerpetualFxSnapshot } from '../../../src/vendor/perpetual-fx.ts';
 import { perpetualSpreadKey, type PerpetualSpread } from '../../../src/vendor/perpetual-spreads.ts';
 import {
   prepareNativeSpreadImport, prepareVarNativeSpreadImport,
   type NativeSpreadImportOptions, type VarNativeSpreadImportMeta,
 } from '../native-spread/native-spread-form.ts';
 import { prepareCrossExImport } from './crossex-import.ts';
+import { estimateFundingPayback } from './perpetual-funding-payback.ts';
 import { scannerCapitalMetrics } from './perpetual-capital.ts';
 import type { OpportunityFilters } from './perpetual-scanner.ts';
 import { isVariationalRow, type VarPairMeta } from './perpetual-variational.ts';
@@ -30,6 +33,8 @@ interface FilterContext {
   options: NativeSpreadImportOptions;
   crossExAvailable: boolean;
   capital: CapitalAssumptions;
+  budget: QualityBudget;
+  fx: PerpetualFxSnapshot | null;
   varMetaByKey: ReadonlyMap<string, VarPairMeta>;
   varRestAt: number | null;
   varStaleAfterMs: number;
@@ -61,9 +66,9 @@ export function filterOpportunities(rows: PerpetualSpread[], filters: Opportunit
     const meta = isVar ? context.varMetaByKey.get(perpetualSpreadKey(row)) : undefined;
     if (isVar && !meta) return false;
     if (limit !== null) {
-      // 回本 / 收益列的原始小时数。Var 成本不全时只能给出下限，不能证明满足上限。
-      const hours = meta
-        ? (meta.payback?.complete ? meta.payback.hours : null)
+      // Compare raw hours before display rounding. RFQ-only quotes have no maker/taker book.
+      const hours = context.options.opportunityKind === 'funding'
+        ? estimateFundingPayback(row, { ...context.options, budget: context.budget, fx: context.fx }).best?.breakEvenHours ?? null
         : scannerCapitalMetrics(row, context.capital, context.options).breakEven.hours;
       if (hours === null || !Number.isFinite(hours) || hours < 0 || hours > limit) return false;
     }

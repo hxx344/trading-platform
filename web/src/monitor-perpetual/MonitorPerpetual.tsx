@@ -21,7 +21,7 @@ import { compileScannerRanges, delistingDue, evaluateScannerRanges, parseScanner
 import type { FundingWindowHours } from '../../../src/vendor/perpetual-funding-history.ts';
 import { createScannerDataPairSelector, type ScannerDataRequirements } from '../../../src/vendor/perpetual-scanner-data.ts';
 import type { PerpetualMarketMetricsLeg } from '../../../src/vendor/perpetual-market-metrics.ts';
-import { estimatePerpetualHoldingScenario } from './perpetual-opportunity.ts';
+import { estimateFundingPayback } from './perpetual-funding-payback.ts';
 import { breakEvenLimitHours, filterOpportunities, opportunityFilterCount } from './perpetual-opportunity-filters.ts';
 import type { OpportunityFilters } from './perpetual-scanner.ts';
 import type { NativeSpreadImportOptions } from '../native-spread/native-spread-form.ts';
@@ -357,9 +357,9 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     priceMode: filters.priceMode, opportunityKind: fundingSort ? "funding" : "spread",
   }), [nativeSpreadAvailable, now, data?.staleAfterMs, filters.priceMode, fundingSort]);
   const opportunityRanking = useMemo(() => paused ? categoryRanking : filterOpportunities(categoryRanking, scanner.opportunity, {
-    options: nativeImportOptions, crossExAvailable, capital: capitalAssumptions,
+    options: nativeImportOptions, crossExAvailable, capital: capitalAssumptions, budget: qualityBudget, fx,
     varMetaByKey: activeVarMetaByKey, varRestAt: activeVarRestAt, varStaleAfterMs: activeVarStaleAfterMs,
-  }), [paused, categoryRanking, scanner.opportunity, nativeImportOptions, crossExAvailable, capitalAssumptions,
+  }), [paused, categoryRanking, scanner.opportunity, nativeImportOptions, crossExAvailable, capitalAssumptions, qualityBudget, fx,
     activeVarMetaByKey, activeVarRestAt, activeVarStaleAfterMs]);
   // Stage 1: apply High-FDV / Top-N and already-known low-liquidity rejection
   // before quote ranges and scanner-data batching so tail pairs never saturate wire batches.
@@ -507,12 +507,12 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     return { matching, pending, missing };
   }, [paused, stabilityFilterActive, curatedLiquiditySelection.matching, truthPrefs.fundingStability, scannerData, now, activeVarMetaByKey, activeVarStatsWindow, varStatsUnsupported, varStatsLive.error]);
   const truthPostFilterActive = (truthPrefs.minPersistenceSec !== null && truthPrefs.minPersistenceSec > 0) || truthPrefs.onlyDepthVerified;
-  const sortUsesAsyncTruth = effectiveScannerSort?.column === "depth" || effectiveScannerSort?.column === "quality";
+  const sortUsesAsyncTruth = (!fundingSort && effectiveScannerSort?.column === "depth") || effectiveScannerSort?.column === "quality";
   const preliminaryRanking = useMemo(() => paused || !effectiveScannerSort || sortUsesAsyncTruth ? stabilitySelection.matching : sortScannerRows(stabilitySelection.matching, effectiveScannerSort, {
-    metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now, net: netSort, fundingMode: fundingSort,
+    metrics: effectiveScannerMetrics, history: scannerData?.history, fx, now, net: netSort, fundingMode: fundingSort, budget: qualityBudget,
     priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, capital: capitalAssumptions,
     varMetaByKey: activeVarMetaByKey, varStatsWindow: activeVarStatsWindow, screenMeta,
-  }), [paused, effectiveScannerSort, sortUsesAsyncTruth, stabilitySelection.matching, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, activeVarStatsWindow, screenMeta]);
+  }), [paused, effectiveScannerSort, sortUsesAsyncTruth, stabilitySelection.matching, qualityBudget, effectiveScannerMetrics, scannerData, fx, now, netSort, fundingSort, filters.priceMode, data?.staleAfterMs, capitalAssumptions, activeVarMetaByKey, activeVarStatsWindow, screenMeta]);
   const [qualityReport, setQualityReport] = useState<PerpetualQualityReportState>(null);
   const [depthReportRaw, setDepthReportRaw] = useState<PerpetualDepthVerifyReport | null>(null);
   const depthReport = depthReportRaw && depthReportRaw.notional === Math.round(truthPrefs.targetNotional) ? depthReportRaw : null;
@@ -720,7 +720,11 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
     [varModeActive, activeVarMetaByKey.size, scannerRequirements.metrics, scannerData?.metrics, marketMetricsReport?.legs, activeVarMetrics, scannerPartition.unsupportedExtKeys, pageMetricPartition.unsupportedExtKeys],
   );
   const qualities = useMemo(() => new Map(rows.flatMap(row => isVariationalRow(row) ? [] : [[qualityPairKey(row), evaluateOpportunityQuality(row, qualityReport, now, qualityBudget, filters.priceMode)] as const])), [rows, qualityReport, now, qualityBudget, filters.priceMode]);
-  const fundingScenarios = useMemo(() => fundingSort ? new Map(rows.flatMap(row => isVariationalRow(row) ? [] : [[perpetualSpreadKey(row), estimatePerpetualHoldingScenario(row, qualityBudget, { holdingHours: 24, exitSpreadPercent: row.spreadPercent, priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs }, now)] as const])) : null, [fundingSort, rows, qualityBudget, filters.priceMode, data?.staleAfterMs, now]);
+  const fundingPaybacks = useMemo(() => fundingSort ? new Map(rows.flatMap(row => isVariationalRow(row) ? [] : [
+    [perpetualSpreadKey(row), estimateFundingPayback(row, {
+      budget: qualityBudget, priceMode: filters.priceMode, staleAfterMs: data?.staleAfterMs ?? 30_000, now, fx,
+    })] as const,
+  ])) : null, [fundingSort, rows, qualityBudget, filters.priceMode, data?.staleAfterMs, now, fx]);
   const quoteRows = view === "quotes" ? quoteSelection.keys.slice((visiblePage - 1) * 30, visiblePage * 30).map(key => quoteSelection.byKey.get(key)!) : emptyQuotes;
   // Positions follow the rows currently on screen; the joined key keeps the list stable across quote ticks.
   const contextBaseKey = [...new Set((view === "quotes" ? quoteRows : rows).map(row => row.base.toUpperCase()))].join(",");
@@ -1183,7 +1187,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
       now={now}
     >
       {!paused && readingScope && filters.priceMode === 'book'
-        ? <PerpetualShortlist shortlist={shortlist} rowCount={truthSelection.matching.length} funding={fundingSort} budget={qualityBudget}
+        ? <PerpetualShortlist staleAfterMs={data?.staleAfterMs ?? 30_000} shortlist={shortlist} rowCount={truthSelection.matching.length} funding={fundingSort} budget={qualityBudget}
             venues={venues} now={now} readNow={readNow} pending={curatedPending + rangeSelection.pending + stabilitySelection.pending + truthSelection.pending}
             qualityReport={qualityReport} scannerHistory={scannerRequirements.stability ? scannerData?.history : undefined}
             scannerHistoryHours={scannerRequirements.historyHours}
@@ -1243,7 +1247,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
         qualities={qualities}
         favoritePairs={favoritePairs}
         qualityReport={qualityReport}
-        fundingScenarios={fundingScenarios}
+        fundingPaybacks={fundingPaybacks}
         capitalAssumptions={capitalAssumptions}
         principal={principal}
         rowGroups={rowGroups}
@@ -1278,7 +1282,7 @@ export function PerpetualPanel({ onExpired, cacheRevision, nativeSpreadAvailable
                     const initialEstimate = cachedDepth?.status === "verified" && cachedDepth.estimate && cachedDepth.notional === truthPrefs.targetNotional
                       ? cachedDepth.estimate
                       : null;
-                    return <><PerpetualExecution onExpired={onExpired} long={row.long} short={row.short} active={opportunitiesActive} now={now} defaultNotional={truthPrefs.targetNotional} takerOverrides={qualityBudget.takerOverrides} initialEstimate={initialEstimate}/><PerpetualHolding row={row} budget={qualityBudget} now={now} mode={filters.priceMode} fundingFocused={fundingSort}/></>;
+                    return <><PerpetualExecution payback={fundingPaybacks?.get(perpetualSpreadKey(row))} onExpired={onExpired} long={row.long} short={row.short} active={opportunitiesActive} now={now} defaultNotional={truthPrefs.targetNotional} takerOverrides={qualityBudget.takerOverrides} initialEstimate={initialEstimate}/><PerpetualHolding row={row} budget={qualityBudget} now={now} mode={filters.priceMode} fundingFocused={fundingSort}/></>;
                   })()
                 : detailTab === "quality"
                   ? <QualityEvidence row={row} report={qualityReport} quality={quality!} venues={venues} now={now} slippagePercent={qualityBudget.slippagePercent}/>

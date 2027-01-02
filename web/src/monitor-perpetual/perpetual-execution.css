@@ -1,5 +1,8 @@
-/* 原样复制自 project-aggregation 工作台 modules/monitor/app/perpetual-execution.css（提交 c84ba27）。 */
+/* 改自 project-aggregation 工作台 modules/monitor/app/perpetual-execution.css（提交 c84ba27）。 */
 .perp-execution { margin-top:20px; padding:18px; border:1px solid var(--border); border-radius:10px; background:var(--card); }
+.perp-execution-payback { padding-bottom:var(--space-sm); margin-bottom:var(--space-md); border-bottom:1px solid var(--border); }
+.perp-execution-payback .perp-execution-legs { margin-top:var(--space-sm); }
+.perp-execution-payback h5 { overflow-wrap:anywhere; }
 .perp-execution-heading { display:flex; gap:12px; justify-content:space-between; align-items:start; }
 .perp-execution h4,.perp-execution h5 { margin:0; color:var(--foreground); font-size:14px; }
 .perp-execution p { margin:7px 0; font-size:12px; line-height:1.6; color:var(--muted-foreground); }

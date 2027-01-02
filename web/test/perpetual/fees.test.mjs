@@ -64,6 +64,10 @@ test('round-trip fees count both taker legs on entry and exit; account overrides
 test('v2 account settings validate bounded venue keys, reject coercion and retain legitimate zero', () => {
   const parsed = parseQualityBudget(JSON.stringify({ version: 2, takerOverrides: { binance: 0, bybit: 0.055, gate: '0.1', okx: -1, bitget: 10.1, mystery: 0 }, slippagePercent: 0 }));
   assert.deepEqual(parsed, { takerOverrides: { binance: 0, bybit: 0.055 }, slippagePercent: 0 });
+  const mixed = parseQualityBudget(JSON.stringify({ version: 2, makerOverrides: { gate: 0, binance: 0.01, bybit: -0.2, okx: '0.04', unknown: 2 },
+    takerOverrides: { binance: 0.05 } }));
+  assert.deepEqual(mixed.makerOverrides, { gate: 0, binance: 0.01 });
+  assert.deepEqual(mixed.takerOverrides, { binance: 0.05 });
   for (const values of [null, [], 'hello', 2]) assert.deepEqual(parseQualityBudget(JSON.stringify({ version: 2, takerOverrides: values })), defaultQualityBudget);
   assert.deepEqual(parseQualityBudget(JSON.stringify({ version: 1, feePercent: 0.24, takerOverrides: { gate: 10 }, slippagePercent: 0.3 })), { takerOverrides: {}, slippagePercent: 0.3 });
 });

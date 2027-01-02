@@ -26,10 +26,16 @@ Windows 原生隔离账本及替身。完成 `pnpm quality:plan`、`pnpm quality
 - P2 原文容易让人误以为组合列表接口也会撤下 `pnlUsd`。已在[模块文档](../crossex.md#同户委托冲突与全户实仓核对2027-01-02r3)区分既有接口、只读参考与工作台展示。
 - 增量用例修复前实际返回 `order`，修复后同号、同文本和两种排列均返回 `ambiguous`，无 `peerKey`，账户仍拒绝。增量执行 `pnpm check`、`pnpm lint:ts`、上述两份后端测试共 19 项、同户冲突浏览器用例均通过。复用未变的前端构建、其余桌面与手机场景和定向集。增量复审确认两项均已闭环，P0、P1、P2 未决项均为零。
 
+## 候选预验中的测试修正
+
+[首次候选](https://github.com/hxx344/trading-platform/actions/runs/53272931817) 的单测分片 4 在自动重试后仍报 `invalid_session`，Windows 本地按测试名复现。原生跨所账户装配按系统时间检查会话，`test/native-spread-audit-20270102.test.ts` 的 P1-1 模拟会话固定于 2027-01-02 03:00 UTC 到期，测试在检查 ADL 账户锁前就失败了。
+
+`2aecd4ee..2e85599c` 仅把该用例的起点改为测试启动时间，保留一小时有效期和所有断言。文件内 5 项、`pnpm check`、`pnpm lint:ts` 和差异检查通过。独立只读复审确认未决事件、损坏记录和同 UID 轮换保护均保留，生产代码与会话校验未改动。此增量为 R1，P0、P1、P2 均为零，整体仍按 R3 重新预验。
+
 ## 未运行与回滚
 
 未运行真实服务、交易所、账户、探针、WSL 和服务器操作。Linux 全量检查、安装、巡检、签名由候选和正式工作流把关，本记录不预记结果。无数据迁移。回退前停发、撤权、按原号核清在途委托和两腿，备份账本后退至已核验附件的 [v0.439.4](https://github.com/hxx344/trading-platform/releases/tag/v0.439.4)。退回后仍须人工核对原单。
 
 ~~~quality
-{"reviewed":"85b0e251","findings":[{"id":"CX-PEER-AMBIGUOUS","severity":"P1","cause":"ambiguous-peer-order-attribution","file":"test/crossex-portfolio-account.test.ts","title":"CX-PEER-AMBIGUOUS 第三组历史原号或同页挂单重叠不指向单组，顺序不影响结果"}]}
+{"reviewed":"2e85599c","findings":[{"id":"CX-PEER-AMBIGUOUS","severity":"P1","cause":"ambiguous-peer-order-attribution","file":"test/crossex-portfolio-account.test.ts","title":"CX-PEER-AMBIGUOUS 第三组历史原号或同页挂单重叠不指向单组，顺序不影响结果"}]}
 ~~~

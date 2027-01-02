@@ -90,7 +90,7 @@ function ExecutionInspector({ long, short, active, now, payback, defaultNotional
     </form>
     {error ? <p className="perp-execution-warning" role="alert">{error}</p> : null}
     {result ? <div className="perp-execution-result" aria-live="polite">
-      <p className={!result.complete || expired || changed ? "perp-execution-warning" : "perp-execution-status"}>{changed ? `金额已修改，下方保留 ${number(result.notional, 2)} USDT 的结果` : expired ? "盘口校验已过期，请重新校验" : result.complete ? "两腿公开盘口可覆盖目标开平数量" : "盘口校验未通过"} · {new Date(result.generatedAt).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })} 北京时间</p>
+      <p className={!result.complete || expired || changed ? "perp-execution-warning" : "perp-execution-status"}>{changed ? `金额已修改，下方保留 ${number(result.notional, 2)} USDT 的结果` : expired ? "当前盘口快照已过期，请重新校验" : result.complete ? "两腿公开盘口可覆盖目标开平数量" : "盘口校验未通过"} · {new Date(result.generatedAt).toLocaleTimeString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" })} 北京时间</p>
       <div className="perp-execution-metrics"><div><span>开仓盘口价差</span><strong>{percent(result.estimatedSpreadPct)}</strong><small>已计入开仓深度影响，未扣手续费</small></div><div><span>开仓价差损耗</span><strong>{result.entrySlippagePct === null ? "—" : `${number(result.entrySlippagePct, 3)} 个百分点`}</strong><small>相对两腿买卖一档</small></div><div><span>两腿目标标的数量</span><strong>{number(result.quantity)}</strong><small>{long.displayBase || long.base}{!result.long?.complete ? " · 做多盘口可见部分" : ""}</small></div></div>
       {rt ? <div className="perp-execution-metrics perp-execution-roundtrip">
         <div><span>立即平仓价差</span><strong>{percent(rt.exitSpreadPct)}</strong><small>{rt.exitSlippagePct === null ? "同快照反向平仓估算" : `平仓深度损耗 ${number(rt.exitSlippagePct, 3)} 个百分点`}</small></div>

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { parsePerpetualScreenMeta } from '../../../src/vendor/perpetual-curated.ts';
 import { PERPETUAL_MARKET_METRICS_STALE_MS } from '../../../src/vendor/perpetual-market-metrics.ts';
+import { depthEstimateExpired } from '../../../src/vendor/perpetual-execution.ts';
 import { REST_DEPTH_EXCHANGES } from '../../../src/vendor/perpetual-depth.mjs';
 import { evaluateFundingReadiness, isShortTermFresh, qualityHistoryIdentity } from '../../../src/vendor/perpetual-quality.ts';
 import {
@@ -237,7 +238,7 @@ test('整笔可吃、整笔不足、过期与未核验使用相同分批回本�
     key: 'k', base: 'SOL', longKey: 'binance:SOLUSDT', shortKey: 'bybit:SOLUSDT', notional: 20_000,
     status: 'verified', checkedAt: NOW, expiresAt: NOW + 60_000, cooldownUntil: null, identity: 'id', reason: null,
     estimate: {
-      estimatedSpreadPct: 0.28,
+      generatedAt: NOW, staleAfterMs: 10_000, estimatedSpreadPct: 0.28,
       roundTrip: { complete: true, exitComplete: true, totalCostPct: 0.24, bookCostPct: 0.04, roundTripFeePct: 0.20, fundingBreakEvenHours: 9.2, net24hAfterRoundTripPct: 0.36, reasons: [] },
     },
   };
@@ -250,7 +251,10 @@ test('整笔可吃、整笔不足、过期与未核验使用相同分批回本�
   assert.equal(fundingView.label, '回本 22h');
   assert.equal(fundingView.sublabel, '24h净 +0.02%');
   assert.match(fundingView.title, /空挂多吃/);
-  assert.match(fundingView.depthNote, /整笔 2万U ✓/);
+  assert.equal(fundingView.depthNote, '2万U 后台通过');
+  assert.equal(depthEstimateExpired(verifiedEntry.estimate, NOW + 11_000), true);
+  assert.equal(summarizeDepthEntry(verifiedEntry, row, 20_000, payback, NOW + 11_000).depthNote, '2万U 后台通过');
+  assert.match(fundingView.title, /详情另查盘口快照时效/);
   for (const [entry, notional, expected] of [
     [{ ...verifiedEntry, expiresAt: NOW }, 20_000, '2万U 已过期'],
     [{ ...verifiedEntry, status: 'insufficient', estimate: null }, 20_000, '不足 2万U'],

@@ -58,6 +58,10 @@ export function filterOpportunities(rows: PerpetualSpread[], filters: Opportunit
   if (!opportunityFilterCount(filters)) return rows;
   const limit = breakEvenLimitHours(filters);
   if (limit === undefined) return [];
+  const funding = context.options.opportunityKind === 'funding';
+  // Subtracting adjacent quotes can put an exact 72h result a few trillionths
+  // above the limit. Allow at most 3.6 microseconds, never the displayed rounding.
+  const maxHours = limit === null ? null : funding ? limit + Math.min(1e-9, limit * 1e-12) : limit;
   return rows.filter(row => {
     if (filters.longExchange && row.long.exchange !== filters.longExchange) return false;
     if (filters.shortExchange && row.short.exchange !== filters.shortExchange) return false;
@@ -65,12 +69,12 @@ export function filterOpportunities(rows: PerpetualSpread[], filters: Opportunit
     const isVar = isVariationalRow(row);
     const meta = isVar ? context.varMetaByKey.get(perpetualSpreadKey(row)) : undefined;
     if (isVar && !meta) return false;
-    if (limit !== null) {
+    if (maxHours !== null) {
       // Compare raw hours before display rounding. RFQ-only quotes have no maker/taker book.
-      const hours = context.options.opportunityKind === 'funding'
+      const hours = funding
         ? estimateFundingPayback(row, { ...context.options, budget: context.budget, fx: context.fx }).best?.breakEvenHours ?? null
         : scannerCapitalMetrics(row, context.capital, context.options).breakEven.hours;
-      if (hours === null || !Number.isFinite(hours) || hours < 0 || hours > limit) return false;
+      if (hours === null || !Number.isFinite(hours) || hours < 0 || hours > maxHours) return false;
     }
     return filters.entry === 'all' || matchesEntry(row, filters.entry, meta, context);
   });

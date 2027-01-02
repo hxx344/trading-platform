@@ -847,7 +847,7 @@ export function summarizeDepthEntry(
   const depth = summarizeSingleOrder(entry, row, tag, now);
   if (!payback) return depth;
 
-  const depthNote = depth.status === 'verified' ? `整笔 ${tag} ✓` : depth.sublabel;
+  const depthNote = depth.status === 'verified' ? `${tag} 后台通过` : depth.sublabel;
   const best = payback.best;
   const title = best
     ? [`分批开平 · ${routeLabel(best)} · 以单腿等名义估算`,
@@ -884,7 +884,7 @@ function summarizeSingleOrder(
     const totalCost = rt?.totalCostPct ?? null;
     const entrySpread = estimate.estimatedSpreadPct;
     const parts = [
-      `目标规模 ${entry.notional.toLocaleString('zh-CN')} USDT（公开 50 档开平同快照估算）`,
+      `后台已核验整笔 ${entry.notional.toLocaleString('zh-CN')} USDT（公开 50 档开平同快照估算），详情另查盘口快照时效`,
       entrySpread !== null ? `开仓价差 ${entrySpread.toFixed(3)}%` : '',
       rt?.exitSpreadPct != null ? `立即平仓价差 ${rt.exitSpreadPct.toFixed(3)}%` : '',
       rt?.bookCostPct != null ? `盘口往返损耗 ${rt.bookCostPct.toFixed(3)}%` : '',

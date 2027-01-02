@@ -56,6 +56,16 @@ test('资金费按分批一挂一吃筛选，比较未舍入小时数，忽略�
   assert.deepEqual(select([cross], filter, { fx }), []);
 });
 
+test('分批回本恰好 72 小时通过 3 天上限，真实略超时排除', () => {
+  const book = { bid: 9.998, ask: 10.002 };
+  const exact = { ...pair, long: { ...pair.long, ...book }, short: { ...leg('binance', 'BTCUSDT', 0.0002), ...book } };
+  const longer = { ...exact, short: { ...exact.short, fundingRate: 0.000199999999 } };
+  // 0.14% in fees + 0.04% crossing, divided by 0.02% per eight hours.
+  for (const filters of [{ breakEvenDays: '3' }, { breakEvenDays: 'custom', customDays: '3.00' }]) {
+    assert.deepEqual(select([longer, exact], filters), [exact]);
+  }
+});
+
 test('价格套利回本使用净价差与名义加权资金费，比较未舍入的小时数，不依赖深度核验', () => {
   const prices = (rows, filters) => select(rows, filters, { options: { ...options, opportunityKind: 'spread' } });
   const covered = { ...pair, netSpreadPercent: 0 };

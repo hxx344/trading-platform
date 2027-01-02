@@ -970,6 +970,125 @@ test('CX-MAGMA-PENDING 只减第二腿未记账，人工两轮复核后仅补记
   } finally { service.close(); }
 });
 
+function checkPendingMagma(runtime: Runtime, commit: (execution?: Order) => void) {
+  const { book } = runtime, s = book.state;
+  return verifyPepeStop(runtime, { revision: book.revision, bindingVersion: s.bindingVersion,
+    jobId: s.job!.id, pendingText: s.job!.pending!.text, pendingId: s.pendingId }, () => {},
+  (_orders, _trades, execution) => commit(execution));
+}
+
+test('CX-CLOSE-RETRY 原号复核断流后新分段与既有分段都保留，重启不可绕过错额', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const wrong of [true, false]) {
+    const h = await pendingMagma(t);
+    const { runtime, orders, book } = h, client = runtime.client;
+    const value = wrong ? '13.31804' : '13.31808';
+    runtime.client = guard => {
+      const api = client(guard), lookup = api.lookup.bind(api);
+      api.lookup = async (intent, id, watch) => {
+        if (watch && intent.text === orders[1].text) {
+          const row = { ...orders[1], state: 'PARTIALLY_FILLED', executed_qty: '4',
+            executed_avg_price: wrong ? '3.32951' : '3.32952', executed_amount: value };
+          watch.record(classify(watch, [{ row, trade: false }]).seen);
+          throw new Error('断流');
+        }
+        return lookup(intent, id, watch);
+      };
+      return api;
+    };
+    let committed = false;
+    const commit = () => { committed = true; };
+    await assert.rejects(checkPendingMagma(runtime, commit));
+    assert.equal(committed, false);
+    runtime.link?.close();
+    book.close();
+    const next = openLedger(h.dir, () => {}, undefined, Date.now);
+    try {
+      const retry = { ...runtime, client, book: next, reads: privateReads(next) };
+      if (wrong) await assert.rejects(checkPendingMagma(retry, commit));
+      else await checkPendingMagma(retry, commit);
+      assert.equal(committed, !wrong);
+      assert.equal(next.state.pendingPepeAmounts?.['2'], '6.65904');
+      assert.equal(next.state.pendingPepeAmounts?.['4'], value);
+      assert.equal(h.state.placeCalls, 2);
+    } finally { next.close(); }
+  }
+});
+
+test('CX-CLOSE-FENCE 复核见改价却无法落盘时拒绝重试，重启后仍保留原号与否决', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  const h = await pendingMagma(t);
+  const { runtime, state, book } = h;
+  let committed = false;
+  const commit = () => { committed = true; };
+  const db = new DatabaseSync(join(h.dir, 'crossex-koru.sqlite'));
+  try {
+    db.exec("CREATE TRIGGER deny_review BEFORE UPDATE ON ledger BEGIN SELECT RAISE(ABORT, 'cannot persist'); END");
+    state.historyTrades[1].price = '3.32953';
+    await assert.rejects(checkPendingMagma(runtime, commit));
+    assert.equal(book.blocked, true);
+    db.exec('DROP TRIGGER deny_review');
+  } finally { db.close(); }
+  state.historyTrades[1].price = '3.32952';
+  await assert.rejects(checkPendingMagma(runtime, commit));
+  runtime.link?.close();
+  book.close();
+  const next = openLedger(h.dir, () => {}, undefined, Date.now);
+  try {
+    await assert.rejects(checkPendingMagma({ ...runtime, book: next, reads: privateReads(next) }, commit));
+    assert.equal(next.state.pendingIdentityConflict, true);
+    assert.equal(next.state.job!.pending!.text, h.orders[1].text);
+    assert.equal(next.currentExecutions(3).length, 1);
+    assert.equal(committed, false);
+  } finally { next.close(); }
+});
+
+test('CX-CLOSE-LEGACY 旧单须能重现缺步长的精度误差，单有争议位或缺本组分段来源均不授权补记', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['旧精度', '仅标记', '已有步长', '分段缺证', '分段异号']) {
+    const { runtime, orders, book } = await pendingMagma(t);
+    book.update(s => {
+      if (mode === '分段缺证') { delete s.pendingProgressProofs; return; }
+      if (mode === '分段异号') { s.pendingProgressProofs!['2'].id = '999'; return; }
+      delete s.pendingAverages!['2'];
+      delete s.pendingPepeAmounts;
+      delete s.pendingPartialAmounts;
+      delete s.pendingProgressProofs;
+      if (mode !== '已有步长') {
+        delete s.job!.pending!.fillTick;
+        delete s.pendingHedgeTerminal!.pepeOrderId;
+      }
+      if (mode === '仅标记') {
+        s.pendingOrderAvg = s.pendingHedgeTerminal!.average = s.pendingAverages!['5'] = orders[1].executed_avg_price = '3.329518';
+      }
+    });
+    let committed = false;
+    const attempt = checkPendingMagma(runtime, () => { committed = true; });
+    if (mode === '旧精度') await attempt;
+    else await assert.rejects(attempt, mode);
+    assert.equal(committed, mode === '旧精度', mode);
+    assert.equal(book.currentExecutions(5).length, 1);
+  }
+});
+
+test('CX-CLOSE-ECHO 第二轮补全手续费或提供同额精确均价不构成改价反证', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
+  for (const mode of ['费用', '精度']) {
+    const { runtime, orders, book } = await pendingMagma(t);
+    const pause = runtime.pause;
+    runtime.pause = async ms => {
+      await pause(ms);
+      if (mode === '费用') Object.assign(orders[1], { fee: '0.01', fee_coin: 'USDT' });
+      else orders[1].executed_avg_price = '3.329518';
+    };
+    let saved: Order | undefined;
+    await checkPendingMagma(runtime, order => { saved = order; });
+    assert.equal(saved?.id, orders[1].order_id);
+    if (mode === '费用') assert.equal(saved?.fee, '0.01');
+    assert.equal(book.state.hedgeVeto?.hardConflict, undefined);
+  }
+});
+
 test('CX-MAGMA-PENDING 未入账对冲的原号、分段、两轮实仓和迟到反证均可否决，失败保留原号', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: 1_800_000_100_000 });
   for (const mode of ['查无', '短页', '改价', '缺笔', '同量换仓', '实仓不符', '旧单异额', '新反证', '首腿冲突', '中间累计额', '新成交号'] as const) {

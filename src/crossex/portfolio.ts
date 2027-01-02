@@ -37,7 +37,7 @@ export interface EngineHooks {
   historySymbols(): string[];
   selection(): PairConfig | undefined;
   latest(): Account | undefined;
-  wrap(client: CrossExClient, book: Book): CrossExClient;
+  wrap(client: CrossExClient, book: Book, viewPair?: PairConfig): CrossExClient;
   priceRisk(pricing: Pricing, market: Market, account: Account): void;
   reserve(pair: PairConfig, amount: number | null, reserve: boolean, acquire: () => (() => void) | void, singleMargin?: string): (() => void) | void;
   validate(op: Operation, body: Record<string, unknown>, authorizesAutomation: boolean): void;
@@ -158,11 +158,11 @@ export function createPortfolio(options: ServiceOptions, make: Factory) {
         }
         return [...syms];
       },
-      wrap(raw, book) {
+      wrap(raw, book, viewPair) {
         const binding = book.state.bindingVersion;
         const client = portfolioClient(raw, {
           self: () => book.state,
-          selected: () => selected(engine),
+          selected: () => viewPair ?? selected(engine),
           peers: () => risk.peers(id).map(([,row]) => row.state),
           readFailed() {
             if (stopReview && root().bindingVersion === binding) stopReview.invalid = true;

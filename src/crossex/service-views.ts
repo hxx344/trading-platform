@@ -75,7 +75,7 @@ export function createServiceViews(options: ViewOptions) {
         if (!binding && !readCredentials(dir)) return null;
         const symbols = [viewPair.legA, viewPair.legB].filter(l => isTradingVenue(l.venue)).map(l => l.symbol);
         if (loadHistory) symbols.push(...hooks.historySymbols());
-        const api = client(undefined, symbols), read = reads.begin(), watch = read?.watch;
+        const api = client(undefined, symbols, viewPair), read = reads.begin(), watch = read?.watch;
         const readBindingVersion = book.state.bindingVersion;
         try {
           const accountTask = api.account(watch).then(value => {
@@ -159,7 +159,7 @@ export function createServiceViews(options: ViewOptions) {
     const fetch = () => fetchSnapshot(short, viewPair, useGenericMarket, binding, loadHistory);
     let result: StateSnapshot;
     if (coalesce) {
-      const key = `${useGenericMarket ? pairKey(viewPair) : short}:${loadHistory ? 1 : 0}:${revision}`;
+      const key = `${pairKey(viewPair)}:${short}:${loadHistory ? 1 : 0}:${revision}`;
       let inflight = inflightStates.get(key);
       if (!inflight) {
         inflight = fetch().finally(() => {

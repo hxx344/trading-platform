@@ -9,7 +9,7 @@ export const sessionScope = (subject: string) => digest('crossex:page:' + subjec
 export const reason = (error: unknown) => error instanceof Error && /^(CrossEx|请先在 CrossEx|同一 CrossEx|持仓与实时杠杆)/.test(error.message)
   ? error.message : 'CrossEx 请求失败，请核对账户、权限与网络';
 
-export type ServiceClient = (guard?: () => void, extraSymbols?: readonly string[]) => CrossExClient;
+export type ServiceClient = (guard?: () => void, extraSymbols?: readonly string[], viewPair?: PairConfig) => CrossExClient;
 
 // 读取仍通过引擎的 UID 锁、绑定校验和在途证据登记。各查询只持有本实例的缓存。
 export interface ServiceReads {

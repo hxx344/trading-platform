@@ -4,7 +4,7 @@ import { disputedClose, isPairCleanlyMatched, repairExposure, sameBatchScope } f
 import { applyGenericTerminal } from './batch-terminal.ts';
 import { adlPositions, cleanReviewReport, completeAccountLists, ReadFailure, settlementGap, settlementPart } from './client.ts';
 import { Exact, FULL_FILL_TIME_SKEW_MS, tickPlaces, lateEvidence, progressVerdict, reportVerdict, sumObservedTrades, truncation, retainProgress, retainRejectedSegment, sameFillAverage, settledReport, tradeAmountConflict } from './evidence-facts.ts';
-import { hasPrivateRead } from './evidence.ts';
+import { hasPrivateRead, watchEvidence } from './evidence.ts';
 import type { Runtime } from './execution.ts';
 import { requireOwned } from './guards.ts';
 import { conflict, markDisputedHedge, type Book, type Ledger, type PendingEvidence } from './ledger.ts';
@@ -210,12 +210,21 @@ function requireEvidence(value: unknown, message = ordersError): asserts value {
   if (!value) throw conflict(message);
 }
 
+// 未入账原号的反证不能只留在失败事务内。沿用未决证据的写入保护及重启标记。
+function persistReviewEvidence(book: Book, change: (s: Ledger) => void) {
+  try { book.update(change); }
+  catch (error) {
+    if (book.state.job?.pending) watchEvidence(book)?.record([{ conflict: true }]);
+    throw error;
+  }
+}
+
 // 只有明确反证封住旧版入口。查无、缺页、断流等缺证只拒绝这一次，允许原号重查。
 function contradict(book: Book, start: Ledger, order: Order, fact?: Observation): never {
   const s = book.state;
   if (s.bindingVersion === start.bindingVersion && s.job?.id === start.job?.id && s.inBatch &&
       s.hedgeVeto && s.hedgeVeto.batch === start.hedgeVeto?.batch && !s.hedgeVeto.hardConflict) {
-    book.update(draft => {
+    persistReviewEvidence(book, draft => {
       retainRejectedSegment(draft.hedgeVeto!, order, fact);
       draft.hedgeVeto!.confirmedConflict = draft.hedgeVeto!.hardConflict = true;
       markDisputedHedge(draft, order);
@@ -225,7 +234,7 @@ function contradict(book: Book, start: Ledger, order: Order, fact?: Observation)
 }
 
 function verifyProgress(order: Order, rows: Trade[], veto: NonNullable<Ledger['hedgeVeto']>, reject: () => never) {
-  const result = progressVerdict(order, rows, veto.progressAverages?.[order.text],
+  const result = progressVerdict(settledReport(order, veto), rows, veto.progressAverages?.[order.text],
     veto.progressAmounts?.[order.text], veto.averageChecks?.[order.text]);
   if (result === 'conflict') reject();
   requireEvidence(!result);
@@ -282,9 +291,11 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
     const s = book.state;
     if (!additions.length || book.blocked || !s.inBatch || s.bindingVersion !== start.bindingVersion ||
         s.job?.id !== start.job?.id || s.hedgeVeto?.batch !== veto.batch || s.hedgeVeto.hardConflict) return;
+    const pending = s.job?.pending?.text;
     const saved = structuredClone(s.hedgeVeto);
     let changed = false;
     for (const { order, fact, trade } of additions) {
+      if (order.text === pending) continue;
       const verdict = lateEvidence(order, fact, fact.hedgeTerminal?.status, trade, s.job?.genericRepair, saved, false, true);
       if (verdict === true) contradict(book, start, order);
       if (typeof verdict !== 'object') continue;
@@ -293,7 +304,10 @@ function stopEvidence(book: Book, start: Ledger, trace: StopTrace) {
       else continue;
       changed = true;
     }
-    if (changed) book.update(draft => { draft.hedgeVeto = saved; });
+    if (changed) persistReviewEvidence(book, draft => { draft.hedgeVeto = saved; });
+    // 先保存已记首腿的反证，再把未记对冲的新分段合回原号。后者写入失败时，
+    // 账本的未落盘证据和重启标记仍阻断该单，重试预演也不会覆盖上次看到的分段。
+    if (pending) watchEvidence(book)?.record(additions.filter(a => a.order.text === pending).map(a => a.fact));
   }
   return { watch, retain, trace, veto, newProgress: () => additions.some(a => !a.trade) };
 }
@@ -382,7 +396,7 @@ async function verifyFills(api: CrossExClient, { book, reads }: Runtime, start: 
       trace.check = 'order-witness';
       const witness = veto.legacyWitness?.[order.text];
       const tied = unbooked && progressVerdict(order, rows, veto.progressAverages?.[order.text],
-        veto.progressAmounts?.[order.text], veto.averageChecks?.[order.text], true) === 'missing';
+        veto.progressAmounts?.[order.text], veto.averageChecks?.[order.text]) === 'missing';
       const oldPrecision = !unbooked || !pending.fillTick;
       requireEvidence(tied || (oldPrecision && [order.average, current.average, witness && echoes.includes(witness) ? witness : undefined]
         .some(average => average && tradeAmountConflict({ ...order, average, fillTick: undefined }, trades))));
@@ -469,7 +483,11 @@ export async function verifyPepeStop<T>(runtime: Runtime, body: Record<string, u
     });
     if (previous) for (const [i, order] of orders!.entries()) {
       trace.step('two-reads', i === 0 ? 'maker' : 'hedge');
-      if (!isDeepStrictEqual(previous[i], verified[i])) contradict(book, start, order);
+      const { execution: prior, ...first } = previous[i], { execution: current, ...second } = verified[i];
+      if (!isDeepStrictEqual(first, second)) contradict(book, start, order);
+      // 两轮已分别核实同一原单、成交额及均价。可选费用允许第二轮补齐。
+      if (prior) requireEvidence(current && (prior.fee === undefined || current.fee === prior.fee) &&
+        (prior.feeCoin === undefined || current.feeCoin === prior.feeCoin));
     }
     trace.step('scope');
     requireEvidence(!evidence.newProgress(), changed);

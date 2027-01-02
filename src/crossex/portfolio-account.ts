@@ -101,6 +101,7 @@ function independentClose(item: Pending, self: Source, peers: readonly Source[],
   const close = disputedClose(item.source);
   if (!close || close.intent !== item.intent) return false;
   const keys = new Set([close.pair.legA.symbol, close.pair.legB.symbol]);
+  if (selected && (keys.has(selected.legA.symbol) || keys.has(selected.legB.symbol))) return false;
   for (const other of [self, ...peers]) {
     const duplicate = (id: string | null, text: string) => id === close.id || text === close.intent.text;
     if (other.job?.lastOrders.some(o => duplicate(o.id, o.text))) orderConflict('ambiguous');

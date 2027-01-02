@@ -148,7 +148,7 @@ export function mergeObservations(
           { status, filled, average: proof.average, executedAmount: amount },
           { status, filled, average: row.orderAvg, executedAmount: amount })) {
           row = { ...row, orderAvg: proof.average };
-        } else if (!proof && prior === undefined && (!proofs || Object.keys(proofs).length < MAX_ALIASES)) {
+        } else if (row.at && !proof && prior === undefined && (!proofs || Object.keys(proofs).length < MAX_ALIASES)) {
           proofs = { ...proofs, [filled]: { id: pendingId, average: row.orderAvg, amount } };
         }
       }
@@ -255,7 +255,7 @@ export function mergeObservations(
   if (terminal && (changed || progressAmounts !== old.pendingPepeAmounts || averages !== old.pendingAverages || rows.some(row => row.hedgeTerminal))) {
     // 该判据的量、价、分段和终态都随本次事务留存，人工核验可以按原号逐项复算。
     // 其他冲突（例如同一成交号改价）可能没有保留第二份值，须额外锁住人工补记。
-    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades, progressAmounts)) {
+    if (terminalAmountConflict(terminal, intent, saved?.prices ?? {}, trades, progressAmounts, proofs)) {
       disputed = true;
       recheck = undefined;
     }

@@ -132,9 +132,10 @@ export function reportAverages(order: FillReport, evidence: AverageEvidence) {
 }
 
 export function terminalAmountConflict(terminal: NonNullable<PendingEvidence['pendingHedgeTerminal']>, intent: Intent, prices: AverageEvidence,
-  trades: PendingEvidence['pendingTrades'], amounts?: PendingEvidence['pendingPepeAmounts']) {
+  trades: PendingEvidence['pendingTrades'], amounts?: PendingEvidence['pendingPepeAmounts'],
+  progressProofs?: PendingEvidence['pendingProgressProofs']) {
   const report = { ...intent, ...terminal, filled: terminalQuantity(terminal, intent.qty),
-    independentAmount: !!terminal.pepeOrderId };
+    independentAmount: !!terminal.pepeOrderId, id: terminal.pepeOrderId, progressProofs };
   return tradeAmountConflict({ ...report, ...reportAverages(report, prices) }, trades) ||
     completeProgressConflict(report, trades, prices.pendingAverages, amounts, prices.pendingAverageChecks);
 }
@@ -147,7 +148,8 @@ function contradictsAverage({ filled, average }: Order, prices: AverageEvidence)
     prices.pendingAverageChecks?.[filled]?.some(value => conflictingAverages(average, value));
 }
 
-type ExecutionReport = FillReport & { strictAmount?: boolean; independentAmount?: boolean } &
+type ExecutionReport = FillReport & { strictAmount?: boolean; independentAmount?: boolean;
+  id?: string; progressProofs?: PendingEvidence['pendingProgressProofs'] } &
   Partial<Pick<Order, 'text' | 'status' | 'venue' | 'symbol' | 'qty' | 'orderType' | 'tif' | 'fillTick' | 'side' | 'price' | 'reduceOnly'>>;
 
 // CrossEx 的 executed_qty 是本合约基础量，executed_amount 是本合约计价额。
@@ -290,7 +292,7 @@ type Checks = Record<string, string[]>;
 // 按原单时间和不可拆分的成交数量证明每个累计量。多个分段必须嵌套。
 // 歧义不是错价。继续检查其余可核段，防止一处缺证掩盖另一处反证。
 export function progressVerdict(report: ExecutionReport, rows: Fragment[],
-  prices: Prices = {}, amounts: Amounts = {}, checks: Checks = {}, strictIdentity = false) {
+  prices: Prices = {}, amounts: Amounts = {}, checks: Checks = {}) {
   const targets = [...new Set([...Object.keys(prices), ...Object.keys(amounts), ...Object.keys(checks)])];
   if (!targets.length) return;
   if (amountSequenceConflict(report, amounts)) return 'conflict';
@@ -307,9 +309,13 @@ export function progressVerdict(report: ExecutionReport, rows: Fragment[],
       if (explicit !== undefined && !total.eq(explicit)) return 'conflict';
       continue;
     }
-    const interchangeable = !strictIdentity && report.reduceOnly && report.status === 'FILLED' &&
-      report.qty === report.filled && !!report.fillTick && report.orderType === 'MARKET' && report.tif === 'IOC' &&
-      report.text?.startsWith('cx-i-') && iocBatch(report.text) && explicit;
+    // 同户反证也会进入金额表。只有本组同一受理号的独立分段回报才允许互换。
+    const proof = report.progressProofs?.[filled];
+    const interchangeable = explicit && prices[filled] && report.id && proof?.id === report.id &&
+      proof.amount === explicit && proof.average === prices[filled] &&
+      report.reduceOnly && report.status === 'FILLED' && report.qty === report.filled &&
+      tickPlaces(report.fillTick) !== undefined && report.orderType === 'MARKET' && report.tif === 'IOC' &&
+      report.text?.startsWith('cx-i-') && iocBatch(report.text);
     const selected = forcedPrefix(sorted, filled, interchangeable ? (a, b) => a.price === b.price : undefined);
     if (!selected) { missing = true; continue; }
     if (previous) for (const t of previous) if (!selected.has(t)) missing = true;
@@ -379,6 +385,7 @@ function completeProgressConflict(report: ExecutionReport, trades: PendingEviden
 
 export function settledReport(order: Order, veto: Ledger['hedgeVeto']) {
   return { ...order, executedAmount: order.executedAmount ?? veto?.amounts?.[order.text],
+    progressProofs: veto?.progressProofs?.[order.text],
     independentAmount: !!order.executedAmount,
     strictAmount: veto?.strictAmounts?.[order.text],
     preciseAverage: veto?.preciseAverages?.[order.text], averageChecks: veto?.averageChecks?.[order.text]?.[order.filled] };
@@ -524,7 +531,7 @@ export function lateEvidence(
           { ...hedgeVeto?.progressAverages?.[order.text], ...(progress && { [progress.filled]: progress.average }) },
           { ...hedgeVeto?.progressAmounts?.[order.text], ...(progressAmount && { [progressAmount.filled]: progressAmount.amount }) },
           { ...hedgeVeto?.averageChecks?.[order.text], ...(progress?.checks && { [progress.filled]: progress.checks }) }, missing)) return true;
-    const progressProof = ownSegment && progress && progressAmount?.amount && order.fillTick
+    const progressProof = ownSegment && fact.at && progress && progressAmount?.amount && order.fillTick
       ? { id: order.id, average: progress.average, amount: progressAmount.amount } : undefined;
     const executedAmount = report.executedAmount === undefined ? fact.hedgeTerminal?.executedAmount : undefined;
     const preciseAverage = finerAverage(report.preciseAverage ?? order.average, avg);
@@ -615,7 +622,8 @@ function reportAmountConflict(order: Order, current: PendingEvidence, prices = a
   const executedAmount = order.executedAmount ?? current.pendingHedgeTerminal?.executedAmount;
   return tradeAmountConflict({ ...order, executedAmount, independentAmount: !!order.executedAmount,
     ...reportAverages(order, prices) }, current.pendingTrades) ||
-    completeProgressConflict({ ...order, executedAmount }, current.pendingTrades, prices.pendingAverages, current.pendingPepeAmounts, prices.pendingAverageChecks);
+    completeProgressConflict({ ...order, executedAmount, progressProofs: current.pendingProgressProofs },
+      current.pendingTrades, prices.pendingAverages, current.pendingPepeAmounts, prices.pendingAverageChecks);
 }
 
 // 先独立验证原号、字段和已知下限。时间异常的部分撤单还需要调用方核实

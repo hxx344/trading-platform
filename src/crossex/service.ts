@@ -240,7 +240,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
     if (!creds || fingerprint(creds) !== book.state.binding?.fingerprint) throw conflict('请重新核对 CrossEx 专用凭据，连接已失效');
     return creds;
   }
-  function client(guard?: () => void, extraSymbols?: readonly string[]) {
+  function client(guard?: () => void, extraSymbols?: readonly string[], viewPair?: PairConfig) {
     const credentials = connected();
     // The hedge may construct its client after ADL interrupted the first leg.
     // Keep this whole tick on the original generation, including late IOC clients.
@@ -261,7 +261,7 @@ function openEngine({ dividendDesk, dir, assertWriter, now = Date.now, market = 
       assertActive();
       if (blocked() || !guard || generation !== adlFence || fingerprint(connected()) !== fingerprint(credentials)) throw conflict('连接或执行授权已变化');
       guard();
-    }, book.state.binding!.uid, undefined, tracked), book);
+    }, book.state.binding!.uid, undefined, tracked), book, viewPair);
   }
 
   const guardL205Open = (short: ShortVenue, notionalUsd: number | null, reserve: boolean, pair?: PairConfig, singleMargin?: string, purpose: CrossExL205Purpose = 'new-risk'): (() => void) | void => {

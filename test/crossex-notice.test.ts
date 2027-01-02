@@ -148,7 +148,7 @@ const pepe: PairConfig = { id: 'custom', ratioMode: 'qty', ratio: '1000',
   legA: { venue: 'BINANCE', symbol: 'BINANCE_FUTURE_1000PEPE_USDT', side: 'LONG' },
   legB: { venue: 'OKX', symbol: 'OKX_FUTURE_PEPE_USDT', side: 'SHORT' } };
 
-async function peerFixture(t: TestContext, conflict = true, closing = false, change?: (s: Ledger) => void) {
+async function peerFixture(t: TestContext, conflict = true, closing = false, change?: (s: Ledger) => void, vacant = false) {
   const dir = mkdtempSync(join(tmpdir(), 'cx-peer-notice-'));
   let service: ReturnType<typeof openCrossEx> | undefined;
   t.after(() => { service?.close(); rmSync(dir, { force: true, recursive: true }); });
@@ -166,6 +166,7 @@ async function peerFixture(t: TestContext, conflict = true, closing = false, cha
   try {
     book.update(s => {
       s.binding = { uid, fingerprint: fingerprint(credentials) };
+      if (vacant) return;
       s.activePair = pepe;
       setOwnedSymbol(s, pepe.legA.symbol, '9460000');
       setOwnedSymbol(s, pepe.legB.symbol, '-9460000000');
@@ -213,6 +214,7 @@ async function peerFixture(t: TestContext, conflict = true, closing = false, cha
     Object.assign(raw.positionsBySymbol!, { [pepe.legA.symbol]: '9460000', [a]: '33', [b]: '-33' });
     raw.leverageBySymbol = { [pepe.legA.symbol]: '5', [pepe.legB.symbol]: '5' };
     raw.assetPrices = { USDT: '1' };
+    if (vacant) Object.assign(raw.positionsBySymbol!, { [pepe.legA.symbol]: '0', [pepe.legB.symbol]: '0' });
   }
   const source = { account: await withPositionEvidence(raw), reads: 0, writes: 0, auth: false };
   const read = async () => ({ gate: quote(pepe.legA), short: quote(pepe.legB) });
@@ -264,6 +266,20 @@ test('CX-CLOSE-ISOLATE 不共享合约的 PEPE 可独立核仓，MAGMA 只减原
   await h.resume(await h.view());
   assert.equal(h.local().job?.status, 'running');
   assert.equal((await h.view('session', false, pair)).pendingConflict, true);
+  assert.equal(h.source.writes, 0);
+});
+
+test('CX-CLOSE-VIEW 主组空闲时并行首次查看按本次请求的合约判断，不能借用另一组的选择', async t => {
+  const h = await peerFixture(t, true, true, undefined, true);
+  for (const history of [false, true]) {
+    const [shared, independent] = await Promise.all([h.view('shared', history, sibling), h.view('free', history)]);
+    assert.equal(shared.account, null);
+    assert.equal(shared.portfolioConflict?.reason, 'evidence');
+    assert.equal(independent.accountError, null);
+    assert.equal(independent.account?.peerPositionsBySymbol?.[b], '-33');
+    assert.equal(independent.job, null);
+    assert.equal(independent.ownedPair, undefined);
+  }
   assert.equal(h.source.writes, 0);
 });
 

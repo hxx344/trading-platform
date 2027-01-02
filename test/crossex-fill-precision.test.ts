@@ -82,21 +82,36 @@ test('CX-FILL-UNITS 所有交易场所和方向按本合约基础量计价，拒
   assert.equal(truncation({ ...base, fillTick: '1', average: '3', executedAmount: '19' }), 0);
 });
 
+test('CX-CLOSE-SOURCE 别组、缺原号或缺时间的分段金额只能否决，不能证明同价分笔可互换', () => {
+  const progress = { orderId: base.id, at, filled: '2', orderAvg: '3.85495', orderAmount: '7.7099',
+    progressAmount: { partial: true as const, filled: '2', amount: '7.7099' } };
+  const parts = [{ ...first, filled: '2' }, { ...first, filled: '2', tradeId: '13' }, last];
+  for (const source of [peerVeto(progress), { ...progress, orderId: undefined }, { ...progress, at: undefined }, progress]) {
+    const current = push(base, emptyEvidence(), ...parts, source, terminal(base));
+    assert.equal(current.pendingPepeAmounts?.['2'], progress.orderAmount);
+    assert.equal(current.pendingConflict, source !== progress);
+    if (source !== progress) assert.ok(reportVerdict(base, base, current, false, { allowConflict: true }));
+  }
+});
+
 test('CX-CLOSE-PROGRESS 只减市价全成且有分段原额时只允许同毫秒、同量同价互换', () => {
   const x = { qty: '2', price: '3.85495', at }, y = { qty: '1', price: '3.85494', at };
   const prices = { '2': x.price }, amounts = { '2': '7.7099' };
+  const report = { ...base, progressProofs: { '2': { id: base.id, average: x.price, amount: amounts['2'] } } };
   for (const rows of [[x, { ...x }, y], [y, { ...x }, x]]) {
-    assert.equal(progressVerdict(base, rows, prices, amounts), undefined);
-    assert.equal(progressVerdict(base, rows, prices, amounts, {}, true), 'missing');
-    assert.equal(progressVerdict(base, rows, prices), 'missing');
-    assert.equal(progressVerdict(base, rows, prices, { '2': '7.70991' }), 'conflict');
-    for (const patch of [{ reduceOnly: false }, { status: 'PARTIALLY_FILLED' }, { qty: '6' }, { fillTick: undefined }]) {
-      assert.equal(progressVerdict({ ...base, ...patch }, rows, prices, amounts), 'missing');
+    assert.equal(progressVerdict(report, rows, prices, amounts), undefined);
+    assert.equal(progressVerdict(base, rows, prices, amounts), 'missing');
+    assert.equal(progressVerdict(report, rows, prices), 'missing');
+    assert.equal(progressVerdict({ ...report, progressProofs: { '2': { ...report.progressProofs['2'], amount: '7.70991' } } },
+      rows, prices, { '2': '7.70991' }), 'conflict');
+    for (const patch of [{ reduceOnly: false }, { status: 'PARTIALLY_FILLED' }, { qty: '6' },
+      { id: '72' }, { fillTick: undefined }, { fillTick: '0' }, { fillTick: 'bad' }]) {
+      assert.equal(progressVerdict({ ...report, ...patch }, rows, prices, amounts), 'missing');
     }
   }
   const different = { ...x, price: y.price };
   for (const rows of [[x, different, y], [different, y, x], [x, { ...x, qty: '1' }, y, { ...y }]]) {
-    assert.equal(progressVerdict(base, rows, prices, amounts), 'missing');
+    assert.equal(progressVerdict(report, rows, prices, amounts), 'missing');
   }
 });
 

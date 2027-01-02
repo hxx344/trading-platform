@@ -159,7 +159,9 @@ function contradictsHedge(book: Book, order: Order, row: Record<string, unknown>
   const held = !order.fillTick && batch && job!.status === 'review' && !job!.autoResume &&
     (book.hedgeDisputed(order.text) || (hedgeVeto?.batch === batch.batch && hedgeVeto.confirmedConflict)) &&
     order.executedAmount && order.average && new Exact(order.executedAmount).gte(new Exact(order.filled).mul(order.average));
-  const verdict = lateEvidence(order, fact, row.state, trade, batch, hedgeVeto, !!held);
+  // 别组的分段可以否决金额，但不能为本组建立同号分段证明。
+  const observed = vetoOnly && fact.progressAmount ? peerVeto(fact) : fact;
+  const verdict = lateEvidence(order, observed, row.state, trade, batch, hedgeVeto, !!held);
   if (verdict === true) return fact.progressAmount && !vetoOnly ? fact : true;
   // 同值的别组记录可能先到。每次都独立核对本组原始行，完整见证只记一次。
   let witness: string | undefined;

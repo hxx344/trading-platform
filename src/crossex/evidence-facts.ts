@@ -526,13 +526,16 @@ export function lateEvidence(
           (previous === undefined && seen && Object.keys(seen).length >= MAX_ALIASES)) return true;
       if (previous === undefined) progressAmount = p;
     }
+    // 逐笔先到齐时，也要带上本条独立分段的同号证明，不能等下一条回报才生效。
+    const progressProof = ownSegment && fact.at && progress && progressAmount?.amount && order.fillTick
+      ? { id: order.id, average: progress.average, amount: progressAmount.amount } : undefined;
+    const candidate = progressProof && progressAmount ? { ...report,
+      progressProofs: { ...report.progressProofs, [progressAmount.filled]: progressProof } } : report;
     if ((progress || progressAmount) && !manualReview && !deferLegacyPrice &&
-        completeProgressConflict(report, prior,
+        completeProgressConflict(candidate, prior,
           { ...hedgeVeto?.progressAverages?.[order.text], ...(progress && { [progress.filled]: progress.average }) },
           { ...hedgeVeto?.progressAmounts?.[order.text], ...(progressAmount && { [progressAmount.filled]: progressAmount.amount }) },
           { ...hedgeVeto?.averageChecks?.[order.text], ...(progress?.checks && { [progress.filled]: progress.checks }) }, missing)) return true;
-    const progressProof = ownSegment && fact.at && progress && progressAmount?.amount && order.fillTick
-      ? { id: order.id, average: progress.average, amount: progressAmount.amount } : undefined;
     const executedAmount = report.executedAmount === undefined ? fact.hedgeTerminal?.executedAmount : undefined;
     const preciseAverage = finerAverage(report.preciseAverage ?? order.average, avg);
     if (batchId && (executedAmount !== undefined || terminal || progress || progressAmount)) {

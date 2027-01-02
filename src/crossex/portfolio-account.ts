@@ -162,7 +162,17 @@ function retainOrders(orders: Order[], scope: Ownership) {
     if (hits.length !== 1 || ids.has(order.id) || texts.has(order.text) ||
         scope.ownOrders.some(p => order.id === p.id || order.text === p.intent.text) ||
         scope.self.job?.lastOrders.some(p => p.id === order.id || p.text === order.text)) orderConflict('ambiguous');
-    if (!sameOrder(order, hits[0])) orderConflict('order', hits[0].source);
+    if (!sameOrder(order, hits[0])) {
+      // 已经拒绝分仓。定位原因须同时核对现场与原意图的两种编号，不能只看已遍历的挂单。
+      const hit = hits[0];
+      const overlaps = (id: string | null, text: string) =>
+        (id && (id === order.id || id === hit.id)) || (text && (text === order.text || text === hit.intent.text));
+      const related = (other: Order) => overlaps(other.id, other.text);
+      if (orders.some(other => other !== order && related(other)) || scope.settled.some(related) ||
+          scope.self.job?.lastOrders.some(related) ||
+          [...scope.ownOrders, ...scope.active].some(p => p !== hit && overlaps(p.id, p.intent.text))) orderConflict('ambiguous');
+      orderConflict('order', hit.source);
+    }
     ids.add(order.id);
     texts.add(order.text);
     return false;

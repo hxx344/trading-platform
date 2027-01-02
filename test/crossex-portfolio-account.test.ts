@@ -266,6 +266,29 @@ test('CX-PEER-ORDER 挂单异常仅定位唯一关联组，同号多义、换组
   assert.equal(ok.openOrders.length, 0);
 });
 
+test('CX-PEER-AMBIGUOUS 第三组历史原号或同页挂单重叠不指向单组，顺序不影响结果', async () => {
+  const self = ledger(koru, '4', '-4'), peer = working();
+  const third = ledger(legacyKoruPair('OKX'), '2', '-2');
+  const historical = { ...live, symbol: g, text: 'cx-m-elsewhere', terminal: true, status: 'CANCELLED' };
+  third.job = { ...peer.job!, plan: { ...plan, short: 'OKX' }, status: 'stopped', pending: null, lastOrders: [historical] };
+  const shared = { ...order, symbol: g, text: historical.text };
+  const other = { ...order, order_id: '722' };
+  const check = async (peers: Ledger[], rows: typeof order[]) => {
+    const { ctx } = scope(self, peers);
+    await assert.rejects(fixture(ctx, { open_orders: rows }).account(), error => {
+      assert.ok(error instanceof AccountDataError);
+      const view = portfolioConflictView(error, koru, uid, Date.now());
+      assert.equal(view?.reason, 'ambiguous');
+      assert.equal(view?.peerKey, undefined);
+      return true;
+    });
+  };
+  await check([peer, third], [shared]);
+  await check([third, peer], [{ ...shared, order_id: '723', text: intent.text }]);
+  await check([peer], [order, other]);
+  await check([peer], [other, order]);
+});
+
 test('真实解析路径保留本组合约的身份时间、列表完整性和采证，ADL 核实不受其他组仓位与活单干扰', async () => {
   const peer = working(), self = ledger(koru, '4', '-4'), { ctx, seen } = scope(self, [peer], '20');
   const api = fixture(ctx);

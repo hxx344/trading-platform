@@ -71,7 +71,8 @@ test('P1-1 native-accounts-assembly：未决 ADL 事件与损坏 ADL 记录阻�
   let executorRef: ReturnType<typeof createExecutor> | null = null;
   let gateUid = '700001';
   let varAddr = '0x1111111111111111111111111111111111111111';
-  const now = Date.UTC(2027, 0, 2, 2, 0, 0);
+  // 账户装配使用系统时钟，模拟会话的有效期也从本次测试开始计算。
+  const now = Date.now();
 
   const gateFetch = async (url: string) => {
     const u = new URL(url);
